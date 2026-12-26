@@ -12,6 +12,8 @@
 
 Explicit `needs` / `fails` contracts · borrowed `view` without lifetimes · agent-first CLI · single compiled binary
 
+[Website](https://dzmitrys-dev.github.io/kardio/) · [Quickstart](https://dzmitrys-dev.github.io/kardio/docs/quickstart/) · [Docs](https://dzmitrys-dev.github.io/kardio/docs/) · [What works today](https://dzmitrys-dev.github.io/kardio/docs/status/)
+
 [![Status: WIP](https://img.shields.io/badge/status-WIP-orange)](#status)
 [![Blood](https://img.shields.io/badge/Blood-0.0.23-b31b1b)](https://github.com/anomalyco/blood)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
