@@ -428,3 +428,636 @@ pub fn parse_model_declarations(file: str, text: str) -> Vec<ModelDecl> fails { 
     }
     models
 }
+
+priv struct DeclScan {
+    pub routes: Vec<RouteDecl>,
+    pub channels: Vec<ChannelDecl>,
+    pub streams: Vec<StreamDecl>,
+    pub jobs: Vec<JobDecl>,
+}
+
+priv fn decl_count_char(s: str, ch: u8) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == ch {
+            n += 1
+        }
+        i += 1
+    }
+    n
+}
+
+priv fn decl_first_quoted(s: str) -> Option<str> {
+    let open = decl_find_or(s, "\"", 999999999)
+    if open >= s.len() {
+        return .None
+    }
+    let rest = s[open + 1..].clone()
+    let close = decl_find_or(rest, "\"", 999999999)
+    if close >= rest.len() {
+        return .None
+    }
+    .Some(rest[0..close].clone())
+}
+
+priv fn decl_quoted_after(s: str, key: str) -> Option<str> {
+    let at = decl_find_or(s, key, 999999999)
+    if at >= s.len() {
+        return .None
+    }
+    decl_first_quoted(s[at + key.len()..].clone())
+}
+
+priv fn decl_u64_after(s: str, key: str) -> Option<u64> {
+    let at = decl_find_or(s, key, 999999999)
+    if at >= s.len() {
+        return .None
+    }
+    let rest = s[at + key.len()..].trim()
+    let n = rest.len()
+    let end: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = rest.byte(i)
+        if b < '0' || b > '9' {
+            break
+        }
+        end = i + 1
+        i += 1
+    }
+    if end == 0 {
+        return .None
+    }
+    let digits = rest[0..end].clone()
+    let parsed = try {
+        (std.num.parse_u64(digits)?, true)
+    } catch {
+        std.Malformed { .. } => (0u64, false),
+        std.Overflow { .. } => (0u64, false),
+    }
+    if parsed.1 {
+        .Some(parsed.0)
+    } else {
+        .None
+    }
+}
+
+priv fn decl_name_list(line: str) -> Option<Vec<str>> {
+    let open = decl_find_or(line, "{", 999999999)
+    if open >= line.len() {
+        return .None
+    }
+    let close = decl_find_or(line, "}", 999999999)
+    if close >= line.len() || close < open {
+        return .None
+    }
+    let inner = line[open + 1..close].clone()
+    let names: Vec<str> = []
+    for part in inner.split(",") {
+        let tok = part.trim()
+        if !tok.is_empty() {
+            names.push(tok.clone())
+        }
+    }
+    .Some(names.clone())
+}
+
+priv fn decl_method_upper(attr: str) -> str {
+    match attr {
+        "get" => "GET",
+        "post" => "POST",
+        "put" => "PUT",
+        "patch" => "PATCH",
+        "delete" => "DELETE",
+        "head" => "HEAD",
+        _ => "OPTIONS",
+    }
+}
+
+priv fn decl_is_route_method(attr: str) -> bool {
+    attr == "get" || attr == "post" || attr == "put" || attr == "patch" || attr == "delete" || attr == "head" || attr == "options"
+}
+
+priv fn decl_valid_path(path: str) -> bool {
+    if !path.starts_with("/") || path.contains(" ") || path.contains("\"") || path.contains("\\") {
+        return false
+    }
+    true
+}
+
+priv fn decl_sig_name(rest: str) -> Option<str> {
+    let paren = decl_find_or(rest, "(", 999999999)
+    if paren >= rest.len() {
+        return .None
+    }
+    let head = rest[0..paren].trim()
+    if head.is_empty() || head.contains(" ") {
+        return .None
+    }
+    .Some(head.clone())
+}
+
+priv fn decl_sig_args(rest: str) -> Option<str> {
+    let open = decl_find_or(rest, "(", 999999999)
+    let arrow = decl_find_or(rest, "->", 999999999)
+    if open >= rest.len() || arrow >= rest.len() || arrow < open {
+        return .None
+    }
+    let close = decl_find_or(rest, ")", 999999999)
+    if close >= rest.len() || close < open || close > arrow {
+        return .None
+    }
+    .Some(rest[open + 1..close].clone())
+}
+
+priv fn decl_sig_return(rest: str) -> Option<str> {
+    let arrow = decl_find_or(rest, "->", 999999999)
+    if arrow >= rest.len() {
+        return .None
+    }
+    let after = rest[arrow + 2..].clone()
+    let brace = decl_find_or(after, "{", after.len())
+    let ty = after[0..brace].trim()
+    if ty.is_empty() {
+        return .None
+    }
+    .Some(ty.clone())
+}
+
+priv fn decl_first_param_type(args: str) -> Option<str> {
+    let trimmed = args.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let comma = decl_find_or(trimmed, ",", trimmed.len())
+    let first = trimmed[0..comma].clone()
+    let colon = decl_find_or(first, ":", 999999999)
+    if colon >= first.len() {
+        return .None
+    }
+    let ty = first[colon + 1..].trim()
+    if ty.is_empty() {
+        return .None
+    }
+    .Some(ty.clone())
+}
+
+priv fn decl_scan_declarations(file: str, text: str) -> DeclScan fails { CliError } {
+    let scan = DeclScan { routes: [], channels: [], streams: [], jobs: [] }
+    let pending_kind = ""
+    let pending_method = ""
+    let pending_path = ""
+    let pending_queue = ""
+    let pending_retries: u64 = 0
+    let pending_schedule: Option<str> = .None
+    let pending_line: u64 = 0
+    let mw_current: Vec<str> = []
+    let mw_stack: Vec<Vec<str>> = []
+    let cur_job: Option<JobDecl> = .None
+    let job_body_started = false
+    let job_body_depth: u64 = 0
+    let job_body_lines: Vec<str> = []
+    let skip_depth: u64 = 0
+    let rows_open = false
+    let line_no: u64 = 0
+    for raw_line in text.lines() {
+        line_no += 1
+        let trimmed = raw_line.trim()
+        if cur_job.is_some() && job_body_started {
+            let delta_open = decl_count_char(raw_line, '{')
+            let delta_close = decl_count_char(raw_line, '}')
+            if job_body_depth + delta_open >= delta_close && job_body_depth + delta_open - delta_close == 0 {
+                job_body_depth = 0
+                let finished = match cur_job.clone() {
+                    .Some(j) => j,
+                    .None => JobDecl { name: "", queue: "", retries: 0, schedule: .None, file: file.clone(), line: line_no, needs: [], fails: [], body: "" },
+                }
+                let mut_body = finished.clone()
+                mut_body.body = std.text.join(job_body_lines, "\n")
+                scan.jobs.push(mut_body.clone())
+                cur_job = .None
+                job_body_started = false
+                job_body_lines = []
+            } else {
+                let closes_here = delta_close > delta_open && job_body_depth + delta_open - delta_close == 0
+                if closes_here {
+                    let last_close = 0u64
+                    let i: u64 = 0
+                    while i < raw_line.len() {
+                        if raw_line.byte(i) == '}' {
+                            last_close = i
+                        }
+                        i += 1
+                    }
+                    let prefix = raw_line[0..last_close].clone()
+                    if !prefix.trim().is_empty() {
+                        job_body_lines.push(prefix.clone())
+                    }
+                    job_body_depth = 0
+                    let finished = match cur_job.clone() {
+                        .Some(j) => j,
+                        .None => JobDecl { name: "", queue: "", retries: 0, schedule: .None, file: file.clone(), line: line_no, needs: [], fails: [], body: "" },
+                    }
+                    let mut_body = finished.clone()
+                    mut_body.body = std.text.join(job_body_lines, "\n")
+                    scan.jobs.push(mut_body.clone())
+                    cur_job = .None
+                    job_body_started = false
+                    job_body_lines = []
+                } else {
+                    job_body_depth = job_body_depth + delta_open - delta_close
+                    job_body_lines.push(raw_line.clone())
+                }
+            }
+            continue
+        }
+        if skip_depth > 0 {
+            let delta_open = decl_count_char(raw_line, '{')
+            let delta_close = decl_count_char(raw_line, '}')
+            if delta_close > skip_depth + delta_open {
+                skip_depth = 0
+            } else {
+                skip_depth = skip_depth + delta_open - delta_close
+            }
+            continue
+        }
+        if trimmed.is_empty() || trimmed.starts_with("//") {
+            continue
+        }
+        if trimmed.starts_with("namespace ") {
+            continue
+        }
+        if trimmed.starts_with("@kardio.") {
+            match cur_job.clone() {
+                .Some(j) => {
+                    scan.jobs.push(j.clone())
+                    cur_job = .None
+                    job_body_started = false
+                    job_body_lines = []
+                    rows_open = false
+                },
+                .None => {},
+            }
+            let after = trimmed[8..].clone()
+            let paren = decl_find_or(after, "(", 999999999)
+            if paren >= after.len() {
+                fail decl_parse_error(file, line_no, "malformed @kardio declaration")
+            }
+            let attr = after[0..paren].clone()
+            if decl_is_route_method(attr) {
+                let path = match decl_first_quoted(trimmed) {
+                    .Some(p) => p,
+                    .None => fail decl_parse_error(file, line_no, "route declaration requires a quoted path"),
+                }
+                if !decl_valid_path(path) {
+                    fail decl_parse_error(file, line_no, "invalid route path in @kardio declaration")
+                }
+                pending_kind = "route"
+                pending_method = decl_method_upper(attr)
+                pending_path = path.clone()
+                pending_line = line_no
+            } else if attr == "channel" || attr == "stream" {
+                let path = match decl_first_quoted(trimmed) {
+                    .Some(p) => p,
+                    .None => fail decl_parse_error(file, line_no, "channel/stream declaration requires a quoted path"),
+                }
+                if !decl_valid_path(path) {
+                    fail decl_parse_error(file, line_no, "invalid channel/stream path in @kardio declaration")
+                }
+                pending_kind = attr.clone()
+                pending_path = path.clone()
+                pending_line = line_no
+            } else if attr == "job" {
+                let queue = match decl_quoted_after(trimmed, "queue:") {
+                    .Some(q) => q,
+                    .None => fail decl_parse_error(file, line_no, "@kardio.job requires queue: \"<queue>\""),
+                }
+                let retries = match decl_u64_after(trimmed, "retries:") {
+                    .Some(r) => r,
+                    .None => fail decl_parse_error(file, line_no, "@kardio.job requires retries: <u64>"),
+                }
+                pending_kind = "job"
+                pending_queue = queue.clone()
+                pending_retries = retries
+                pending_schedule = decl_quoted_after(trimmed, "schedule:")
+                pending_line = line_no
+            } else {
+                let detail = "unknown declaration \"@kardio."
+                detail.push(attr)
+                detail.push("\"")
+                fail decl_parse_error(file, line_no, detail)
+            }
+            continue
+        }
+        if trimmed.starts_with("middleware") {
+            match cur_job.clone() {
+                .Some(j) => {
+                    scan.jobs.push(j.clone())
+                    cur_job = .None
+                    rows_open = false
+                },
+                .None => {},
+            }
+            if decl_find_or(trimmed, "{", 999999999) >= trimmed.len() {
+                fail decl_parse_error(file, line_no, "middleware declaration requires a block")
+            }
+            let mw_name = match decl_first_quoted(trimmed) {
+                .Some(m) => m,
+                .None => fail decl_parse_error(file, line_no, "middleware declaration requires a quoted name"),
+            }
+            mw_stack.push(mw_current.clone())
+            mw_current.push(mw_name.clone())
+            pending_kind = ""
+            continue
+        }
+        if trimmed == "}" {
+            match cur_job.clone() {
+                .Some(j) => {
+                    scan.jobs.push(j.clone())
+                    cur_job = .None
+                    rows_open = false
+                    continue
+                },
+                .None => {},
+            }
+            if !mw_stack.is_empty() {
+                let top_idx = mw_stack.len() - 1
+                let restored = mw_stack.get_cloned(top_idx) ?? []
+                mw_stack = mw_stack.slice(0, top_idx)
+                mw_current = restored.clone()
+            }
+            continue
+        }
+        if cur_job.is_some() {
+            if trimmed.starts_with("needs") {
+                let names = match decl_name_list(trimmed) {
+                    .Some(ns) => ns,
+                    .None => fail decl_parse_error(file, line_no, "malformed needs row in job declaration"),
+                }
+                let job_now = match cur_job.clone() {
+                    .Some(j) => j,
+                    .None => JobDecl { name: "", queue: "", retries: 0, schedule: .None, file: file.clone(), line: line_no, needs: [], fails: [], body: "" },
+                }
+                for nm in names {
+                    job_now.needs.push(nm.clone())
+                }
+                cur_job = .Some(job_now.clone())
+                continue
+            }
+            if trimmed.starts_with("fails") {
+                let names = match decl_name_list(trimmed) {
+                    .Some(ns) => ns,
+                    .None => fail decl_parse_error(file, line_no, "malformed fails row in job declaration"),
+                }
+                let job_now = match cur_job.clone() {
+                    .Some(j) => j,
+                    .None => JobDecl { name: "", queue: "", retries: 0, schedule: .None, file: file.clone(), line: line_no, needs: [], fails: [], body: "" },
+                }
+                for nm in names {
+                    job_now.fails.push(nm.clone())
+                }
+                cur_job = .Some(job_now.clone())
+                continue
+            }
+            if trimmed.starts_with("{") {
+                let delta_open = decl_count_char(raw_line, '{')
+                let delta_close = decl_count_char(raw_line, '}')
+                let brace_at = decl_find_or(raw_line, "{", 999999999)
+                let segment = if brace_at < raw_line.len() { raw_line[brace_at + 1..].clone() } else { "" }
+                let new_depth = delta_open - delta_close
+                if new_depth == 0 {
+                    let seg_trimmed = segment.trim()
+                    if seg_trimmed.ends_with("}") {
+                        let inner = seg_trimmed[0..seg_trimmed.len() - 1].clone()
+                        if !inner.trim().is_empty() {
+                            job_body_lines.push(inner.clone())
+                        }
+                    } else if !seg_trimmed.is_empty() {
+                        job_body_lines.push(segment.clone())
+                    }
+                    let finished = match cur_job.clone() {
+                        .Some(j) => j,
+                        .None => JobDecl { name: "", queue: "", retries: 0, schedule: .None, file: file.clone(), line: line_no, needs: [], fails: [], body: "" },
+                    }
+                    let mut_body = finished.clone()
+                    mut_body.body = std.text.join(job_body_lines, "\n")
+                    scan.jobs.push(mut_body.clone())
+                    cur_job = .None
+                    job_body_lines = []
+                    rows_open = false
+                } else {
+                    job_body_started = true
+                    job_body_depth = new_depth
+                    if !segment.trim().is_empty() {
+                        job_body_lines.push(segment.clone())
+                    }
+                }
+                continue
+            }
+            if trimmed.starts_with("fn ") {
+                let job_now = match cur_job.clone() {
+                    .Some(j) => j,
+                    .None => JobDecl { name: "", queue: "", retries: 0, schedule: .None, file: file.clone(), line: line_no, needs: [], fails: [], body: "" },
+                }
+                scan.jobs.push(job_now.clone())
+                cur_job = .None
+                rows_open = false
+            } else {
+                let detail = "unrecognized line in job declaration \""
+                detail.push(trimmed)
+                detail.push("\"")
+                fail decl_parse_error(file, line_no, detail)
+            }
+        }
+        if trimmed.starts_with("fn ") {
+            if pending_kind.is_empty() {
+                fail decl_parse_error(file, line_no, "function declaration is missing a @kardio.* attribute")
+            }
+            let rest = trimmed[3..].trim()
+            let handler = match decl_sig_name(rest) {
+                .Some(h) => h,
+                .None => fail decl_parse_error(file, line_no, "malformed function signature"),
+            }
+            if !validate_snake_name(handler) {
+                let detail = "invalid handler name \""
+                detail.push(handler)
+                detail.push("\"")
+                fail decl_parse_error(file, line_no, detail)
+            }
+            let args = match decl_sig_args(rest) {
+                .Some(a) => a,
+                .None => fail decl_parse_error(file, line_no, "malformed function signature"),
+            }
+            let ret = match decl_sig_return(rest) {
+                .Some(r) => r,
+                .None => fail decl_parse_error(file, line_no, "malformed function signature"),
+            }
+            let has_body_open = decl_find_or(trimmed, "{", 999999999) < trimmed.len()
+            if pending_kind == "route" {
+                let input_type = decl_first_param_type(args)
+                let output_type: Option<str> = if ret == "()" { .None } else { .Some(ret.clone()) }
+                scan.routes.push(RouteDecl {
+                    method: pending_method.clone(),
+                    path: pending_path.clone(),
+                    handler: handler.clone(),
+                    file: file.clone(),
+                    line: pending_line,
+                    input_type,
+                    output_type,
+                    middleware: mw_current.clone(),
+                })
+            } else if pending_kind == "channel" {
+                scan.channels.push(ChannelDecl {
+                    path: pending_path.clone(),
+                    handler: handler.clone(),
+                    file: file.clone(),
+                    line: pending_line,
+                    event_type: if ret == "()" { .None } else { .Some(ret.clone()) },
+                    middleware: mw_current.clone(),
+                })
+            } else if pending_kind == "stream" {
+                scan.streams.push(StreamDecl {
+                    path: pending_path.clone(),
+                    handler: handler.clone(),
+                    file: file.clone(),
+                    line: pending_line,
+                    event_type: if ret == "()" { .None } else { .Some(ret.clone()) },
+                })
+            } else if pending_kind == "job" {
+                cur_job = .Some(JobDecl {
+                    name: handler.clone(),
+                    queue: pending_queue.clone(),
+                    retries: pending_retries,
+                    schedule: pending_schedule.clone(),
+                    file: file.clone(),
+                    line: pending_line,
+                    needs: [],
+                    fails: [],
+                    body: "",
+                })
+                rows_open = true
+                if has_body_open {
+                    let brace_at = decl_find_or(raw_line, "{", 999999999)
+                    let segment = if brace_at < raw_line.len() { raw_line[brace_at + 1..].clone() } else { "" }
+                    let delta_open = decl_count_char(raw_line, '{')
+                    let delta_close = decl_count_char(raw_line, '}')
+                    let new_depth = delta_open - delta_close
+                    if new_depth == 0 {
+                        let seg_trimmed = segment.trim()
+                        if seg_trimmed.ends_with("}") {
+                            let inner = seg_trimmed[0..seg_trimmed.len() - 1].clone()
+                            if !inner.trim().is_empty() {
+                                job_body_lines.push(inner.clone())
+                            }
+                        } else if !seg_trimmed.is_empty() {
+                            job_body_lines.push(segment.clone())
+                        }
+                        let finished = match cur_job.clone() {
+                            .Some(j) => j,
+                            .None => JobDecl { name: handler.clone(), queue: pending_queue.clone(), retries: pending_retries, schedule: pending_schedule.clone(), file: file.clone(), line: pending_line, needs: [], fails: [], body: "" },
+                        }
+                        let mut_body = finished.clone()
+                        mut_body.body = std.text.join(job_body_lines, "\n")
+                        scan.jobs.push(mut_body.clone())
+                        cur_job = .None
+                        job_body_lines = []
+                        rows_open = false
+                    } else {
+                        job_body_started = true
+                        job_body_depth = new_depth
+                        if !segment.trim().is_empty() {
+                            job_body_lines.push(segment.clone())
+                        }
+                    }
+                }
+                pending_kind = ""
+                pending_method = ""
+                pending_path = ""
+                pending_queue = ""
+                pending_schedule = .None
+                continue
+            }
+            if has_body_open {
+                let delta_open = decl_count_char(raw_line, '{')
+                let delta_close = decl_count_char(raw_line, '}')
+                if delta_open > delta_close {
+                    skip_depth = delta_open - delta_close
+                }
+                rows_open = false
+            } else {
+                rows_open = true
+            }
+            pending_kind = ""
+            pending_method = ""
+            pending_path = ""
+            pending_queue = ""
+            pending_schedule = .None
+            continue
+        }
+        if trimmed.starts_with("needs") || trimmed.starts_with("fails") {
+            if rows_open {
+                continue
+            }
+            continue
+        }
+        if trimmed.starts_with("{") {
+            let delta_open = decl_count_char(raw_line, '{')
+            let delta_close = decl_count_char(raw_line, '}')
+            if delta_open > delta_close {
+                skip_depth = delta_open - delta_close
+            }
+            rows_open = false
+            continue
+        }
+        let detail = "unrecognized declaration \""
+        detail.push(trimmed)
+        detail.push("\"")
+        fail decl_parse_error(file, line_no, detail)
+    }
+    match cur_job.clone() {
+        .Some(j) => {
+            let mut_body = j.clone()
+            if job_body_started {
+                mut_body.body = std.text.join(job_body_lines, "\n")
+            }
+            scan.jobs.push(mut_body)
+        },
+        .None => {},
+    }
+    if !pending_kind.is_empty() {
+        fail decl_parse_error(file, pending_line, "@kardio declaration is not followed by a function signature")
+    }
+    if skip_depth > 0 || job_body_started {
+        fail decl_parse_error(file, line_no, "unterminated function body in declaration file")
+    }
+    if !mw_stack.is_empty() {
+        fail decl_parse_error(file, line_no, "unterminated middleware block")
+    }
+    scan
+}
+
+/// Parse `@kardio.<method>("<path>")` route declarations from a routes file.
+pub fn parse_route_declarations(file: str, text: str) -> Vec<RouteDecl> fails { CliError } {
+    let scan = decl_scan_declarations(file, text)?
+    scan.routes.clone()
+}
+
+/// Parse `@kardio.channel("<path>")` declarations from a routes file.
+pub fn parse_channel_declarations(file: str, text: str) -> Vec<ChannelDecl> fails { CliError } {
+    let scan = decl_scan_declarations(file, text)?
+    scan.channels.clone()
+}
+
+/// Parse `@kardio.stream("<path>")` declarations from a routes file.
+pub fn parse_stream_declarations(file: str, text: str) -> Vec<StreamDecl> fails { CliError } {
+    let scan = decl_scan_declarations(file, text)?
+    scan.streams.clone()
+}
+
+/// Parse `@kardio.job(...)` declarations, capturing needs/fails rows and the
+/// raw function body text (`body` is empty when no body is declared).
+pub fn parse_job_declarations(file: str, text: str) -> Vec<JobDecl> fails { CliError } {
+    let scan = decl_scan_declarations(file, text)?
+    scan.jobs.clone()
+}

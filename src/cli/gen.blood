@@ -497,18 +497,6 @@ priv fn gen_execute(root: str, generator: str, target: str, dry_run: bool, force
     }
 }
 
-priv fn gen_not_available(kind: GenKind) -> CliError {
-    let m = "generator \""
-    m.push(gen_kind_str(kind))
-    m.push("\" is not available yet")
-    CliError {
-        kind: .Internal,
-        code: CODE_INTERNAL_ERROR.clone(),
-        message: m,
-        hint: "run kardio --help to see available generators",
-    }
-}
-
 priv fn gen_require_fields(fields: Option<str>, kind: GenKind) -> str fails { CliError } {
     let spec = match fields {
         .Some(s) => s,
@@ -536,6 +524,161 @@ priv fn gen_require_fields(fields: Option<str>, kind: GenKind) -> str fails { Cl
     spec.clone()
 }
 
+priv fn gen_default_value(field: ModelField) -> str {
+    if field.nullable {
+        return ".None"
+    }
+    match field.type_name.clone() {
+        "str" => "\"\"",
+        "f64" => "0.0",
+        "bool" => "false",
+        _ => "0",
+    }
+}
+
+priv fn gen_struct_literal(type_name: str, fields: Vec<ModelField>) -> str {
+    let out = "app."
+    out.push(type_name)
+    out.push(" { ")
+    let first = true
+    for f in fields {
+        if !first {
+            out.push(", ")
+        }
+        first = false
+        out.push(f.name)
+        out.push(": ")
+        out.push(gen_default_value(f))
+    }
+    out.push(" }")
+    out
+}
+
+priv fn gen_model_test_content(name: str, snake: str, fields: Vec<ModelField>) -> str {
+    let out = "namespace app.tests\n\ntest \""
+    out.push(snake)
+    out.push(" model round trip\" {\n    provide { TestEnv } {\n        let m = ")
+    out.push(gen_struct_literal(name, fields))
+    out.push("\n")
+    for f in fields {
+        if f.nullable {
+            out.push("        assert m.")
+            out.push(f.name)
+            out.push(".is_none()\n")
+        } else {
+            out.push("        assert m.")
+            out.push(f.name)
+            out.push(" == ")
+            out.push(gen_default_value(f))
+            out.push("\n")
+        }
+    }
+    out.push("    }\n}\n")
+    out
+}
+
+priv fn gen_resource_test_content(name: str, snake: str, fields: Vec<ModelField>) -> str {
+    let id_default = "0"
+    for f in fields.clone() {
+        if f.name == "id" {
+            id_default = gen_default_value(f)
+        }
+    }
+    let out = "namespace app.tests\n\ntest \""
+    out.push(snake)
+    out.push(" get action returns a model\" {\n    provide { TestEnv } {\n        let m = app.actions.get_")
+    out.push(snake)
+    out.push("()\n        assert m.id == ")
+    out.push(id_default)
+    out.push("\n        let made = app.actions.create_")
+    out.push(snake)
+    out.push("(m)\n        assert made.id == ")
+    out.push(id_default)
+    out.push("\n    }\n}\n\ntest \"")
+    out.push(snake)
+    out.push(" tape scaffold draws in range\" {\n    provide { TestEnv } {\n        let t = std.tape.fresh(42)\n        let n = t.pick(100)\n        assert n < 100\n        let t2 = std.tape.fresh(42)\n        let n2 = t2.pick(100)\n        assert n2 == n\n    }\n}\n")
+    let _ = name
+    out
+}
+
+priv fn gen_resource_view_content(name: str, snake: str) -> str {
+    let title = name.clone()
+    title.push(" - Kardio")
+    let desc = "Kardio resource view for "
+    desc.push(name)
+    desc.push(" with generated routes, actions, and next commands.")
+    let out = "namespace app.views."
+    out.push(snake)
+    out.push("\n\npub const PAGE_TITLE: str = \"")
+    out.push(title)
+    out.push("\"\npub const PAGE_DESCRIPTION: str = \"")
+    out.push(desc)
+    out.push("\"\npub const PAGE_LANG: str = \"en\"\n\npub fn render() -> str {\n    let out = \"<!doctype html>\\n\"\n    out.push(\"<html lang=\\\"\")\n    out.push(PAGE_LANG)\n    out.push(\"\\\">\\n<head>\\n<meta charset=\\\"utf-8\\\">\\n<meta name=\\\"viewport\\\" content=\\\"width=device-width, initial-scale=1\\\">\\n<title>\")\n    out.push(PAGE_TITLE)\n    out.push(\"</title>\\n<meta name=\\\"description\\\" content=\\\"\")\n    out.push(PAGE_DESCRIPTION)\n    out.push(\"\\\">\\n</head>\\n<body>\\n<main>\\n<h1>\")\n    out.push(\"")
+    out.push(name)
+    out.push("\")\n    out.push(\"</h1>\\n<p>Kardio resource view with generated routes, actions, and next commands.</p>\\n</main>\\n</body>\\n</html>\\n\")\n    out\n}\n")
+    out
+}
+
+priv fn gen_collect_jobs(root: str, exclude_name: str, extras: Vec<JobDecl>) -> Vec<JobDecl> needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+    let files = gen_list_blood_files(root, "app/jobs")?
+    let jobs: Vec<JobDecl> = []
+    for rel in files {
+        let abs = std.path.join(root, rel)
+        let text_opt = gen_read_if_exists(abs)?
+        let text = match text_opt {
+            .Some(tx) => tx,
+            .None => "",
+        }
+        if text.trim().is_empty() {
+            continue
+        }
+        let parsed = parse_job_declarations(rel, text)?
+        for j in parsed {
+            if j.name != exclude_name {
+                jobs.push(j.clone())
+            }
+        }
+    }
+    for extra in extras {
+        jobs.push(extra.clone())
+    }
+    jobs
+}
+
+priv fn gen_final_routes(root: str, marker_id: str, inner: str) -> str needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+    let abs = safe_join(root, "app/routes.blood")?
+    let current = gen_read_if_exists(abs)?
+    let existing = match current {
+        .Some(tx) => tx,
+        .None => "",
+    }
+    apply_marker_block(existing, marker_id, inner)
+}
+
+priv fn gen_lowered_routes_text(final_text: str) -> str fails { CliError } {
+    let routes = parse_route_declarations("app/routes.blood", final_text)?
+    let channels = parse_channel_declarations("app/routes.blood", final_text)?
+    let streams = parse_stream_declarations("app/routes.blood", final_text)?
+    lower_routes(routes, channels, streams)
+}
+
+priv fn gen_plan_action(name: str) -> Vec<GenPlanned> fails { CliError } {
+    let snake = to_snake_case(name)
+    let path = "app/actions/"
+    path.push(snake)
+    path.push(".blood")
+    let content = "namespace app.actions\n\npub struct "
+    content.push(name)
+    content.push("Response {\n    pub status: str,\n}\n\npub fn ")
+    content.push(snake)
+    content.push("() -> ")
+    content.push(name)
+    content.push("Response {\n    ")
+    content.push(name)
+    content.push("Response { status: \"ok\" }\n}\n")
+    [gen_entry(path, content, true)?]
+}
+
 priv fn gen_plan_model(root: str, name: str, spec: str) -> Vec<GenPlanned> needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
     let parsed_fields = parse_fields(spec)?
     let snake = to_snake_case(name)
@@ -554,9 +697,158 @@ priv fn gen_plan_model(root: str, name: str, spec: str) -> Vec<GenPlanned> needs
     let planned: Vec<GenPlanned> = []
     planned.push(gen_entry(model_path, model_declaration_text(new_model), true)?)
     planned.push(gen_entry(migration_rel, gen_migration_content(table, parsed_fields), true)?)
+    let test_path = "tests/"
+    test_path.push(snake)
+    test_path.push("_tests.blood")
+    planned.push(gen_entry(test_path, gen_model_test_content(name, snake, parsed_fields), true)?)
     let all_models = gen_collect_models(root, new_model)?
     let lowered = lower_models(all_models)
     planned.push(gen_entry("app/generated/models.blood", lowered, true)?)
+    planned
+}
+
+priv fn gen_plan_job(root: str, name: str) -> Vec<GenPlanned> needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+    let snake = to_snake_case(name)
+    let path = "app/jobs/"
+    path.push(snake)
+    path.push(".blood")
+    let decl_text = "@kardio.job(queue: \"default\", retries: 3)\nfn "
+    decl_text.push(snake)
+    decl_text.push("() -> ()\n")
+    let parsed_jobs = parse_job_declarations(path, decl_text)?
+    let extras: Vec<JobDecl> = []
+    for j in parsed_jobs {
+        extras.push(j.clone())
+    }
+    if extras.is_empty() {
+        extras.push(JobDecl {
+            name: snake.clone(),
+            queue: "default",
+            retries: 3,
+            schedule: .None,
+            file: path.clone(),
+            line: 1,
+            needs: [],
+            fails: [],
+            body: "",
+        })
+    }
+    let planned: Vec<GenPlanned> = []
+    planned.push(gen_entry(path, decl_text, true)?)
+    let all_jobs = gen_collect_jobs(root, snake, extras)?
+    let lowered = lower_jobs(all_jobs)
+    planned.push(gen_entry("app/generated/jobs.blood", lowered, true)?)
+    planned
+}
+
+priv fn gen_plan_channel(root: str, name: str) -> Vec<GenPlanned> needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+    let snake = to_snake_case(name)
+    let handler_path = "app/actions/"
+    handler_path.push(snake)
+    handler_path.push(".blood")
+    let handler_content = "namespace app.actions\n\npub struct "
+    handler_content.push(name)
+    handler_content.push("Event {\n    pub message: str,\n}\n\npub fn ")
+    handler_content.push(snake)
+    handler_content.push("(id: str) -> ")
+    handler_content.push(name)
+    handler_content.push("Event {\n    ")
+    handler_content.push(name)
+    handler_content.push("Event { message: \"\" }\n}\n")
+    let inner = "@kardio.channel(\"/"
+    inner.push(snake)
+    inner.push("\")\nfn ")
+    inner.push(snake)
+    inner.push("(id: str) -> ")
+    inner.push(name)
+    inner.push("Event")
+    let marker_id = "channel "
+    marker_id.push(name)
+    let final_routes = gen_final_routes(root, marker_id, inner)?
+    let lowered_routes = gen_lowered_routes_text(final_routes)?
+    let planned: Vec<GenPlanned> = []
+    planned.push(gen_entry(handler_path, handler_content, true)?)
+    planned.push(gen_entry("app/routes.blood", final_routes, false)?)
+    planned.push(gen_entry("app/generated/routes.blood", lowered_routes, true)?)
+    planned
+}
+
+priv fn gen_plan_resource(root: str, mode: AppMode, name: str, spec: str) -> Vec<GenPlanned> needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+    let parsed_fields = parse_fields(spec)?
+    let snake = to_snake_case(name)
+    let table = table_name(name)
+    let model_path = "app/models/"
+    model_path.push(snake)
+    model_path.push(".blood")
+    let new_model = ModelDecl {
+        name: name.clone(),
+        table: table.clone(),
+        fields: parsed_fields.clone(),
+        file: model_path.clone(),
+        line: 1,
+    }
+    let migration_rel = gen_migration_path(root, table)?
+    let planned: Vec<GenPlanned> = []
+    planned.push(gen_entry(model_path, model_declaration_text(new_model), true)?)
+    planned.push(gen_entry(migration_rel, gen_migration_content(table, parsed_fields), true)?)
+    let get_path = "app/actions/get_"
+    get_path.push(snake)
+    get_path.push(".blood")
+    let type_ref = "app."
+    type_ref.push(name)
+    let get_content = "namespace app.actions\n\npub fn get_"
+    get_content.push(snake)
+    get_content.push("() -> ")
+    get_content.push(type_ref)
+    get_content.push(" {\n    ")
+    get_content.push(gen_struct_literal(name, parsed_fields))
+    get_content.push("\n}\n")
+    planned.push(gen_entry(get_path, get_content, true)?)
+    let create_path = "app/actions/create_"
+    create_path.push(snake)
+    create_path.push(".blood")
+    let create_content = "namespace app.actions\n\npub fn create_"
+    create_content.push(snake)
+    create_content.push("(body: ")
+    create_content.push(type_ref)
+    create_content.push(") -> ")
+    create_content.push(type_ref)
+    create_content.push(" {\n    body.clone()\n}\n")
+    planned.push(gen_entry(create_path, create_content, true)?)
+    let inner = "@kardio.get(\"/"
+    inner.push(table)
+    inner.push("/:id\")\nfn get_")
+    inner.push(snake)
+    inner.push("() -> app.")
+    inner.push(name)
+    inner.push("\n\n@kardio.post(\"/")
+    inner.push(table)
+    inner.push("\")\nfn create_")
+    inner.push(snake)
+    inner.push("(body: app.")
+    inner.push(name)
+    inner.push(") -> app.")
+    inner.push(name)
+    let marker_id = "resource "
+    marker_id.push(name)
+    let final_routes = gen_final_routes(root, marker_id, inner)?
+    planned.push(gen_entry("app/routes.blood", final_routes, false)?)
+    let test_path = "tests/"
+    test_path.push(snake)
+    test_path.push("_tests.blood")
+    planned.push(gen_entry(test_path, gen_resource_test_content(name, snake, parsed_fields), true)?)
+    if mode == .Fullstack {
+        let view_path = "app/views/"
+        view_path.push(snake)
+        view_path.push(".blood")
+        planned.push(gen_entry(view_path, gen_resource_view_content(name, snake), true)?)
+    }
+    let all_models = gen_collect_models(root, new_model)?
+    planned.push(gen_entry("app/generated/models.blood", lower_models(all_models), true)?)
+    let lowered_routes = gen_lowered_routes_text(final_routes)?
+    planned.push(gen_entry("app/generated/routes.blood", lowered_routes, true)?)
+    let all_jobs = gen_collect_jobs(root, "", [])?
+    planned.push(gen_entry("app/generated/jobs.blood", lower_jobs(all_jobs), true)?)
     planned
 }
 
@@ -565,14 +857,19 @@ priv fn gen_plan_model(root: str, name: str, spec: str) -> Vec<GenPlanned> needs
 /// write nothing; real runs write atomically behind the generated-file
 /// manifest and refuse user-edited files without `--force` (D-09).
 pub fn run_gen(root: str, config: ProjectConfig, kind: GenKind, name: str, fields: Option<str>, dry_run: bool, force: bool) -> GenResult needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
-    let _ = config.mode
     let _checked_name = gen_validate_name(name)?
-    match kind {
+    let planned: Vec<GenPlanned> = match kind {
+        .Action => gen_plan_action(name)?,
         .Model => {
             let spec = gen_require_fields(fields, kind)?
-            let planned = gen_plan_model(root, name, spec)?
-            gen_execute(root, gen_kind_str(kind), name, dry_run, force, planned)?
+            gen_plan_model(root, name, spec)?
         },
-        _ => fail gen_not_available(kind),
+        .Job => gen_plan_job(root, name)?,
+        .Channel => gen_plan_channel(root, name)?,
+        .Resource => {
+            let spec = gen_require_fields(fields, kind)?
+            gen_plan_resource(root, config.mode, name, spec)?
+        },
     }
+    gen_execute(root, gen_kind_str(kind), name, dry_run, force, planned)?
 }
