@@ -1,12 +1,13 @@
 # Kardio CLI contract
 
-Status: **in progress**. This file is the contract; the implementation follows it.
+Status: **implemented** for the Phase 1 commands below. This file is the contract; the
+implementation follows it.
 
-- **Implemented:** `new`, `gen` (action, model, job, channel, resource), `check`, `map`, `routes`,
-  `sync`.
-- **Planned:** `test`, `db`, `dev`, `build` and everything under
-  [Later-phase commands and flags](#later-phase-commands-and-flags-phase-2). Of these, `kardio test`
-  belongs to Phase 1. A planned command does not run yet.
+- **Implemented (Phase 1):** `new`, `gen` (action, model, job, channel, resource), `check`, `map`,
+  `routes`, `sync`, `test` (including `--changed`).
+- **Planned:** `db`, `dev`, `build` and everything under
+  [Later-phase commands and flags](#later-phase-commands-and-flags-phase-2). A planned command does
+  not run in Phase 1.
 
 Binary name: `kardio`.
 
@@ -31,13 +32,18 @@ Binary name: `kardio`.
 Defaults to `--mode fullstack`. Creates in `<app>/`:
 
 - `kardio.toml` with `mode = "fullstack" | "api"`;
+- `package.blood` (package name/entry; target declarations stay `unloaded`, see
+  `docs/IMPLEMENTATION-NOTES.md`);
+- `.gitignore` (`.blood/`, `var/`, build artifacts, `.kardio/test-state.json`);
 - `SKILLS.md` tailored to the selected mode;
 - app tree (`app/routes.blood`, `app/actions/`, `app/models/`, `app/jobs/`);
-- in fullstack mode: `app/views/`, `app/assets/`, an HTML smoke route, and SEO/forms capabilities;
+- in fullstack mode: `app/views/`, `app/assets/`, an HTML smoke route (`GET /` ->
+  `app/actions/index.blood` -> `app/views/index.blood`), and SEO/forms capabilities;
 - initial migration in `migrations/`;
 - smoke test in `tests/`.
 
-API mode omits `app/views/`, `app/assets/`, and SEO/form/session capabilities. Both modes share the
+API mode omits `app/views/`, `app/assets/`, the HTML smoke route, and SEO/form/session
+capabilities (the generated fullstack-only capability flags render `false`). Both modes share the
 same route/action/model/job layout, effects, tests, and CLI. Refuses to overwrite a non-empty
 directory. With `--dry-run --json` returns the planned files (shape:
 [`../schemas/gen.schema.json`](../schemas/gen.schema.json) with `generator: "new"`).
@@ -55,6 +61,14 @@ Incremental check:
   layout);
 - fullstack view, form/session, and SEO metadata checks when `mode = "fullstack"`;
 - rejection of fullstack-only artifacts in `mode = "api"` apps.
+
+Phase 1 scope boundary: the SQL-fragment, data-access-style, and schema-vs-`migrations/` checks
+above are planned with Phases 3/5; Phase 1 `check` covers types, route/layout validity,
+`needs`/`fails` contracts, mode artifacts, view/SEO scaffolds, and TLS warnings. Diagnostics are
+normalized per `docs/IMPLEMENTATION-NOTES.md` (known cases get stable codes with
+contract/hint/patch; other Blood errors keep file/line/column/message under `kardio::blood::error`
+with no patch). `ok` is true iff there are zero `severity: "error"` diagnostics; warnings alone
+(including TLS warnings) exit `0`.
 
 Output shape: [`../schemas/check.schema.json`](../schemas/check.schema.json).
 
@@ -97,17 +111,33 @@ Example:
 
 Regenerates the machine-maintained sections of `SKILLS.md` from the project tree: mode, routes,
 models, services, views/channels, migration status, command cheatsheet. `--check` fails with exit `1`
-if the file would change. Output: `{ schema_version, command: "sync", ok, updated: bool, path }`.
+if the file would change. `kardio sync --json` output:
+`{ schema_version, command: "sync", ok, updated: bool, path }`.
+On `--check` drift the result also carries optional `message` (`"SKILLS.md is out of date"`) and
+`hint` (`"Run kardio sync to regenerate the managed sections."`); both are omitted (`omit_empty`)
+when there is no drift. `sync` builds its data from Kardio's static analysis and treats
+`blood map --json` as optional supplementary compiler data.
 
 ### `kardio test [TARGET...] [--changed] [--json]`
 
 - Runs only tests reachable from `TARGET` or, with `--changed`, from files changed in git since the
-  last green run.
+  last green run. Targets are forwarded to `blood test` in order (files/directories, Blood
+  semantics); no extra name filter is added in Phase 1.
 - Runs invariant model-checking specs (`pkg/verify`).
 - On property-test failure prints the shrunk counterexample and a `replay` token.
-- Zero matches exit `2`.
+- Zero matches exit `2` with the error envelope (below). Compiler refusals are failures, not
+  zero matches: a `[check]`/`[load]`/rejected refusal becomes a failure entry and exit `1`, even
+  when no test was picked. The zero-match exit `2` applies only when `picked == 0` and every
+  refusal is unknown/no-match.
+- `--changed`: a missing, corrupt, or unresolvable baseline (no `.kardio/test-state.json`, no
+  recorded green commit, or not inside a git repository) runs the full suite ignoring explicit
+  targets. Zero-change `--changed` returns `ok: true` with `selected: 0` without invoking
+  `blood test`. The baseline is written atomically only after a fully green, full-coverage run
+  (see "Local state files" below).
 
-Output shape (planned, versioned):
+`kardio test --json` output shape (versioned; there is no `schemas/test.schema.json` — this
+documented shape is the contract and is pinned by a strict mirror test in
+`src/cli/testcmd_tests.blood`):
 
 ```json
 {
@@ -123,8 +153,27 @@ Output shape (planned, versioned):
 }
 ```
 
-Failure entries include `test`, `file`, `line`, `message`, `minimized` (optional value),
-`replay` (optional token).
+Failure entries include `test`, `file`, `line`, `message`, `minimized` (optional, omitted when
+empty), `replay` (optional token, omitted when empty). Failures are sorted by
+`(test, file, line)`; seeded-tape and `verify.property` failures without a path in the compiler
+detail are mapped back to the user test declaration's file/line via the test-location index, with
+a `.blood:<line>` fallback. Human mode prints one diagnostic block per failure and ends with
+`Summary: N selected, N passed, N failed, N skipped (N ms).`
+
+Zero-match error envelope (exit `2`, still a single JSON object on stdout):
+
+```json
+{
+  "schema_version": "1",
+  "command": "test",
+  "ok": false,
+  "error": {
+    "code": "kardio::test::no_matches",
+    "message": "no tests matched the requested targets",
+    "hint": "Pass a test file or directory, or run kardio test without targets."
+  }
+}
+```
 
 ### `kardio gen <kind> <Name> [options] [--dry-run] [--json]`
 
@@ -174,11 +223,57 @@ Blood's `sql.migrate`/`sql.Migration`.
 
 Returns the app mode, routes, channels, models, jobs, migrations and the graph connecting them. Full
 schema: [`../schemas/map.schema.json`](../schemas/map.schema.json). Human mode prints a readable tree.
+The primary data is Kardio's own static analysis; `blood map --json` (outline/deps) is treated as
+optional supplementary compiler data and may be absent when `blood` fails.
 
 ### `kardio routes [--json]`
 
 Lists routes, channels, and hub stream declarations as compiled: method/stream, path, handler,
-input/output type, `needs`, `fails`, mode metadata, and middleware.
+input/output type, `needs`, `fails`, mode metadata, and middleware. Like `map` and `sync`, it is
+built from static analysis with `blood map --json` as optional supplementary data.
+
+`routes --json` shape (no JSON-schema file; documented here as the contract):
+
+```json
+{
+  "schema_version": "1",
+  "command": "routes",
+  "ok": true,
+  "app": { "name": "myapp", "profile": "dev", "mode": "fullstack" },
+  "routes": [
+    {
+      "method": "GET",
+      "path": "/health",
+      "handler": "app.health",
+      "file": "app/actions/health.blood",
+      "input_type": null,
+      "output_type": "Health",
+      "needs": [],
+      "fails": [],
+      "middleware": [],
+      "mode": "fullstack"
+    }
+  ],
+  "channels": [
+    {
+      "path": "/chat",
+      "handler": "app.chat",
+      "file": "app/channels/chat.blood",
+      "event_type": null,
+      "needs": [],
+      "fails": [],
+      "middleware": [],
+      "mode": "fullstack"
+    }
+  ],
+  "streams": [
+    { "path": "chat.messages", "handler": "app.chat", "file": "app/channels/chat.blood", "event_type": null, "mode": "fullstack" }
+  ]
+}
+```
+
+Every route, channel, and stream item carries the selected app `mode`; channels keep their sorted
+`middleware` list (unlike `map --json` channels, which stay schema-strict without it).
 
 ### `kardio dev [--port N] [--profile dev]`
 
@@ -196,8 +291,8 @@ builds that enable direct TLS while Blood's TLS is unaudited, unless an explicit
 
 ## Later-phase commands and flags (Phase 2+)
 
-None of these is implemented yet. They were added by the batteries-included research and belong to
-roadmap phases 2–9.
+None of these is implemented in Phase 1. They were added by the batteries-included research and
+belong to roadmap phases 2–9.
 
 ### `kardio check [--deploy] [--json]`
 
@@ -273,6 +368,41 @@ and resources/widgets/actions in `app/admin/`. `kardio new`/`kardio gen` scaffol
 missing auth/authz guards, unsafe masking/raw SQL, or admin artifacts in API-mode apps;
 `kardio build --release` embeds admin assets. Admin uses the CSP-safe Alpine build (`@alpinejs/csp`,
 no `unsafe-eval`) and the same transactions/audit as the app.
+
+## Local state files
+
+`.kardio/generated.json` — the generated-files manifest (committed with the app). Only
+regenerable files are tracked (results of `gen action|model|job|channel|resource`, generated
+migrations/tests and the `new` smoke test); `kardio.toml`, `package.blood`, and `SKILLS.md` are
+excluded. Absent manifest reads as an empty version-1 manifest; malformed JSON fails with
+`kardio::config::invalid`.
+
+```json
+{
+  "schema_version": "1",
+  "files": [
+    { "path": "app/actions/health.blood", "sha256": "<64-hex sha256 of the generated content>" }
+  ]
+}
+```
+
+Before writing, `gen` compares the stored hash: match = update allowed, user-edited = skip/refuse
+without `--force`; `--dry-run` writes nothing.
+
+`.kardio/test-state.json` — the local `test --changed` green baseline (gitignored via the
+generated `.gitignore`). `green_commit` is the last fully green run's commit; `dirty` records
+SHA-256 per dirty/untracked file at that run (`"deleted"` when missing); `fingerprint` is the
+SHA-256 of the sorted `path\tsha256\n` lines. Written atomically only after a fully green,
+full-coverage `--changed` run inside a git repository.
+
+```json
+{
+  "schema_version": "1",
+  "green_commit": "<40-hex git commit>",
+  "dirty": [{ "path": "app/actions/health.blood", "sha256": "<64-hex>" }],
+  "fingerprint": "<64-hex>"
+}
+```
 
 ## Error output for agents
 

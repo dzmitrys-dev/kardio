@@ -16,11 +16,10 @@ Available now:
 - `kardio routes --json` — compiled route table.
 - `kardio gen <action|model|job|channel|resource> <Name> --dry-run --json` — preview codegen.
 - `kardio sync` — refresh the GENERATED blocks of this file.
-- `blood test` — run the tests (use it until `kardio test` exists).
+- `kardio test [--changed] --json` — run tests (targets forwarded to `blood test`; `--changed` runs only affected tests from the green baseline, plus invariant checks).
 
 Planned, not implemented yet. Do not call these:
 
-- `kardio test --changed --json` — affected tests and invariant checks.
 - `kardio check --deploy` — production security preflight.
 - `kardio db status --json` — migrations and schema drift; `db seed|validate|diff|squash` for seeding/integrity.
 - `kardio gen auth` — app-owned auth scaffolding.

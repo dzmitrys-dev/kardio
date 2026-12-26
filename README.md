@@ -65,7 +65,7 @@ The seed in [`src/`](src) compiles, passes `blood check`, `blood test` and `bloo
 The full architecture and target surface are specified in [`docs/SPEC.md`](docs/SPEC.md), the CLI
 contract in [`docs/CLI.md`](docs/CLI.md), and Blood 0.0.23 implementation notes in
 [`docs/IMPLEMENTATION-NOTES.md`](docs/IMPLEMENTATION-NOTES.md). The `kardio` CLI already runs `new`,
-`gen`, `check`, `map`, `routes` and `sync`; the [CLI surface](#cli-surface) table marks what is still
+`gen`, `check`, `map`, `routes`, `sync` and `test`; the [CLI surface](#cli-surface) table marks what is still
 planned. See [`ROADMAP.md`](ROADMAP.md) and the GSD plan in
 [`.planning/ROADMAP.md`](.planning/ROADMAP.md).
 
@@ -208,8 +208,7 @@ These are design targets for the HTTP runtime, which is not implemented yet. No 
 
 ## Built for coding agents
 
-The implemented CLI commands work this way today; HTTP routes, `kardio test`, OpenAPI, `query` and
-`mcp` are planned.
+The implemented CLI commands work this way today; HTTP routes, OpenAPI, `query` and `mcp` are planned.
 
 - **Machine-readable CLI.** Every command except the interactive `kardio dev` supports `--json` with
   a stable schema: error code, file, line, violated `needs`/`fails` contract, and a ready-to-apply patch hint. Schemas live in
@@ -235,7 +234,7 @@ The implemented CLI commands work this way today; HTTP routes, `kardio test`, Op
 |---|---|---|
 | `kardio new <app> [--mode fullstack\|api]` | works | Create a project (fullstack by default), `SKILLS.md`, initial migration and smoke test. |
 | `kardio check [--deploy] [--json]` | works; SQL, schema, scope checks and `--deploy` planned | Incremental check of types, routes, SQL, schema, `needs`/`fails`, security/scope; `--deploy` fails closed on insecure prod defaults. |
-| `kardio test [--changed] [--json]` | planned | Run only affected tests plus invariant model checking. |
+| `kardio test [--changed] [--json]` | works | Run tests (targets forwarded to `blood test`), `--changed` selective runs from the green baseline, plus invariant model checking. |
 | `kardio gen <action\|model\|job\|channel\|resource\|auth\|client> ...` | works; `auth`, `client` planned | Generate code from the single project template; supports `--dry-run --json`. |
 | `kardio db <migrate\|rollback\|status\|seed\|validate\|diff\|squash>` | planned | Apply/rollback migrations, seeds/factories, schema drift/integrity. |
 | `kardio map [--json]` | works | Export the route/effect/model/job graph for a person or an agent. |

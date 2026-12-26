@@ -33,13 +33,13 @@ how the seed works around gaps.
 
 | Target | Gap in Blood 0.0.23 | Current approach |
 |---|---|---|
-| `@kardio.post` / `@kardio.job` attributes | No known way to attach package attributes to plain functions (`@deriver` attributes cover type fields and service operations) | `kardio check` will derive routes/jobs from `app/routes.blood` and generate plain Blood wrappers; seed uses plain functions |
+| `@kardio.post` / `@kardio.job` attributes | No known way to attach package attributes to plain functions (`@deriver` attributes cover type fields and service operations) | `kardio` parsers read route/job/main declarations from `app/routes.blood` and `app/jobs/` and lower them to plain Blood wrappers under `app/generated/`; seed uses plain functions |
 | `@derive(kardio.Table)` | None known for the derive itself; relations and row decoding are untested | Generate typed SQL wrappers from model declarations in `kardio gen` / `kardio check`; derive versus codegen is an open decision (SPEC §9) |
 | Generic `kardio.Db.insert<T>` | Generic CRUD ops are not expressible as a simple service op | Seed uses concrete typed ops (`insert_user`, `get_user`); per-model generated layers planned |
 | `std.sys.MemFs` in tests | Supported (`provide { std.sys.MemFs }`) | Used directly |
 | `where` email rule with `str.contains` | `contains` is not accepted by the totality checker for `where` | `has_at` pure loop helper in `src/types.blood`; untrusted input goes through `parse_email` returning `ValidationError` |
 | `where` `.check()` on `str` | `Email.check(s)` is refused for `str` (`unsupported_type`) | `parse_email` validates with the same rule before constructing `Email` |
-| Stable diagnostic JSON with contract/patch | `blood check --json` gives compiler diagnostics | Kardio CLI will normalize into `schemas/check.schema.json` |
+| Stable diagnostic JSON with contract/patch | `blood check --json` gives compiler-native diagnostics | Kardio CLI normalizes into `schemas/check.schema.json` (see "Implemented CLI (Phase 1)" below) |
 | Shareable effects for worker-pool handlers | `shareable service` layers may `needs` only shareable services; `sql.Db` and `std.sys.Env` are not shareable (while `std.sys.Clock/Fs/Net/Random` are) | `kardio.Db`/`Queue`/`Hub` (and memory/inline test layers) are `shareable service`s over `Shared`/`Mutex`/pool state; env is read at startup; handlers expose only shareable effects (SPEC §2.6) |
 
 ## Seed design decisions
@@ -55,6 +55,76 @@ how the seed works around gaps.
   `create_user`; tests provide `std.sys.Clock.Fixed`.
 - **Tests are deterministic.** Each test gets fresh `Db.Memory` and `Queue.Inline` state from
   `provide`; no filesystem, network or wall-clock dependencies.
+
+## Implemented CLI (Phase 1)
+
+The `kardio` binary is Blood code in this package: entrypoint `kardio.cli.main`
+(`bin/kardio.blood`), implementation in `src/cli/`. `package.lock` pins the first-party
+dependencies `toml` and `diff` to the v0.0.23 tag commit
+`f3fc22cb0beab5bef698feaf274a7d472deb61af`; `blood-lint.json` carries the repo lint allow-list.
+There is no version check on the external `blood` binary in `PATH`; a missing `blood` is an
+environment error envelope with exit `2`.
+
+- **Output/error contract.** `--json` prints a single JSON object on stdout (no banner, no ANSI);
+  human output goes to stderr. Failures before a result exists use the error envelope
+  (`schema_version`, `command`, `ok: false`, `error: { code, message, hint }`) with stable
+  `kardio::<area>::<slug>` codes. Exit codes: `0` success, `1` findings/failures/drift, `2`
+  usage/config/environment, `3` internal. Human styling is TTY-gated ANSI from a fixed SGR set;
+  piped/`--json` output has zero escapes. Ordering is deterministic (files by path, diagnostics
+  by `(file, line, column, code)`).
+- **Template embedding.** `src/cli/templates.blood` mirrors `templates/kardio.toml` and
+  `templates/SKILLS.md`; a drift test (`src/cli/templates_tests.blood`) fails when the embedded
+  constants and the template files diverge. `kardio sync` regenerates only the GENERATED blocks
+  of an app's `SKILLS.md`; template prose lives in the templates above.
+- **Lowering layout.** Generated apps keep target-surface declarations `unloaded` in
+  `package.blood` (`app/routes.blood`, `app/models`, `app/jobs`); `kardio gen`/`kardio check`
+  lower them to plain Blood under `app/generated/{models,routes,jobs}.blood` so the app passes
+  `blood check`/`blood test`/`blood lint` on Blood 0.0.23. Generated apps are stdlib-only and do
+  not depend on the `kardio` package yet (D-05; the dependency arrives with Phase 2+ handlers or
+  package publication). Whether `kardio.Table` becomes a package derive (`@deriver`) or stays
+  codegen remains an open decision (SPEC §9) — neither is settled.
+- **Manifest.** `.kardio/generated.json` (`schema_version` + sorted `files[]` of
+  `{path, sha256}`) tracks only regenerable files; `kardio.toml`, `package.blood`, and
+  `SKILLS.md` are excluded. Lowering refresh and `gen` writes are manifest-gated: absent or
+  hash-matching files are written atomically, user-edited files yield
+  `kardio::generated::user_edited` and are never overwritten.
+- **Test state.** `.kardio/test-state.json` (gitignored) records `green_commit`, per-file dirty
+  SHA-256 entries (`"deleted"` for missing files), and their fingerprint. It is written
+  atomically only after a `--changed` run that covered the change set, actually invoked
+  `blood test`, and finished fully green (`failed == 0`, `skipped == 0`,
+  `passed == selected`, inside a git repo). Missing/corrupt/unresolvable state runs the full
+  suite; zero-change `--changed` returns `selected: 0` without invoking `blood`. Dirty files are
+  collected with `git status --porcelain --untracked-files=all` so new files in brand-new
+  directories are fingerprinted instead of collapsing to a `dir/` entry; `app/jobs/**` edits
+  widen to a full run because job declarations lower into generated code. Observed Blood 0.0.23
+  `blood test --json` shapes handled by the mapper: `observation: null` on refused choices,
+  `[check]` refusals duplicated in both `choices` and `refusals` (deduplicated), and
+  seeded-tape/`verify.property` failures whose detail carries no path (locations come from the
+  test-location index; replay tokens/minimized draws are parsed from `original`/`reduced` and
+  from `detail`).
+- **Diagnostics and patches.** Known compiler cases normalize to stable codes with
+  `contract` (`expected`/`found`/`missing`/`unexpected`), `hint`, and an apply-verified
+  unified-diff `patch` (attached only when `diff.apply_unified` reproduces the edited bytes);
+  everything else keeps `file`/`line`/`column`/`message` under `kardio::blood::error` with no
+  patch. Contract diagnostics against lowered jobs retarget to the owning `app/jobs/`
+  declaration. Known limits: for a bare failing call the row patch adds the `fails` declaration
+  but Blood also requires `?` at the call site, so that diagnostic can persist on recheck
+  (canonical `expr?` call sites clear fully); multiline `needs`/`fails` rows omit the patch
+  (contract/hint still emitted) per the safe-edit fallback.
+- **TLS profile rules.** The effective profile (`[app] profile`, overridden by
+  `[profiles.<active>]`, read from raw `kardio.toml`) drives production warnings: in `prod`,
+  effective `tls != "proxy"` warns (`kardio::tls::direct_in_prod`) and a non-loopback,
+  non-Unix-socket bind without a proxy warns (`kardio::tls::nonloopback_bind`), each with a
+  verified `kardio.toml` patch. Dev/test profiles are silent; warnings never fail `check`.
+- **Phase 1 `check` scope boundary.** Phase 1 covers types (via `blood check`), route/layout
+  validity, `needs`/`fails` contracts for handlers and jobs, mode artifacts, fullstack
+  view/SEO scaffolds, and TLS warnings. Full model/typed-operation analysis and SQL/schema-vs-
+  migrations checks land with Phases 3/5. `map`/`routes`/`sync` use Kardio's static analysis as
+  the primary source and `blood map --json` only as optional supplementary compiler data.
+- **Verify fixture.** `tests/fixtures/verify_app/` is a minimal offline Blood package with a
+  pinned first-party `verify` test_dep (`package.lock` at the v0.0.23 commit above) and one
+  deterministic `verify.property` invariant spec; it runs through both `blood test --json` and
+  the built `kardio test --json` with no Docker, ports, or network.
 
 ## Verification
 

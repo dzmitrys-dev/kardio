@@ -19,10 +19,10 @@ Detailed GSD roadmap with requirement IDs, dependencies, research links, and suc
 ## Phase 1 — `kardio` CLI and agent contract (in progress)
 
 - [x] `kardio new`, `kardio sync`, `kardio check`, `kardio routes`, `kardio map` over `blood` compiler.
-- [ ] Stable `check.schema.json` output with contract diffs and patch hints.
+- [x] Stable `check.schema.json` output with contract diffs and patch hints.
 - [x] `kardio gen ... --dry-run --json` for action/model/job/channel/resource.
-- [ ] `kardio test --changed --json` with selective runs and `pkg/verify` replay tokens.
-- [ ] Production TLS guardrail in `check` and `build`.
+- [x] `kardio test --changed --json` with selective runs and `pkg/verify` replay tokens.
+- [x] Production TLS guardrail in `check`; `build` guardrail planned (Phase 6).
 
 ## Phase 2 — HTTP, routing, channels, and security primitives
 
