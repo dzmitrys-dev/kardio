@@ -1,0 +1,862 @@
+namespace kardio.cli
+
+/// One compiled route with its handler signature resolved.
+@derive(Show, Eq)
+pub struct RouteInfo {
+    pub method: str,
+    pub path: str,
+    pub handler: str,
+    pub file: str,
+    pub input_type: Option<str>,
+    pub output_type: Option<str>,
+    pub needs: Vec<str>,
+    pub fails: Vec<str>,
+    pub tables: Vec<str>,
+    pub jobs: Vec<str>,
+    pub middleware: Vec<str>,
+}
+
+/// One compiled channel with its handler signature resolved. `middleware`
+/// is internal-only: `map --json` channels stay schema-strict without it.
+@derive(Show, Eq)
+pub struct ChannelInfo {
+    pub path: str,
+    pub handler: str,
+    pub file: str,
+    pub event_type: Option<str>,
+    pub needs: Vec<str>,
+    pub fails: Vec<str>,
+    pub middleware: Vec<str>,
+}
+
+/// One compiled hub stream declaration.
+@derive(Show, Eq)
+pub struct StreamInfo {
+    pub path: str,
+    pub handler: str,
+    pub file: str,
+    pub event_type: Option<str>,
+}
+
+/// One `migrations/*.sql` file.
+@derive(Show, Eq)
+pub struct MigrationInfo {
+    pub version: str,
+    pub name: str,
+    pub file: str,
+}
+
+/// A static module reference inside the project (internal only).
+@derive(Show, Eq)
+pub struct ModuleDep {
+    pub from: str,
+    pub to: str,
+}
+
+/// Supplementary compiler outline entry from `blood map --json --outline`;
+/// unknown fields are tolerated.
+@derive(Show, Eq, std.Json)
+pub struct CompilerOutlineEntry {
+    pub name: str,
+    pub kind: str,
+    pub file: str,
+    pub sig: str,
+    pub callers: Option<u64>,
+    pub callees: Option<u64>,
+}
+
+/// One module entry from `blood map --json --deps`.
+@derive(Show, Eq, std.Json)
+pub struct CompilerModule {
+    pub name: str,
+}
+
+/// One dependency entry from `blood map --json --deps`.
+@derive(Show, Eq, std.Json)
+pub struct CompilerDep {
+    pub from: str,
+    pub to: str,
+    pub count: Option<u64>,
+}
+
+@derive(std.Json)
+priv struct CompilerOutlineWrap {
+    pub outline: Vec<CompilerOutlineEntry>,
+}
+
+@derive(std.Json)
+priv struct CompilerDepsWrap {
+    pub deps: Vec<CompilerDep>,
+    pub modules: Vec<CompilerModule>,
+}
+
+/// Optional supplementary compiler data (D-14); absent when `blood` fails.
+@derive(Show, Eq)
+pub struct CompilerData {
+    pub outline: Vec<CompilerOutlineEntry>,
+    pub module_deps: Vec<ModuleDep>,
+}
+
+/// The static project graph built by Kardio's own parser (D-14 primary).
+@derive(Show, Eq)
+pub struct ProjectGraph {
+    pub config: ProjectConfig,
+    pub routes: Vec<RouteInfo>,
+    pub channels: Vec<ChannelInfo>,
+    pub streams: Vec<StreamInfo>,
+    pub models: Vec<ModelDecl>,
+    pub jobs: Vec<JobDecl>,
+    pub migrations: Vec<MigrationInfo>,
+    pub module_deps: Vec<ModuleDep>,
+}
+
+priv fn an_find_or(s: str, needle: str, fallback: u64) -> u64 {
+    let pos = try {
+        s.find(needle)?
+    } catch {
+        NotFound { .. } => fallback,
+    }
+    pos
+}
+
+priv fn an_is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn an_is_ident_char(b: u8) -> bool {
+    an_is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn an_read_if_exists(abs_path: str) -> Option<str> needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+    if !std.sys.Fs.exists(abs_path)? {
+        return .None
+    }
+    let text = try { std.sys.Fs.read_text(abs_path)? } catch {
+        std.Malformed { .. } => {
+            let m = "file \""
+            m.push(abs_path)
+            m.push("\" is not valid UTF-8")
+            fail CliError {
+                kind: .Config,
+                code: CODE_CONFIG_INVALID.clone(),
+                message: m,
+                hint: "fix the file encoding",
+            }
+        },
+        _ => ?,
+    }
+    .Some(text)
+}
+
+priv fn an_list_blood_files(root: str, rel_dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let abs_dir = std.path.join(root, rel_dir)
+    if !std.sys.Fs.exists(abs_dir)? {
+        return []
+    }
+    let entries = std.sys.Fs.list(abs_dir)?
+    let names: Vec<str> = []
+    for e in entries {
+        if e.hidden || e.name.starts_with(".") {
+            continue
+        }
+        if e.kind != .File {
+            continue
+        }
+        if !e.name.ends_with(".blood") {
+            continue
+        }
+        let rel = rel_dir.clone()
+        rel.push("/")
+        rel.push(e.name)
+        names.push(rel.clone())
+    }
+    let sorted = sorted_strings(names.clone())
+    sorted
+}
+
+priv fn an_list_sql_files(root: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let abs_dir = std.path.join(root, "migrations")
+    if !std.sys.Fs.exists(abs_dir)? {
+        return []
+    }
+    let entries = std.sys.Fs.list(abs_dir)?
+    let names: Vec<str> = []
+    for e in entries {
+        if e.hidden || e.name.starts_with(".") {
+            continue
+        }
+        if e.kind != .File {
+            continue
+        }
+        if !e.name.ends_with(".sql") {
+            continue
+        }
+        let rel = "migrations/"
+        rel.push(e.name)
+        names.push(rel.clone())
+    }
+    let sorted = sorted_strings(names.clone())
+    sorted
+}
+
+priv fn an_migration_info(rel: str) -> MigrationInfo {
+    let base = ""
+    for seg in rel.split("/") {
+        if !seg.is_empty() {
+            base = seg.clone()
+        }
+    }
+    let stem = if base.ends_with(".sql") {
+        base[0..base.len() - 4].clone()
+    } else {
+        base.clone()
+    }
+    let us = an_find_or(stem, "_", 999999999)
+    if us >= stem.len() {
+        MigrationInfo {
+            version: stem.clone(),
+            name: "",
+            file: rel.clone(),
+        }
+    } else {
+        let version_part = stem[0..us].clone()
+        let name_part = stem[us + 1..].clone()
+        MigrationInfo {
+            version: version_part,
+            name: name_part,
+            file: rel.clone(),
+        }
+    }
+}
+
+priv fn an_contains_token(text: str, token: str) -> bool {
+    let m = token.len()
+    let n = text.len()
+    if m == 0 || m > n {
+        return false
+    }
+    let limit = n - m
+    let i: u64 = 0
+    while i <= limit {
+        if text.is_char_boundary(i) && text.is_char_boundary(i + m) {
+            if text[i..i + m].clone() == token {
+                let before_ok = i == 0 || !an_is_ident_char(text.byte(i - 1))
+                let after_ok = i + m >= n || !an_is_ident_char(text.byte(i + m))
+                if before_ok && after_ok {
+                    return true
+                }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn an_handler_rel(handler: str) -> str {
+    let rel = "app/actions/"
+    rel.push(handler)
+    rel.push(".blood")
+    rel
+}
+
+priv fn an_handler_text(root: str, handler: str) -> str needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+    let abs = std.path.join(root, an_handler_rel(handler))
+    match an_read_if_exists(abs)? {
+        .Some(t) => t,
+        .None => "",
+    }
+}
+
+priv fn an_sig_output(sig_out: str, decl: Option<str>) -> Option<str> {
+    if sig_out.is_empty() || sig_out == "()" {
+        decl
+    } else {
+        .Some(sig_out.clone())
+    }
+}
+
+priv fn an_first_word(s: str) -> str {
+    for tok in s.split(" ") {
+        let t = tok.trim()
+        if !t.is_empty() {
+            return t.clone()
+        }
+    }
+    ""
+}
+
+priv fn an_namespace_of(text: str) -> Option<str> {
+    for raw in text.lines() {
+        let trimmed = raw.trim()
+        if trimmed.starts_with("namespace ") {
+            let word = an_first_word(trimmed[10..].clone())
+            if !word.is_empty() {
+                return .Some(word)
+            }
+        }
+    }
+    .None
+}
+
+priv fn an_next_boundary(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    loop (b: u64 = pos + 1) {
+        if b >= n { break n }
+        if s.is_char_boundary(b) { break b }
+        continue(b + 1)
+    }
+}
+
+priv fn an_clean_line(line: str) -> str {
+    let out = ""
+    let in_str = false
+    let escaped = false
+    let n = line.len()
+    let i: u64 = 0
+    while i < n {
+        let b = line.byte(i)
+        if in_str {
+            out.push(" ")
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_str = false
+            }
+            i = an_next_boundary(line, i)
+            continue
+        }
+        if b == '/' && i + 1 < n && line.byte(i + 1) == '/' {
+            break
+        }
+        if b == '"' {
+            in_str = true
+            out.push(" ")
+            i += 1
+            continue
+        }
+        let next = an_next_boundary(line, i)
+        out.push(line[i..next].clone())
+        i = next
+    }
+    out
+}
+
+priv fn an_module_candidates(clean: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = clean.len()
+    let i: u64 = 0
+    while i < n {
+        let b = clean.byte(i)
+        if clean.is_char_boundary(i) && an_is_ident_start(b) {
+            let full = ""
+            let j: u64 = i
+            let scanning = true
+            while scanning {
+                while j < n && clean.is_char_boundary(j) && an_is_ident_char(clean.byte(j)) {
+                    full.push(clean[j..j + 1].clone())
+                    j += 1
+                }
+                if j + 1 < n && clean.byte(j) == '.' && an_is_ident_start(clean.byte(j + 1)) {
+                    full.push(".")
+                    j += 1
+                    continue
+                }
+                scanning = false
+            }
+            if full.contains(".") {
+                out.push(full.clone())
+            }
+            i = if j > i { j } else { an_next_boundary(clean, i) }
+            continue
+        }
+        i = an_next_boundary(clean, i)
+    }
+    out
+}
+
+priv fn an_sort_module_deps(move deps: Vec<ModuleDep>) -> Vec<ModuleDep> {
+    deps.sort_by { a, b =>
+        let o1 = a.from.cmp(b.from)
+        o1.then(a.to.cmp(b.to))
+    }
+    let out: Vec<ModuleDep> = []
+    for d in deps {
+        if out.is_empty() {
+            out.push(d.clone())
+            continue
+        }
+        let last_idx = out.len() - 1
+        let last = out.get_cloned(last_idx) ?? ModuleDep { from: "", to: "" }
+        if last.from != d.from || last.to != d.to {
+            out.push(d.clone())
+        }
+    }
+    out
+}
+
+priv fn an_static_module_deps(root: str) -> Vec<ModuleDep> needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+    let deps: Vec<ModuleDep> = []
+    for rel in walk_project_files(root)? {
+        if !rel.ends_with(".blood") {
+            continue
+        }
+        let abs = std.path.join(root, rel)
+        let text = match an_read_if_exists(abs)? {
+            .Some(t) => t,
+            .None => "",
+        }
+        let from = match an_namespace_of(text) {
+            .Some(ns) => ns,
+            .None => {
+                if rel.ends_with(".blood") {
+                    rel[0..rel.len() - 6].clone()
+                } else {
+                    rel.clone()
+                }
+            },
+        }
+        for raw in text.lines() {
+            let clean = an_clean_line(raw)
+            for cand in an_module_candidates(clean) {
+                let dep = ModuleDep {
+                    from: from.clone(),
+                    to: cand.clone(),
+                }
+                if !deps.contains(dep.clone()) {
+                    deps.push(dep.clone())
+                }
+            }
+        }
+    }
+    let sorted = an_sort_module_deps(deps.clone())
+    sorted
+}
+
+/// Analyze the project tree under `root`: Kardio declarations are the primary
+/// source (D-14), handler signatures resolve `needs`/`fails`/types, and every
+/// collection is deterministically sorted. Malformed declarations surface a
+/// config error instead of partial data.
+pub fn analyze_project(root: str, config: ProjectConfig) -> ProjectGraph needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+    let models: Vec<ModelDecl> = []
+    for rel in an_list_blood_files(root, "app/models")? {
+        let abs = std.path.join(root, rel)
+        let text = match an_read_if_exists(abs)? {
+            .Some(t) => t,
+            .None => "",
+        }
+        if text.trim().is_empty() {
+            continue
+        }
+        for m in parse_model_declarations(rel, text)? {
+            models.push(m.clone())
+        }
+    }
+    models.sort_by { a, b => a.name.cmp(b.name) }
+
+    let jobs: Vec<JobDecl> = []
+    for rel in an_list_blood_files(root, "app/jobs")? {
+        let abs = std.path.join(root, rel)
+        let text = match an_read_if_exists(abs)? {
+            .Some(t) => t,
+            .None => "",
+        }
+        if text.trim().is_empty() {
+            continue
+        }
+        for j0 in parse_job_declarations(rel, text)? {
+            let mut_job = j0.clone()
+            match parse_handler_signature(rel, text, j0.name) {
+                .Some(sig) => {
+                    mut_job.needs = sig.needs.clone()
+                    mut_job.fails = sig.fails.clone()
+                },
+                .None => {
+                    mut_job.needs = sorted_strings(j0.needs.clone())
+                    mut_job.fails = sorted_strings(j0.fails.clone())
+                },
+            }
+            jobs.push(mut_job.clone())
+        }
+    }
+    jobs.sort_by { a, b => a.name.cmp(b.name) }
+
+    let job_names: Vec<str> = []
+    for j in jobs.clone() {
+        job_names.push(j.name.clone())
+    }
+
+    let routes_text = match an_read_if_exists(std.path.join(root, "app/routes.blood"))? {
+        .Some(t) => t,
+        .None => "",
+    }
+    let route_decls = if routes_text.trim().is_empty() {
+        []
+    } else {
+        parse_route_declarations("app/routes.blood", routes_text)?
+    }
+    let channel_decls = if routes_text.trim().is_empty() {
+        []
+    } else {
+        parse_channel_declarations("app/routes.blood", routes_text)?
+    }
+    let stream_decls = if routes_text.trim().is_empty() {
+        []
+    } else {
+        parse_stream_declarations("app/routes.blood", routes_text)?
+    }
+
+    let routes: Vec<RouteInfo> = []
+    for d in route_decls {
+        let htext = an_handler_text(root, d.handler)?
+        let tables: Vec<str> = []
+        for m in models.clone() {
+            if an_contains_token(htext, m.table) {
+                tables.push(m.table.clone())
+            }
+        }
+        let sorted_tables = sorted_strings(tables.clone())
+        let route_jobs: Vec<str> = []
+        for jn in job_names.clone() {
+            if an_contains_token(htext, jn) {
+                route_jobs.push(jn.clone())
+            }
+        }
+        let sorted_jobs_for_route = sorted_strings(route_jobs.clone())
+        let middleware = sorted_strings(d.middleware.clone())
+        let sig = parse_handler_signature(an_handler_rel(d.handler), htext, d.handler)
+        routes.push(match sig {
+            .Some(s) => RouteInfo {
+                method: d.method.clone(),
+                path: d.path.clone(),
+                handler: d.handler.clone(),
+                file: d.file.clone(),
+                input_type: if s.input_type.is_some() { s.input_type.clone() } else { d.input_type.clone() },
+                output_type: an_sig_output(s.output_type, d.output_type),
+                needs: s.needs.clone(),
+                fails: s.fails.clone(),
+                tables: sorted_tables.clone(),
+                jobs: sorted_jobs_for_route.clone(),
+                middleware: middleware.clone(),
+            },
+            .None => RouteInfo {
+                method: d.method.clone(),
+                path: d.path.clone(),
+                handler: d.handler.clone(),
+                file: d.file.clone(),
+                input_type: d.input_type.clone(),
+                output_type: d.output_type.clone(),
+                needs: [],
+                fails: [],
+                tables: sorted_tables.clone(),
+                jobs: sorted_jobs_for_route.clone(),
+                middleware: middleware.clone(),
+            },
+        })
+    }
+    routes.sort_by { a, b =>
+        let o1 = a.path.cmp(b.path)
+        let o2 = o1.then(a.method.cmp(b.method))
+        o2.then(a.handler.cmp(b.handler))
+    }
+
+    let channels: Vec<ChannelInfo> = []
+    for d in channel_decls {
+        let htext = an_handler_text(root, d.handler)?
+        let middleware = sorted_strings(d.middleware.clone())
+        let sig = parse_handler_signature(an_handler_rel(d.handler), htext, d.handler)
+        channels.push(match sig {
+            .Some(s) => ChannelInfo {
+                path: d.path.clone(),
+                handler: d.handler.clone(),
+                file: d.file.clone(),
+                event_type: an_sig_output(s.output_type, d.event_type),
+                needs: s.needs.clone(),
+                fails: s.fails.clone(),
+                middleware: middleware.clone(),
+            },
+            .None => ChannelInfo {
+                path: d.path.clone(),
+                handler: d.handler.clone(),
+                file: d.file.clone(),
+                event_type: d.event_type.clone(),
+                needs: [],
+                fails: [],
+                middleware: middleware.clone(),
+            },
+        })
+    }
+    channels.sort_by { a, b =>
+        let o1 = a.path.cmp(b.path)
+        o1.then(a.handler.cmp(b.handler))
+    }
+
+    let streams: Vec<StreamInfo> = []
+    for d in stream_decls {
+        streams.push(StreamInfo {
+            path: d.path.clone(),
+            handler: d.handler.clone(),
+            file: d.file.clone(),
+            event_type: d.event_type.clone(),
+        })
+    }
+    streams.sort_by { a, b =>
+        let o1 = a.path.cmp(b.path)
+        o1.then(a.handler.cmp(b.handler))
+    }
+
+    let migrations: Vec<MigrationInfo> = []
+    for rel in an_list_sql_files(root)? {
+        migrations.push(an_migration_info(rel))
+    }
+    migrations.sort_by { a, b => a.file.cmp(b.file) }
+
+    let module_deps = an_static_module_deps(root)?
+
+    ProjectGraph {
+        config: config.clone(),
+        routes,
+        channels,
+        streams,
+        models,
+        jobs,
+        migrations,
+        module_deps,
+    }
+}
+
+priv fn an_empty_outline() -> Vec<CompilerOutlineEntry> {
+    []
+}
+
+priv fn an_empty_deps() -> Vec<CompilerDep> {
+    []
+}
+
+priv fn an_decode_outline(text: str) -> Option<Vec<CompilerOutlineEntry>> {
+    let bare = try {
+        (std.json.decode<Vec<CompilerOutlineEntry>>(text)?, true)
+    } catch {
+        std.json.Bad { .. } => (an_empty_outline(), false),
+    }
+    if bare.1 {
+        return .Some(bare.0.clone())
+    }
+    let wrapped = try {
+        (std.json.decode<CompilerOutlineWrap>(text)?, true)
+    } catch {
+        std.json.Bad { .. } => (CompilerOutlineWrap { outline: [] }, false),
+    }
+    if wrapped.1 {
+        .Some(wrapped.0.outline.clone())
+    } else {
+        .None
+    }
+}
+
+priv fn an_decode_deps(text: str) -> Option<Vec<CompilerDep>> {
+    let bare = try {
+        (std.json.decode<Vec<CompilerDep>>(text)?, true)
+    } catch {
+        std.json.Bad { .. } => (an_empty_deps(), false),
+    }
+    if bare.1 {
+        return .Some(bare.0.clone())
+    }
+    let wrapped = try {
+        (std.json.decode<CompilerDepsWrap>(text)?, true)
+    } catch {
+        std.json.Bad { .. } => (CompilerDepsWrap { deps: [], modules: [] }, false),
+    }
+    if wrapped.1 {
+        .Some(wrapped.0.deps.clone())
+    } else {
+        .None
+    }
+}
+
+/// Load supplementary compiler data with `blood map --json --outline` and
+/// `blood map --json --deps`. Any failure (missing `blood`, non-zero exit,
+/// unparseable JSON) degrades to `.None`; this never fails the caller (D-14).
+pub fn load_compiler_data(root: str) -> Option<CompilerData> needs { ToolRunner } {
+    let outline_run = try {
+        (ToolRunner.run(root, "blood", ["map", "--json", "--outline"])?, true)
+    } catch {
+        std.sys.IoError { .. } => (ToolOutput { code: 0, stdout: "", stderr: "" }, false),
+    }
+    if !outline_run.1 || outline_run.0.code != 0 {
+        return .None
+    }
+    let outline = match an_decode_outline(outline_run.0.stdout) {
+        .Some(rows) => rows,
+        .None => return .None,
+    }
+    let deps_run = try {
+        (ToolRunner.run(root, "blood", ["map", "--json", "--deps"])?, true)
+    } catch {
+        std.sys.IoError { .. } => (ToolOutput { code: 0, stdout: "", stderr: "" }, false),
+    }
+    if !deps_run.1 || deps_run.0.code != 0 {
+        return .None
+    }
+    let deps = match an_decode_deps(deps_run.0.stdout) {
+        .Some(rows) => rows,
+        .None => return .None,
+    }
+    let module_deps: Vec<ModuleDep> = []
+    for d in deps {
+        module_deps.push(ModuleDep {
+            from: d.from.clone(),
+            to: d.to.clone(),
+        })
+    }
+    .Some(CompilerData {
+        outline,
+        module_deps,
+    })
+}
+
+priv fn an_name_matches(entry_name: str, handler: str) -> bool {
+    if entry_name == handler {
+        return true
+    }
+    let suffix = "."
+    suffix.push(handler)
+    entry_name.ends_with(suffix)
+}
+
+priv fn an_find_outline(outline: Vec<CompilerOutlineEntry>, handler: str, handler_file: str) -> Option<CompilerOutlineEntry> {
+    for e in outline.clone() {
+        if an_name_matches(e.name, handler) && e.file.clone() == handler_file {
+            return .Some(e.clone())
+        }
+    }
+    for e in outline.clone() {
+        if an_name_matches(e.name, handler) && e.file.ends_with(handler_file) {
+            return .Some(e.clone())
+        }
+    }
+    for e in outline.clone() {
+        if an_name_matches(e.name, handler) {
+            return .Some(e.clone())
+        }
+    }
+    .None
+}
+
+priv fn an_find_job_outline(outline: Vec<CompilerOutlineEntry>, job_name: str) -> Option<CompilerOutlineEntry> {
+    for e in outline.clone() {
+        if an_name_matches(e.name, job_name) && e.file.contains("jobs") {
+            return .Some(e.clone())
+        }
+    }
+    for e in outline.clone() {
+        if an_name_matches(e.name, job_name) {
+            return .Some(e.clone())
+        }
+    }
+    .None
+}
+
+/// Merge supplementary compiler data into `graph` (D-14): statically parsed
+/// values stay primary; only empty `needs`/`fails`/type fields are filled
+/// from the matching outline `sig`, and compiler module deps merge deduped.
+pub fn supplement_compiler_data(root: str, move graph: ProjectGraph) -> ProjectGraph needs { ToolRunner } {
+    let data = match load_compiler_data(root) {
+        .Some(d) => d,
+        .None => return graph,
+    }
+    let routes: Vec<RouteInfo> = []
+    for r in graph.routes.clone() {
+        let mut_r = r.clone()
+        match an_find_outline(data.outline, r.handler, an_handler_rel(r.handler)) {
+            .Some(entry) => {
+                match parse_handler_signature(entry.file, entry.sig, r.handler) {
+                    .Some(sig) => {
+                        if mut_r.input_type.is_none() && sig.input_type.is_some() {
+                            mut_r.input_type = sig.input_type.clone()
+                        }
+                        if mut_r.output_type.is_none() && !sig.output_type.is_empty() && sig.output_type != "()" {
+                            mut_r.output_type = .Some(sig.output_type.clone())
+                        }
+                        if mut_r.needs.is_empty() && !sig.needs.is_empty() {
+                            mut_r.needs = sig.needs.clone()
+                        }
+                        if mut_r.fails.is_empty() && !sig.fails.is_empty() {
+                            mut_r.fails = sig.fails.clone()
+                        }
+                    },
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+        routes.push(mut_r.clone())
+    }
+    let channels: Vec<ChannelInfo> = []
+    for c in graph.channels.clone() {
+        let mut_c = c.clone()
+        match an_find_outline(data.outline, c.handler, an_handler_rel(c.handler)) {
+            .Some(entry) => {
+                match parse_handler_signature(entry.file, entry.sig, c.handler) {
+                    .Some(sig) => {
+                        if mut_c.event_type.is_none() && !sig.output_type.is_empty() && sig.output_type != "()" {
+                            mut_c.event_type = .Some(sig.output_type.clone())
+                        }
+                        if mut_c.needs.is_empty() && !sig.needs.is_empty() {
+                            mut_c.needs = sig.needs.clone()
+                        }
+                        if mut_c.fails.is_empty() && !sig.fails.is_empty() {
+                            mut_c.fails = sig.fails.clone()
+                        }
+                    },
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+        channels.push(mut_c.clone())
+    }
+    let jobs: Vec<JobDecl> = []
+    for j in graph.jobs.clone() {
+        let mut_j = j.clone()
+        match an_find_job_outline(data.outline, j.name) {
+            .Some(entry) => {
+                match parse_handler_signature(entry.file, entry.sig, j.name) {
+                    .Some(sig) => {
+                        if mut_j.needs.is_empty() && !sig.needs.is_empty() {
+                            mut_j.needs = sig.needs.clone()
+                        }
+                        if mut_j.fails.is_empty() && !sig.fails.is_empty() {
+                            mut_j.fails = sig.fails.clone()
+                        }
+                    },
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+        jobs.push(mut_j.clone())
+    }
+    let combined_deps: Vec<ModuleDep> = []
+    for d in graph.module_deps.clone() {
+        combined_deps.push(d.clone())
+    }
+    for d in data.module_deps.clone() {
+        if !combined_deps.contains(d.clone()) {
+            combined_deps.push(d.clone())
+        }
+    }
+    let merged_deps = an_sort_module_deps(combined_deps.clone())
+    ProjectGraph {
+        config: graph.config.clone(),
+        routes,
+        channels,
+        streams: graph.streams.clone(),
+        models: graph.models.clone(),
+        jobs,
+        migrations: graph.migrations.clone(),
+        module_deps: merged_deps,
+    }
+}

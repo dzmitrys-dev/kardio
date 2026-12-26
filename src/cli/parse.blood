@@ -1061,3 +1061,327 @@ pub fn parse_job_declarations(file: str, text: str) -> Vec<JobDecl> fails { CliE
     let scan = decl_scan_declarations(file, text)?
     scan.jobs.clone()
 }
+
+/// The static signature of one plain-Blood handler function.
+@derive(Show, Eq)
+pub struct HandlerSig {
+    pub name: str,
+    pub file: str,
+    pub input_type: Option<str>,
+    pub output_type: str,
+    pub needs: Vec<str>,
+    pub fails: Vec<str>,
+}
+
+/// One `test "<title>"` declaration located in a test file.
+@derive(Show, Eq)
+pub struct TestLocation {
+    pub name: str,
+    pub file: str,
+    pub line: u64,
+}
+
+priv fn hs_next_boundary(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    loop (b: u64 = pos + 1) {
+        if b >= n { break n }
+        if s.is_char_boundary(b) { break b }
+        continue(b + 1)
+    }
+}
+
+priv fn hs_strip_comment(line: str) -> str {
+    let out = ""
+    let in_str = false
+    let escaped = false
+    let n = line.len()
+    let i: u64 = 0
+    while i < n {
+        let next = hs_next_boundary(line, i)
+        let ch = line[i..next].clone()
+        let b = line.byte(i)
+        if in_str {
+            out.push(ch)
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_str = false
+            }
+            i = next
+            continue
+        }
+        if b == '"' {
+            in_str = true
+            out.push(ch)
+            i = next
+            continue
+        }
+        if b == '/' && next < n && line.byte(next) == '/' {
+            break
+        }
+        out.push(ch)
+        i = next
+    }
+    out
+}
+
+priv fn hs_ident_char(b: u8) -> bool {
+    decl_is_lower(b) || decl_is_upper(b) || decl_is_digit(b) || b == '_'
+}
+
+priv fn hs_fn_name_of(trimmed: str) -> Option<str> {
+    let rest = if trimmed.starts_with("pub fn ") {
+        trimmed[7..].trim()
+    } else if trimmed.starts_with("fn ") {
+        trimmed[3..].trim()
+    } else {
+        return .None
+    }
+    let out = ""
+    let i: u64 = 0
+    while i < rest.len() {
+        let b = rest.byte(i)
+        if !hs_ident_char(b) {
+            break
+        }
+        out.push(rest[i..i + 1].clone())
+        i += 1
+    }
+    if out.is_empty() {
+        return .None
+    }
+    .Some(out.clone())
+}
+
+priv fn hs_first_param(params: str) -> Option<str> {
+    let trimmed = params.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let n = trimmed.len()
+    let depth_angle: u64 = 0
+    let depth_paren: u64 = 0
+    let end: u64 = n
+    let i: u64 = 0
+    let done = false
+    while i < n && !done {
+        let b = trimmed.byte(i)
+        if b == '<' {
+            depth_angle += 1
+        } else if b == '>' {
+            if depth_angle > 0 { depth_angle -= 1 }
+        } else if b == '(' {
+            depth_paren += 1
+        } else if b == ')' {
+            if depth_paren > 0 { depth_paren -= 1 }
+        } else if b == ',' && depth_angle == 0 && depth_paren == 0 {
+            end = i
+            done = true
+        }
+        i += 1
+    }
+    let first = trimmed[0..end].trim()
+    let colon = decl_find_or(first, ":", 999999999)
+    if colon >= first.len() {
+        return .None
+    }
+    let ty = first[colon + 1..].trim()
+    if ty.is_empty() {
+        return .None
+    }
+    .Some(ty.clone())
+}
+
+priv fn hs_row_after(text: str, keyword: str) -> Option<Vec<str>> {
+    let at = decl_find_or(text, keyword, 999999999)
+    if at >= text.len() {
+        return .None
+    }
+    match decl_name_list(text[at..].clone()) {
+        .Some(names) => .Some(sorted_strings(names)),
+        .None => .None,
+    }
+}
+
+priv fn hs_return_type(tail: str) -> str {
+    let arrow = decl_find_or(tail, "->", 999999999)
+    if arrow >= tail.len() {
+        return ""
+    }
+    let after = tail[arrow + 2..].clone()
+    let cut_open = decl_find_or(after, "{", after.len())
+    let cut_close = decl_find_or(after, "}", after.len())
+    let cut_nl = decl_find_or(after, "\n", after.len())
+    let cut_needs = decl_find_or(after, " needs", after.len())
+    let cut_fails = decl_find_or(after, " fails", after.len())
+    let mut_end = after.len()
+    if cut_open < mut_end { mut_end = cut_open }
+    if cut_close < mut_end { mut_end = cut_close }
+    if cut_nl < mut_end { mut_end = cut_nl }
+    if cut_needs < mut_end { mut_end = cut_needs }
+    if cut_fails < mut_end { mut_end = cut_fails }
+    after[0..mut_end].trim().clone()
+}
+
+/// Parse the signature of `pub fn <name>(...)` (or `fn <name>(...)`) in a
+/// plain Blood file: the first parameter's type text, the return type, and
+/// the sorted `needs { ... }` / `fails { ... }` rows. Comments are ignored.
+pub fn parse_handler_signature(file: str, text: str, name: str) -> Option<HandlerSig> {
+    let stripped_lines: Vec<str> = []
+    for raw in text.lines() {
+        stripped_lines.push(hs_strip_comment(raw))
+    }
+    let start: Option<u64> = .None
+    let idx: u64 = 0
+    while idx < stripped_lines.len() {
+        let trimmed = stripped_lines.get_cloned(idx) ?? ""
+        match hs_fn_name_of(trimmed.trim()) {
+            .Some(found) => {
+                if found == name {
+                    start = .Some(idx)
+                    break
+                }
+            },
+            .None => {},
+        }
+        idx += 1
+    }
+    let start_idx = match start {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let first_line = stripped_lines.get_cloned(start_idx) ?? ""
+    let open_at = decl_find_or(first_line, "(", 999999999)
+    if open_at >= first_line.len() {
+        return .None
+    }
+    let params_acc = ""
+    let depth: u64 = 0
+    let closed = false
+    let tail = ""
+    let cur: u64 = start_idx
+    while cur < stripped_lines.len() && !closed {
+        let line_text = stripped_lines.get_cloned(cur) ?? ""
+        let from: u64 = if cur == start_idx { open_at + 1 } else { 0 }
+        let i: u64 = from
+        while i < line_text.len() && !closed {
+            let b = line_text.byte(i)
+            if b == '(' {
+                depth += 1
+                params_acc.push(line_text[i..i + 1].clone())
+            } else if b == ')' {
+                if depth == 0 {
+                    closed = true
+                    tail = tail.clone()
+                    tail.push(line_text[i + 1..].clone())
+                } else {
+                    depth -= 1
+                    params_acc.push(line_text[i..i + 1].clone())
+                }
+            } else {
+                params_acc.push(line_text[i..i + 1].clone())
+            }
+            i += 1
+        }
+        if !closed {
+            params_acc.push("\n")
+        }
+        cur += 1
+    }
+    if !closed {
+        return .None
+    }
+    let tail_acc = tail.clone()
+    let next_idx: u64 = cur
+    let j: u64 = next_idx
+    let collecting = true
+    while j < stripped_lines.len() && collecting {
+        let row_line = stripped_lines.get_cloned(j) ?? ""
+        let trimmed = row_line.trim()
+        if trimmed.is_empty() {
+            j += 1
+            continue
+        }
+        if trimmed.starts_with("needs") || trimmed.starts_with("fails") || trimmed.starts_with("->") {
+            tail_acc.push("\n")
+            tail_acc.push(row_line)
+            j += 1
+            continue
+        }
+        collecting = false
+    }
+    let needs = match hs_row_after(tail_acc, "needs") {
+        .Some(ns) => ns,
+        .None => [],
+    }
+    let fails = match hs_row_after(tail_acc, "fails") {
+        .Some(ns) => ns,
+        .None => [],
+    }
+    .Some(HandlerSig {
+        name: name.clone(),
+        file: file.clone(),
+        input_type: hs_first_param(params_acc),
+        output_type: hs_return_type(tail_acc),
+        needs,
+        fails,
+    })
+}
+
+priv fn hs_first_word(s: str) -> str {
+    for tok in s.split(" ") {
+        let t = tok.trim()
+        if !t.is_empty() {
+            return t.clone()
+        }
+    }
+    ""
+}
+
+/// Scan `test "<title>"` declarations, naming each `<namespace>.<title>` when
+/// the file declares `namespace <ns>` (else `<title>`), with 1-based lines.
+pub fn parse_test_locations(file: str, text: str) -> Vec<TestLocation> {
+    let out: Vec<TestLocation> = []
+    let ns = ""
+    let line_no: u64 = 0
+    for raw in text.lines() {
+        line_no += 1
+        let trimmed = hs_strip_comment(raw).trim()
+        if ns.is_empty() && trimmed.starts_with("namespace ") {
+            ns = hs_first_word(trimmed[10..].clone())
+            continue
+        }
+        if trimmed.starts_with("test \"") {
+            let rest = trimmed[6..].clone()
+            let close = decl_find_or(rest, "\"", 999999999)
+            if close < rest.len() {
+                let title = rest[0..close].clone()
+                let full = if ns.is_empty() {
+                    title.clone()
+                } else {
+                    let joined = ns.clone()
+                    joined.push(".")
+                    joined.push(title)
+                    joined
+                }
+                out.push(TestLocation {
+                    name: full,
+                    file: file.clone(),
+                    line: line_no,
+                })
+            }
+        }
+    }
+    out
+}
+
+/// The namespace-qualified names of every `test "<title>"` declaration.
+pub fn parse_test_names(file: str, text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for loc in parse_test_locations(file, text) {
+        out.push(loc.name.clone())
+    }
+    out
+}

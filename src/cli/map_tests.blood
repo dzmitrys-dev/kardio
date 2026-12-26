@@ -1,0 +1,539 @@
+namespace kardio.cli
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct MtMapApp {
+    pub name: str,
+    pub profile: str,
+    pub mode: str,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct MtMapRoute {
+    pub method: str,
+    pub path: str,
+    pub handler: str,
+    pub file: str,
+    pub input_type: Option<str>,
+    pub output_type: Option<str>,
+    pub needs: Vec<str>,
+    pub fails: Vec<str>,
+    pub tables: Vec<str>,
+    pub jobs: Vec<str>,
+    pub middleware: Vec<str>,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct MtMapChannel {
+    pub path: str,
+    pub handler: str,
+    pub file: str,
+    pub event_type: Option<str>,
+    pub needs: Vec<str>,
+    pub fails: Vec<str>,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct MtMapField {
+    pub name: str,
+    pub type: str,
+    pub refinement: Option<str>,
+    pub nullable: bool,
+    pub primary_key: bool,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct MtMapModel {
+    pub name: str,
+    pub table: str,
+    pub file: str,
+    pub fields: Vec<MtMapField>,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct MtMapJob {
+    pub name: str,
+    pub file: str,
+    pub queue: str,
+    pub schedule: Option<str>,
+    pub needs: Vec<str>,
+    pub fails: Vec<str>,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct MtMapMigration {
+    pub version: str,
+    pub name: str,
+    pub file: str,
+    pub applied: bool,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct MtMapNode {
+    pub id: str,
+    pub kind: str,
+    pub label: str,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct MtMapEdge {
+    pub from: str,
+    pub to: str,
+    pub kind: str,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct MtMapGraph {
+    pub nodes: Vec<MtMapNode>,
+    pub edges: Vec<MtMapEdge>,
+}
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct MtMapSummary {
+    pub routes: u64,
+    pub channels: u64,
+    pub models: u64,
+    pub jobs: u64,
+    pub migrations: u64,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct MtMapResult {
+    pub schema_version: str,
+    pub command: str,
+    pub app: MtMapApp,
+    pub routes: Vec<MtMapRoute>,
+    pub channels: Vec<MtMapChannel>,
+    pub models: Vec<MtMapModel>,
+    pub jobs: Vec<MtMapJob>,
+    pub migrations: Vec<MtMapMigration>,
+    pub graph: MtMapGraph,
+    pub summary: MtMapSummary,
+}
+
+priv fn mt_dummy_result() -> MtMapResult {
+    MtMapResult {
+        schema_version: "",
+        command: "",
+        app: MtMapApp { name: "", profile: "", mode: "" },
+        routes: [],
+        channels: [],
+        models: [],
+        jobs: [],
+        migrations: [],
+        graph: MtMapGraph { nodes: [], edges: [] },
+        summary: MtMapSummary { routes: 0, channels: 0, models: 0, jobs: 0, migrations: 0 },
+    }
+}
+
+priv fn mt_conforms(result: MapResult) -> bool {
+    let encoded = std.json.encode(result)
+    let decoded = try {
+        (std.json.decode<MtMapResult>(encoded)?, true)
+    } catch {
+        std.json.Bad { .. } => (mt_dummy_result(), false),
+    }
+    decoded.1 && decoded.0.routes.len() == result.routes.len() && decoded.0.channels.len() == result.channels.len() && decoded.0.models.len() == result.models.len() && decoded.0.jobs.len() == result.jobs.len() && decoded.0.migrations.len() == result.migrations.len()
+}
+
+priv fn mt_write(root: str, rel: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_atomic_text(std.path.join(root, rel), text)?
+}
+
+priv fn mt_make_fixture(tpath: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = std.path.join(tpath, "proj")
+    std.sys.Fs.make_dir_all(root)?
+    mt_write(root, "kardio.toml", "[app]\nname = \"fixture\"\nmode = \"fullstack\"\nprofile = \"dev\"\n")?
+    mt_write(root, "app/routes.blood", "middleware \"auth\" {\n@kardio.post(\"/invoices\")\nfn create_invoice(body: app.Invoice) -> app.Invoice\n\n@kardio.get(\"/invoices\")\nfn list_invoices() -> str\nmiddleware \"metrics\" {\n@kardio.channel(\"/chat\")\nfn chat(id: str) -> app.ChatEvent\n}\n}\n@kardio.stream(\"/feed\")\nfn feed() -> app.FeedEvent\n\n@kardio.get(\"/health\")\nfn health() -> app.Health\n")?
+    mt_write(root, "app/models/invoice.blood", "@derive(std.Json, kardio.Table(name: \"invoices\"))\nstruct Invoice {\n    pub id: u64,\n    pub title: str,\n    pub total: u64,\n}\n")?
+    mt_write(root, "app/models/health.blood", "@derive(std.Json, kardio.Table(name: \"health_reports\"))\nstruct Health {\n    pub id: u64,\n    pub status: str,\n}\n")?
+    mt_write(root, "app/models/customer.blood", "@derive(std.Json, kardio.Table(name: \"customers\"))\nstruct Customer {\n    pub id: u64,\n    pub name: str,\n}\n")?
+    mt_write(root, "app/jobs/send_mail.blood", "@kardio.job(queue: \"mail\", retries: 5, schedule: \"0 9 * * *\")\nfn send_mail() -> ()\n    needs { kardio.Queue }\n    fails { kardio.QueueError }\n{\n    let msg = \"mail\"\n    let _ = msg\n}\n")?
+    mt_write(root, "app/actions/create_invoice.blood", "namespace app.actions\n\npub fn create_invoice(body: app.Invoice) -> app.Invoice\n    needs { kardio.Queue, kardio.Db }\n    fails { kardio.QueueError, kardio.DbError }\n{\n    let table = \"invoices\"\n    let job = \"send_mail\"\n    let _ = table\n    let _ = job\n    body\n}\n")?
+    mt_write(root, "app/actions/list_invoices.blood", "namespace app.actions\n\npub fn list_invoices() -> str\n    needs { kardio.Db }\n    fails { kardio.DbError }\n{\n    \"none\"\n}\n")?
+    mt_write(root, "app/actions/health.blood", "namespace app.actions\n\npub fn health() -> app.Health {\n    app.Health { id: 0, status: \"ok\" }\n}\n")?
+    mt_write(root, "app/actions/chat.blood", "namespace app.actions\n\npub fn chat(id: str) -> app.ChatEvent\n    needs { kardio.Hub }\n    fails { kardio.HubError }\n{\n    app.ChatEvent { message: id }\n}\n")?
+    mt_write(root, "app/actions/feed.blood", "namespace app.actions\n\npub fn feed() -> app.FeedEvent {\n    app.FeedEvent { message: \"\" }\n}\n")?
+    mt_write(root, "migrations/0002_add_customers.sql", "CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT);\n")?
+    mt_write(root, "migrations/0001_create_invoices.sql", "CREATE TABLE invoices (id INTEGER PRIMARY KEY, title TEXT, total INTEGER);\n")?
+    root
+}
+
+priv fn mt_route(routes: Vec<RouteInfo>, path: str, method: str) -> RouteInfo {
+    for r in routes {
+        if r.path == path && r.method == method {
+            return r.clone()
+        }
+    }
+    RouteInfo {
+        method: "",
+        path: "",
+        handler: "",
+        file: "",
+        input_type: .None,
+        output_type: .None,
+        needs: [],
+        fails: [],
+        tables: [],
+        jobs: [],
+        middleware: [],
+    }
+}
+
+priv fn mt_has_node(nodes: Vec<MapGraphNode>, id: str) -> bool {
+    for n in nodes {
+        if n.id == id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn mt_has_edge(edges: Vec<MapGraphEdge>, from: str, to: str, kind: str) -> bool {
+    for e in edges {
+        if e.from == from && e.to == to && e.kind == kind {
+            return true
+        }
+    }
+    false
+}
+
+priv fn mt_has_box_glyph(s: str) -> bool {
+    for c in s.chars() {
+        if c == 9474 || c == 9472 || c == 9492 || c == 9564 || c == 9484 || c == 9565 || c == 9524 || c == 9500 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn mt_analyze_error_code(root: str, config: ProjectConfig) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { analyze_project(root, config)?; "ok" } catch { CliError { code, .. } => code.clone(), _ => ? }
+}
+
+test "handler signature parses multiline and single line forms ignoring comments" {
+    let text = "// pub fn fake() -> str needs { nope }\nnamespace app.actions\n\npub fn create_invoice(body: app.Invoice) -> app.Invoice\n    needs { kardio.Queue, kardio.Db } // services\n    fails { kardio.QueueError, kardio.DbError }\n{\n    body\n}\n\npub fn health() -> app.Health needs { kardio.Db } fails { kardio.DbError } { app.Health { id: 0, status: \"ok\" } }\n"
+    let sig = match parse_handler_signature("app/actions/create_invoice.blood", text, "create_invoice") {
+        .Some(s) => s,
+        .None => HandlerSig { name: "", file: "", input_type: .None, output_type: "", needs: [], fails: [] },
+    }
+    assert sig.name == "create_invoice"
+    assert sig.file == "app/actions/create_invoice.blood"
+    assert sig.input_type == .Some("app.Invoice")
+    assert sig.output_type == "app.Invoice"
+    assert sig.needs == ["kardio.Db", "kardio.Queue"]
+    assert sig.fails == ["kardio.DbError", "kardio.QueueError"]
+    let health = match parse_handler_signature("app/actions/health.blood", text, "health") {
+        .Some(s) => s,
+        .None => HandlerSig { name: "", file: "", input_type: .None, output_type: "", needs: [], fails: [] },
+    }
+    assert health.input_type.is_none()
+    assert health.output_type == "app.Health"
+    assert health.needs == ["kardio.Db"]
+    assert health.fails == ["kardio.DbError"]
+    assert parse_handler_signature("app/actions/health.blood", text, "missing_fn").is_none()
+}
+
+test "test locations are namespace qualified with declaration lines" {
+    let text = "namespace app.tests\n\n// test \"ignored\" here\ntest \"health action returns ok\" {\n}\n\ntest \"tape draws\" (seed: u64) {\n}\n"
+    let locs = parse_test_locations("tests/smoke_tests.blood", text)
+    assert locs.len() == 2
+    assert locs[0].name == "app.tests.health action returns ok"
+    assert locs[0].file == "tests/smoke_tests.blood"
+    assert locs[0].line == 4
+    assert locs[1].name == "app.tests.tape draws"
+    assert locs[1].line == 7
+    assert parse_test_names("tests/x_tests.blood", "test \"plain\" {\n}\n") == ["plain"]
+}
+
+test "generated fullstack map conforms to schema shape with exact values" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-map")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = std.path.join(t.path(), "fsapp")
+        let gen = run_new(root, "fsapp", .Fullstack, "sqlite", false)?
+        assert gen.files.len() == 17
+        let cfg = load_config(root)?
+        let graph = analyze_project(root, cfg)?
+        let result = build_map_result(graph)
+        assert result.schema_version == "1"
+        assert result.command == "map"
+        assert result.app.name == "fsapp"
+        assert result.app.profile == "dev"
+        assert result.app.mode == "fullstack"
+        assert mt_conforms(result)
+        let encoded = std.json.encode(result.clone())
+        assert !encoded.contains("\"refinement\"")
+        assert encoded.contains("\"input_type\":null")
+        assert result.routes.len() == 2
+        assert result.routes[0].method == "GET"
+        assert result.routes[0].path == "/"
+        assert result.routes[0].handler == "index"
+        assert result.routes[0].input_type.is_none()
+        assert result.routes[0].output_type == .Some("str")
+        assert result.routes[0].needs.is_empty()
+        assert result.routes[0].fails.is_empty()
+        assert result.routes[0].tables.is_empty()
+        assert result.routes[0].jobs.is_empty()
+        assert result.routes[0].middleware.is_empty()
+        assert result.routes[1].method == "GET"
+        assert result.routes[1].path == "/health"
+        assert result.routes[1].handler == "health"
+        assert result.routes[1].input_type.is_none()
+        let health_out = result.routes[1].output_type.clone()
+        assert health_out.is_some()
+        assert (health_out ?? "").contains("Health")
+        assert result.routes[1].needs.is_empty()
+        assert result.routes[1].fails.is_empty()
+        assert result.routes[1].tables.is_empty()
+        assert result.routes[1].jobs.is_empty()
+        assert result.routes[1].middleware.is_empty()
+        assert result.channels.is_empty()
+        assert result.models.len() == 1
+        assert result.models[0].name == "Health"
+        assert result.models[0].table == "health_reports"
+        assert result.models[0].file == "app/models/health.blood"
+        assert result.models[0].fields.len() == 2
+        assert result.models[0].fields[0].name == "id"
+        assert result.models[0].fields[0].type == "u64"
+        assert result.models[0].fields[0].primary_key
+        assert !result.models[0].fields[1].primary_key
+        assert result.jobs.is_empty()
+        assert result.migrations.len() == 1
+        assert result.migrations[0].version == "0001"
+        assert result.migrations[0].name == "init"
+        assert result.migrations[0].file == "migrations/0001_init.sql"
+        assert !result.migrations[0].applied
+        assert result.summary.routes == 2
+        assert result.summary.channels == 0
+        assert result.summary.models == 1
+        assert result.summary.jobs == 0
+        assert result.summary.migrations == 1
+        assert mt_has_node(result.graph.nodes, "route:GET:/")
+        assert mt_has_node(result.graph.nodes, "route:GET:/health")
+        assert mt_has_node(result.graph.nodes, "model:Health")
+        assert mt_has_node(result.graph.nodes, "table:health_reports")
+        assert mt_has_edge(result.graph.edges, "model:Health", "table:health_reports", "uses_table")
+        assert mt_has_edge(result.graph.edges, "route:GET:/health", "output:app.Health", "output")
+        let reencoded = std.json.encode(build_map_result(graph))
+        assert reencoded == encoded
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "fixture map sorts deterministically and builds the full graph" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-map")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = mt_make_fixture(t.path())?
+        let cfg = load_config(root)?
+        let graph = analyze_project(root, cfg)?
+        let result = build_map_result(graph)
+        assert mt_conforms(result)
+        assert result.routes.len() == 3
+        assert result.routes[0].path == "/health"
+        assert result.routes[1].path == "/invoices"
+        assert result.routes[1].method == "GET"
+        assert result.routes[2].path == "/invoices"
+        assert result.routes[2].method == "POST"
+        let post = mt_route(graph.routes, "/invoices", "POST")
+        assert post.input_type == .Some("app.Invoice")
+        assert post.output_type == .Some("app.Invoice")
+        assert post.needs == ["kardio.Db", "kardio.Queue"]
+        assert post.fails == ["kardio.DbError", "kardio.QueueError"]
+        assert post.tables == ["invoices"]
+        assert post.jobs == ["send_mail"]
+        assert post.middleware == ["auth"]
+        let get_list = mt_route(graph.routes, "/invoices", "GET")
+        assert get_list.needs == ["kardio.Db"]
+        assert get_list.tables.is_empty()
+        assert get_list.middleware == ["auth"]
+        let health = mt_route(graph.routes, "/health", "GET")
+        assert health.tables.is_empty()
+        assert health.jobs.is_empty()
+        assert result.channels.len() == 1
+        assert result.channels[0].path == "/chat"
+        assert result.channels[0].handler == "chat"
+        assert result.channels[0].event_type == .Some("app.ChatEvent")
+        assert result.channels[0].needs == ["kardio.Hub"]
+        assert result.channels[0].fails == ["kardio.HubError"]
+        assert result.models.len() == 3
+        assert result.models[0].name == "Customer"
+        assert result.models[1].name == "Health"
+        assert result.models[2].name == "Invoice"
+        assert result.jobs.len() == 1
+        assert result.jobs[0].name == "send_mail"
+        assert result.jobs[0].queue == "mail"
+        assert result.jobs[0].schedule == .Some("0 9 * * *")
+        assert result.jobs[0].needs == ["kardio.Queue"]
+        assert result.migrations.len() == 2
+        assert result.migrations[0].version == "0001"
+        assert result.migrations[0].name == "create_invoices"
+        assert result.migrations[1].version == "0002"
+        assert result.migrations[1].name == "add_customers"
+        assert result.summary.routes == 3
+        assert result.summary.channels == 1
+        assert result.summary.models == 3
+        assert result.summary.jobs == 1
+        assert result.summary.migrations == 2
+        assert mt_has_edge(result.graph.edges, "route:POST:/invoices", "input:app.Invoice", "input")
+        assert mt_has_edge(result.graph.edges, "route:POST:/invoices", "output:app.Invoice", "output")
+        assert mt_has_edge(result.graph.edges, "route:POST:/invoices", "service:kardio.Db", "needs")
+        assert mt_has_edge(result.graph.edges, "route:POST:/invoices", "service:kardio.Queue", "needs")
+        assert mt_has_edge(result.graph.edges, "route:POST:/invoices", "error:kardio.DbError", "fails")
+        assert mt_has_edge(result.graph.edges, "route:POST:/invoices", "error:kardio.QueueError", "fails")
+        assert mt_has_edge(result.graph.edges, "route:POST:/invoices", "table:invoices", "uses_table")
+        assert mt_has_edge(result.graph.edges, "route:POST:/invoices", "job:send_mail", "enqueues")
+        assert mt_has_edge(result.graph.edges, "channel:/chat", "service:kardio.Hub", "needs")
+        assert mt_has_edge(result.graph.edges, "channel:/chat", "error:kardio.HubError", "fails")
+        assert mt_has_edge(result.graph.edges, "model:Invoice", "table:invoices", "uses_table")
+        assert mt_has_edge(result.graph.edges, "model:Customer", "table:customers", "uses_table")
+        let ni: u64 = 1
+        while ni < result.graph.nodes.len() {
+            assert result.graph.nodes[ni - 1].id < result.graph.nodes[ni].id
+            ni += 1
+        }
+        let encoded = std.json.encode(result.clone())
+        let again = std.json.encode(build_map_result(analyze_project(root, cfg)?))
+        assert again == encoded
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "api generated app reports api mode with one health route" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-map")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = std.path.join(t.path(), "apiapp")
+        let gen = run_new(root, "apiapp", .Api, "sqlite", false)?
+        assert gen.files.len() == 14
+        let cfg = load_config(root)?
+        assert cfg.mode == .Api
+        let result = build_map_result(analyze_project(root, cfg)?)
+        assert result.app.mode == "api"
+        assert result.routes.len() == 1
+        assert result.routes[0].method == "GET"
+        assert result.routes[0].path == "/health"
+        assert mt_conforms(result)
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "supplement fills only empty fields and merges module deps" {
+    provide { std.sys.Host, ToolRunner.Fake } {
+        let t = std.r#test.TempDir.with_prefix("kardio-map")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = mt_make_fixture(t.path())?
+        let cfg = load_config(root)?
+        let graph = analyze_project(root, cfg)?
+        ToolScript.queue(root, "blood", ["map", "--json", "--outline"], ToolOutput {
+            code: 0,
+            stdout: "[{\"name\":\"app.actions.health\",\"kind\":\"fn\",\"file\":\"app/actions/health.blood\",\"sig\":\"pub fn health() -> app.Health needs { kardio.Db } fails { kardio.DbError }\",\"callers\":1},{\"name\":\"app.actions.create_invoice\",\"kind\":\"fn\",\"file\":\"app/actions/create_invoice.blood\",\"sig\":\"pub fn create_invoice(body: app.Invoice) -> app.Invoice needs { kardio.Cache } fails { kardio.CacheError }\"}]",
+            stderr: "",
+        })
+        ToolScript.queue(root, "blood", ["map", "--json", "--deps"], ToolOutput {
+            code: 0,
+            stdout: "{\"modules\":[{\"name\":\"app.actions\"}],\"deps\":[{\"from\":\"app.actions\",\"to\":\"kardio.db\",\"count\":1}],\"outline\":[]}",
+            stderr: "",
+        })
+        let supplemented = supplement_compiler_data(root, move graph)
+        let health = mt_route(supplemented.routes, "/health", "GET")
+        assert health.needs == ["kardio.Db"]
+        assert health.fails == ["kardio.DbError"]
+        let post = mt_route(supplemented.routes, "/invoices", "POST")
+        assert post.needs == ["kardio.Db", "kardio.Queue"]
+        assert post.fails == ["kardio.DbError", "kardio.QueueError"]
+        assert supplemented.module_deps.contains(ModuleDep { from: "app.actions", to: "kardio.db" })
+        let calls = ToolScript.calls()
+        assert calls.len() == 2
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "compiler data loads wrapped outline and bare deps forms" {
+    provide { ToolRunner.Fake } {
+        ToolScript.queue("/tmp/proj", "blood", ["map", "--json", "--outline"], ToolOutput {
+            code: 0,
+            stdout: "{\"modules\":[],\"deps\":[],\"outline\":[{\"name\":\"app.actions.health\",\"kind\":\"fn\",\"file\":\"app/actions/health.blood\",\"sig\":\"pub fn health() -> str\",\"module\":\"app/actions\"}]}",
+            stderr: "",
+        })
+        ToolScript.queue("/tmp/proj", "blood", ["map", "--json", "--deps"], ToolOutput {
+            code: 0,
+            stdout: "[{\"from\":\"app.actions\",\"to\":\"app.models\",\"count\":2}]",
+            stderr: "",
+        })
+        let data = match load_compiler_data("/tmp/proj") {
+            .Some(d) => d,
+            .None => CompilerData { outline: [], module_deps: [] },
+        }
+        assert data.outline.len() == 1
+        assert data.outline[0].name == "app.actions.health"
+        assert data.module_deps.contains(ModuleDep { from: "app.actions", to: "app.models" })
+    }
+}
+
+test "missing blood degrades supplement to the pure static result" {
+    provide { std.sys.Host, ToolRunner.Fake } {
+        let t = std.r#test.TempDir.with_prefix("kardio-map")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = mt_make_fixture(t.path())?
+        ToolScript.queue_missing("blood")
+        let cfg = load_config(root)?
+        let graph = analyze_project(root, cfg)?
+        let expected = std.json.encode(build_map_result(graph))
+        let supplemented = supplement_compiler_data(root, move graph)
+        assert std.json.encode(build_map_result(supplemented)) == expected
+        assert load_compiler_data(root).is_none()
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "human map renderer is indented deterministic and glyph free" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-map")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = std.path.join(t.path(), "fsapp")
+        let gen = run_new(root, "fsapp", .Fullstack, "sqlite", false)?
+        assert gen.files.len() == 17
+        let cfg = load_config(root)?
+        let result = build_map_result(analyze_project(root, cfg)?)
+        let plain = OutputStyle { width: 80, use_ansi: false }
+        let text = render_map_human(result, plain)
+        assert text.contains("app: fsapp")
+        assert text.contains("\n    mode: fullstack")
+        assert text.contains("\n    GET / -> index")
+        assert text.contains("\n        output_type: str")
+        assert text.contains("\n    No channels declared in app/routes.blood.")
+        assert text.contains("\n    No jobs declared in app/jobs/.")
+        assert !contains_esc(text)
+        assert !mt_has_box_glyph(text)
+        assert render_map_human(result, plain) == text
+        let styled = render_map_human(result, OutputStyle { width: 80, use_ansi: true })
+        assert styled.contains("\x1b[1mroutes:")
+        assert styled.contains("\x1b[1mapp:")
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "malformed routes surface a parse config error instead of partial data" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-map")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = mt_make_fixture(t.path())?
+        mt_write(root, "app/routes.blood", "@kardio.frobnicate(\"/x\")\nfn x() -> str\n")?
+        let cfg = load_config(root)?
+        assert mt_analyze_error_code(root, cfg)? == CODE_PARSE_INVALID_DECLARATION
+        // temp dir cleaned by the deferred close above
+    }
+}

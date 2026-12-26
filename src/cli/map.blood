@@ -1,0 +1,650 @@
+namespace kardio.cli
+
+/// `app` object of `schemas/map.schema.json`.
+@derive(Show, Eq, std.Json)
+pub struct MapApp {
+    pub name: str,
+    pub profile: str,
+    pub mode: str,
+}
+
+/// One route object of `schemas/map.schema.json`. `input_type` and
+/// `output_type` encode as JSON `null` when absent (no `omit_empty`).
+@derive(Show, Eq, std.Json)
+pub struct MapRoute {
+    pub method: str,
+    pub path: str,
+    pub handler: str,
+    pub file: str,
+    pub input_type: Option<str>,
+    pub output_type: Option<str>,
+    pub needs: Vec<str>,
+    pub fails: Vec<str>,
+    pub tables: Vec<str>,
+    pub jobs: Vec<str>,
+    pub middleware: Vec<str>,
+}
+
+/// One channel object of `schemas/map.schema.json`. Channel objects are
+/// schema-strict (`additionalProperties: false`): no `middleware` field,
+/// even though `ChannelInfo` retains it for `routes --json`.
+@derive(Show, Eq, std.Json)
+pub struct MapChannel {
+    pub path: str,
+    pub handler: str,
+    pub file: str,
+    pub event_type: Option<str>,
+    pub needs: Vec<str>,
+    pub fails: Vec<str>,
+}
+
+/// One model field of `schemas/map.schema.json`. `refinement` is omitted
+/// when absent (`omit_empty`); a `None` refinement never appears in JSON.
+@derive(Show, Eq, std.Json)
+pub struct MapModelField {
+    pub name: str,
+    pub type: str,
+    @std.Json(omit_empty)
+    pub refinement: Option<str>,
+    pub nullable: bool,
+    pub primary_key: bool,
+}
+
+/// One model object of `schemas/map.schema.json`.
+@derive(Show, Eq, std.Json)
+pub struct MapModel {
+    pub name: str,
+    pub table: str,
+    pub file: str,
+    pub fields: Vec<MapModelField>,
+}
+
+/// One job object of `schemas/map.schema.json`; `schedule` is `null` when
+/// absent (no `omit_empty`).
+@derive(Show, Eq, std.Json)
+pub struct MapJob {
+    pub name: str,
+    pub file: str,
+    pub queue: str,
+    pub schedule: Option<str>,
+    pub needs: Vec<str>,
+    pub fails: Vec<str>,
+}
+
+/// One migration object of `schemas/map.schema.json`.
+@derive(Show, Eq, std.Json)
+pub struct MapMigration {
+    pub version: str,
+    pub name: str,
+    pub file: str,
+    pub applied: bool,
+}
+
+/// One graph node of `schemas/map.schema.json`.
+@derive(Show, Eq, std.Json)
+pub struct MapGraphNode {
+    pub id: str,
+    pub kind: str,
+    pub label: str,
+}
+
+/// One graph edge of `schemas/map.schema.json`.
+@derive(Show, Eq, std.Json)
+pub struct MapGraphEdge {
+    pub from: str,
+    pub to: str,
+    pub kind: str,
+}
+
+/// The `graph` object of `schemas/map.schema.json`.
+@derive(Show, Eq, std.Json)
+pub struct MapGraph {
+    pub nodes: Vec<MapGraphNode>,
+    pub edges: Vec<MapGraphEdge>,
+}
+
+/// The `summary` object of `schemas/map.schema.json`.
+@derive(Copy, Show, Eq, std.Json)
+pub struct MapSummary {
+    pub routes: u64,
+    pub channels: u64,
+    pub models: u64,
+    pub jobs: u64,
+    pub migrations: u64,
+}
+
+/// The exact `kardio map --json` result (schemas/map.schema.json): no
+/// extra top-level keys.
+@derive(Show, Eq, std.Json)
+pub struct MapResult {
+    pub schema_version: str,
+    pub command: str,
+    pub app: MapApp,
+    pub routes: Vec<MapRoute>,
+    pub channels: Vec<MapChannel>,
+    pub models: Vec<MapModel>,
+    pub jobs: Vec<MapJob>,
+    pub migrations: Vec<MapMigration>,
+    pub graph: MapGraph,
+    pub summary: MapSummary,
+}
+
+priv fn mp_route_node_id(method: str, path: str) -> str {
+    let id = "route:"
+    id.push(method)
+    id.push(":")
+    id.push(path)
+    id
+}
+
+priv fn mp_add_node(mut nodes: Vec<MapGraphNode>, node: MapGraphNode) {
+    for n in nodes {
+        if n.id == node.id {
+            return
+        }
+    }
+    nodes.push(node.clone())
+}
+
+priv fn mp_add_edge(mut edges: Vec<MapGraphEdge>, from: str, to: str, kind: str) {
+    for e in edges {
+        if e.from == from && e.to == to && e.kind == kind {
+            return
+        }
+    }
+    edges.push(MapGraphEdge {
+        from: from.clone(),
+        to: to.clone(),
+        kind: kind.clone(),
+    })
+}
+
+/// Build the schema-exact `kardio map --json` result from the static
+/// project graph, with deterministic node/edge ids sorted by id and by
+/// `(from, to, kind)`.
+pub fn build_map_result(graph: ProjectGraph) -> MapResult {
+    let routes: Vec<MapRoute> = []
+    for r in graph.routes {
+        routes.push(MapRoute {
+            method: r.method.clone(),
+            path: r.path.clone(),
+            handler: r.handler.clone(),
+            file: r.file.clone(),
+            input_type: r.input_type.clone(),
+            output_type: r.output_type.clone(),
+            needs: r.needs.clone(),
+            fails: r.fails.clone(),
+            tables: r.tables.clone(),
+            jobs: r.jobs.clone(),
+            middleware: r.middleware.clone(),
+        })
+    }
+    let channels: Vec<MapChannel> = []
+    for c in graph.channels {
+        channels.push(MapChannel {
+            path: c.path.clone(),
+            handler: c.handler.clone(),
+            file: c.file.clone(),
+            event_type: c.event_type.clone(),
+            needs: c.needs.clone(),
+            fails: c.fails.clone(),
+        })
+    }
+    let models: Vec<MapModel> = []
+    for m in graph.models {
+        let fields: Vec<MapModelField> = []
+        for f in m.fields {
+            fields.push(MapModelField {
+                name: f.name.clone(),
+                type: model_field_type(f),
+                refinement: .None,
+                nullable: f.nullable,
+                primary_key: f.primary_key,
+            })
+        }
+        models.push(MapModel {
+            name: m.name.clone(),
+            table: m.table.clone(),
+            file: m.file.clone(),
+            fields,
+        })
+    }
+    let jobs: Vec<MapJob> = []
+    for j in graph.jobs {
+        jobs.push(MapJob {
+            name: j.name.clone(),
+            file: j.file.clone(),
+            queue: j.queue.clone(),
+            schedule: j.schedule.clone(),
+            needs: j.needs.clone(),
+            fails: j.fails.clone(),
+        })
+    }
+    let migrations: Vec<MapMigration> = []
+    for mig in graph.migrations {
+        migrations.push(MapMigration {
+            version: mig.version.clone(),
+            name: mig.name.clone(),
+            file: mig.file.clone(),
+            applied: false,
+        })
+    }
+
+    let nodes: Vec<MapGraphNode> = []
+    let edges: Vec<MapGraphEdge> = []
+    for r in graph.routes {
+        let rid = mp_route_node_id(r.method, r.path)
+        let rlabel = r.method.clone()
+        rlabel.push(" ")
+        rlabel.push(r.path)
+        mp_add_node(mut nodes, MapGraphNode {
+            id: rid.clone(),
+            kind: "route",
+            label: rlabel.clone(),
+        })
+        match r.input_type.clone() {
+            .Some(t) => {
+                let nid = "input:"
+                nid.push(t)
+                mp_add_node(mut nodes, MapGraphNode {
+                    id: nid.clone(),
+                    kind: "input",
+                    label: t.clone(),
+                })
+                mp_add_edge(mut edges, rid, nid, "input")
+            },
+            .None => {},
+        }
+        match r.output_type.clone() {
+            .Some(t) => {
+                let nid = "output:"
+                nid.push(t)
+                mp_add_node(mut nodes, MapGraphNode {
+                    id: nid.clone(),
+                    kind: "output",
+                    label: t.clone(),
+                })
+                mp_add_edge(mut edges, rid, nid, "output")
+            },
+            .None => {},
+        }
+        for svc in r.needs {
+            let nid = "service:"
+            nid.push(svc)
+            mp_add_node(mut nodes, MapGraphNode {
+                id: nid.clone(),
+                kind: "service",
+                label: svc.clone(),
+            })
+            mp_add_edge(mut edges, rid, nid, "needs")
+        }
+        for err_name in r.fails {
+            let nid = "error:"
+            nid.push(err_name)
+            mp_add_node(mut nodes, MapGraphNode {
+                id: nid.clone(),
+                kind: "error",
+                label: err_name.clone(),
+            })
+            mp_add_edge(mut edges, rid, nid, "fails")
+        }
+        for tbl in r.tables {
+            let nid = "table:"
+            nid.push(tbl)
+            mp_add_node(mut nodes, MapGraphNode {
+                id: nid.clone(),
+                kind: "table",
+                label: tbl.clone(),
+            })
+            mp_add_edge(mut edges, rid, nid, "uses_table")
+        }
+        for jb in r.jobs {
+            let nid = "job:"
+            nid.push(jb)
+            mp_add_node(mut nodes, MapGraphNode {
+                id: nid.clone(),
+                kind: "job",
+                label: jb.clone(),
+            })
+            mp_add_edge(mut edges, rid, nid, "enqueues")
+        }
+    }
+    for c in graph.channels {
+        let cid = "channel:"
+        cid.push(c.path)
+        mp_add_node(mut nodes, MapGraphNode {
+            id: cid.clone(),
+            kind: "channel",
+            label: c.path.clone(),
+        })
+        for svc in c.needs {
+            let nid = "service:"
+            nid.push(svc)
+            mp_add_node(mut nodes, MapGraphNode {
+                id: nid.clone(),
+                kind: "service",
+                label: svc.clone(),
+            })
+            mp_add_edge(mut edges, cid, nid, "needs")
+        }
+        for err_name in c.fails {
+            let nid = "error:"
+            nid.push(err_name)
+            mp_add_node(mut nodes, MapGraphNode {
+                id: nid.clone(),
+                kind: "error",
+                label: err_name.clone(),
+            })
+            mp_add_edge(mut edges, cid, nid, "fails")
+        }
+    }
+    for m in graph.models {
+        let mid = "model:"
+        mid.push(m.name)
+        mp_add_node(mut nodes, MapGraphNode {
+            id: mid.clone(),
+            kind: "model",
+            label: m.name.clone(),
+        })
+        let tid = "table:"
+        tid.push(m.table)
+        mp_add_node(mut nodes, MapGraphNode {
+            id: tid.clone(),
+            kind: "table",
+            label: m.table.clone(),
+        })
+        mp_add_edge(mut edges, mid, tid, "uses_table")
+    }
+    for j in graph.jobs {
+        let jid = "job:"
+        jid.push(j.name)
+        mp_add_node(mut nodes, MapGraphNode {
+            id: jid.clone(),
+            kind: "job",
+            label: j.name.clone(),
+        })
+    }
+    nodes.sort_by { a, b => a.id.cmp(b.id) }
+    edges.sort_by { a, b =>
+        let o1 = a.from.cmp(b.from)
+        let o2 = o1.then(a.to.cmp(b.to))
+        o2.then(a.kind.cmp(b.kind))
+    }
+
+    MapResult {
+        schema_version: "1",
+        command: "map",
+        app: MapApp {
+            name: graph.config.name.clone(),
+            profile: graph.config.profile.clone(),
+            mode: app_mode_str(graph.config.mode),
+        },
+        routes: routes.clone(),
+        channels: channels.clone(),
+        models: models.clone(),
+        jobs: jobs.clone(),
+        migrations: migrations.clone(),
+        graph: MapGraph {
+            nodes,
+            edges,
+        },
+        summary: MapSummary {
+            routes: routes.len(),
+            channels: channels.len(),
+            models: models.len(),
+            jobs: jobs.len(),
+            migrations: migrations.len(),
+        },
+    }
+}
+
+priv fn mp_bold(style: OutputStyle, text: str) -> str {
+    if !style.use_ansi {
+        return text.clone()
+    }
+    let out = "\x1b[1m"
+    out.push(text)
+    out.push("\x1b[0m")
+    out
+}
+
+priv fn mp_join_or_dash(items: Vec<str>) -> str {
+    if items.is_empty() {
+        "-"
+    } else {
+        std.text.join(items, ", ")
+    }
+}
+
+priv fn mp_opt_or_dash(value: Option<str>) -> str {
+    match value {
+        .Some(s) => s.clone(),
+        .None => "-",
+    }
+}
+
+priv fn mp_u64(n: u64) -> str {
+    let out = ""
+    std.text.push_u64(mut out, n)
+    out
+}
+
+/// Render the human `kardio map` view: deterministic indented lines in
+/// JSON order, bold labels on TTY, no tree connectors or rules.
+pub fn render_map_human(result: MapResult, style: OutputStyle) -> str {
+    let out = mp_bold(style, "app:")
+    out.push(" ")
+    out.push(result.app.name)
+    out.push("\n    ")
+    out.push(mp_bold(style, "profile:"))
+    out.push(" ")
+    out.push(result.app.profile)
+    out.push("\n    ")
+    out.push(mp_bold(style, "mode:"))
+    out.push(" ")
+    out.push(result.app.mode)
+
+    out.push("\n\n")
+    out.push(mp_bold(style, "routes:"))
+    if result.routes.is_empty() {
+        out.push("\n    No routes declared in app/routes.blood.")
+    } else {
+        for r in result.routes {
+            out.push("\n    ")
+            out.push(r.method)
+            out.push(" ")
+            out.push(r.path)
+            out.push(" -> ")
+            out.push(r.handler)
+            out.push("\n        ")
+            out.push(mp_bold(style, "file:"))
+            out.push(" ")
+            out.push(r.file)
+            out.push("\n        ")
+            out.push(mp_bold(style, "input_type:"))
+            out.push(" ")
+            out.push(mp_opt_or_dash(r.input_type))
+            out.push("\n        ")
+            out.push(mp_bold(style, "output_type:"))
+            out.push(" ")
+            out.push(mp_opt_or_dash(r.output_type))
+            out.push("\n        ")
+            out.push(mp_bold(style, "needs:"))
+            out.push(" ")
+            out.push(mp_join_or_dash(r.needs))
+            out.push("\n        ")
+            out.push(mp_bold(style, "fails:"))
+            out.push(" ")
+            out.push(mp_join_or_dash(r.fails))
+            out.push("\n        ")
+            out.push(mp_bold(style, "tables:"))
+            out.push(" ")
+            out.push(mp_join_or_dash(r.tables))
+            out.push("\n        ")
+            out.push(mp_bold(style, "jobs:"))
+            out.push(" ")
+            out.push(mp_join_or_dash(r.jobs))
+            out.push("\n        ")
+            out.push(mp_bold(style, "middleware:"))
+            out.push(" ")
+            out.push(mp_join_or_dash(r.middleware))
+        }
+    }
+
+    out.push("\n\n")
+    out.push(mp_bold(style, "channels:"))
+    if result.channels.is_empty() {
+        out.push("\n    No channels declared in app/routes.blood.")
+    } else {
+        for c in result.channels {
+            out.push("\n    CHANNEL ")
+            out.push(c.path)
+            out.push(" -> ")
+            out.push(c.handler)
+            out.push("\n        ")
+            out.push(mp_bold(style, "file:"))
+            out.push(" ")
+            out.push(c.file)
+            out.push("\n        ")
+            out.push(mp_bold(style, "event_type:"))
+            out.push(" ")
+            out.push(mp_opt_or_dash(c.event_type))
+            out.push("\n        ")
+            out.push(mp_bold(style, "needs:"))
+            out.push(" ")
+            out.push(mp_join_or_dash(c.needs))
+            out.push("\n        ")
+            out.push(mp_bold(style, "fails:"))
+            out.push(" ")
+            out.push(mp_join_or_dash(c.fails))
+        }
+    }
+
+    out.push("\n\n")
+    out.push(mp_bold(style, "models:"))
+    if result.models.is_empty() {
+        out.push("\n    No models declared in app/models/.")
+    } else {
+        for m in result.models {
+            out.push("\n    ")
+            out.push(m.name)
+            out.push(" -> ")
+            out.push(m.table)
+            out.push("\n        ")
+            out.push(mp_bold(style, "file:"))
+            out.push(" ")
+            out.push(m.file)
+            out.push("\n        ")
+            out.push(mp_bold(style, "fields:"))
+            if m.fields.is_empty() {
+                out.push(" -")
+            } else {
+                for f in m.fields {
+                    out.push("\n            ")
+                    out.push(f.name)
+                    out.push(": ")
+                    out.push(f.type)
+                    if f.primary_key {
+                        out.push(" (primary key)")
+                    }
+                }
+            }
+        }
+    }
+
+    out.push("\n\n")
+    out.push(mp_bold(style, "jobs:"))
+    if result.jobs.is_empty() {
+        out.push("\n    No jobs declared in app/jobs/.")
+    } else {
+        for j in result.jobs {
+            out.push("\n    ")
+            out.push(j.name)
+            out.push(" -> ")
+            out.push(j.queue)
+            out.push("\n        ")
+            out.push(mp_bold(style, "file:"))
+            out.push(" ")
+            out.push(j.file)
+            out.push("\n        ")
+            out.push(mp_bold(style, "schedule:"))
+            out.push(" ")
+            out.push(mp_opt_or_dash(j.schedule))
+            out.push("\n        ")
+            out.push(mp_bold(style, "needs:"))
+            out.push(" ")
+            out.push(mp_join_or_dash(j.needs))
+            out.push("\n        ")
+            out.push(mp_bold(style, "fails:"))
+            out.push(" ")
+            out.push(mp_join_or_dash(j.fails))
+        }
+    }
+
+    out.push("\n\n")
+    out.push(mp_bold(style, "migrations:"))
+    if result.migrations.is_empty() {
+        out.push("\n    No migrations declared in migrations/.")
+    } else {
+        for mig in result.migrations {
+            out.push("\n    ")
+            out.push(mig.version)
+            out.push("_")
+            out.push(mig.name)
+            out.push(" (")
+            out.push(mig.file)
+            out.push(")")
+            if mig.applied {
+                out.push(" applied")
+            } else {
+                out.push(" pending")
+            }
+        }
+    }
+
+    out.push("\n\n")
+    out.push(mp_bold(style, "graph:"))
+    out.push("\n    ")
+    out.push(mp_bold(style, "nodes:"))
+    if result.graph.nodes.is_empty() {
+        out.push("\n        -")
+    } else {
+        for nd in result.graph.nodes {
+            out.push("\n        ")
+            out.push(nd.id)
+            out.push(" (")
+            out.push(nd.kind)
+            out.push(") ")
+            out.push(nd.label)
+        }
+    }
+    out.push("\n    ")
+    out.push(mp_bold(style, "edges:"))
+    if result.graph.edges.is_empty() {
+        out.push("\n        -")
+    } else {
+        for e in result.graph.edges {
+            out.push("\n        ")
+            out.push(e.from)
+            out.push(" -> ")
+            out.push(e.to)
+            out.push(" (")
+            out.push(e.kind)
+            out.push(")")
+        }
+    }
+
+    out.push("\n\n")
+    out.push(mp_bold(style, "summary:"))
+    out.push("\n    routes: ")
+    out.push(mp_u64(result.summary.routes))
+    out.push("\n    channels: ")
+    out.push(mp_u64(result.summary.channels))
+    out.push("\n    models: ")
+    out.push(mp_u64(result.summary.models))
+    out.push("\n    jobs: ")
+    out.push(mp_u64(result.summary.jobs))
+    out.push("\n    migrations: ")
+    out.push(mp_u64(result.summary.migrations))
+    out
+}
