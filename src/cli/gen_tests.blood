@@ -1,0 +1,344 @@
+namespace kardio.cli
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct GtGenFile {
+    pub path: str,
+    pub action: str,
+    pub language: str,
+    pub diff: str,
+}
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct GtGenSummary {
+    pub created: u64,
+    pub updated: u64,
+    pub skipped: u64,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct GtGenResult {
+    pub schema_version: str,
+    pub command: str,
+    pub generator: str,
+    pub target: str,
+    pub dry_run: bool,
+    pub files: Vec<GtGenFile>,
+    pub summary: GtGenSummary,
+    pub next_commands: Vec<str>,
+}
+
+priv fn gt_repeat(ch: str, n: u64) -> str {
+    loop (i: u64 = 0, acc: str = "") {
+        if i >= n { break acc }
+        acc.push(ch)
+        continue(i + 1, acc)
+    }
+}
+
+priv fn gt_config(root: str, mode: AppMode) -> ProjectConfig {
+    ProjectConfig {
+        root: root.clone(),
+        name: "gtapp",
+        mode,
+        profile: "dev",
+        db_driver: "sqlite",
+        db_style: "mapper",
+        queue_driver: "inline",
+        channels_adapter: "memory",
+        views_enabled: mode == .Fullstack,
+        assets_enabled: mode == .Fullstack,
+        seo_enabled: mode == .Fullstack,
+        forms_enabled: mode == .Fullstack,
+        sessions_enabled: mode == .Fullstack,
+        admin_enabled: mode == .Fullstack,
+    }
+}
+
+priv fn gt_write(root: str, rel: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let abs = std.path.join(root, rel)
+    write_atomic_text(abs, text)?
+}
+
+priv fn gt_read(root: str, rel: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(std.path.join(root, rel))?
+}
+
+priv fn gt_exists(root: str, rel: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.exists(std.path.join(root, rel))?
+}
+
+priv fn gt_make_project(tpath: str, mode: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = std.path.join(tpath, "proj")
+    std.sys.Fs.make_dir_all(root)?
+    let toml_text = "[app]\nname = \"gtapp\"\nmode = \""
+    toml_text.push(mode)
+    toml_text.push("\"\nprofile = \"dev\"\n")
+    gt_write(root, "kardio.toml", toml_text)?
+    root
+}
+
+priv fn gt_find(files: Vec<GenFile>, path: str) -> GenFile {
+    for f in files {
+        if f.path == path { return f.clone() }
+    }
+    GenFile { path: "", action: .Skip, language: "", diff: "" }
+}
+
+priv fn gt_run_error(root: str, mode: AppMode, kind: GenKind, name: str, fields: Option<str>, dry_run: bool, force: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let cfg = gt_config(root, mode)
+    try { run_gen(root, cfg, kind, name, fields, dry_run, force)?; "ok" } catch { CliError { code, .. } => code.clone(), _ => ? }
+}
+
+priv fn gt_apply(old: str, patch: str) -> str fails { std.sys.IoError } {
+    let applied = try { diff.apply_unified(std.bytes.of_str(old), std.bytes.of_str(patch))? } catch {
+        diff.PatchError.NotAPatch => fail std.sys.IoError { kind: .Invalid, path: "patch" },
+        diff.PatchError.BadHunk { .. } => fail std.sys.IoError { kind: .Invalid, path: "patch" },
+        diff.PatchError.Mismatch { .. } => fail std.sys.IoError { kind: .Invalid, path: "patch" },
+        diff.PatchError.MultiFile { .. } => fail std.sys.IoError { kind: .Invalid, path: "patch" },
+    }
+    let text = try { applied.to_str()? } catch {
+        std.Malformed { .. } => fail std.sys.IoError { kind: .Invalid, path: "patch" },
+    }
+    text
+}
+
+priv fn gt_conforms(result: GenResult) -> bool {
+    let encoded = std.json.encode(result)
+    let decoded = try {
+        (std.json.decode<GtGenResult>(encoded)?, true)
+    } catch {
+        std.json.Bad { .. } => (GtGenResult {
+            schema_version: "",
+            command: "",
+            generator: "",
+            target: "",
+            dry_run: false,
+            files: [],
+            summary: GtGenSummary { created: 0, updated: 0, skipped: 0 },
+            next_commands: [],
+        }, false),
+    }
+    decoded.1 && decoded.0.files.len() == result.files.len()
+}
+
+priv fn gt_parse_model_error(text: str) -> str {
+    try { parse_model_declarations("app/models/bad.blood", text)?; "ok" } catch { CliError { code, .. } => code.clone() }
+}
+
+priv fn gt_parse_model_error_message(text: str) -> str {
+    try { parse_model_declarations("app/models/bad.blood", text)?; "ok" } catch { CliError { message, .. } => message.clone() }
+}
+
+test "gen model dry-run returns schema-shaped write-free plan" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-gen")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = gt_make_project(t.path(), "fullstack")?
+        let cfg = gt_config(root, .Fullstack)
+        let result = run_gen(root, cfg, .Model, "Invoice", .Some("title:str,total:u64"), true, false)?
+        assert result.schema_version == "1"
+        assert result.command == "gen"
+        assert result.generator == "model"
+        assert result.target == "Invoice"
+        assert result.dry_run
+        assert result.next_commands == ["kardio check --json", "kardio test --changed --json"]
+        assert result.summary.created == 3
+        assert result.summary.updated == 0
+        assert result.summary.skipped == 0
+        assert gt_conforms(result)
+        let i: u64 = 1
+        while i < result.files.len() {
+            assert result.files[i - 1].path < result.files[i].path
+            i += 1
+        }
+        for f in result.files {
+            assert f.action == .Create
+            assert f.diff.starts_with("--- /dev/null")
+            assert f.diff.contains("+++ b/")
+        }
+        let model_file = gt_find(result.files, "app/models/invoice.blood")
+        assert model_file.path == "app/models/invoice.blood"
+        assert model_file.language == "blood"
+        assert model_file.diff.contains("@derive(std.Json, kardio.Table(name: \"invoices\"))")
+        assert model_file.diff.contains("struct Invoice {")
+        assert model_file.diff.contains("pub id: u64,")
+        assert model_file.diff.contains("pub title: str,")
+        assert model_file.diff.contains("pub total: u64,")
+        let migration = gt_find(result.files, "migrations/0001_create_invoices.sql")
+        assert migration.path == "migrations/0001_create_invoices.sql"
+        assert migration.language == "sql"
+        assert migration.diff.contains("CREATE TABLE invoices (id INTEGER PRIMARY KEY, title TEXT, total INTEGER);")
+        let lowered = gt_find(result.files, "app/generated/models.blood")
+        assert lowered.path == "app/generated/models.blood"
+        assert lowered.diff.contains("namespace app")
+        assert lowered.diff.contains("@derive(Show, Eq, std.Json)")
+        assert lowered.diff.contains("pub struct Invoice {")
+        assert !lowered.diff.contains("@kardio.")
+        assert !lowered.diff.contains("kardio.Table")
+        assert !gt_exists(root, "app/models/invoice.blood")?
+        assert !gt_exists(root, "app/generated/models.blood")?
+        assert !gt_exists(root, "migrations/0001_create_invoices.sql")?
+        assert !gt_exists(root, ".kardio/generated.json")?
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "parse_fields prepends implicit id and maps sql types" {
+    let fields = parse_fields("title:str,total:u64")?
+    assert fields.len() == 3
+    assert fields[0].name == "id"
+    assert fields[0].type_name == "u64"
+    assert fields[0].primary_key
+    assert !fields[0].nullable
+    assert fields[1].name == "title"
+    assert fields[1].type_name == "str"
+    assert !fields[1].nullable
+    assert fields[2].name == "total"
+    assert fields[2].type_name == "u64"
+    let with_id = parse_fields("note:Option<str>,ratio:f64,active:bool,delta:i64,id:u64")?
+    assert with_id.len() == 5
+    assert with_id[0].name == "note"
+    assert with_id[0].nullable
+    assert with_id[0].type_name == "str"
+    let id_field = with_id[4].clone()
+    assert id_field.name == "id"
+    assert id_field.primary_key
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-gen")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = gt_make_project(t.path(), "fullstack")?
+        let cfg = gt_config(root, .Fullstack)
+        let result = run_gen(root, cfg, .Model, "Widget", .Some("note:Option<str>,ratio:f64,active:bool,delta:i64"), true, false)?
+        let migration = gt_find(result.files, "migrations/0001_create_widgets.sql")
+        assert migration.diff.contains("CREATE TABLE widgets (id INTEGER PRIMARY KEY, note TEXT, ratio REAL, active INTEGER, delta INTEGER);")
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "gen model migration numbering uses max existing plus one" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-gen")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = gt_make_project(t.path(), "fullstack")?
+        gt_write(root, "migrations/0003_x.sql", "CREATE TABLE x (id INTEGER PRIMARY KEY);\n")?
+        let cfg = gt_config(root, .Fullstack)
+        let result = run_gen(root, cfg, .Model, "Invoice", .Some("title:str"), true, false)?
+        assert gt_find(result.files, "migrations/0004_create_invoices.sql").path == "migrations/0004_create_invoices.sql"
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "gen model update diff applies to planned content" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-gen")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = gt_make_project(t.path(), "fullstack")?
+        let old_decl = "@derive(std.Json, kardio.Table(name: \"invoices\"))\nstruct Invoice {\n    pub id: u64,\n    pub note: str,\n}\n"
+        gt_write(root, "app/models/invoice.blood", old_decl)?
+        let cfg = gt_config(root, .Fullstack)
+        let result = run_gen(root, cfg, .Model, "Invoice", .Some("title:str,total:u64"), true, false)?
+        let model_file = gt_find(result.files, "app/models/invoice.blood")
+        assert model_file.action == .Update
+        assert model_file.diff.starts_with("--- a/app/models/invoice.blood")
+        let expected = model_declaration_text(ModelDecl {
+            name: "Invoice",
+            table: "invoices",
+            fields: parse_fields("title:str,total:u64")?,
+            file: "app/models/invoice.blood",
+            line: 1,
+        })
+        let applied = gt_apply(old_decl, model_file.diff)?
+        assert applied == expected
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "gen validation rejects missing fields bad types duplicates and bad names" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-gen")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = gt_make_project(t.path(), "fullstack")?
+        assert gt_run_error(root, .Fullstack, .Model, "Invoice", .None, true, false)? == CODE_USAGE_MISSING_FIELDS
+        assert gt_run_error(root, .Fullstack, .Model, "Invoice", .Some(""), true, false)? == CODE_USAGE_MISSING_FIELDS
+        assert gt_run_error(root, .Fullstack, .Model, "Invoice", .Some("title:uuid"), true, false)? == CODE_USAGE_INVALID_VALUE
+        assert gt_run_error(root, .Fullstack, .Model, "Invoice", .Some("title:str,title:str"), true, false)? == CODE_USAGE_INVALID_VALUE
+        assert gt_run_error(root, .Fullstack, .Model, "Invoice", .Some("title"), true, false)? == CODE_USAGE_INVALID_VALUE
+        assert gt_run_error(root, .Fullstack, .Model, "Invoice", .Some("Title:str"), true, false)? == CODE_USAGE_INVALID_VALUE
+        assert gt_run_error(root, .Fullstack, .Model, "invoice", .Some("title:str"), true, false)? == CODE_USAGE_INVALID_VALUE
+        let long_name = "A"
+        long_name.push(gt_repeat("a", 50))
+        assert gt_run_error(root, .Fullstack, .Model, long_name, .Some("title:str"), true, false)? == CODE_USAGE_INVALID_VALUE
+        assert !gt_exists(root, "app/models/invoice.blood")?
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "model declaration parser round-trips and reports file line errors" {
+    let model = ModelDecl {
+        name: "Invoice",
+        table: "invoices",
+        fields: parse_fields("title:str,total:u64")?,
+        file: "app/models/invoice.blood",
+        line: 1,
+    }
+    let text = model_declaration_text(model)
+    let parsed = parse_model_declarations("app/models/invoice.blood", text)?
+    assert parsed.len() == 1
+    assert parsed[0].name == "Invoice"
+    assert parsed[0].table == "invoices"
+    assert parsed[0].fields.len() == 3
+    assert parsed[0].file == "app/models/invoice.blood"
+    assert parsed[0].line == 2
+    assert parsed[0].fields[0].primary_key
+    let nullable_text = "@derive(std.Json, kardio.Table(name: \"notes\"))\nstruct Note {\n    pub id: u64,\n    // a comment\n    pub body: Option<str>,\n}\n"
+    let parsed2 = parse_model_declarations("app/models/note.blood", nullable_text)?
+    assert parsed2.len() == 1
+    assert parsed2[0].fields[1].nullable
+    assert parsed2[0].fields[1].type_name == "str"
+    assert gt_parse_model_error("@kardio.get(\"/x\")\nfn x() -> str\n") == CODE_PARSE_INVALID_DECLARATION
+    let msg = gt_parse_model_error_message("@derive(std.Json, kardio.Table(name: \"bad\"))\nstruct Bad {\n    not a field\n}\n")
+    assert msg.contains("app/models/bad.blood:3:")
+}
+
+test "lower_models sorts by name and emits plain blood" {
+    let invoice = ModelDecl {
+        name: "Invoice",
+        table: "invoices",
+        fields: parse_fields("title:str")?,
+        file: "app/models/invoice.blood",
+        line: 1,
+    }
+    let customer = ModelDecl {
+        name: "Customer",
+        table: "customers",
+        fields: parse_fields("name:str")?,
+        file: "app/models/customer.blood",
+        line: 1,
+    }
+    let lowered = lower_models([invoice.clone(), customer.clone()])
+    let cust_at = try { lowered.find("pub struct Customer")? } catch { NotFound { .. } => 999999999 }
+    let inv_at = try { lowered.find("pub struct Invoice")? } catch { NotFound { .. } => 999999999 }
+    assert cust_at < inv_at
+    assert lowered.contains("namespace app\n")
+    assert !lowered.contains("@kardio.")
+    assert !lowered.contains("kardio.Table")
+}
+
+test "gen root resolution requires kardio toml and mode loads from config" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-gen")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let empty = std.path.join(t.path(), "empty")
+        std.sys.Fs.make_dir_all(empty)?
+        let root_err = try { find_project_root(empty)?; "ok" } catch { CliError { code, .. } => code.clone(), _ => ? }
+        assert root_err == CODE_CONFIG_MISSING
+        let api_root = gt_make_project(std.path.join(t.path(), "a"), "api")?
+        assert load_config(api_root)?.mode == .Api
+        let fs_root = gt_make_project(std.path.join(t.path(), "b"), "fullstack")?
+        assert load_config(fs_root)?.mode == .Fullstack
+        // temp dir cleaned by the deferred close above
+    }
+}

@@ -1,0 +1,430 @@
+namespace kardio.cli
+
+/// One field of a model declaration or a `--fields` spec.
+@derive(Show, Eq)
+pub struct ModelField {
+    pub name: str,
+    pub type_name: str,
+    pub nullable: bool,
+    pub primary_key: bool,
+}
+
+/// A parsed model declaration from an unloaded `app/models/*.blood` file.
+@derive(Show, Eq)
+pub struct ModelDecl {
+    pub name: str,
+    pub table: str,
+    pub fields: Vec<ModelField>,
+    pub file: str,
+    pub line: u64,
+}
+
+/// A parsed `@kardio.<method>` route declaration.
+@derive(Show, Eq)
+pub struct RouteDecl {
+    pub method: str,
+    pub path: str,
+    pub handler: str,
+    pub file: str,
+    pub line: u64,
+    pub input_type: Option<str>,
+    pub output_type: Option<str>,
+    pub middleware: Vec<str>,
+}
+
+/// A parsed `@kardio.channel` declaration.
+@derive(Show, Eq)
+pub struct ChannelDecl {
+    pub path: str,
+    pub handler: str,
+    pub file: str,
+    pub line: u64,
+    pub event_type: Option<str>,
+    pub middleware: Vec<str>,
+}
+
+/// A parsed `@kardio.stream` declaration.
+@derive(Show, Eq)
+pub struct StreamDecl {
+    pub path: str,
+    pub handler: str,
+    pub file: str,
+    pub line: u64,
+    pub event_type: Option<str>,
+}
+
+/// A parsed `@kardio.job` declaration. `body` is the raw declaration
+/// function-body text (empty when the declaration has no body).
+@derive(Show, Eq)
+pub struct JobDecl {
+    pub name: str,
+    pub queue: str,
+    pub retries: u64,
+    pub schedule: Option<str>,
+    pub file: str,
+    pub line: u64,
+    pub needs: Vec<str>,
+    pub fails: Vec<str>,
+    pub body: str,
+}
+
+priv fn decl_is_lower(b: u8) -> bool {
+    b >= 'a' && b <= 'z'
+}
+
+priv fn decl_is_upper(b: u8) -> bool {
+    b >= 'A' && b <= 'Z'
+}
+
+priv fn decl_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn decl_usage_invalid(message: str, hint: str) -> CliError {
+    CliError {
+        kind: .Usage,
+        code: CODE_USAGE_INVALID_VALUE.clone(),
+        message: message.clone(),
+        hint: hint.clone(),
+    }
+}
+
+priv fn decl_fields_hint() -> str {
+    "use field types str, u64, i64, f64, bool or Option<T> of those, for example \"title:str,total:u64\""
+}
+
+priv fn decl_parse_error(file: str, line: u64, detail: str) -> CliError {
+    let m = file.clone()
+    m.push(":")
+    let line_text = ""
+    std.text.push_u64(mut line_text, line)
+    m.push(line_text)
+    m.push(": ")
+    m.push(detail)
+    let hint = "fix the declaration syntax in "
+    hint.push(file)
+    CliError {
+        kind: .Config,
+        code: CODE_PARSE_INVALID_DECLARATION.clone(),
+        message: m,
+        hint,
+    }
+}
+
+priv fn decl_find_or(s: str, needle: str, fallback: u64) -> u64 {
+    let pos = try {
+        s.find(needle)?
+    } catch {
+        NotFound { .. } => fallback,
+    }
+    pos
+}
+
+priv fn decl_base_type(raw: str) -> Option<str> {
+    if raw.is_empty() {
+        return .None
+    }
+    if raw.starts_with("Option<") && raw.ends_with(">") && raw.len() > 8 {
+        let inner = raw[7..raw.len() - 1].clone()
+        let trimmed = inner.trim()
+        if trimmed.is_empty() {
+            return .None
+        }
+        return .Some(trimmed.clone())
+    }
+    .Some(raw.clone())
+}
+
+priv fn decl_allowed_base(base: str) -> bool {
+    base == "str" || base == "u64" || base == "i64" || base == "f64" || base == "bool"
+}
+
+/// The Blood type spelling for a field (`Option<T>` when nullable).
+pub fn model_field_type(field: ModelField) -> str {
+    if field.nullable {
+        let out = "Option<"
+        out.push(field.type_name)
+        out.push(">")
+        out
+    } else {
+        field.type_name.clone()
+    }
+}
+
+/// Parse a `--fields` spec such as `"title:str,total:u64"`. An implicit
+/// `id: u64` primary key is prepended unless the spec supplies `id`.
+pub fn parse_fields(spec: str) -> Vec<ModelField> fails { CliError } {
+    let trimmed_spec = spec.trim()
+    if trimmed_spec.is_empty() {
+        fail decl_usage_invalid("model generator requires --fields", decl_fields_hint())
+    }
+    let segments = spec.split(",")
+    let user_fields: Vec<ModelField> = []
+    let seen: Vec<str> = []
+    for seg in segments {
+        let part = seg.trim()
+        if part.is_empty() {
+            fail decl_usage_invalid("empty field in --fields spec", decl_fields_hint())
+        }
+        let colon = decl_find_or(part, ":", 999999999)
+        if colon >= part.len() {
+            let m = "invalid field \""
+            m.push(part)
+            m.push("\" in --fields spec")
+            fail decl_usage_invalid(m, decl_fields_hint())
+        }
+        let field_name = part[0..colon].trim()
+        let raw_type = part[colon + 1..].trim()
+        if !validate_snake_name(field_name) {
+            let m = "invalid field name \""
+            m.push(field_name)
+            m.push("\" in --fields spec")
+            fail decl_usage_invalid(m, decl_fields_hint())
+        }
+        if seen.contains(field_name.clone()) {
+            let m = "duplicate field \""
+            m.push(field_name)
+            m.push("\" in --fields spec")
+            fail decl_usage_invalid(m, decl_fields_hint())
+        }
+        seen.push(field_name.clone())
+        let base_opt = decl_base_type(raw_type)
+        let base = match base_opt {
+            .Some(b) => b,
+            .None => {
+                let m = "invalid field type \""
+                m.push(raw_type)
+                m.push("\" in --fields spec")
+                fail decl_usage_invalid(m, decl_fields_hint())
+            },
+        }
+        if !decl_allowed_base(base) {
+            let m = "invalid field type \""
+            m.push(raw_type)
+            m.push("\" in --fields spec")
+            fail decl_usage_invalid(m, decl_fields_hint())
+        }
+        let nullable = raw_type.starts_with("Option<")
+        let is_id = field_name == "id"
+        user_fields.push(ModelField {
+            name: field_name.clone(),
+            type_name: base.clone(),
+            nullable,
+            primary_key: is_id,
+        })
+    }
+    if user_fields.is_empty() {
+        fail decl_usage_invalid("model generator requires --fields", decl_fields_hint())
+    }
+    let out: Vec<ModelField> = []
+    let has_id = seen.contains("id")
+    if !has_id {
+        out.push(ModelField {
+            name: "id",
+            type_name: "u64",
+            nullable: false,
+            primary_key: true,
+        })
+    }
+    for f in user_fields {
+        out.push(f.clone())
+    }
+    out
+}
+
+/// The canonical unloaded model declaration text for `model`.
+pub fn model_declaration_text(model: ModelDecl) -> str {
+    let out = "@derive(std.Json, kardio.Table(name: \""
+    out.push(model.table)
+    out.push("\"))\nstruct ")
+    out.push(model.name)
+    out.push(" {\n")
+    for f in model.fields {
+        out.push("    pub ")
+        out.push(f.name)
+        out.push(": ")
+        out.push(model_field_type(f))
+        out.push(",\n")
+    }
+    out.push("}\n")
+    out
+}
+
+priv fn decl_table_from_derive(line: str) -> Option<str> {
+    let name_at = decl_find_or(line, "name:", 999999999)
+    if name_at >= line.len() {
+        return .None
+    }
+    let after = line[name_at + 5..].clone()
+    let open = decl_find_or(after, "\"", 999999999)
+    if open >= after.len() {
+        return .None
+    }
+    let rest = after[open + 1..].clone()
+    let close = decl_find_or(rest, "\"", 999999999)
+    if close >= rest.len() {
+        return .None
+    }
+    .Some(rest[0..close].clone())
+}
+
+priv fn decl_valid_type_token(ty: str) -> bool {
+    if ty.is_empty() {
+        return false
+    }
+    let n = ty.len()
+    let i: u64 = 0
+    while i < n {
+        let b = ty.byte(i)
+        let ok = decl_is_lower(b) || decl_is_upper(b) || decl_is_digit(b) || b == '_' || b == '<' || b == '>' || b == ':' || b == ',' || b == '.'
+        if !ok {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn decl_struct_name(trimmed: str) -> Option<str> {
+    let work = trimmed.clone()
+    if work.starts_with("pub ") {
+        work = work[4..].clone()
+    }
+    if !work.starts_with("struct ") {
+        return .None
+    }
+    let rest = work[7..].trim()
+    let brace = decl_find_or(rest, "{", rest.len())
+    let name_part = rest[0..brace].trim()
+    let tokens = name_part.split(" ")
+    let mut_name = ""
+    for tok in tokens {
+        let t = tok.trim()
+        if !t.is_empty() {
+            mut_name = t.clone()
+            break
+        }
+    }
+    if mut_name.is_empty() {
+        return .None
+    }
+    .Some(mut_name.clone())
+}
+
+/// Parse model declarations (`@derive(std.Json, kardio.Table(name: ...))`
+/// followed by `struct <Name> { ... }`) from one unloaded file's text.
+pub fn parse_model_declarations(file: str, text: str) -> Vec<ModelDecl> fails { CliError } {
+    let models: Vec<ModelDecl> = []
+    let pending_table: Option<str> = .None
+    let pending_line: u64 = 0
+    let in_struct = false
+    let cur_name = ""
+    let cur_table = ""
+    let cur_line: u64 = 0
+    let cur_fields: Vec<ModelField> = []
+    let line_no: u64 = 0
+    for raw_line in text.lines() {
+        line_no += 1
+        let trimmed = raw_line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("//") {
+            continue
+        }
+        if in_struct {
+            if trimmed == "}" {
+                models.push(ModelDecl {
+                    name: cur_name.clone(),
+                    table: cur_table.clone(),
+                    fields: cur_fields.clone(),
+                    file: file.clone(),
+                    line: cur_line,
+                })
+                in_struct = false
+                cur_name = ""
+                cur_table = ""
+                cur_fields = []
+                pending_table = .None
+                continue
+            }
+            let field_line = trimmed.clone()
+            if field_line.ends_with(",") {
+                field_line = field_line[0..field_line.len() - 1].clone()
+            }
+            if field_line.starts_with("pub ") {
+                field_line = field_line[4..].clone()
+            }
+            let field_line = field_line.trim()
+            let colon = decl_find_or(field_line, ":", 999999999)
+            if colon >= field_line.len() {
+                let detail = "malformed model field \""
+                detail.push(field_line)
+                detail.push("\"")
+                fail decl_parse_error(file, line_no, detail)
+            }
+            let fname = field_line[0..colon].trim()
+            let ftype_raw = field_line[colon + 1..].trim()
+            if !validate_snake_name(fname) || !decl_valid_type_token(ftype_raw) {
+                let detail = "malformed model field \""
+                detail.push(field_line)
+                detail.push("\"")
+                fail decl_parse_error(file, line_no, detail)
+            }
+            let nullable = ftype_raw.starts_with("Option<") && ftype_raw.ends_with(">")
+            let base = match decl_base_type(ftype_raw) {
+                .Some(b) => b,
+                .None => ftype_raw.clone(),
+            }
+            let is_id = fname == "id"
+            cur_fields.push(ModelField {
+                name: fname.clone(),
+                type_name: base.clone(),
+                nullable,
+                primary_key: is_id,
+            })
+            continue
+        }
+        if trimmed.starts_with("@derive") {
+            match decl_table_from_derive(trimmed) {
+                .Some(t) => {
+                    pending_table = .Some(t)
+                    pending_line = line_no
+                },
+                .None => fail decl_parse_error(file, line_no, "malformed @derive(kardio.Table) declaration"),
+            }
+            continue
+        }
+        let struct_name = decl_struct_name(trimmed)
+        match struct_name {
+            .Some(nm) => {
+                let table = match pending_table.clone() {
+                    .Some(t) => t,
+                    .None => fail decl_parse_error(file, line_no, "model declaration is missing @derive(kardio.Table(name: ...))"),
+                }
+                if !validate_type_name(nm) {
+                    let detail = "invalid model name \""
+                    detail.push(nm)
+                    detail.push("\"")
+                    fail decl_parse_error(file, line_no, detail)
+                }
+                cur_name = nm.clone()
+                cur_table = table.clone()
+                cur_line = line_no
+                cur_fields = []
+                in_struct = true
+                pending_table = .None
+            },
+            .None => {
+                let detail = "unrecognized declaration \""
+                detail.push(trimmed)
+                detail.push("\"")
+                fail decl_parse_error(file, line_no, detail)
+            },
+        }
+    }
+    if in_struct {
+        fail decl_parse_error(file, cur_line, "unterminated struct declaration")
+    }
+    if pending_table.is_some() {
+        fail decl_parse_error(file, pending_line, "@derive(kardio.Table) is not followed by a struct declaration")
+    }
+    models
+}

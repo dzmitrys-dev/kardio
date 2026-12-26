@@ -93,6 +93,81 @@ priv fn run_new_command(pc: ParsedCommand) -> u8 needs { std.sys.Stdio, std.sys.
     0
 }
 
+priv fn run_gen_command(pc: ParsedCommand) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let root = try { find_project_root("")? } catch {
+        CliError { kind, code, message, hint } => {
+            let err = CliError { kind, code, message, hint }
+            return emit_failure_json(pc.json, "gen", err)?
+        },
+        _ => ?,
+    }
+    let config = try { load_config(root)? } catch {
+        CliError { kind, code, message, hint } => {
+            let err = CliError { kind, code, message, hint }
+            return emit_failure_json(pc.json, "gen", err)?
+        },
+        _ => ?,
+    }
+    let kind_name = match pc.kind {
+        .Some(s) => s.clone(),
+        .None => "",
+    }
+    let name = match pc.name {
+        .Some(s) => s.clone(),
+        .None => "",
+    }
+    let kind = match parse_gen_kind(kind_name) {
+        .Some(k) => k,
+        .None => {
+            let m = "invalid generator kind \""
+            m.push(kind_name)
+            m.push("\"")
+            let err = CliError {
+                kind: .Usage,
+                code: CODE_USAGE_INVALID_VALUE.clone(),
+                message: m,
+                hint: "use one of action, model, job, channel, resource",
+            }
+            return emit_failure_json(pc.json, "gen", err)?
+        },
+    }
+    let result = try { run_gen(root, config, kind, name, pc.fields, pc.dry_run, pc.force)? } catch {
+        CliError { kind, code, message, hint } => {
+            let err = CliError { kind, code, message, hint }
+            return emit_failure_json(pc.json, "gen", err)?
+        },
+        _ => ?,
+    }
+    if pc.json {
+        emit_json(result)?
+        return 0
+    }
+    let style = make_style(std.sys.Stdio.is_tty(1), false)
+    let out = ""
+    let first = true
+    for f in result.files {
+        if !first {
+            out.push("\n\n")
+        }
+        first = false
+        out.push(render_file_block(gen_action_str(f.action), f.path, f.diff, style))
+    }
+    out.push("\n\nSummary: ")
+    out.push(count_label(result.summary.created, "created", "created"))
+    out.push(", ")
+    out.push(count_label(result.summary.updated, "updated", "updated"))
+    out.push(", ")
+    out.push(count_label(result.summary.skipped, "skipped", "skipped"))
+    out.push("\n\nNext commands:")
+    for cmd in result.next_commands {
+        out.push("\n    ")
+        out.push(cmd)
+    }
+    out.push("\n")
+    std.sys.Stdio.write_out(out)?
+    0
+}
+
 priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, ToolRunner } fails { std.sys.IoError } {
     let parsed = try parse_args(args)
     match parsed {
@@ -104,6 +179,7 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.s
             } else {
                 match pc.command {
                     .New => run_new_command(pc)?,
+                    .Gen => run_gen_command(pc)?,
                     _ => {
                         let message = "command \""
                         message.push(command_name(pc.command))
