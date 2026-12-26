@@ -4,8 +4,7 @@ Status: **WIP**. Order may change as Blood's pre-1.0 compiler evolves.
 
 Detailed GSD roadmap with requirement IDs, dependencies, research links, and success criteria:
 [`.planning/ROADMAP.md`](.planning/ROADMAP.md). Requirements:
-[`.planning/REQUIREMENTS.md`](.planning/REQUIREMENTS.md). The 2026 batteries-included research that
-shaped phases 2–9: [`reports/Заимствования у Rails Laravel Phoenix Loco.md`](reports/Заимствования%20у%20Rails%20Laravel%20Phoenix%20Loco.md).
+[`.planning/REQUIREMENTS.md`](.planning/REQUIREMENTS.md).
 
 ## Phase 0 — Seed (done)
 

@@ -24,7 +24,8 @@ how the seed works around gaps.
 - **Cryptography (trusted backend)** — Blood `std.crypto` ships Argon2id (`argon2id`,
   `Argon2Params`), AES-GCM and ChaCha20-Poly1305 AEAD, HMAC/HKDF, SHA-2/3, `ct_eq`, CSPRNG/Wipe,
   and `pkg/jwt` exists. Project decision (2026-12-26): trust Blood cryptography for Kardio's crypto
-  backend via `kardio.Crypto` (no custom algorithms); TLS termination remains proxy-first by default.
+  backend via `kardio.Crypto` (no custom algorithms). Blood marks these primitives as unaudited, and
+  the docs must say so. TLS is terminated by the web server in front of Kardio.
   These crypto primitives are available for auth/session/token/encrypted-field requirements
   (`CRYPTO-01`/`CRYPTO-02`, `AUTH-*`, `SEC-*`).
 

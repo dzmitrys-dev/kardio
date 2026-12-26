@@ -19,11 +19,14 @@ Explicit `needs` / `fails` contracts · borrowed `view` without lifetimes · age
 </div>
 
 > [!WARNING]
-> **Kardio is a work in progress (pre-alpha).** Blood is early pre-alpha too; Kardio trusts Blood's
-> cryptography through `kardio.Crypto` (`std.crypto`: Argon2id, AEAD, HMAC/HKDF, CSPRNG), while TLS
-> termination stays proxy-first by default. Kardio's API, CLI output and generated layout may change
-> before 1.0. Do not run it in production, and do not terminate TLS directly in production while
-> Blood's TLS stack is unaudited.
+> **Kardio is a work in progress (pre-alpha).** Do not run it in production. Its API, CLI output and
+> generated layout may change before 1.0.
+>
+> - **HTTPS is the web server's job.** Kardio is designed to speak plain HTTP on localhost or a Unix
+>   socket. Caddy, nginx, HAProxy or Cloudflare in front of it terminates TLS. Blood's own TLS stack is
+>   unaudited, so do not use it in production.
+> - **Blood's cryptography is unaudited too.** Kardio plans to build on `std.crypto` (Argon2id, AEAD,
+>   HMAC/HKDF, CSPRNG) instead of writing its own algorithms, and it inherits that limit.
 
 Kardio takes the productivity of Rails, the expressiveness of Laravel, the realtime concurrency of
 Phoenix and the single-binary packaging of Loco — and drops runtime magic, hidden globals and
@@ -64,9 +67,7 @@ contract in [`docs/CLI.md`](docs/CLI.md), and Blood 0.0.23 implementation notes 
 [`docs/IMPLEMENTATION-NOTES.md`](docs/IMPLEMENTATION-NOTES.md). The `kardio` CLI already runs `new`,
 `gen`, `check`, `map`, `routes` and `sync`; the [CLI surface](#cli-surface) table marks what is still
 planned. See [`ROADMAP.md`](ROADMAP.md) and the GSD plan in
-[`.planning/ROADMAP.md`](.planning/ROADMAP.md). The 2026 batteries-included research that shaped
-phases 2–9 is in
-[`reports/Заимствования у Rails Laravel Phoenix Loco.md`](reports/Заимствования%20у%20Rails%20Laravel%20Phoenix%20Loco.md).
+[`.planning/ROADMAP.md`](.planning/ROADMAP.md).
 
 ## Principles
 
@@ -78,10 +79,10 @@ phases 2–9 is in
    function or a `provide { ... }` layer — no DI container, no inheritance.
 3. **One canonical style.** Each task has one prescribed way to express it, so agents do not mix
    three DSLs in neighbouring files.
-4. **Cryptography and safe TLS boundary.** Kardio trusts Blood's `std.crypto` primitives through a
-   narrow `kardio.Crypto` adapter (no custom crypto algorithms). It listens on local HTTP or a Unix
-   socket behind Caddy, nginx, HAProxy or Cloudflare by default, and warns loudly if a production
-   profile tries to terminate TLS itself while Blood's TLS stack is unaudited.
+4. **TLS belongs to the web server.** Kardio listens on local HTTP or a Unix socket behind Caddy,
+   nginx, HAProxy or Cloudflare, and `kardio check` warns if a production profile tries to terminate
+   TLS itself. Cryptography comes from Blood's `std.crypto` through a narrow `kardio.Crypto` adapter,
+   with no custom algorithms. Blood marks both its TLS and its cryptography as unaudited.
 5. **Batteries with explicit effects.** Auth/authz, sessions/CSRF, mail/notifications, storage,
    cache, rate limits, observability/health, job ops, admin and API/agent surfaces are typed
    services/layers with deterministic memory test layers and `kardio check` diagnostics — never

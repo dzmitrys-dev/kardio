@@ -9,7 +9,7 @@ Requirements for initial release. Each maps to exactly one roadmap phase.
 
 > The Phase 0 seed (validated in PROJECT.md) is already shipped. The requirements below cover the remaining scope to reach the Kardio target surface.
 >
-> Research input (2026-12-26): [Заимствования у Rails Laravel Phoenix Loco](../reports/Заимствования%20у%20Rails%20Laravel%20Phoenix%20Loco.md) — batteries-included gaps, prioritized P0/P1/P2 points, and the Blood cryptography decision are reflected below.
+> Research input (2026-12-26): batteries-included gaps, prioritized P0/P1/P2 points, and the Blood cryptography decision are reflected below.
 
 ### CLI & Agent Contract
 
@@ -388,4 +388,4 @@ Which phases cover which requirements. Updated during roadmap creation.
 ---
 
 *Requirements defined: 2026-12-26*
-*Last updated: 2026-12-26 after incorporating the batteries-included research report into roadmap phases (AUTH/AUTHZ/SEC/CRYPTO/HTTP/MOD/DB/AR/MAIL/FILE/CACHE/RATE/OBS/HEALTH/JOB/DEPLOY/CLI/API/HUB/ADMIN/DOCS/ECO) and trusting Blood cryptography*
+*Last updated: 2026-12-26 after incorporating the batteries-included research into roadmap phases (AUTH/AUTHZ/SEC/CRYPTO/HTTP/MOD/DB/AR/MAIL/FILE/CACHE/RATE/OBS/HEALTH/JOB/DEPLOY/CLI/API/HUB/ADMIN/DOCS/ECO) and trusting Blood cryptography*

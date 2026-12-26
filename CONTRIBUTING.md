@@ -31,8 +31,7 @@ blood lint
   algorithms or store secrets in committed config. Do not add direct TLS defaults; Kardio listens
   locally behind a proxy.
 - New batteries follow the research/roadmap shape: typed effect contract, default adapter,
-  deterministic memory test layer, app-owned generated code, `kardio check`/`--deploy` diagnostics;
-  link affected docs to the 2026 research report when scope changes.
+  deterministic memory test layer, app-owned generated code, `kardio check`/`--deploy` diagnostics.
 
 ## License
 

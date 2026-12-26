@@ -20,9 +20,7 @@ routes, actions, models, jobs, effects, tests, and the CLI. An optional ActiveRe
 layer (`[db] style = "active_record"`) builds over Blood's `pkg/sql` primitives for model-centric
 queries without lazy loading, callbacks, or dynamic finders.
 
-The 2026 batteries-included gap analysis and borrowing priorities are recorded in the
-[research report](<../reports/Заимствования у Rails Laravel Phoenix Loco.md>) and mapped to roadmap
-phases starting from Phase 2 in [`.planning/ROADMAP.md`](../.planning/ROADMAP.md).
+The order of work is in [`.planning/ROADMAP.md`](../.planning/ROADMAP.md).
 
 Design inputs:
 
@@ -90,7 +88,8 @@ several DSLs for the same job:
 
 Kardio trusts Blood's cryptography as its crypto backend: `kardio.Crypto` wraps `std.crypto`
 primitives (Argon2id, AES-GCM/ChaCha20-Poly1305, HMAC/HKDF, SHA-2/3, `ct_eq`, CSPRNG/Wipe) and never
-implements custom cryptographic algorithms. TLS termination remains proxy-first by default:
+implements custom cryptographic algorithms. Blood marks `std.crypto` as unaudited, and Kardio inherits
+that limit. TLS is the job of the web server in front of Kardio, not of Kardio itself:
 
 - listens on local HTTP (`127.0.0.1`) or a Unix socket by default, intended to run behind Caddy,
   nginx, HAProxy or Cloudflare;
@@ -665,7 +664,7 @@ Not yet in Blood, therefore provided by codegen or deferred (see `IMPLEMENTATION
   format for `pkg/verify`.
 - WASM target packaging for pure routes and how much of `kardio.Http` compiles on `wasm32`.
 - Passkeys/WebAuthn conformance vectors and OAuth/OIDC PKCE client scope implemented over
-  `kardio.Crypto` (Blood cryptography is trusted; no external-audit blockchain/IdP blocker).
+  `kardio.Crypto` (built on Blood cryptography, which is unaudited).
 - Concrete `kardio.Debug`/admin ops cards, OTel exporter dependency policy, and `kardio mcp`
   authentication/transport scope.
 - Fallback for the pinned `linq` dependency in Phase 4 if its API/join/preload coverage is not

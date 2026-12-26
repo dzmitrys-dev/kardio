@@ -4,7 +4,7 @@
 
 Kardio starts from a tested Blood 0.0.23 seed library (Phase 0, validated) and builds the framework in nine phases: first the `kardio` CLI, agent contract, and fullstack-default / API app modes; then the HTTP router, request/response model, middleware, HTTP hardening/security primitives, crypto adapter, health/logging, and realtime channels; then models with relations/constraints, migrations, transactions/outbox, pagination, and the typed SQL data mapper over Blood's `pkg/sql`; then the optional ActiveRecord-style query layer; then fullstack HTML views, assets, forms/sessions/CSRF, auth/account lifecycle, authorization/scoping, security posture, mail/notifications, storage, cache/rate limits, and SEO; then background jobs/scheduler runtime ops, outbox delivery, seeds/factories/console, deploy/CI/doctor, the check-first dev loop, and single-binary/WASM builds; then the Action Cable-style realtime hub with pub/sub broadcast, reliability/limits, and notifications; then an automatic yet flexibly configurable Alpine.js admin panel with ActiveAdmin-style widgets, actions, views, CSP-safe runtime, ops cards, and research-backed design borrowing from `sqlx-admin`; finally OpenAPI/typed client/agent MCP surfaces, static checks, invariant model checking, benchmarks, and package publication. Fullstack is the default app mode; `--mode api` generates a JSON-only app. Every phase is verified by `blood check`, `blood test`, and `blood lint` on generated apps, and machine-readable output stays on the versioned schemas in `schemas/`.
 
-Research inputs (2026-12-26): [Заимствования у Rails Laravel Phoenix Loco](../reports/Заимствования%20у%20Rails%20Laravel%20Phoenix%20Loco.md) (notes in `research_notes/Заимствования у Rails Laravel Phoenix Loco/`). Phases 2–9 list the relevant research additions; Phase 1 remains as originally planned. Blood cryptography is trusted as the crypto backend via `kardio.Crypto`.
+Phases 2–9 list the relevant research additions (2026-12-26); Phase 1 remains as originally planned. Blood cryptography is trusted as the crypto backend via `kardio.Crypto`.
 
 ## Phases
 
@@ -66,7 +66,7 @@ Plans:
 **Goal**: Kardio apps serve and test HTTP routes, middleware groups, typed request/response handlers, sessions/CSRF, security/HTTP hardening, crypto/health/logging primitives, and SSE/WebSocket channels over `kardio.Http` with a multi-core sharded-reactor runtime, a compile-time route tree, zero-copy request views, and structured request/connection scopes.
 **Depends on**: Phase 1
 **Requirements**: HTTP-01, HTTP-02, HTTP-03, HTTP-04, HTTP-05, HTTP-06, HTTP-07, HTTP-08, HTTP-09, HTTP-10, HTTP-11, HTTP-12, HTTP-13, CRYPTO-01, HEALTH-01, OBS-01, RT-01, RT-02, RT-03, DOCS-01
-**Research inputs**: [research report](../reports/Заимствования%20у%20Rails%20Laravel%20Phoenix%20Loco.md) — Laravel `PreventRequestForgery`/origin-aware CSRF, Bandit/Thruster HTTP limits, Blood `std.crypto`, health endpoints, structured logging, Phoenix/Bandit realtime limits; P0 docs reconciliation moved here because Phase 1 was planned before this research.
+**Research inputs**: Laravel `PreventRequestForgery`/origin-aware CSRF, Bandit/Thruster HTTP limits, Blood `std.crypto`, health endpoints, structured logging, Phoenix/Bandit realtime limits; P0 docs reconciliation moved here because Phase 1 was planned before this research.
 **Success Criteria** (what must be TRUE):
   1. A generated app exposes HTTP routes declared only in `app/routes.blood`; `kardio check` rejects duplicate routes, handlers without routes, and routes pointing at undeclared actions.
   2. `kardio.Http` serves those routes over `pkg/http` bound to `127.0.0.1` or a Unix socket by default, and `kardio.Http.Memory` exercises the same routes in memory with no Docker, ports, or network.
@@ -87,7 +87,7 @@ Plans:
 **Goal**: Models combine refinement types and `kardio.Table` mapping over Blood's `pkg/sql` primitives into generated typed SQL operations, shared ordered migrations, relations/constraints, transactions/outbox, pagination, seeds/factories, and schema drift checks across SQLite, PostgreSQL, and `Db.Memory`.
 **Depends on**: Phase 2
 **Requirements**: MOD-01, MOD-02, MOD-03, MOD-04, MOD-05, MOD-06, MOD-07, DB-01, DB-02, DB-03, DB-04, MIG-01, MIG-02
-**Research inputs**: [research report](../reports/Заимствования%20у%20Rails%20Laravel%20Phoenix%20Loco.md) — Rails/Laravel/Ecto model metadata and migrations, Ecto.Multi/Oban transactional enqueue, Laravel/Phoenix/etc. pagination/model conformance.
+**Research inputs**: Rails/Laravel/Ecto model metadata and migrations, Ecto.Multi/Oban transactional enqueue, Laravel/Phoenix/etc. pagination/model conformance.
 **Success Criteria** (what must be TRUE):
   1. A model in `app/models/` using `std.Json` and `kardio.Table(name: "...")` yields generated SQL mapping/schema metadata and concrete per-model typed insert/get/update/query operations built on `pkg/sql` (`sql.Table`, `sql.Row`, query fragments); handlers contain no dynamic SQL.
   2. Invalid refinement input returns `kardio.ValidationError` with the exact field and a patch hint in `kardio check --json`; direct construction traps; no side effects occur on failed validation.
@@ -103,7 +103,7 @@ Plans:
 **Goal**: Apps can opt into `[db] style = "active_record"` for model-centric typed queries over `pkg/sql` and the separate `linq` package as the single typed query DSL once pinned, with explicit joins/preloads/transactions, while `mapper` remains the default and both styles share `kardio.Table` metadata and `kardio db` migrations.
 **Depends on**: Phase 3
 **Requirements**: AR-01, AR-02, AR-03, AR-04, AR-05, AR-06
-**Research inputs**: [research report](../reports/Заимствования%20у%20Rails%20Laravel%20Phoenix%20Loco.md) — AR pagination/cursor and transaction/outbox parity with mapper.
+**Research inputs**: AR pagination/cursor and transaction/outbox parity with mapper.
 **Success Criteria** (what must be TRUE):
   1. `kardio check` accepts exactly one data-access style per app (`mapper` default or `active_record`) and rejects mixed mapper/AR usage with a contract diagnostic; both styles generate typed per-model operations over `pkg/sql` and share `kardio db` migrations and drift checks.
   2. An `active_record` app gets typed `find`, `where`, `order`, `limit`/`offset`, `insert`, `save`, `update`, `delete`, typed comparisons, explicit preloads/joins, and transactions; every DB access remains declared in `needs { kardio.Db }` and errors in `fails`, with no lazy loading, callbacks, observers, or dynamic finders.
@@ -118,7 +118,7 @@ Plans:
 **Goal**: Fullstack apps render server-side HTML through typed Blood views, serve fingerprinted assets, provide explicit form/session/CSRF primitives, auth/account lifecycle, authorization/scoping, security posture, mail/notifications, storage, cache/rate limiting, and ship typed SEO metadata, sitemap/robots generation, redirects, and check diagnostics; API-mode apps remain free of fullstack-only capabilities.
 **Depends on**: Phase 2, Phase 3
 **Requirements**: WEB-01, WEB-02, WEB-03, SEO-01, SEO-02, SEO-03, CRYPTO-02, SEC-02, SEC-03, SEC-04, AUTH-01, AUTH-02, AUTH-03, AUTH-04, AUTH-05, AUTH-06, AUTHZ-01, AUTHZ-02, AUTHZ-03, MAIL-01, MAIL-02, FILE-01, FILE-02, FILE-03, CACHE-01, CACHE-02, RATE-01, RATE-02
-**Research inputs**: [research report](../reports/Заимствования%20у%20Rails%20Laravel%20Phoenix%20Loco.md) — Rails auth generator/Phoenix `phx.gen.auth`, Laravel Fortify/Sanctum/Passkeys, policy/scopes, mail/storage/cache/rate-limit/security standards (OWASP ASVS, CSP-safe Alpine); Blood cryptography trusted via `kardio.Crypto`.
+**Research inputs**: Rails auth generator/Phoenix `phx.gen.auth`, Laravel Fortify/Sanctum/Passkeys, policy/scopes, mail/storage/cache/rate-limit/security standards (OWASP ASVS, CSP-safe Alpine); Blood cryptography trusted via `kardio.Crypto`.
 **Success Criteria** (what must be TRUE):
   1. Fullstack HTML routes return server-rendered HTML from typed Blood view functions in `app/views/` over `pkg/html` safe builders with no separate template DSL; `kardio.Html` responses, layouts, and escaping are type-checked, and view errors are reported by `kardio check` with file/line diagnostics.
   2. Assets in `app/assets/` are content-fingerprinted and served with ETag/Last-Modified/immutable cache headers; forms include CSRF tokens, signed session cookies with flash messages, and validation-error re-rendering through explicit effects.
@@ -137,7 +137,7 @@ Plans:
 **Goal**: Background jobs and cron schedules run reliably through a durable retrying queue with operational CLI/UI, outbox delivery, seeds/factories/console, deploy/CI/doctor, `kardio dev` gives a check-first development loop, and `kardio build` ships a single release binary (embedding migrations and fullstack assets) or pure-handler WASM module under the TLS guardrail.
 **Depends on**: Phase 5
 **Requirements**: JOB-01, JOB-02, JOB-03, JOB-04, JOB-05, JOB-06, JOB-07, JOB-08, MAIL-03, DB-05, CLI-10, HEALTH-02, OBS-02, DEPLOY-01, DEPLOY-02, DEV-01, BUILD-01, BUILD-02, BUILD-03
-**Research inputs**: [research report](../reports/Заимствования%20у%20Rails%20Laravel%20Phoenix%20Loco.md) — Horizon/Oban/Solid Queue job ops, Rails 8.1 continuations/local CI, Loco `doctor`/seeds/fixtures/console, OTel propagation, Docker/systemd/Caddy/SRI deployment.
+**Research inputs**: Horizon/Oban/Solid Queue job ops, Rails 8.1 continuations/local CI, Loco `doctor`/seeds/fixtures/console, OTel propagation, Docker/systemd/Caddy/SRI deployment.
 **Success Criteria** (what must be TRUE):
   1. Jobs in `app/jobs/` declare queue, retries, and `needs`/`fails`; `kardio check` rejects a job whose queue is not declared in `kardio.toml` and cron schedules that are invalid or target unknown jobs.
   2. `kardio.Queue` runs jobs with retries/backoff through its persistent layer over `pkg/schedule`, while `kardio.Queue.Inline` runs them inline in tests with deterministic results.
@@ -154,7 +154,7 @@ Plans:
 **Goal**: Kardio provides an Action Cable-style realtime hub: typed topics/streams, subscriptions, broadcasts from actions/jobs/channels, presence and authorization, memory and PostgreSQL adapters, reliability limits/catch-up, notifications, a generated browser client, and model-checked channel/hub state machines.
 **Depends on**: Phase 2, Phase 6
 **Requirements**: HUB-01, HUB-02, HUB-03, HUB-04, HUB-05, NOTIF-01
-**Research inputs**: [research report](../reports/Заимствования%20у%20Rails%20Laravel%20Phoenix%20Loco.md) — Phoenix Channels/Presence security lessons, Solid Cable/Postgres NOTIFY at-most-once and 8 KB limits, Reverb lifecycle, Laravel Notifications.
+**Research inputs**: Phoenix Channels/Presence security lessons, Solid Cable/Postgres NOTIFY at-most-once and 8 KB limits, Reverb lifecycle, Laravel Notifications.
 **Success Criteria** (what must be TRUE):
   1. `kardio.Hub` exposes typed topics/streams with subscribe/unsubscribe/broadcast; channels, actions, and jobs broadcast only through explicit `needs { kardio.Hub }` with errors in `fails`, and `kardio check` rejects undeclared hub usage.
   2. `kardio.Hub.Memory` behaves deterministically in tests and `kardio.Hub.Postgres` broadcasts across processes via PostgreSQL `LISTEN/NOTIFY`, selected in `kardio.toml`, with the same typed API and no Redis dependency.
@@ -169,7 +169,7 @@ Plans:
 **Goal**: Kardio ships an automatic yet flexibly configurable, Alpine.js-powered admin panel before release: resources are auto-discovered from `kardio.Table` models, migrations, and database schema, customized through an ActiveAdmin-style configuration DSL with custom widgets, actions, and views, secured by default (auth, CSRF, masking, audit), and embedded in the single binary without a Node.js toolchain — grounded in prior research and borrowing patterns from `sqlx-admin`.
 **Depends on**: Phase 3, Phase 5, Phase 6
 **Requirements**: ADMIN-01, ADMIN-02, ADMIN-03, ADMIN-04, ADMIN-05, ADMIN-06, ADMIN-07, ADMIN-08, OBS-03
-**Research inputs**: [research report](../reports/Заимствования%20у%20Rails%20Laravel%20Phoenix%20Loco.md) — Django/ActiveAdmin/Nova patterns, Alpine CSP build, keyed DOM ownership, form UX, ops cards (Telescope/Pulse/LiveDashboard), audit in same transaction.
+**Research inputs**: Django/ActiveAdmin/Nova patterns, Alpine CSP build, keyed DOM ownership, form UX, ops cards (Telescope/Pulse/LiveDashboard), audit in same transaction.
 **Success Criteria** (what must be TRUE):
   1. A research/design artifact (ADMIN-01) compares ActiveAdmin, Django Admin, Administrate, Filament/Nova-style analogues, and `sqlx-admin`, and fixes the resource auto-discovery contract, configuration DSL, Alpine.js extension points (widgets/actions/views), security defaults, and what is borrowed from `sqlx-admin` (license-compatible).
   2. In a fullstack app with `kardio.Table` models, the admin automatically lists, opens, creates, edits, and deletes records with pagination, sorting, search, filters, typed inputs (FK combobox, tri-state nullable, enums, timestamps, JSON), and field-level validation errors — without per-resource boilerplate.
@@ -185,7 +185,7 @@ Plans:
 **Goal**: Kardio is hardened and released: OpenAPI/typed client/agent MCP surfaces exist; cross-cutting static checks cover views, SQL/schema, SEO, and effects; model-checking stories cover channels/hub and core domain invariants; benchmarks establish performance and size baselines; and the framework is published as a Blood package and listed in HOL.
 **Depends on**: Phase 8
 **Requirements**: HARD-01, HARD-02, HARD-03, HARD-04, API-01, API-02, CLI-11
-**Research inputs**: [research report](../reports/Заимствования%20у%20Rails%20Laravel%20Phoenix%20Loco.md) — Laravel Boost MCP/Wayfinder/Phoenix AGENTS.md, OpenAPI 3.1/typed TS client, read-only query CLI, `llms.txt`, benchmarks/publish.
+**Research inputs**: Laravel Boost MCP/Wayfinder/Phoenix AGENTS.md, OpenAPI 3.1/typed TS client, read-only query CLI, `llms.txt`, benchmarks/publish.
 **Success Criteria** (what must be TRUE):
   1. View/template diagnostics, SQL/schema checks, SEO metadata validation, and realtime declaration checks are integrated across `kardio check`/`kardio build` and reported with file/line locations.
   2. `pkg/verify` model-checking stories cover channel/hub state machines and pagination, billing, and permissions invariants, and `kardio test` executes them.
