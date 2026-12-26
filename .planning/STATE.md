@@ -9,11 +9,11 @@ last_activity: 2026-12-26
 last_activity_desc: Phase 01 complete, transitioned to Phase 2
 state_head: 6e1459dfa41c44baed3f9e965cf1186464ca2c6e
 progress:
-  total_phases: 9
+  total_phases: 12
   completed_phases: 1
   total_plans: 7
   completed_plans: 7
-  percent: 11
+  percent: 8
 ---
 
 # Project State
@@ -32,7 +32,7 @@ Plan: Not started
 Status: Ready to plan
 Last activity: 2026-12-26 — Phase 01 complete, transitioned to Phase 2
 
-Progress: [█░░░░░░░░░] 11%
+Progress: [█░░░░░░░░░] 8%
 
 ## Performance Metrics
 
@@ -65,7 +65,7 @@ Recent decisions affecting current work:
 - App modes: fullstack is the default (`kardio new <app>`); `--mode api` generates a JSON-only app; both share core layout, effects, tests, and CLI.
 - Data access: default `[db] style = "mapper"`; optional `active_record` style over `pkg/sql` with no lazy loading, callbacks, or dynamic finders; shared `kardio.Table` metadata and `kardio db`/`sql.migrate` migrations.
 - Fullstack: typed Blood HTML views over `pkg/html` (no separate template DSL), fingerprinted assets, explicit forms/sessions/CSRF, typed SEO metadata, sitemap/robots, redirects, and SEO checks.
-- Realtime: basic channels in Phase 2; Action Cable-style `kardio.Hub` in Phase 7 with memory and PostgreSQL `LISTEN/NOTIFY` adapters, presence/auth/backpressure, and generated browser client.
+- Realtime: basic channels in Phase 2; Action Cable-style `kardio.Hub` in Phase 9 with memory and PostgreSQL `LISTEN/NOTIFY` adapters, presence/auth/backpressure, and generated browser client.
 - Query layer: reuse separate Blood package `linq` over `pkg/sql` as the single typed query DSL for Phase 4 once pinned; `kardio.Table` lowers to `sql.Table`/`sql.Row`; generated wrappers delegate filters/order/joins/aggregates to `linq`; resolve `needs { kardio.Db }` vs `linq`'s `needs { sql.Db }` via bridge/wrappers; explicit preloads/joins stay Kardio-generated; no second DSL; `linq` in-memory ops are not `Db.Memory` parity. Reference: `https://github.com/dzmitrys-dev/linq-blood-lang` (`AGENTS.md`).
 - Runtime (SPEC §2.6, HTTP-07/HTTP-08/RT-03, PROC-01): default one process with sharded `pkg/http` reactors (SO_REUSEPORT) + bounded `std.tasks.PoolTasks` worker pool; sync handlers in request scopes, 503 + `Retry-After` backpressure, graceful drain, first-class SSE/WebSocket; `kardio.Db`/`Queue`/`Hub` and test layers are `shareable service`s; process-per-core mode deferred to a config/flag with unchanged app API.
 - Research incorporation (2026-12-26): gap analysis mapped into roadmap phases starting from Phase 2 (Phase 1 was planned before the research): DOCS-01, HTTP-09..13, CRYPTO/SEC/AUTH/AUTHZ/MAIL/NOTIF/FILE/CACHE/RATE/OBS/HEALTH, MOD/DB/AR/HUB-05/JOB-04..08/DEPLOY/API/ADMIN-08, and v2 ECO-01..05; Blood cryptography trusted via `kardio.Crypto` over `std.crypto` (TLS proxy boundary unchanged).
@@ -74,6 +74,8 @@ Recent decisions affecting current work:
 
 - Roadmap restructured 2026-12-26: added Phase 4 (Optional ActiveRecord-Style Query Layer), Phase 5 (Fullstack Views, Assets, Forms, and SEO), Phase 7 (Realtime Hub and Broadcasts); existing Jobs/Dev/Build moved from Phase 4 to Phase 6; Hardening moved from Phase 5 to Phase 8; Phase 1 extended with MODE-01..03.
 - Phase 8 added: Automatic Admin Panel (Alpine.js; auto-discovered resources + ActiveAdmin-style widgets/actions/views; auth/CSRF/masking/audit; research-first, borrowing from sqlx-admin); Hardening and Ecosystem renumbered to Phase 9
+- 2026-12-27, approved by the owner: login and access rules split out of Phase 5 into Phase 6; Phase 8 (Redis, events, brokers) and Phase 11 (microservices) added; old Phases 6, 7, 8, 9 are now 7, 9, 10, 12. Older notes use the old numbers.
+- 2026-12-27: Phase 2 gained DX-01 (a handler signature is written only in the handler) and TOOL-01 (Blood 0.0.24 before Phase 3).
 
 ### Pending Todos
 

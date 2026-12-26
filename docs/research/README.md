@@ -4,6 +4,9 @@ Background for planned features, written in December 2026. These notes compare o
 propose options. They are not decisions and do not describe what Kardio does today: see
 [`docs/SPEC.md`](../SPEC.md) for the design and [`ROADMAP.md`](../../ROADMAP.md) for the plan.
 
+The notes use the phase numbers of the time. On 2026-12-27 login and access rules moved from Phase 5
+to Phase 6, and old Phases 6, 7, 8 and 9 became 7, 9, 10 and 12.
+
 Code samples are sketches and have not been compiled.
 
 | Note | Question |

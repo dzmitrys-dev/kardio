@@ -33,7 +33,7 @@ how the seed works around gaps.
 
 | Target | Gap in Blood 0.0.23 | Current approach |
 |---|---|---|
-| `@kardio.post` / `@kardio.job` attributes | No known way to attach package attributes to plain functions (`@deriver` attributes cover type fields and service operations) | `kardio` parsers read route/job/main declarations from `app/routes.blood` and `app/jobs/` and lower them to plain Blood wrappers under `app/generated/`; seed uses plain functions |
+| `@kardio.post` / `@kardio.job` attributes | A package cannot add its own attributes to a plain function, but it can offer a derive for one: `@derive(http.Route)` on functions is tested in Blood 0.0.23 (`pkg/http/route_derive_tests.blood`). Not tried in Kardio | `kardio` parsers read route/job/main declarations from `app/routes.blood` and `app/jobs/` and lower them to plain Blood wrappers under `app/generated/`; seed uses plain functions |
 | `@derive(kardio.Table)` | None known for the derive itself; relations and row decoding are untested | Generate typed SQL wrappers from model declarations in `kardio gen` / `kardio check`; derive versus codegen is an open decision (SPEC §9) |
 | Generic `kardio.Db.insert<T>` | Generic CRUD ops are not expressible as a simple service op | Seed uses concrete typed ops (`insert_user`, `get_user`); per-model generated layers planned |
 | `std.sys.MemFs` in tests | Supported (`provide { std.sys.MemFs }`) | Used directly |

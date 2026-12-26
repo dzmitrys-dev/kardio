@@ -31,10 +31,10 @@ Explicit `needs` / `fails` contracts · borrowed `view` without lifetimes · age
 >   HMAC/HKDF, CSPRNG) instead of writing its own algorithms, and it inherits that limit.
 
 Kardio takes the productivity of Rails, the expressiveness of Laravel, the realtime concurrency of
-Phoenix and the single-binary packaging of Loco — and drops runtime magic, hidden globals and
-boilerplate. Every handler, job and model declares the capabilities it uses (`needs`) and the domain
-errors it raises (`fails`) in its signature. A human and a coding agent see the whole contract on the
-first line of the function.
+Phoenix and the single-binary packaging of Loco — and removes boilerplate at build time, without
+runtime magic or hidden globals. Every handler, job and model declares the capabilities it uses
+(`needs`) and the domain errors it raises (`fails`) in its signature. A human and a coding agent see
+the whole contract on the first line of the function.
 
 ## Contents
 
@@ -72,6 +72,12 @@ planned. See [`ROADMAP.md`](ROADMAP.md) and the GSD plan in
 [`.planning/ROADMAP.md`](.planning/ROADMAP.md).
 
 ## Principles
+
+**The author of an app, a person or an AI coding agent, writes as little code as possible.** Each fact
+is stated once and Kardio derives the rest at build time. Any behaviour can be inspected with a
+command and replaced piece by piece. A convenience that costs speed is off until you turn it on. This
+is the goal for the whole framework, and most of it is still planned
+([full list](docs/SPEC.md#20-ideology)).
 
 1. **No hidden dependencies.** Handlers, jobs and models name database, clock, queue and network
    access in `needs { ... }`; domain failures go in `fails { ... }`. The first line of a function is
@@ -129,7 +135,7 @@ struct User {
     name: Option<str>,
 }
 
-@kardio.post("/users")
+// app/routes.blood maps `POST /users` to this function by name.
 fn create_user(body: kardio.Json<User>) -> kardio.Created<User>
     needs { kardio.Db, kardio.Queue, std.sys.Clock }
     fails { kardio.ValidationError, kardio.DbError, kardio.QueueError }
@@ -144,8 +150,8 @@ Instead of hand-written DTOs, validators, serializers and lifetime annotations, 
 refinement types (`where`), `@derive`, borrowed `view` slices and structured effects.
 
 > [!NOTE]
-> `@kardio.post` and `@derive(kardio.Table)` are the **planned** surface, so the compilable seed in
-> [`src/`](src) uses plain Blood services, layers and functions. `kardio gen` / `kardio check` lower
+> Routes that only name their handler and `@derive(kardio.Table)` are the **planned** surface, so the
+> compilable seed in [`src/`](src) uses plain Blood services, layers and functions. `kardio gen` / `kardio check` lower
 > route, job and model declarations to those constructs. Blood 0.0.23 does let a package define its
 > own derive, so whether `kardio.Table` becomes a derive or stays generated code is an open decision.
 > Details and gaps are tracked in [`docs/IMPLEMENTATION-NOTES.md`](docs/IMPLEMENTATION-NOTES.md).
@@ -160,10 +166,12 @@ Batteries follow one shape: typed effect contract → default adapter → determ
 for `provide { ... }` → app-owned generated Blood code → `kardio check`/`check --deploy` diagnostics.
 
 - **Auth & accounts.** `kardio.Auth` + `kardio.SessionStore` (register/login/logout, verify/reset/
-  change password, sessions list/revoke/rotation), `kardio gen auth`, TOTP + recovery codes, optional
-  passkeys/WebAuthn and OAuth/OIDC PKCE, hashed API tokens with abilities/expiry, sudo mode.
+  change password, sessions list/revoke/rotation), `kardio gen auth` with pages served by the
+  library and `--eject` for one screen, OAuth and company SSO over OIDC, TOTP + recovery codes,
+  passkeys/WebAuthn, hashed API tokens with abilities/expiry, sudo mode.
 - **Authorization & scoping.** Pure typed default-deny policies (`kardio.Authz.require`) with
-  explicit actor/session values, tenant/ownership scopes checked by `kardio check`, shared across
+  explicit actor/session values; one rule function checks a record and filters a list;
+  tenant/ownership scopes checked by `kardio check`, shared across
   actions, jobs, hub and admin.
 - **Crypto & security posture.** `kardio.Crypto` wraps Blood `std.crypto` (Argon2id, AES-GCM/
   ChaCha20-Poly1305, HMAC/HKDF, SHA-2/3, `ct_eq`, CSPRNG/Wipe); secrets load at startup, key
@@ -173,10 +181,13 @@ for `provide { ... }` → app-owned generated Blood code → `kardio check`/`che
   dev mailbox, queued delivery), typed notifications (db/hub/mail), `kardio.Storage` (Memory/Local/
   S3, signed URLs, streaming uploads, image variants via queue), `kardio.Cache` (TTL/tags, HTTP
   caching), `kardio.RateLimit` (`429 + Retry-After`).
-- **Jobs & operations.** Durable DB queue + `kardio worker`/`schedule`/`jobs`, failed jobs,
+- **Jobs & operations.** Durable queue on PostgreSQL or SQLite, optional Redis/Valkey,
+  `kardio worker`/`schedule`/`jobs`, failed jobs,
   retries/timeouts/heartbeat, unique jobs/idempotency/routing, continuations, transactional outbox,
   seeds/factories, `kardio console`, `kardio doctor`, OTel-compatible telemetry, `kardio ci` and
   deploy artifacts.
+- **Events & microservices.** Typed events over the app database, RabbitMQ or Kafka; moving a module
+  to its own process with one line in `kardio.toml`. Both optional.
 - **Realtime & admin.** SSE/WebSocket route kinds, Action Cable-style `kardio.Hub` with presence,
   authorization, catch-up cursors/limits/outbox-backed events; automatic Alpine.js admin panel with
   CSP-safe runtime, default-deny auth/CSRF/masking/audit and ops cards.

@@ -29,10 +29,37 @@ Design inputs:
 - **Phoenix** — realtime channels, fault isolation, structured concurrency.
 - **Loco** — one binary with migrations and CLI built in.
 
-Without: a runtime DI container, hidden global state, reflection magic, generated DTO boilerplate,
+Without: a runtime DI container, hidden global state, runtime reflection, hand-written DTOs,
 lifetime annotations in handler signatures, or replacing Caddy/nginx with unaudited TLS.
 
 ## 2. Architecture principles
+
+### 2.0 Ideology
+
+The author of an app, a person or an AI coding agent, writes as little code as possible. Each fact
+is stated once and Kardio derives the rest at build time. Any behaviour can be inspected with a
+command and replaced piece by piece. A convenience that costs speed is off until the author turns it
+on.
+
+1. **State each fact once.** A signature, a field, a table or a queue name is written in one place.
+2. **Derive before generating, generate before scaffolding.** The best code is code the author never
+   owns.
+3. **Magic runs before the program does.** Conventions are resolved at build time; there is no
+   runtime reflection.
+4. **Effects stay visible.** Database, network, queue and clock access always appears in `needs`,
+   failures in `fails`.
+5. **Everything can be explained.** A command shows which convention applies, where it comes from
+   and how to change it.
+6. **Take over one piece at a time.** Default, then config, then one function or layer, then one
+   ejected unit. Changing one thing never means owning the rest.
+7. **Built for high load by default.** Bounded queues, timeouts and page limits, no hidden queries.
+8. **One way to do it, and errors that repair.** `kardio check` offers a patch wherever it can.
+
+When these conflict: security and correctness first, then visible effects, then less code for the
+author. Performance is a gate: a convenience that breaks a performance budget becomes opt-in.
+
+This is the goal for the whole framework, and most of it is planned. Reference tasks will measure how
+much code an author writes. Background: [`docs/research/`](research/README.md).
 
 ### 2.1 No hidden dependencies
 
@@ -282,23 +309,14 @@ fn create_user(body: kardio.Json<User>) -> kardio.Created<User>
 
 ### 4.4 Routes and channels
 
-`app/routes.blood` is the only route table:
+`app/routes.blood` is the only route table. It names the method, the path and the handler; parameters,
+result, `needs` and `fails` are written once, in the handler function. Phase 2 fixes the exact syntax,
+so this is a sketch. The current CLI still writes and reads the full signature in both files.
 
-```blood
-@kardio.get("/users/:id")
-fn get_user(id: u64) -> kardio.Json<User>
-    needs { kardio.Db }
-    fails { kardio.NotFound, kardio.DbError }
-
-@kardio.post("/users")
-fn create_user(body: kardio.Json<CreateUser>) -> kardio.Created<User>
-    needs { kardio.Db, kardio.Queue, std.sys.Clock }
-    fails { kardio.ValidationError, kardio.DbError, kardio.QueueError }
-
-@kardio.channel("/rooms/:room_id")
-fn room(room_id: str) -> kardio.Channel<RoomEvent>
-    needs { kardio.Db, kardio.Queue }
-    fails { kardio.NotFound }
+```text
+get "/users/:id" => get_user
+post "/users" => create_user
+channel "/rooms/:room_id" => room
 ```
 
 `kardio check` rejects duplicate routes, unreferenced actions, handlers without a route, and
@@ -340,6 +358,10 @@ lock for cron, and drain-compatible continuations/checkpoints. Enqueue-after-com
 transactional outbox + idempotent consumer primitives cover atomic DB-write + side-effect delivery
 with documented at-least-once semantics. Deterministic inline/manual test harnesses (`Queue.Inline`,
 `ForegroundBlocking`-style mode) and job ops metrics/alerts/admin replay are part of the contract.
+
+PostgreSQL and SQLite are the built-in backends. Redis/Valkey is an optional package that passes the
+same tests, and changing the backend changes no app file. Events ("this happened") are a separate
+typed API, `kardio.Events`, over the app database, RabbitMQ or Kafka.
 
 ### 4.6 Data access styles
 
@@ -419,20 +441,27 @@ rehash-on-login; one-time/API tokens are hashed with expiry; comparisons are tim
 allow Unicode/long input, avoid composition rules and forced rotation, and support an optional
 breached-password check.
 
-`kardio.Auth` + `kardio.SessionStore` (cookie/server) provide app-owned registration, login/logout,
+`kardio.Auth` + `kardio.SessionStore` (cookie/server) provide registration, login/logout,
 email verification, password reset/change, and session listing/revocation: sessions rotate on
 login/privilege change, sign-out-everywhere works, cookie flags are `HttpOnly`/`Secure`/`SameSite`,
-and responses avoid account enumeration. `kardio gen auth` scaffolds app-owned Blood routes,
-handlers, views, migrations, default-deny guard, rate limits, and deterministic tests in the
-canonical layout; magic-link-only/password and sudo mode are options. Optional auth extensions:
+and responses avoid account enumeration. `kardio gen auth` turns on routes
+and pages served by the library, so security fixes arrive with an upgrade. The app owns its user
+model, policy, migration and test; `--eject <screen>` moves one screen into the app.
+Magic-link-only/password and sudo mode are options. Optional auth extensions:
 TOTP + recovery codes; passkeys/WebAuthn implemented over `kardio.Crypto` with challenge/origin/RP
 ID/UP/UV checks, recent-auth for adding keys, and recovery; hashed API tokens with abilities/expiry;
 OAuth/OIDC authorization-code + PKCE client flows. Auth test layers (`Auth.Memory`,
 `SessionStore.Memory`, `Mail.Memory`, `Clock.Fixed`) cover the full lifecycle.
 
+Google, GitHub and any other OIDC provider are configured in `kardio.toml`. Company SSO uses the same
+OIDC path; SAML goes through an external broker such as Keycloak and is not part of Kardio. An
+account is never linked by email alone. Login and access rules are optional, recommended modules.
+
 Authorization is pure typed policy functions plus `kardio.Authz.require` with explicit actor/session
 values (no ambient current-user), default-deny, and typed errors in `fails`; the same policies apply
-to actions, jobs, channels, hub subscribe/broadcast, and admin. Typed scoping (`Scope<Authenticated<User>>`,
+to actions, jobs, channels, hub subscribe/broadcast, and admin. A rule is one Blood
+function: it checks a loaded record and is also turned into the SQL filter for lists, and generated
+tests prove both agree. Typed scoping (`Scope<Authenticated<User>>`,
 tenant/ownership parameters) is checked by `kardio check`, which rejects unscoped mapper/AR queries
 against tenant-owned models and reports missing policy guards on mutations/admin/hub routes. Example
 contract:
@@ -662,6 +691,11 @@ Not yet in Blood, therefore provided by codegen or deferred (see `IMPLEMENTATION
   `kardio.Db.Memory` parity subset.
 - Hub browser-client packaging, presence semantics, and the channel/hub state-machine model spec
   format for `pkg/verify`.
+- Exact syntax of a route that names only method, path and handler (Phase 2).
+- Whether SQL can be generated from the body of an access rule in a package derive; prototype before
+  Phase 6. The same question applies to deriving a remote client from a service, before Phase 11.
+- Whether `Entity`, a record that handles one request at a time, is worth adding over a row lock
+  helper plus jobs: prototype after Phase 3, decision after Phase 7.
 - WASM target packaging for pure routes and how much of `kardio.Http` compiles on `wasm32`.
 - Passkeys/WebAuthn conformance vectors and OAuth/OIDC PKCE client scope implemented over
   `kardio.Crypto` (built on Blood cryptography, which is unaudited).

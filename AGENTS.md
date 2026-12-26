@@ -14,6 +14,9 @@ Kardio is a Blood web framework. The compilable seed is in `src/`; the target de
   `scripts/search.py` (`--design-system` first, then domain/UX queries) and apply the companion
   anti-slop law
   `/home/dzmitry/Coding/softchat/.claude/skills/anti-slop-design/references/anti-slop-law.md`.
+- Judge every feature by how much code the author of an app must write. State each fact once, derive
+  the rest at build time, and let any piece be inspected and overridden (`docs/SPEC.md` §2.0). A
+  convenience that costs speed is opt-in.
 - Keep one canonical style: explicit `needs` / `fails`, validation through `where` refinements,
   services/layers instead of global state, tests through `provide { ... }`.
 - Do not put `@kardio.*` or `@derive(kardio.Table)` in `src/`; those are target-surface examples in
