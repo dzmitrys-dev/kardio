@@ -1,0 +1,16 @@
+# Research notes
+
+Background for planned features, written in December 2026. These notes compare other systems and
+propose options. They are not decisions and do not describe what Kardio does today: see
+[`docs/SPEC.md`](../SPEC.md) for the design and [`ROADMAP.md`](../../ROADMAP.md) for the plan.
+
+Code samples are sketches and have not been compiled.
+
+| Note | Question |
+|---|---|
+| [Magic and performance](magic-and-performance.md) | How to leave app authors and coding agents as little code to write as possible |
+| [Authentication](authentication.md) | Login generator, OAuth, OIDC and enterprise SSO |
+| [Authorization](authorization.md) | One rule for both a record check and a list filter |
+| [Jobs and messaging](jobs-and-messaging.md) | Job queue backends, events and message brokers |
+| [Microservices](microservices.md) | Moving a module out of the monolith by configuration |
+| [Virtual actors](virtual-actors.md) | Whether Kardio needs an analogue of Microsoft Orleans |
