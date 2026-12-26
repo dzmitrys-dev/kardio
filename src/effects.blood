@@ -1,0 +1,86 @@
+namespace kardio
+
+/// Persistence boundary. Swap with `Db.Memory` in tests or a SQL layer in production.
+pub service Db {
+    fn insert_user(body: NewUser) -> User fails { ValidationError, DbError }
+    fn get_user(id: u64) -> User fails { DbError }
+    fn user_count() -> u64
+}
+
+priv struct DbState {
+    next_id: u64,
+    users: Vec<User>,
+}
+
+priv fn new_db_state() -> std.sync.Mutex<DbState> {
+    std.sync.Mutex.new(DbState { next_id: 1, users: [] })
+}
+
+priv fn find_user(users: [User], id: u64) -> Option<User> {
+    for i in 0..users.len() {
+        if users[i].id == id { return .Some(users[i].clone()) }
+    }
+    .None
+}
+
+/// In-memory `Db` layer for deterministic tests and local prototypes.
+pub layer Db.Memory: Db {
+    let state: std.sync.Mutex<DbState> = new_db_state()
+
+    fn insert_user(body: NewUser) -> User fails { ValidationError, DbError } {
+        let email = parse_email(body.email.clone())?
+        let name = body.name.clone()
+        state.with { mut s =>
+            let id = s.next_id
+            s.next_id += 1
+            let user = User { id, email: email.clone(), name: name.clone() }
+            s.users.push(user.clone())
+            user
+        }
+    }
+
+    fn get_user(id: u64) -> User fails { DbError } {
+        let found = state.with { mut s => find_user(s.users, id) }
+        if found is .Some(user) {
+            user
+        } else {
+            fail DbError { message: "user $id not found" }
+        }
+    }
+
+    fn user_count() -> u64 {
+        state.with { mut s => s.users.len() }
+    }
+}
+
+/// Background work boundary. `Queue.Inline` runs jobs in-process for tests.
+pub service Queue {
+    fn push(task: Task) fails { QueueError }
+    fn pending() -> u64
+}
+
+@derive(Copy)
+priv struct QueueState {
+    pending: u64,
+}
+
+priv fn new_queue_state() -> std.sync.Mutex<QueueState> {
+    std.sync.Mutex.new(QueueState { pending: 0 })
+}
+
+/// Inline queue layer: counts pushed jobs without external infrastructure.
+pub layer Queue.Inline: Queue {
+    let state: std.sync.Mutex<QueueState> = new_queue_state()
+
+    fn push(task: Task) fails { QueueError } {
+        match task {
+            .SendWelcome { .. } => {
+                state.with { mut s => s.pending += 1 }
+            }
+        }
+    }
+
+    fn pending() -> u64 {
+        state.with { mut s => s.pending }
+    }
+}
