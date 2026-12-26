@@ -16,37 +16,21 @@ priv fn envelope_command(args: Vec<str>) -> str {
     ""
 }
 
-priv fn help_width() -> u64 needs { std.sys.Stdio, std.sys.Env } {
-    if !std.sys.Stdio.is_tty(1) {
-        return 80
-    }
-    let raw = match std.sys.Env.var("COLUMNS") {
-        .Some(v) => v,
-        .None => return 80,
-    }
-    let trimmed = raw.trim()
-    let pair = try {
-        (std.num.parse_u64(trimmed)?, true)
-    } catch {
-        std.Malformed { .. } => (0u64, false),
-        std.Overflow { .. } => (0u64, false),
-    }
-    let n = pair.0
-    let ok = pair.1
-    if !ok {
-        return 80
-    }
-    if n < 32 { 32 } else if n > 100 { 100 } else { n }
+priv fn make_style(is_tty: bool, json: bool) -> OutputStyle needs { std.sys.Env } {
+    style_for(
+        is_tty,
+        std.sys.Env.var("NO_COLOR").is_some(),
+        std.sys.Env.var("TERM") == .Some("dumb"),
+        json,
+        std.sys.Env.var("COLUMNS"),
+    )
 }
 
-priv fn emit_failure(args: Vec<str>, command: str, err: CliError) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+priv fn emit_failure(args: Vec<str>, command: str, err: CliError) -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
     if args_contain(args, "--json") {
-        let env = envelope(command, err)
-        let text = std.json.encode(env)
-        text.push("\n")
-        std.sys.Stdio.write_out(text)?
+        write_error_envelope_json(command, err)?
     } else {
-        std.sys.Stdio.eprintln("error [${err.code}]\n    ${err.message}\n    hint: ${err.hint}")
+        std.sys.Stdio.eprintln(error_block(err, make_style(std.sys.Stdio.is_tty(2), false)))
     }
     exit_code(err.kind)
 }
@@ -56,7 +40,8 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env } fail
     match parsed {
         .Ok(pc) => {
             if pc.help {
-                std.sys.Stdio.write_out(render_help(pc.help_topic, help_width()))?
+                let style = make_style(std.sys.Stdio.is_tty(1), pc.json)
+                std.sys.Stdio.write_out(render_help(pc.help_topic, style.width))?
                 0
             } else {
                 let message = "command \""

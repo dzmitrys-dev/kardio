@@ -1,0 +1,294 @@
+namespace kardio.cli
+
+/// True when every ANSI escape in `s` is an allowed SGR sequence:
+/// ESC `[` then one of 0, 1, 31, 32, 33, 36 then `m`.
+priv fn sgr_only_allowed(s: str) -> bool {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        if s.byte(i) == 27 {
+            if i + 1 >= n || s.byte(i + 1) != 91 { return false }
+            let j: u64 = i + 2
+            let digits = ""
+            while j < n && s.byte(j) != 109 {
+                let b = s.byte(j)
+                if b < 48 || b > 57 { return false }
+                digits.push(s[j..j + 1].clone())
+                j += 1
+            }
+            if j >= n { return false }
+            if digits != "0" && digits != "1" && digits != "31" && digits != "32" && digits != "33" && digits != "36" {
+                return false
+            }
+            i = j + 1
+        } else {
+            i += 1
+        }
+    }
+    true
+}
+
+priv fn plain_style(width: u64) -> OutputStyle {
+    OutputStyle { width, use_ansi: false }
+}
+
+priv fn ansi_style(width: u64) -> OutputStyle {
+    OutputStyle { width, use_ansi: true }
+}
+
+priv fn blood_missing_err() -> CliError {
+    CliError {
+        kind: .Env,
+        code: CODE_ENV_BLOOD_MISSING.clone(),
+        message: "blood compiler not found on PATH",
+        hint: "Install Blood 0.0.23 and ensure blood is on PATH, then re-run the command.",
+    }
+}
+
+test "width resolution clamps COLUMNS and fixes non-TTY at 80" {
+    assert non_tty_width() == 80
+    assert resolve_width(false, .Some("120")) == 80
+    assert resolve_width(false, .None) == 80
+    assert resolve_width(true, .None) == 80
+    assert resolve_width(true, .Some("120")) == 100
+    assert resolve_width(true, .Some("10")) == 32
+    assert resolve_width(true, .Some("0")) == 32
+    assert resolve_width(true, .Some("64")) == 64
+    assert resolve_width(true, .Some(" 48 ")) == 48
+    assert resolve_width(true, .Some("nope")) == 80
+    assert resolve_width(true, .Some("")) == 80
+}
+
+test "ANSI matrix: only TTY without NO_COLOR, dumb TERM, or --json" {
+    assert style_for(true, false, false, false, .None).use_ansi
+    assert !style_for(false, false, false, false, .None).use_ansi
+    assert !style_for(true, true, false, false, .None).use_ansi
+    assert !style_for(true, false, true, false, .None).use_ansi
+    assert !style_for(true, false, false, true, .None).use_ansi
+    assert style_for(true, false, false, false, .Some("500")).width == 100
+    assert style_for(false, false, false, false, .Some("500")).width == 80
+}
+
+test "wrapping preserves every character at widths 32 40 80 100" {
+    let text = "The app satisfies the checked Kardio contracts and every handler declares its needs and fails rows."
+    let widths: Vec<u64> = [32, 40, 80, 100]
+    for w in widths {
+        let wrapped = wrap_words(text, w, 4, 4)
+        assert squash(wrapped) == squash(text)
+        for line in wrapped.lines() {
+            assert line.len() <= w
+        }
+    }
+}
+
+test "hanging indent is 8 and collapses to 4 below 40 columns" {
+    let text = "Install Blood 0.0.23 and ensure blood is on PATH, then re-run the failing command with the documented flags."
+    let wide = wrap_words(text, 80, 10, 8)
+    let lines = wide.lines()
+    assert lines[0].starts_with("          ")
+    assert lines[1].starts_with("        ")
+    assert !lines[1].starts_with("         ")
+
+    let narrow = wrap_words(text, 32, 10, 8)
+    let nlines = narrow.lines()
+    assert nlines[1].starts_with("    ")
+    assert !nlines[1].starts_with("        ")
+    assert squash(narrow) == squash(text)
+}
+
+test "overlong single tokens hard-wrap without losing characters" {
+    let token = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let wrapped = wrap_words(token, 32, 4, 4)
+    assert squash(wrapped) == squash(token)
+    for line in wrapped.lines() {
+        assert line.len() <= 32
+    }
+
+    let mixed = "run aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa now please"
+    let wrapped = wrap_words(mixed, 32, 4, 4)
+    assert squash(wrapped) == squash(mixed)
+}
+
+test "error block layout in plain mode" {
+    let block = error_block(blood_missing_err(), plain_style(80))
+    assert block == "error [kardio::env::blood_missing]\n    blood compiler not found on PATH\n    hint: Install Blood 0.0.23 and ensure blood is on PATH, then re-run the\n        command."
+    assert !contains_esc(block)
+}
+
+test "error block styles headline and hint label on TTY" {
+    let block = error_block(blood_missing_err(), ansi_style(100))
+    assert block.contains("\x1b[1m\x1b[31merror\x1b[0m")
+    assert block.contains("[kardio::env::blood_missing]")
+    assert block.contains("\x1b[1mhint:\x1b[0m")
+    assert sgr_only_allowed(block)
+    assert squash(block).contains(squash("blood compiler not found on PATH").clone())
+}
+
+test "hint block collapses hanging indent at narrow width" {
+    let style = plain_style(32)
+    let block = hint_block("Install Blood 0.0.23 and ensure blood is on PATH, then re-run the command.", style)
+    assert block.starts_with("    hint: Install")
+    assert block.contains("\n    and ensure")
+    assert !block.contains("\n        ")
+}
+
+test "count labels and summary line zero singular plural" {
+    assert count_label(0, "error", "errors") == "0 errors"
+    assert count_label(1, "error", "errors") == "1 error"
+    assert count_label(7, "error", "errors") == "7 errors"
+    assert count_label(1, "file", "files") == "1 file"
+    assert summary_line(12, 0, 0, 9) == "Summary: 12 files, 0 errors, 0 warnings, 9 contracts checked"
+    assert summary_line(1, 1, 1, 1) == "Summary: 1 file, 1 error, 1 warning, 1 contract checked"
+    assert summary_line(0, 2, 3, 0) == "Summary: 0 files, 2 errors, 3 warnings, 0 contracts checked"
+}
+
+test "render_diff is identity without ANSI and styles lines on TTY" {
+    let diff = "--- a/app/actions/create_user.blood\n+++ b/app/actions/create_user.blood\n@@ -2,7 +2,7 @@\n-    needs { kardio.Db }\n+    needs { kardio.Db, kardio.Queue }\n"
+    assert render_diff(diff, plain_style(80)) == diff
+
+    let styled = render_diff(diff, ansi_style(80))
+    assert styled.contains("\x1b[1m--- a/app/actions/create_user.blood")
+    assert styled.contains("\x1b[1m\x1b[36m@@ -2,7 +2,7 @@")
+    assert styled.contains("\x1b[32m+    needs { kardio.Db, kardio.Queue }")
+    assert styled.contains("\x1b[31m-    needs { kardio.Db }")
+    assert styled.contains("needs { kardio.Db, kardio.Queue }")
+    assert sgr_only_allowed(styled)
+
+    // Long diff lines are emitted in full.
+    let long_line = "+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let block = render_diff(long_line, plain_style(32))
+    assert block == long_line
+}
+
+test "render_file_block pads actions and indents diffs" {
+    let diff = "--- /dev/null\n+++ b/app/actions/invoice.blood\n@@ -0,0 +1,2 @@\n+first generated line\n+second generated line\n"
+    let block = render_file_block("create", "app/actions/invoice.blood", diff, plain_style(80))
+    assert block.starts_with("create    app/actions/invoice.blood\n    diff:\n        --- /dev/null")
+    assert block.contains("\n        +second generated line")
+
+    let skip = render_file_block("skip", "app/routes.blood", "", plain_style(80))
+    assert skip == "skip      app/routes.blood"
+
+    let styled = render_file_block("update", "app/routes.blood", diff, ansi_style(80))
+    assert styled.contains("\x1b[1m\x1b[33mupdate")
+    assert sgr_only_allowed(styled)
+
+    let narrow = render_file_block("create", "very/long/path/that/exceeds/narrow/widths/by/far.blood", diff, plain_style(32))
+    assert narrow.contains("very/long/path/that/exceeds/narrow/widths/by/far.blood")
+    assert narrow.contains("\n    --- /dev/null")
+
+    let created = render_file_block("create", "x.blood", "", ansi_style(80))
+    assert created.contains("\x1b[1m\x1b[32mcreate")
+}
+
+test "emit_json writes one parseable object plus newline with no ANSI" {
+    provide { std.sys.Stdio.Capture } {
+        let env = envelope("check", CliError {
+            kind: .Usage,
+            code: "kardio::usage::unknown_flag",
+            message: "unknown flag \"--bogus\"",
+            hint: "run kardio check --help for usage",
+        })
+        emit_json(env)?
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.ends_with("\n")
+        assert !out.ends_with("\n\n")
+        assert out.lines().len() == 1
+        assert !contains_esc(out)
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+
+        let decoded: ErrorEnvelope = std.json.decode(out)?
+        assert decoded.schema_version == "1"
+        assert decoded.command == "check"
+        assert !decoded.ok
+        assert decoded.error.code == "kardio::usage::unknown_flag"
+        assert decoded.error.message == "unknown flag \"--bogus\""
+        assert decoded.error.hint == "run kardio check --help for usage"
+    }
+}
+
+test "emit_json keeps empty arrays in shape" {
+    provide { std.sys.Stdio.Capture } {
+        let empty: Vec<str> = []
+        emit_json(sorted_strings(empty))?
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out == "[]\n"
+        assert !contains_esc(out)
+    }
+}
+
+test "write_error_envelope_json emits exact keys with ok false" {
+    provide { std.sys.Stdio.Capture } {
+        write_error_envelope_json("gen", CliError {
+            kind: .Usage,
+            code: CODE_USAGE_MISSING_FIELDS.clone(),
+            message: "resource generator requires --fields",
+            hint: "pass --fields \"title:str,total:u64\"",
+        })?
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.lines().len() == 1
+        assert !contains_esc(out)
+        assert out.contains("\"schema_version\":\"1\"")
+        assert out.contains("\"command\":\"gen\"")
+        assert out.contains("\"ok\":false")
+
+        let decoded: ErrorEnvelope = std.json.decode(out)?
+        assert decoded.schema_version == "1"
+        assert decoded.command == "gen"
+        assert !decoded.ok
+        assert decoded.error.code == "kardio::usage::missing_fields"
+        assert decoded.error.message == "resource generator requires --fields"
+        assert decoded.error.hint == "pass --fields \"title:str,total:u64\""
+        assert emit_error_envelope_json("gen", CliError {
+            kind: .Usage,
+            code: "kardio::usage::missing_fields",
+            message: "m",
+            hint: "h",
+        }).ok == false
+    }
+}
+
+test "non-TTY capture writes plain error block to stderr only" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.set_tty(false)
+        let style = style_for(std.sys.Stdio.is_tty(2), false, false, false, .None)
+        assert !style.use_ansi
+        assert style.width == 80
+        std.sys.Stdio.eprintln(error_block(blood_missing_err(), style))
+        let err_out = std.sys.Stdio.Capture.stderr_text()?
+        assert err_out.contains("error [kardio::env::blood_missing]")
+        assert err_out.contains("hint: Install Blood 0.0.23")
+        assert !contains_esc(err_out)
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+    }
+}
+
+test "sorting helpers order files by path and diagnostics by location" {
+    let sorted = sorted_strings(["b.blood", "a/blood", "a.blood"])
+    assert sorted[0] == "a.blood"
+    assert sorted[1] == "a/blood"
+    assert sorted[2] == "b.blood"
+
+    let files = sort_file_entries([
+        FileEntry { path: "b.blood", action: "update" },
+        FileEntry { path: "a.blood", action: "create" },
+        FileEntry { path: "a.blood", action: "skip" },
+    ])
+    assert files[0].path == "a.blood"
+    assert files[0].action == "create"
+    assert files[1].action == "skip"
+    assert files[2].path == "b.blood"
+
+    let diags = sort_diagnostics([
+        DiagEntry { file: "b.blood", line: 2, column: 1, code: "kardio::b::x" },
+        DiagEntry { file: "a.blood", line: 3, column: 1, code: "kardio::a::x" },
+        DiagEntry { file: "a.blood", line: 1, column: 5, code: "kardio::a::z" },
+        DiagEntry { file: "a.blood", line: 1, column: 5, code: "kardio::a::y" },
+        DiagEntry { file: "a.blood", line: 1, column: 2, code: "kardio::a::q" },
+    ])
+    assert diags[0].code == "kardio::a::q"
+    assert diags[1].code == "kardio::a::y"
+    assert diags[2].code == "kardio::a::z"
+    assert diags[3].line == 3
+    assert diags[4].file == "b.blood"
+}
