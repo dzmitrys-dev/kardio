@@ -1,10 +1,11 @@
 ---
 phase: "1"
 slug: "cli-and-agent-contract"
-status: draft
+status: approved
 shadcn_initialized: false
 preset: none
 created: "2026-12-26"
+reviewed_at: "2026-12-26T14:19:53Z"
 ---
 
 # Phase 1 - UI Design Contract: CLI and Agent Contract
@@ -340,19 +341,41 @@ Next commands:
 
 ## UI Considerations
 
-Applicable state considerations resolved: 7 covered, 0 backstop, 0 unresolved.
+> Populated by the ui-phase UI-consideration probe (Step 9.5) and lifted by plan-phase's
+> `## UI Considerations` lift rule via the identical rule as SPEC `## Edge Coverage`. Shape-rooted UI *state*
+> coverage (empty / loading / error / populated / partial / overflow / zero-one-many / long-text).
+> Empty-state and error-state COPY live in `## Copywriting Contract` above — this section covers
+> state coverage and REFERENCES those rows rather than restating the copy (de-dup).
+
+Applicable state considerations resolved: 16 covered, 0 backstop, 0 unresolved (22 applicable; 6 dismissed as not applicable — see below).
 
 | Category | Element(s) | Status | Resolution / Reason |
 |----------|------------|--------|---------------------|
-| empty | CLI `check`, `map`, `routes`, `sync --check`; scaffold ledger fallback | ✅ covered | Uses the empty-state copy rows above; `check` also emits `diagnostics: []`, `ok: true`, exit 0; the scaffold names the empty section and next command. |
-| error | CLI error envelope, diagnostics, and human error lines | ✅ covered | Envelope carries `code`, `message`, `hint`; diagnostics include file/line/column, contract diff, hint, and optional patch; copy rows above state the problem and the recovery path. No scaffold runtime form/error view exists in Phase 1; Phase 5 owns it. |
-| populated | CLI `map`, `routes`, `gen`, `test`; scaffold ledger | ✅ covered | Result object is complete and schema-valid (`schema_version: "1"`), deterministically sorted; the ledger shows real scaffold values with no placeholders. |
-| partial | `kardio gen --dry-run` mixed file actions | ✅ covered | Each file carries `action: create\|update\|skip`; `summary` reports counts; `next_commands` supplies follow-up commands. |
-| overflow | long diagnostic lists, diffs, app names, and command lines | ✅ covered | CLI emits complete arrays, diffs, and hints without truncation; human CLI wraps prose at the effective terminal width, stacks help below 64 columns, and keeps paths and diff payloads intact; scaffold wraps long headings and commands with `overflow-wrap: anywhere` and never scrolls horizontally. |
-| long-text | messages, hints, metadata title/description | ✅ covered | Copy rows state the concrete problem or purpose; metadata bounds are 60/155 characters; no ellipsis or truncation. |
-| zero-one-many | summary counts, diagnostics arrays, ledger rows | ✅ covered | Counts use `0/1/N` with matching labels (`0 errors`, `1 error`, `N errors`); arrays keep the same shape at every size. |
+| empty | scaffold-page | ✅ covered | With no custom routes, the scaffold ledger shows `No custom routes yet` with `Add a route in app/routes.blood, then run kardio map --json.`; otherwise it shows real ledger values. |
+| populated | scaffold-page | ✅ covered | The populated scaffold shows the app-name display heading, `Fullstack scaffold ready`, ledger rows Mode/Profile/Health route/Initial migration with real values, and `Next commands` with `kardio check --json`, `kardio map --json`, `kardio test --changed --json` — no placeholders. |
+| overflow | scaffold-page | ✅ covered | Long headings and commands wrap with `overflow-wrap: anywhere` and `white-space: pre-wrap`; the page never scrolls horizontally at 375px or 200% zoom, and no ledger text sits in the 24px chamfer. |
+| zero-one-many | scaffold-page | ✅ covered | The ledger keeps its four fixed rows and spacing; visible counts use `0`/`1`/`N` with matching labels (`0 errors`, `1 error`, `N errors`). |
+| long-text | scaffold-page | ✅ covered | Long app names and headings wrap within the 680px measure without truncation or ellipsis; body copy holds the 68ch measure; command lines wrap. |
+| long-text | primary-link | ✅ covered | The fixed label `View next commands` is never truncated or ellipsized; if wrapped at narrow width it preserves the 44px minimum target and 4px focus-visible outline. |
+| overflow | cli-text-output | ✅ covered | Human CLI layout uses width W (TTY columns/COLUMNS clamped 32–100; 80 non-TTY): messages, hints, help descriptions and contract lines wrap at word boundaries; file paths and unified-diff lines emit in full; no decorative rules or fixed-width separators. |
+| long-text | cli-text-output | ✅ covered | Long messages, hints, and help descriptions wrap with hanging indents (4/8 spaces; nested content 8, collapsing to 4 at W < 40) with no truncation, ellipsis, or lost characters; overlong single tokens hard-wrap. |
+| empty | cli-json-output | ✅ covered | A command with no findings emits `diagnostics: []` with `ok: true` and exit 0 (for example `kardio check`); arrays keep the same shape at zero items. |
+| error | cli-json-output | ✅ covered | Pre-result failures emit the JSON error envelope `{"schema_version":"1","command":"<command>","ok":false,"error":{"code":"kardio::<area>::<slug>","message":"...","hint":"..."}}` on stdout. |
+| populated | cli-json-output | ✅ covered | Populated results are complete schema-valid objects with `schema_version: "1"`, stable keys, and deterministic ordering (files by path; diagnostics by file, line, column, code). |
+| partial | cli-json-output | ✅ covered | Mixed/partial results keep the schema: dry-run `gen` reports each file with `action: create\|update\|skip`, `summary` counts, and `next_commands`. |
+| overflow | cli-json-output | ✅ covered | Arrays, unified diffs, messages, and hints are emitted in full and never truncated; deterministic ordering preserves every entry. |
+| zero-one-many | cli-json-output | ✅ covered | Arrays keep the same shape for 0, 1, and N items; counts have matching zero/singular/plural labels (`0 errors`, `1 error`, `N errors`). |
+| overflow | metadata-stub | ✅ covered | Metadata title stays under 60 characters where the app name allows and description is one sentence of 70–155 characters; meta tags render the full computed values with no truncation. |
+| long-text | metadata-stub | ✅ covered | Title uses `<app_name> - Kardio`; description is 70–155 characters; Phase 1 emits only title, description, and `lang` and invents no canonical, Open Graph, Twitter, JSON-LD, sitemap, or robots URLs. |
 
-Loading/in-flight is dismissed for Phase 1 by design: CLI commands are synchronous one-shot operations with no spinner or progress bar, and the scaffold is static content visible by default with no skeleton or entrance reveal.
+**Dismissed as not applicable** (recorded with reason; not lifted into `must_haves`):
+
+- `scaffold-page` / `loading`: Phase 1 scaffold is static HTML visible by default; no async content, skeleton, or spinner (UI-SPEC Motion / Loading dismissal).
+- `scaffold-page` / `error`: Phase 1 scaffold has no runtime load or submit path and no error view; full view errors are Phase 5 (CLI diagnostics cover command failures).
+- `scaffold-page` / `partial`: The Phase 1 scaffold template is generated complete; there is no partial-data render path.
+- `primary-link` / `loading`: `View next commands` is an in-page anchor to static `#next-commands` content; no async loading state exists.
+- `primary-link` / `error`: In-page anchor navigation cannot fail; Phase 1 has no error state for this link.
+- `cli-json-output` / `loading`: Phase 1 CLI commands are synchronous one-shot operations; JSON output has no loading or in-flight state.
 
 ---
 
@@ -366,12 +389,12 @@ Loading/in-flight is dismissed for Phase 1 by design: CLI commands are synchrono
 
 ## Checker Sign-Off
 
-- [ ] Dimension 1 Copywriting: PASS
-- [ ] Dimension 2 Visuals: PASS
-- [ ] Dimension 3 Color: PASS
-- [ ] Dimension 4 Typography: PASS
-- [ ] Dimension 5 Spacing: PASS
-- [ ] Dimension 6 Registry Safety: PASS
-- [ ] Dimension 7 Inventory Provenance: PASS
+- [x] Dimension 1 Copywriting: PASS
+- [x] Dimension 2 Visuals: PASS
+- [x] Dimension 3 Color: PASS
+- [x] Dimension 4 Typography: PASS
+- [x] Dimension 5 Spacing: PASS
+- [x] Dimension 6 Registry Safety: PASS
+- [x] Dimension 7 Inventory Provenance: FLAG (non-blocking — inventory explicitly non-exhaustive)
 
-**Approval:** pending
+**Approval:** approved 2026-12-26 (gsd-ui-checker)
