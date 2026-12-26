@@ -87,7 +87,63 @@ Plans:
   12. Contract docs are reconciled before later generators multiply drift: admin appears in SPEC/CLI/README/templates/root ROADMAP; `kardio.Mail`/`kardio.MailError` are defined; SPEC §4.3 fixes `fails`; `kardio sync` browser-client scope/paths, `[app] base_url`, `[admin]`, capability/profile keys, prod channels adapter, TLS override, and WASM flag naming are consistent; `kardio check` phase/scope behavior is documented.
   13. A route in `app/routes.blood` names only its method, path and handler; parameters, result, `needs` and `fails` are written once, in the handler function. The same holds for channels and streams. `kardio check`, `routes` and `map` read the contract from the handler, and `kardio gen` writes no second copy.
   14. The repository, templates and docs target Blood 0.0.24 before Phase 3 starts; this may be a separate first step of this phase.
-**Plans**: TBD
+**Plans:** 20 plans
+
+Plans:
+**Wave 1**
+- [ ] 02-01-PLAN.md — TOOL-01: Blood 0.0.24 toolchain migration
+
+**Wave 2** *(blocked on Wave 1)*
+- [ ] 02-02-PLAN.md — DOCS-01: contract reconciliation, templates/config keys, schemas
+
+**Wave 3** *(blocked on Wave 2)*
+- [ ] 02-03-PLAN.md — DX-01 core: single-declaration grammar, handler-sourced contracts, legacy diagnostic + patch
+
+**Wave 4** *(blocked on Wave 3)*
+- [ ] 02-04-PLAN.md — DX-01 generators, templates, introspection fixtures and demo recordings
+
+**Wave 5** *(blocked on Wave 4)*
+- [ ] 02-05-PLAN.md — HTTP core tracer: kardio.Routes/Exchange/Http.Memory, typed extractors, shareable seed
+- [ ] 02-06-PLAN.md — kardio.Crypto over std.crypto + secret reference validation
+
+**Wave 6** *(blocked on Wave 5)*
+- [ ] 02-07-PLAN.md — Sharded reactors, bounded worker pool, request scopes, drain
+- [ ] 02-08-PLAN.md — Fails→problem+json mapping, negotiation, sanitization, group mappings
+
+**Wave 7** *(blocked on Wave 6)*
+- [ ] 02-09-PLAN.md — Middleware groups/kardio.Next and security baseline (CSP/CORS/Host/Origin/proxy)
+
+**Wave 8** *(blocked on Wave 7)*
+- [ ] 02-10-PLAN.md — Telemetry, request/trace IDs, redaction
+
+**Wave 9** *(blocked on Wave 8)*
+- [ ] 02-11-PLAN.md — Sessions, flash, CSRF primitives
+
+**Wave 10** *(blocked on Wave 9)*
+- [ ] 02-12-PLAN.md — Health registry, built-in /health/live and /health/ready, drain readiness
+- [ ] 02-15-PLAN.md — Channel modules, realtime model-spec gate, gen channel tooling
+
+**Wave 11** *(blocked on Wave 10)*
+- [ ] 02-13-PLAN.md — Hardening limits/config, body plans/uploads, static asset manifest/serving
+
+**Wave 12** *(blocked on Wave 11)*
+- [ ] 02-14-PLAN.md — Minimal Hub, typed topics, SSE streams
+
+**Wave 13** *(blocked on Wave 12)*
+- [ ] 02-16-PLAN.md — WebSocket realtime multiplexer, connection scopes, drain
+
+**Wave 14** *(blocked on Wave 13)*
+- [ ] 02-17-PLAN.md — Phase 2 static checks and introspection
+
+**Wave 15** *(blocked on Wave 14)*
+- [ ] 02-18-PLAN.md — kardio check --deploy and effective config policy
+
+**Wave 16** *(blocked on Wave 15)*
+- [ ] 02-19-PLAN.md — Generated server/bootstrap, Startup hook, Http.Memory helpers, deprecation registry
+
+**Wave 17** *(blocked on Wave 16)*
+- [ ] 02-20-PLAN.md — Workspace fixture, scaffold sync, Phase 2 acceptance gate
+
 **UI hint**: no
 
 ### Phase 3: Models, Migrations, and Database
@@ -267,7 +323,7 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6 → 7 → 8 →
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
 | 1. CLI and Agent Contract | 7/7 | Complete    | 2026-12-26 |
-| 2. HTTP, Routing, and Channels | 0/0 | Not started | - |
+| 2. HTTP, Routing, and Channels | 0/20 | Not started | - |
 | 3. Models, Migrations, and Database | 0/0 | Not started | - |
 | 4. Optional ActiveRecord-Style Query Layer | 0/0 | Not started | - |
 | 5. Fullstack Views, Assets, Forms, Mail, Security, and SEO | 0/0 | Not started | - |
