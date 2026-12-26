@@ -7,30 +7,41 @@ priv fn args_contain(args: Vec<str>, needle: str) -> bool {
     false
 }
 
-priv fn help_text() -> str {
-    "Usage: kardio <command> [options]\n\nCreate, check, generate, map, and test a Kardio app.\n"
+priv fn envelope_command(args: Vec<str>) -> str {
+    for a in args {
+        if !a.starts_with("-") {
+            return a.clone()
+        }
+    }
+    ""
 }
 
-priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
-    if args.is_empty() || args_contain(args, "--help") || args_contain(args, "-h") {
-        std.sys.Stdio.write_out(help_text())?
-        return 0
+priv fn help_width() -> u64 needs { std.sys.Stdio, std.sys.Env } {
+    if !std.sys.Stdio.is_tty(1) {
+        return 80
     }
-    let first = match args.get_cloned(0) {
-        .Some(s) => s,
-        .None => "",
+    let raw = match std.sys.Env.var("COLUMNS") {
+        .Some(v) => v,
+        .None => return 80,
     }
-    let message = "unknown command \""
-    message.push(first)
-    message.push("\"")
-    let err = CliError {
-        kind: .Usage,
-        code: CODE_USAGE_UNKNOWN_COMMAND.clone(),
-        message,
-        hint: "run kardio --help to see available commands",
+    let trimmed = raw.trim()
+    let pair = try {
+        (std.num.parse_u64(trimmed)?, true)
+    } catch {
+        std.Malformed { .. } => (0u64, false),
+        std.Overflow { .. } => (0u64, false),
     }
+    let n = pair.0
+    let ok = pair.1
+    if !ok {
+        return 80
+    }
+    if n < 32 { 32 } else if n > 100 { 100 } else { n }
+}
+
+priv fn emit_failure(args: Vec<str>, command: str, err: CliError) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     if args_contain(args, "--json") {
-        let env = envelope(first, err)
+        let env = envelope(command, err)
         let text = std.json.encode(env)
         text.push("\n")
         std.sys.Stdio.write_out(text)?
@@ -40,11 +51,35 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio } fails { std.sys.IoErro
     exit_code(err.kind)
 }
 
+priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let parsed = try parse_args(args)
+    match parsed {
+        .Ok(pc) => {
+            if pc.help {
+                std.sys.Stdio.write_out(render_help(pc.help_topic, help_width()))?
+                0
+            } else {
+                let message = "command \""
+                message.push(command_name(pc.command))
+                message.push("\" is not implemented yet")
+                let err = CliError {
+                    kind: .Internal,
+                    code: CODE_INTERNAL_ERROR.clone(),
+                    message,
+                    hint: "run kardio --help to see available commands",
+                }
+                emit_failure(args, command_name(pc.command), err)?
+            }
+        },
+        .Err(err) => emit_failure(args, envelope_command(args), err)?,
+    }
+}
+
 /// Process entrypoint. Returns the exit status; never calls `std.os.exit`.
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
     let args = std.os.args()
     let code = try {
-        run(args)?
+        dispatch(args)?
     } catch {
         std.sys.IoError { .. } => 3,
     }
