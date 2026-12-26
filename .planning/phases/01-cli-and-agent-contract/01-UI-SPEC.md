@@ -27,6 +27,8 @@ created: "2026-12-26"
 
 The generated fullstack scaffold is a read-only health specimen, not a marketing landing page. It reads like a typeset engineering contract: mineral paper, pine-black ink, one oxide accent, a single-column 680px measure, and one signature artifact, the chamfered **Contract Ledger**. Type scale and tonal surface shifts carry the hierarchy. There are no cards, pills, shadows, gradients, or decorative rules.
 
+The CLI is the text edition of the same Contract Sheet: aligned help columns, bold keys and counts, indented diagnostic blocks, and styled diffs on TTY only. It carries no ASCII art, emoji, fake terminal chrome, or decorative rule lines.
+
 Phase 1 has no runtime GUI of its own. `ROADMAP.md` marks `UI hint: no` because the server runtime and full view engine are Phase 2 and Phase 5. Phase 1 generates only the `app/views/` view stub, the `app/assets/kardio.css` token stub, and the page metadata stub that later phases serve.
 
 ### Research application
@@ -34,15 +36,23 @@ Phase 1 has no runtime GUI of its own. `ROADMAP.md` marks `UI hint: no` because 
 | Input | Applied here |
 |-------|--------------|
 | ui-ux-pro-max `--design-system` plus `product`, `style`, `color`, `typography` searches | Developer-tool context: Minimal & Direct single-column 680px layout, mono-for-code/sans-for-prose role split, surface/ink/semantic-status palette roles, 44px targets, and mobile checks at 375/768/1024/1440. Adopted the Developer Mono role split with system-native stacks to keep the scaffold zero-network; rejected the landing-page/portfolio pattern, neon/HUD/cyberpunk styles, and default blue-charcoal or cream palettes. |
-| ui-ux-pro-max `ux` and `web` searches | Visible 4px focus ring, semantic HTML before ARIA, keyboard reachability, helpful empty states with an action, errors with a recovery path, inline error proximity, 4.5:1 text contrast, no color-only status, and reduced motion. |
+| ui-ux-pro-max `ux` and `web` searches | Visible 4px focus ring, semantic HTML before ARIA, keyboard reachability, helpful empty states with an action, errors with a recovery path, inline error proximity, 4.5:1 text contrast, no color-only status, and reduced motion; CLI applies the same hierarchy through aligned help columns, wrapped hints, and plain-text error recovery. |
 | `anti-slop-design` law | One cohesive palette and type system, one bespoke silhouette (the chamfered ledger), zero emoji icons, zero icon tiles, zero pill badges, no gradient/glow/glass, no default shadow, no hover lift, no fake terminal window, no default marketing footer, and content visible by default. |
 
 ### Visual hierarchy
 
+**Scaffold page**
+
 1. **Primary focal point:** the Contract Ledger (tone-step surface plus one 24px chamfered top-right corner).
 2. **Secondary:** the 32px app-name display heading and the `Fullstack scaffold ready` status line.
 3. **Supporting:** the `Next commands` block and the single `View next commands` text link.
-4. **CLI hierarchy:** concrete outcome first, actionable hint second, contract diff and patch last; human logs stay on stderr.
+
+**CLI human mode**
+
+1. **Primary focal point:** the outcome or diagnostic headline: `No diagnostics`, `error [code]`, or `<file>:<line>:<column>: error [code]`.
+2. **Secondary:** the message and the actionable `hint:` line.
+3. **Supporting:** `contract:` details, styled diff or patch, `Summary:` counts, and `Next commands:` entries.
+4. Human logs and progress stay on stderr; they never compete with the primary result on stdout.
 
 ---
 
@@ -66,13 +76,42 @@ Phase 1 has no runtime GUI of its own. `ROADMAP.md` marks `UI hint: no` because 
 
 ### Human CLI presentation
 
-- Output is plain, line-oriented text with no banner, ASCII art, box drawing, emoji, or fixed-width rule. Group labels end with `:`; entries indent by 4 spaces; blank lines separate groups. Nothing is truncated; long lines wrap in the terminal.
-- Help output (generated `cli.Command` usage and `--help`): a `Usage: kardio <command> [options]` line, a one-sentence description, then `Commands:`, `Options:`, and `Examples:` groups. Descriptions are sentence-case imperative phrases. `--json` is described as: `Emit one schema-versioned JSON object on stdout; human logs go to stderr.`
-- Status and success: one short factual outcome line with counts where applicable. The `check` empty state uses the Copywriting Contract rows; `sync --check` prints `SKILLS.md is up to date.`; `test` prints `N selected, N passed, N failed, N skipped (N ms).`
-- Errors before a result go to stderr as `error [<code>]: <message>` followed by `    hint: <hint>`. Human-mode `check` diagnostics are the primary result and go to stdout as `<file>:<line>:<column>: <severity> [<code>]: <message>`, followed by the hint and patch when present.
-- Color is applied per stream only when that stream is a TTY, `NO_COLOR` is unset, and `--json` is absent. Use standard 16-color ANSI plus bold only: red for error, yellow for warning, green for success, bold for emphasis. Never use custom 24-bit colors or background fills. Non-TTY, piped, and `--json` output contain zero ANSI escapes.
+All human presentation below layers TTY styling over deterministic plain text. `--json` ignores this subsection entirely. Non-TTY or piped output uses the same block layout with all ANSI SGR removed and a fixed 80-column width.
+
+#### Width, indentation, and wrapping
+
+- Effective width `W`: terminal columns when the stream is a TTY and the width is known; otherwise `COLUMNS` when it is a valid integer; otherwise 80. Clamp `W` to 32 through 100 for layout. Non-TTY streams always use 80.
+- Output starts at column 0 with no banner or leading blank line, uses one blank line between top-level blocks and help groups, no blank lines between entries inside a group, and ends with exactly one newline.
+- Child lines indent by 4 spaces. Nested content (patch/diff bodies and continuation lines) indents by 8 spaces. At `W < 40`, nested indent collapses to 4 spaces to preserve content width.
+- Messages, hints, help descriptions, contract lines, and summary labels wrap at word boundaries to `W`. Hints use a hanging indent: the first line starts with 4 spaces plus `hint: `; continuation lines start at 8 spaces (4 at `W < 40`). Never truncate, ellipsize, or drop content.
+- File paths and unified-diff lines are emitted in full and are never word-wrapped by Kardio; they may wrap only at the terminal edge. Other single tokens that exceed the available width hard-wrap without losing characters.
+- No decorative rules, boxes, tree connectors, ASCII art, emoji, or repeated-hyphen separator lines. The only `---`/`+++` lines permitted are unified-diff file headers. No terminal title, cursor movement, alternate screen, clear, bell, hyperlink, or other control sequences.
+
+#### Help layout
+
+- Groups appear in this order: `Usage:`, one-sentence description, `Commands:`, `Options:`, `Examples:`; command-specific help lists only that command's options. Group labels are bold; entries are not bulleted.
+- At `W >= 64`, a group renders as aligned columns: labels start at 4 spaces; label column width `L = min(24, max visible label width in the group)`; descriptions start at column `4 + L + 4` and continue with a hanging indent to that column. If a label is longer than `L` or fewer than 24 columns remain for the description, print the label on its own 4-space-indented line and wrap the description on following 8-space-indented lines.
+- At `W < 64`, every entry stacks: label line at 4 spaces, description line(s) at 8 spaces.
+- One blank line separates groups; there is no blank line between entries in a group. Commands and options are bold; placeholders and descriptions are regular.
+- `--json` description copy is fixed: `Emit one schema-versioned JSON object on stdout; human logs go to stderr.`
+
+#### Result blocks
+
+- Blocks are separated by one blank line. A block is a top-level status or diagnostic headline followed by 4-space-indented detail lines. There are no boxes or separators.
+- Check diagnostics: headline `<file>:<line>:<column>: <severity> [<code>]`; message at 4 spaces; `hint:` at 4 spaces; `contract:` at 4 spaces; `patch:` at 4 spaces with styled unified-diff lines at 8 spaces. Severity words are lowercase (`error`, `warning`, `note`); message and hint strings match the Copywriting Contract verbatim.
+- Pre-result errors: headline `<severity> [<code>]`; message at 4 spaces; `hint:` at 4 spaces. On stderr in human mode; under `--json` the JSON error envelope goes to stdout and no block is printed.
+- Success and summary: `check` with no findings prints the `No diagnostics` heading and body, then a `Summary:` line; checks with findings end with a `Summary:` line after the diagnostic blocks. `test` ends with `Summary: N selected, N passed, N failed, N skipped (N ms).` `sync --check` prints `SKILLS.md is up to date.` when clean.
+- `map` and `routes`: one item per line, 4-space indentation per depth, bold keys and labels, deterministic order matching the JSON payload, and no tree connector glyphs or rules.
+- Dry-run `gen`/`new`: each file starts at top level as `<action>` padded to 6 columns, plus 4 spaces, plus `<path>`; when `diff` is non-empty, `diff:` appears at 4 spaces and styled unified-diff lines at 8 spaces. Finish with `Summary: <N> created, <N> updated, <N> skipped` and `Next commands:` with each command at 4 spaces.
 - Progress: Phase 1 commands are synchronous one-shot operations. Do not show spinners, progress bars, or animated status; print one final summary. Future long-running commands may emit line-oriented progress to stderr only, and stay silent under `--json`.
-- Dry-run human output: one line per file as `<action> <path>` (`create`, `update`, or `skip`; action left-aligned), then its unified diff; finish with action counts and each `next_commands` entry.
+
+#### TTY style and emphasis
+
+- Enable styling per stream only when that stream is a TTY, `NO_COLOR` is unset, `TERM` is not `dumb`, and `--json` is absent. Otherwise emit zero ANSI escapes.
+- Allowed SGR only: reset `0`, bold `1`, and foreground red `31`, green `32`, yellow `33`, cyan `36`. No background fills, 256-color or 24-bit color, underline, reverse, dim, blink, or other styling.
+- Bold applies to group and field labels (`Usage:`, `Commands:`, `Options:`, `Examples:`, `Next commands:`, `Summary:`, `hint:`, `contract:`, `patch:`, `diff:`, `minimized:`, `replay:`); status headlines (`No diagnostics`, `SKILLS.md is out of date`); help command names and option flags; action words (`create`, `update`, `skip`); severity keywords (`error`, `warning`, `note`, `failed`); numeric counts; unified-diff file headers (`---`/`+++`) and hunk headers (`@@ ... @@`). Everything else is regular: file paths and locations, message and description prose, placeholder arguments, diff payload lines, and the label words inside summary lines.
+- Color mapping: error severity, failed counts above zero, and deleted diff lines (`-`) use red; warning severity, warning counts above zero, and the stale sync headline use yellow; success headlines (`No diagnostics`), passed counts above zero, and added diff lines (`+`) use green; note severity and hunk headers (`@@ ... @@`) use cyan. Zero counts remain default foreground and bold. Diff additions and deletions are not bold; file and hunk headers are bold. `create` action words use bold green; `update` uses bold yellow; `skip` uses bold default.
+- Color is never the only signal: severity words, count labels, action words, and diff prefixes (`+`, `-`, `@@`) always remain. Non-TTY, piped, `NO_COLOR`, and `--json` output contain zero ANSI escapes.
 
 ### Mode and state semantics
 
@@ -112,8 +151,8 @@ Declared values (multiples of 4):
 
 | Token | Value | Usage |
 |-------|-------|-------|
-| xs | 4px | Inline gaps, link underline offset, CLI 4-space indentation unit |
-| sm | 8px | Label-to-value gap, compact command spacing |
+| xs | 4px | Inline gaps, link underline offset, CLI 4-space child and detail indent |
+| sm | 8px | Label-to-value gap, compact command spacing, CLI 8-space continuation and diff indent |
 | md | 16px | Paragraph spacing, mobile page side gutter, ledger row gap |
 | lg | 24px | Ledger mobile padding, section gaps, ledger chamfer cut |
 | xl | 32px | Ledger desktop padding, mobile page top and bottom padding |
@@ -137,7 +176,7 @@ Exceptions: interactive targets are at least 44px on both axes (a multiple of 4)
 - Mono stack: `--font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;`
 - `--font-sans` is used for prose, section headings, labels, and links. `--font-mono` is used for the app-name Display heading (an identifier), command lines, ledger values, and code/path tokens; it is not used for prose, labels, or section headings.
 - Sentence case everywhere; letter-spacing is 0; no tracked uppercase labels. Body copy holds to a 68ch measure inside the 680px shell.
-- CLI output uses the terminal's own monospace rendering; Kardio does not set terminal font families, sizes, or weights.
+- CLI output uses the terminal's own monospace rendering; Kardio does not set terminal font families, sizes, or weights. ANSI bold follows the emphasis rules in Human CLI presentation and is limited to keys, command/option names, action words, counts, severity keywords, and diff headers.
 
 ---
 
@@ -155,7 +194,7 @@ Exceptions: interactive targets are at least 44px on both axes (a multiple of 4)
 - Text tokens: `--color-ink: #14201A` (14.8:1 on dominant, 12.9:1 on secondary) and `--color-ink-muted: #46564B` (6.9:1 on dominant, 6.0:1 on secondary).
 - Contrast checks: accent 5.5:1 on dominant; destructive 6.6:1; success 5.6:1; warning 5.2:1. All normal text clears 4.5:1.
 - Accent reserved for: the primary `View next commands` link (static underline, hover text, and focus text) and its 4px `:focus-visible` outline. No other Phase 1 scaffold element uses accent; never headings, body text, ledger labels, status values, or borders.
-- Semantic status colors are always paired with a word (`ready`, `warning`, `error`); color is never the only signal. CLI human mode uses the terminal theme's standard 16 ANSI colors, not these hex values.
+- Semantic status colors are always paired with a word (`ready`, `warning`, `error`); color is never the only signal. CLI human mode uses the terminal theme's standard 16 ANSI colors, not these hex values, mapped per Human CLI presentation: red error/deletion, yellow warning, green success/addition, cyan note/hunk.
 - Phase 1 ships one light palette with `color-scheme: light`; no theme toggle or dark palette is included. A dark palette requires its own full token pass in a later phase.
 - Background grain uses the ink color as a filter at 2.5% opacity on the substrate only; no grain, gradient, glow, or grid sits over text.
 
@@ -205,6 +244,98 @@ Metadata stub rules: title uses the `<app_name> - Kardio` pattern and stays unde
 
 Dry-run `gen` reports a user-edited file as `action: "skip"` and exits `0`; a real run without `--force` refuses with the copy above and exits `1`. `next_commands` contains runnable Kardio commands in execution order, using `--json` for agent calls (for example `kardio check --json`, `kardio test --changed --json`).
 
+### CLI human block layouts
+
+The copy strings above remain verbatim; these blocks define their hierarchy. One blank line separates blocks and help groups; child lines indent by 4 spaces; nested and continuation lines indent by 8 spaces (4 spaces below 40 columns). No decorative rules, boxes, or separator glyphs are added.
+
+**Help layout** (aligned columns at 64 columns and wider; stacked below 64):
+
+```text
+Usage: kardio <command> [options]
+
+Create, check, generate, map, and test a Kardio app.
+
+Commands:
+    new <app>            Scaffold a fullstack or API app
+    check [PATH]         Check types, routes, effects, contracts, TLS
+    gen <kind> <Name>    Scaffold an action, model, job, channel, resource
+    map                  Print mode, routes, models, jobs, migrations, graph
+    routes               List compiled routes, channels, and streams
+    sync                 Regenerate the managed sections of SKILLS.md
+    test [TARGET...]     Run reachable tests and invariant specs
+
+Options:
+    --json                  Emit one schema-versioned JSON object on stdout;
+                            human logs go to stderr.
+    --dry-run               Preview generated files and diffs without writing
+    --mode fullstack|api    Select app mode for new (default fullstack)
+    --db sqlite|postgres    Select database driver for new (default sqlite)
+    --fields "..."          Field list for model or resource
+    --check                 Report drift without writing (sync)
+    --changed               Run tests affected since the last green run
+    --force                 Overwrite user-edited generated files
+    --help                  Show help for a command
+
+Examples:
+    kardio new myapp --dry-run --json
+    kardio check --json
+```
+
+**Success block** (`kardio check` with no findings):
+
+```text
+No diagnostics
+    The app satisfies the checked Kardio contracts.
+
+Summary: 12 files, 0 errors, 0 warnings, 9 contracts checked
+```
+
+**Pre-result error block** (stderr in human mode):
+
+```text
+error [kardio::env::blood_missing]
+    blood compiler not found on PATH
+    hint: Install Blood 0.0.23 and ensure blood is on PATH, then re-run the command.
+```
+
+**Diagnostic block** (`kardio check`, sorted by file, line, column, code):
+
+```text
+app/actions/create_user.blood:3:1: error [kardio::needs::undeclared]
+    handler uses kardio.Queue but does not declare it in needs
+    hint: Add kardio.Queue to the needs row.
+    contract: expected [kardio.Db, kardio.Queue]; found [kardio.Db];
+        missing [kardio.Queue]; unexpected []
+    patch:
+        --- a/app/actions/create_user.blood
+        +++ b/app/actions/create_user.blood
+        @@ -2,7 +2,7 @@
+        -    needs { kardio.Db }
+        +    needs { kardio.Db, kardio.Queue }
+```
+
+**Dry-run file block** (`kardio gen --dry-run` and `kardio new --dry-run`):
+
+```text
+create    app/actions/invoice.blood
+    diff:
+        --- /dev/null
+        +++ b/app/actions/invoice.blood
+        @@ -0,0 +1,2 @@
+        +first generated line
+        +second generated line
+
+Summary: 1 created, 0 updated, 0 skipped
+
+Next commands:
+    kardio check --json
+    kardio test --changed --json
+```
+
+- `kardio test` failure blocks use the diagnostic block shape, with the test location and `failed` severity, then `minimized:` and `replay:` when present; the final block is `Summary: N selected, N passed, N failed, N skipped (N ms).`
+- `kardio sync --check` drift prints `SKILLS.md is out of date` as a bold yellow headline, followed by the 4-space-indented hint from the table above.
+- In the diagnostic and dry-run diff examples, file headers `---`/`+++` are bold default, hunk headers `@@ ... @@` are bold cyan, `+` lines and `create` actions are green, `-` lines are red, and `update` actions are bold yellow. The diff payload after its gutter (8 spaces, or 4 spaces below 40 columns) is exact and is never reflowed or truncated.
+
 ---
 
 ## UI Considerations
@@ -217,7 +348,7 @@ Applicable state considerations resolved: 7 covered, 0 backstop, 0 unresolved.
 | error | CLI error envelope, diagnostics, and human error lines | ✅ covered | Envelope carries `code`, `message`, `hint`; diagnostics include file/line/column, contract diff, hint, and optional patch; copy rows above state the problem and the recovery path. No scaffold runtime form/error view exists in Phase 1; Phase 5 owns it. |
 | populated | CLI `map`, `routes`, `gen`, `test`; scaffold ledger | ✅ covered | Result object is complete and schema-valid (`schema_version: "1"`), deterministically sorted; the ledger shows real scaffold values with no placeholders. |
 | partial | `kardio gen --dry-run` mixed file actions | ✅ covered | Each file carries `action: create\|update\|skip`; `summary` reports counts; `next_commands` supplies follow-up commands. |
-| overflow | long diagnostic lists, diffs, app names, and command lines | ✅ covered | CLI emits complete arrays, diffs, and hints without truncation; scaffold wraps long headings and commands with `overflow-wrap: anywhere` and never scrolls horizontally. |
+| overflow | long diagnostic lists, diffs, app names, and command lines | ✅ covered | CLI emits complete arrays, diffs, and hints without truncation; human CLI wraps prose at the effective terminal width, stacks help below 64 columns, and keeps paths and diff payloads intact; scaffold wraps long headings and commands with `overflow-wrap: anywhere` and never scrolls horizontally. |
 | long-text | messages, hints, metadata title/description | ✅ covered | Copy rows state the concrete problem or purpose; metadata bounds are 60/155 characters; no ellipsis or truncation. |
 | zero-one-many | summary counts, diagnostics arrays, ledger rows | ✅ covered | Counts use `0/1/N` with matching labels (`0 errors`, `1 error`, `N errors`); arrays keep the same shape at every size. |
 
