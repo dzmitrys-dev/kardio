@@ -238,6 +238,8 @@ test "gen model update diff applies to planned content" {
         let root = gt_make_project(t.path(), "fullstack")?
         let old_decl = "@derive(std.Json, kardio.Table(name: \"invoices\"))\nstruct Invoice {\n    pub id: u64,\n    pub note: str,\n}\n"
         gt_write(root, "app/models/invoice.blood", old_decl)?
+        let seed_manifest = manifest_upsert(GeneratedManifest { schema_version: "1", files: [] }, "app/models/invoice.blood", old_decl)
+        save_manifest(root, seed_manifest)?
         let cfg = gt_config(root, .Fullstack)
         let result = run_gen(root, cfg, .Model, "Invoice", .Some("title:str,total:u64"), true, false)?
         let model_file = gt_find(result.files, "app/models/invoice.blood")
@@ -341,4 +343,150 @@ test "gen root resolution requires kardio toml and mode loads from config" {
         assert load_config(fs_root)?.mode == .Fullstack
         // temp dir cleaned by the deferred close above
     }
+}
+
+priv fn gt_run_error_full(root: str, mode: AppMode, kind: GenKind, name: str, fields: Option<str>, dry_run: bool, force: bool) -> CliError needs { std.sys.Fs } fails { std.sys.IoError } {
+    let cfg = gt_config(root, mode)
+    try { run_gen(root, cfg, kind, name, fields, dry_run, force)?; CliError { kind: .Internal, code: "ok", message: "", hint: "" } } catch { CliError { kind: err_kind, code, message, hint } => CliError { kind: err_kind, code, message, hint }, _ => ? }
+}
+
+priv fn gt_new_project(tpath: str, mode: AppMode) -> str needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+    let root = std.path.join(tpath, "seeded")
+    let _ = run_new(root, "seeded", mode, "sqlite", false)?
+    root
+}
+
+test "gen model real run writes manifest tracked files and is idempotent" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-gen")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = gt_new_project(t.path(), .Fullstack)?
+        let cfg = load_config(root)?
+        let result = run_gen(root, cfg, .Model, "Invoice", .Some("title:str,total:u64"), false, false)?
+        assert !result.dry_run
+        assert gt_find(result.files, "app/models/invoice.blood").action == .Create
+        assert gt_find(result.files, "migrations/0002_create_invoices.sql").path == "migrations/0002_create_invoices.sql"
+        assert gt_find(result.files, "app/generated/models.blood").action == .Update
+        assert gt_exists(root, "app/models/invoice.blood")?
+        assert gt_exists(root, "migrations/0002_create_invoices.sql")?
+        let manifest = load_manifest(root)?
+        for path in ["app/models/invoice.blood", "migrations/0002_create_invoices.sql", "app/generated/models.blood", "app/generated/routes.blood", "app/generated/jobs.blood", "migrations/0001_init.sql"] {
+            let stored = manifest_hash(manifest, path)
+            assert stored.is_some()
+            let current = gt_read(root, path)?
+            assert stored == .Some(sha256_hex(current))
+        }
+        for path in ["kardio.toml", "package.blood", "SKILLS.md", "app/routes.blood", "app/views/index.blood"] {
+            assert manifest_hash(manifest, path).is_none()
+        }
+        let model_before = gt_read(root, "app/models/invoice.blood")?
+        let lowered_before = gt_read(root, "app/generated/models.blood")?
+        let manifest_before = gt_read(root, ".kardio/generated.json")?
+        let again = run_gen(root, cfg, .Model, "Invoice", .Some("title:str,total:u64"), false, false)?
+        assert again.summary.created == 0
+        assert again.summary.updated == 0
+        assert again.summary.skipped == again.files.len()
+        for f in again.files {
+            assert f.action == .Skip
+            assert f.diff.is_empty()
+        }
+        assert gt_read(root, "app/models/invoice.blood")? == model_before
+        assert gt_read(root, "app/generated/models.blood")? == lowered_before
+        assert gt_read(root, ".kardio/generated.json")? == manifest_before
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "gen refuses user edited files without force and restores with force" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-gen")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = gt_new_project(t.path(), .Fullstack)?
+        let cfg = load_config(root)?
+        let _ = run_gen(root, cfg, .Model, "Invoice", .Some("title:str,total:u64"), false, false)?
+        let edited = gt_read(root, "app/models/invoice.blood")?
+        edited.push("// my manual edit\n")
+        gt_write(root, "app/models/invoice.blood", edited)?
+        let lowered_before = gt_read(root, "app/generated/models.blood")?
+        let manifest_before = gt_read(root, ".kardio/generated.json")?
+        let dry = run_gen(root, cfg, .Model, "Invoice", .Some("title:str,total:u64"), true, false)?
+        assert gt_find(dry.files, "app/models/invoice.blood").action == .Skip
+        assert gt_find(dry.files, "app/models/invoice.blood").diff.is_empty()
+        assert gt_read(root, "app/models/invoice.blood")? == edited
+        let err = gt_run_error_full(root, .Fullstack, .Model, "Invoice", .Some("title:str,total:u64"), false, false)?
+        assert err.code == CODE_GEN_USER_EDITED
+        assert err.kind == .Findings
+        assert err.message == "refusing to overwrite user-edited generated file app/models/invoice.blood"
+        assert err.hint == "Re-run with --force only if you want to discard your edits, or edit the file directly."
+        assert gt_read(root, "app/models/invoice.blood")? == edited
+        assert gt_read(root, "app/generated/models.blood")? == lowered_before
+        assert gt_read(root, ".kardio/generated.json")? == manifest_before
+        let forced = run_gen(root, cfg, .Model, "Invoice", .Some("title:str,total:u64"), false, true)?
+        assert gt_find(forced.files, "app/models/invoice.blood").action == .Update
+        let restored = gt_read(root, "app/models/invoice.blood")?
+        assert !restored.contains("my manual edit")
+        let manifest = load_manifest(root)?
+        assert manifest_hash(manifest, "app/models/invoice.blood") == .Some(sha256_hex(restored))
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "gen clean changed fields updates with applyable diff without force" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-gen")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = gt_new_project(t.path(), .Fullstack)?
+        let cfg = load_config(root)?
+        let _ = run_gen(root, cfg, .Model, "Invoice", .Some("title:str,total:u64"), false, false)?
+        let old_decl = gt_read(root, "app/models/invoice.blood")?
+        let updated = run_gen(root, cfg, .Model, "Invoice", .Some("title:str,total:u64,note:str"), false, false)?
+        let model_file = gt_find(updated.files, "app/models/invoice.blood")
+        assert model_file.action == .Update
+        let expected = model_declaration_text(ModelDecl {
+            name: "Invoice",
+            table: "invoices",
+            fields: parse_fields("title:str,total:u64,note:str")?,
+            file: "app/models/invoice.blood",
+            line: 1,
+        })
+        let applied = gt_apply(old_decl, model_file.diff)?
+        assert applied == expected
+        assert gt_read(root, "app/models/invoice.blood")? == expected
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "gen refuses unmanifested user created whole file targets" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-gen")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = gt_make_project(t.path(), "fullstack")?
+        let user_text = "@derive(std.Json, kardio.Table(name: \"invoices\"))\nstruct Invoice {\n    pub id: u64,\n    pub mine: str,\n}\n"
+        gt_write(root, "app/models/invoice.blood", user_text)?
+        let cfg = gt_config(root, .Fullstack)
+        let dry = run_gen(root, cfg, .Model, "Invoice", .Some("title:str"), true, false)?
+        assert gt_find(dry.files, "app/models/invoice.blood").action == .Skip
+        assert gt_run_error(root, .Fullstack, .Model, "Invoice", .Some("title:str"), false, false)? == CODE_GEN_USER_EDITED
+        assert gt_read(root, "app/models/invoice.blood")? == user_text
+        assert !gt_exists(root, "migrations/0001_create_invoices.sql")?
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "marker blocks preserve user routes and replace only their region" {
+    let existing = "@kardio.get(\"/mine\")\nfn mine() -> str\n\n// BEGIN GENERATED: resource Invoice\nold generated line\n// END GENERATED: resource Invoice\n\n@kardio.get(\"/after\")\nfn after() -> str\n"
+    let updated = apply_marker_block(existing, "resource Invoice", "@kardio.get(\"/invoices/:id\")\nfn get_invoice() -> app.Invoice")
+    assert updated.contains("@kardio.get(\"/mine\")\nfn mine() -> str\n")
+    assert updated.contains("fn get_invoice() -> app.Invoice")
+    assert !updated.contains("old generated line")
+    assert updated.contains("@kardio.get(\"/after\")\nfn after() -> str\n")
+    assert updated.contains("@kardio.get(\"/mine\")")
+    let again = apply_marker_block(updated, "resource Invoice", "@kardio.get(\"/invoices/:id\")\nfn get_invoice() -> app.Invoice")
+    assert again == updated
+    let appended = apply_marker_block("@kardio.get(\"/only\")\nfn only() -> str\n", "channel Chat", "@kardio.channel(\"/chat\")\nfn chat(id: str) -> ChatEvent")
+    assert appended.starts_with("@kardio.get(\"/only\")\nfn only() -> str\n")
+    assert appended.contains("// BEGIN GENERATED: channel Chat\n@kardio.channel(\"/chat\")")
+    assert appended.contains("// END GENERATED: channel Chat\n")
+    let from_empty = apply_marker_block("", "channel Chat", "inner")
+    assert from_empty == "// BEGIN GENERATED: channel Chat\ninner\n// END GENERATED: channel Chat\n"
 }

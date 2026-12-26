@@ -1,0 +1,83 @@
+namespace kardio.cli
+
+priv fn mf_invalid_error() -> CliError {
+    CliError {
+        kind: .Config,
+        code: CODE_CONFIG_INVALID.clone(),
+        message: "malformed generated manifest .kardio/generated.json",
+        hint: "fix the JSON in .kardio/generated.json or remove it so kardio can recreate it",
+    }
+}
+
+priv fn mf_manifest_path(root: str) -> str {
+    std.path.join(root, ".kardio/generated.json")
+}
+
+/// Load `.kardio/generated.json` under `root`. An absent manifest returns an
+/// empty version-1 manifest; malformed JSON fails `kardio::config::invalid`.
+pub fn load_manifest(root: str) -> GeneratedManifest needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+    let path = mf_manifest_path(root)
+    if !std.sys.Fs.exists(path)? {
+        return GeneratedManifest { schema_version: "1", files: [] }
+    }
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.Malformed { .. } => fail mf_invalid_error(),
+        _ => ?,
+    }
+    let manifest = try { std.json.decode<GeneratedManifest>(text)? } catch {
+        std.json.Bad { .. } => fail mf_invalid_error(),
+    }
+    manifest
+}
+
+/// The stored SHA-256 for `path`, when the manifest tracks it.
+pub fn manifest_hash(manifest: GeneratedManifest, path: str) -> Option<str> {
+    for f in manifest.files {
+        if f.path == path {
+            return .Some(f.sha256.clone())
+        }
+    }
+    .None
+}
+
+/// Record `content`'s SHA-256 for `path`, keeping entries sorted by path.
+pub fn manifest_upsert(manifest: GeneratedManifest, path: str, content: str) -> GeneratedManifest {
+    let files: Vec<ManifestFile> = []
+    for f in manifest.files {
+        if f.path != path {
+            files.push(f.clone())
+        }
+    }
+    files.push(ManifestFile {
+        path: path.clone(),
+        sha256: sha256_hex(content),
+    })
+    files.sort_by { a, b => a.path.cmp(b.path) }
+    GeneratedManifest {
+        schema_version: "1",
+        files,
+    }
+}
+
+/// Write the manifest atomically with sorted entries and a trailing newline.
+pub fn save_manifest(root: str, manifest: GeneratedManifest) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files = manifest.files.clone()
+    files.sort_by { a, b => a.path.cmp(b.path) }
+    let ordered = GeneratedManifest {
+        schema_version: "1",
+        files,
+    }
+    let text = std.json.encode(ordered)
+    text.push("\n")
+    write_atomic_text(mf_manifest_path(root), text)?
+}
+
+/// Whether `path` exists in the manifest with a hash that no longer matches
+/// `current_text` (i.e. the user edited a generated file). Untracked files
+/// are not user-edited by this predicate.
+pub fn is_user_edited(manifest: GeneratedManifest, path: str, current_text: str) -> bool {
+    match manifest_hash(manifest, path) {
+        .Some(stored) => stored != sha256_hex(current_text),
+        .None => false,
+    }
+}

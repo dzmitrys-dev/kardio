@@ -284,6 +284,219 @@ priv fn gen_collect_models(root: str, replacement: ModelDecl) -> Vec<ModelDecl> 
     models
 }
 
+priv struct GenPlanned {
+    pub path: str,
+    pub content: str,
+    pub tracked: bool,
+}
+
+priv struct GenClassified {
+    pub path: str,
+    pub content: str,
+    pub tracked: bool,
+    pub action: GenAction,
+    pub diff: str,
+}
+
+priv fn gen_entry(path: str, content: str, tracked: bool) -> GenPlanned fails { CliError } {
+    let checked = safe_join(".", path)?
+    let _ = checked
+    GenPlanned {
+        path: path.clone(),
+        content: content.clone(),
+        tracked,
+    }
+}
+
+priv fn gen_find_or(s: str, needle: str, fallback: u64) -> u64 {
+    let pos = try {
+        s.find(needle)?
+    } catch {
+        NotFound { .. } => fallback,
+    }
+    pos
+}
+
+/// Insert or replace the `// BEGIN GENERATED: <id>` / `// END GENERATED: <id>`
+/// marker block in `existing`, preserving every byte outside the markers.
+/// Appends a new block when the markers are absent.
+pub fn apply_marker_block(existing: str, marker_id: str, block: str) -> str {
+    let begin = "// BEGIN GENERATED: "
+    begin.push(marker_id)
+    let end = "// END GENERATED: "
+    end.push(marker_id)
+    let inner = block.trim()
+    if existing.is_empty() {
+        let out = begin.clone()
+        out.push("\n")
+        out.push(inner)
+        out.push("\n")
+        out.push(end)
+        out.push("\n")
+        return out
+    }
+    let begin_pos = gen_find_or(existing, begin, 999999999)
+    if begin_pos < existing.len() {
+        let after_begin = begin_pos + begin.len()
+        let rest = existing[after_begin..].clone()
+        let end_rel = gen_find_or(rest, end, 999999999)
+        let out = existing[0..begin_pos].clone()
+        out.push(begin)
+        out.push("\n")
+        out.push(inner)
+        out.push("\n")
+        out.push(end)
+        if end_rel < rest.len() {
+            out.push(rest[end_rel + end.len()..].clone())
+        } else {
+            out.push("\n")
+        }
+        return out
+    }
+    let out = existing.clone()
+    if !out.ends_with("\n") {
+        out.push("\n")
+    }
+    if !out.ends_with("\n\n") {
+        out.push("\n")
+    }
+    out.push(begin)
+    out.push("\n")
+    out.push(inner)
+    out.push("\n")
+    out.push(end)
+    out.push("\n")
+    out
+}
+
+priv fn gen_user_edited_error(path: str) -> CliError {
+    let m = "refusing to overwrite user-edited generated file "
+    m.push(path)
+    CliError {
+        kind: .Findings,
+        code: CODE_GEN_USER_EDITED.clone(),
+        message: m,
+        hint: "Re-run with --force only if you want to discard your edits, or edit the file directly.",
+    }
+}
+
+priv fn gen_execute(root: str, generator: str, target: str, dry_run: bool, force: bool, planned_in: Vec<GenPlanned>) -> GenResult needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+    let planned = planned_in.clone()
+    planned.sort_by { a, b => a.path.cmp(b.path) }
+    let manifest = load_manifest(root)?
+    let classified: Vec<GenClassified> = []
+    let refusal: Option<str> = .None
+    let created: u64 = 0
+    let updated: u64 = 0
+    let skipped: u64 = 0
+    for p in planned {
+        let abs = safe_join(root, p.path)?
+        let current = gen_read_if_exists(abs)?
+        match current {
+            .None => {
+                let diff_text = build_create_diff(p.path, p.content)?
+                classified.push(GenClassified {
+                    path: p.path.clone(),
+                    content: p.content.clone(),
+                    tracked: p.tracked,
+                    action: .Create,
+                    diff: diff_text,
+                })
+                created += 1
+            },
+            .Some(old) => {
+                if old == p.content {
+                    classified.push(GenClassified {
+                        path: p.path.clone(),
+                        content: p.content.clone(),
+                        tracked: p.tracked,
+                        action: .Skip,
+                        diff: "",
+                    })
+                    skipped += 1
+                } else if p.tracked && !force && !(manifest_hash(manifest, p.path) == .Some(sha256_hex(old))) {
+                    if dry_run {
+                        classified.push(GenClassified {
+                            path: p.path.clone(),
+                            content: p.content.clone(),
+                            tracked: p.tracked,
+                            action: .Skip,
+                            diff: "",
+                        })
+                        skipped += 1
+                    } else {
+                        if refusal.is_none() {
+                            refusal = .Some(p.path.clone())
+                        }
+                        classified.push(GenClassified {
+                            path: p.path.clone(),
+                            content: p.content.clone(),
+                            tracked: p.tracked,
+                            action: .Skip,
+                            diff: "",
+                        })
+                        skipped += 1
+                    }
+                } else {
+                    let diff_text = gen_update_diff(p.path, old, p.content)?
+                    classified.push(GenClassified {
+                        path: p.path.clone(),
+                        content: p.content.clone(),
+                        tracked: p.tracked,
+                        action: .Update,
+                        diff: diff_text,
+                    })
+                    updated += 1
+                }
+            },
+        }
+    }
+    match refusal.clone() {
+        .Some(path) => fail gen_user_edited_error(path),
+        .None => {},
+    }
+    if !dry_run {
+        let mut_manifest = manifest.clone()
+        let mut_wrote_tracked = false
+        for c in classified.clone() {
+            if c.action == .Create || c.action == .Update {
+                let abs = safe_join(root, c.path)?
+                write_atomic_text(abs, c.content)?
+                if c.tracked {
+                    mut_manifest = manifest_upsert(mut_manifest, c.path, c.content)
+                    mut_wrote_tracked = true
+                }
+            }
+        }
+        if mut_wrote_tracked {
+            save_manifest(root, mut_manifest)?
+        }
+    }
+    let gen_files: Vec<GenFile> = []
+    for c in classified {
+        gen_files.push(GenFile {
+            path: c.path.clone(),
+            action: c.action,
+            language: gen_language_for(c.path),
+            diff: c.diff.clone(),
+        })
+    }
+    GenResult {
+        schema_version: "1",
+        command: "gen",
+        generator: generator.clone(),
+        target: target.clone(),
+        dry_run,
+        files: gen_files,
+        summary: GenSummary {
+            created,
+            updated,
+            skipped,
+        },
+        next_commands: ["kardio check --json", "kardio test --changed --json"],
+    }
+}
+
 priv fn gen_not_available(kind: GenKind) -> CliError {
     let m = "generator \""
     m.push(gen_kind_str(kind))
@@ -296,35 +509,34 @@ priv fn gen_not_available(kind: GenKind) -> CliError {
     }
 }
 
-/// Run `kardio gen <kind> <Name>`. The project mode comes from `config`
-/// (loaded from `kardio.toml`). Dry runs compute a schema-shaped plan and
-/// write nothing; real-run manifest protection lands with the manifest
-/// module and is applied by the same planning path.
-pub fn run_gen(root: str, config: ProjectConfig, kind: GenKind, name: str, fields: Option<str>, dry_run: bool, force: bool) -> GenResult needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
-    let _ = config.mode
-    let _ = force
-    match kind {
-        .Model => {},
-        _ => fail gen_not_available(kind),
-    }
-    let _checked_name = gen_validate_name(name)?
-    let spec = match fields.clone() {
+priv fn gen_require_fields(fields: Option<str>, kind: GenKind) -> str fails { CliError } {
+    let spec = match fields {
         .Some(s) => s,
-        .None => fail CliError {
-            kind: .Usage,
-            code: CODE_USAGE_MISSING_FIELDS.clone(),
-            message: "model generator requires --fields",
-            hint: "pass --fields \"title:str,total:u64\"",
+        .None => {
+            let m = gen_kind_str(kind)
+            m.push(" generator requires --fields")
+            fail CliError {
+                kind: .Usage,
+                code: CODE_USAGE_MISSING_FIELDS.clone(),
+                message: m,
+                hint: "pass --fields \"title:str,total:u64\"",
+            }
         },
     }
     if spec.trim().is_empty() {
+        let m = gen_kind_str(kind)
+        m.push(" generator requires --fields")
         fail CliError {
             kind: .Usage,
             code: CODE_USAGE_MISSING_FIELDS.clone(),
-            message: "model generator requires --fields",
+            message: m,
             hint: "pass --fields \"title:str,total:u64\"",
         }
     }
+    spec.clone()
+}
+
+priv fn gen_plan_model(root: str, name: str, spec: str) -> Vec<GenPlanned> needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
     let parsed_fields = parse_fields(spec)?
     let snake = to_snake_case(name)
     let table = table_name(name)
@@ -339,65 +551,28 @@ pub fn run_gen(root: str, config: ProjectConfig, kind: GenKind, name: str, field
         line: 1,
     }
     let migration_rel = gen_migration_path(root, table)?
-    let planned: Vec<PlannedFile> = []
-    planned.push(gen_planned(model_path, model_declaration_text(new_model))?)
-    planned.push(gen_planned(migration_rel, gen_migration_content(table, parsed_fields))?)
+    let planned: Vec<GenPlanned> = []
+    planned.push(gen_entry(model_path, model_declaration_text(new_model), true)?)
+    planned.push(gen_entry(migration_rel, gen_migration_content(table, parsed_fields), true)?)
     let all_models = gen_collect_models(root, new_model)?
     let lowered = lower_models(all_models)
-    planned.push(gen_planned("app/generated/models.blood", lowered)?)
-    planned.sort_by { a, b => a.path.cmp(b.path) }
-    let gen_files: Vec<GenFile> = []
-    let created: u64 = 0
-    let updated: u64 = 0
-    let skipped: u64 = 0
-    for p in planned {
-        let abs = safe_join(root, p.path)?
-        let current = gen_read_if_exists(abs)?
-        match current {
-            .None => {
-                let diff_text = build_create_diff(p.path, p.content)?
-                gen_files.push(GenFile {
-                    path: p.path.clone(),
-                    action: .Create,
-                    language: p.language.clone(),
-                    diff: diff_text,
-                })
-                created += 1
-            },
-            .Some(old) => {
-                if old == p.content {
-                    gen_files.push(GenFile {
-                        path: p.path.clone(),
-                        action: .Skip,
-                        language: p.language.clone(),
-                        diff: "",
-                    })
-                    skipped += 1
-                } else {
-                    let diff_text = gen_update_diff(p.path, old, p.content)?
-                    gen_files.push(GenFile {
-                        path: p.path.clone(),
-                        action: .Update,
-                        language: p.language.clone(),
-                        diff: diff_text,
-                    })
-                    updated += 1
-                }
-            },
-        }
-    }
-    GenResult {
-        schema_version: "1",
-        command: "gen",
-        generator: gen_kind_str(kind),
-        target: name.clone(),
-        dry_run,
-        files: gen_files,
-        summary: GenSummary {
-            created,
-            updated,
-            skipped,
+    planned.push(gen_entry("app/generated/models.blood", lowered, true)?)
+    planned
+}
+
+/// Run `kardio gen <kind> <Name>`. The project mode comes from `config`
+/// (loaded from `kardio.toml`). Dry runs compute a schema-shaped plan and
+/// write nothing; real runs write atomically behind the generated-file
+/// manifest and refuse user-edited files without `--force` (D-09).
+pub fn run_gen(root: str, config: ProjectConfig, kind: GenKind, name: str, fields: Option<str>, dry_run: bool, force: bool) -> GenResult needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+    let _ = config.mode
+    let _checked_name = gen_validate_name(name)?
+    match kind {
+        .Model => {
+            let spec = gen_require_fields(fields, kind)?
+            let planned = gen_plan_model(root, name, spec)?
+            gen_execute(root, gen_kind_str(kind), name, dry_run, force, planned)?
         },
-        next_commands: ["kardio check --json", "kardio test --changed --json"],
+        _ => fail gen_not_available(kind),
     }
 }
