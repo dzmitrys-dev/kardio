@@ -37,7 +37,7 @@ Decimal phases appear between their surrounding integers in numeric order.
   4. `kardio gen resource Invoice --fields "title:str,total:u64" --dry-run --json` writes nothing and returns planned files, diffs, `create`/`update`/`skip`, and next commands; a real run writes atomically and refuses to overwrite user-edited generated files without `--force`; in fullstack mode it also scaffolds a view and page metadata while API mode stays JSON-only.
   5. `kardio map --json`, `kardio routes --json`, and `kardio sync --check` expose accurate project data; `sync --check` exits 1 when `SKILLS.md` would change.
   6. `kardio test --changed --json` runs only affected tests and `pkg/verify` invariants, reporting shrunk counterexamples with replay tokens; generated tests and the smoke test run through the deterministic in-memory prelude with no Docker, ports, or network.
-**Plans:** 6 plans
+**Plans:** 7 plans
 
 Plans:
 - [ ] 01-01-PLAN.md — CLI contract spine: entrypoint, args/help, errors, JSON/human output
@@ -45,7 +45,8 @@ Plans:
 - [ ] 01-03-PLAN.md — `kardio gen`, manifest protection, declaration parsing and lowering
 - [ ] 01-04-PLAN.md — Static analysis: `kardio map`, `kardio routes`, `kardio sync`
 - [ ] 01-05-PLAN.md — `kardio check`: diagnostics, needs/fails patches, TLS warnings
-- [ ] 01-06-PLAN.md — `kardio test`, `--changed` baseline, verify fixture, docs
+- [ ] 01-06-PLAN.md — `kardio test`, `--changed` baseline and dependency-graph selection
+- [ ] 01-07-PLAN.md — `pkg/verify` fixture, docs updates, and phase-gate acceptance
 **UI hint**: no
 
 ### Phase 2: HTTP, Routing, and Channels

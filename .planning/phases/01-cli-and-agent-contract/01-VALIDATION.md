@@ -41,7 +41,7 @@ created: "2026-12-26"
 | Task ID | Plan | Wave | Requirement | Threat Ref | Secure Behavior | Test Type | Automated Command | File Exists | Status |
 |---------|------|------|-------------|------------|-----------------|-----------|-------------------|-------------|--------|
 | TBD-01 | 01 | 1 | CLI-01 | T-1-01 / — | JSON output is one schema-versioned object, no ANSI/banner, deterministic ordering | unit + integration | `blood test src/cli/contract_tests.blood` | ❌ W0 | ⬜ pending |
-| TBD-02 | 01 | 1 | CLI-02 | T-1-01 / — | Exit codes 0/1/2/3; error envelope with stable `kardio::area::slug`; missing blood → exit 2 | unit + integration | `blood test src/cli/errors_tests.blood` | ❌ W0 | ⬜ pending |
+| TBD-02 | 01 | 1 | CLI-02 | T-1-01 / — | Exit codes 0/1/2/3; error envelope with stable `kardio::area::slug`; missing blood → exit 2 | unit + integration | `blood test src/cli/args_tests.blood` | ❌ W0 | ⬜ pending |
 | TBD-03 | 01 | 1 | CLI-03 | T-1-02 / — | `new` plans/writes fullstack and api layouts, refuses non-empty target, safe paths | integration | `blood test src/cli/new_tests.blood` | ❌ W0 | ⬜ pending |
 | TBD-04 | 01 | 1 | CLI-04 | T-1-05 / — | `sync` updates only GENERATED blocks, preserves prose, `--check` writes nothing | unit + integration | `blood test src/cli/sync_tests.blood` | ❌ W0 | ⬜ pending |
 | TBD-05 | 01 | 1 | CLI-05 | T-1-06 / — | `gen` dry-run writes nothing; atomic writes; manifest hash protects user edits without `--force` | unit + integration | `blood test src/cli/gen_tests.blood` | ❌ W0 | ⬜ pending |
@@ -54,7 +54,7 @@ created: "2026-12-26"
 | TBD-12 | 01 | 1 | MODE-03 | T-1-06 / — | `gen`/`sync`/`map`/`routes` reflect selected mode | integration | `blood test src/cli/mode_tests.blood` | ❌ W0 | ⬜ pending |
 | TBD-13 | 01 | 1 | EFFECT-01 | T-1-03 / — | Undeclared needs / unhandled failure → stable code, contract diff, hint, applyable patch | unit + integration | `blood test src/cli/diagnostics_tests.blood` | ❌ W0 | ⬜ pending |
 | TBD-14 | 01 | 1 | TLS-01 | T-1-07 / — | Active prod direct TLS / non-loopback warns with patch hint, exit 0; dev/test quiet | unit + integration | `blood test src/cli/tls_tests.blood` | ❌ W0 | ⬜ pending |
-| TBD-15 | 01 | 1 | TEST-01 | T-1-08 / — | Generated smoke/prelude is deterministic (fixed clock/MemFs), no Docker/ports/network | integration | `blood test src/cli/testcmd_tests.blood` (generated fixture) | ❌ W0 | ⬜ pending |
+| TBD-15 | 01 | 1 | TEST-01 | T-1-08 / — | Generated smoke/prelude is deterministic (fixed clock/MemFs), no Docker/ports/network | integration | `blood test src/cli/new_tests.blood src/cli/testcmd_tests.blood` (generated fixture) | ❌ W0 | ⬜ pending |
 
 *Status: ⬜ pending · ✅ green · ❌ red · ⚠️ flaky*
 
