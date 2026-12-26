@@ -58,7 +58,9 @@ created: "2026-12-27"
 | TBD-17 | TBD | 3 | RT-01 | T-02-17 | Channel modules/state/events/lifecycle; realtime gate requires verify model spec | unit/check/codegen | `blood test src/cli/gen_tests.blood src/cli/check_tests.blood` | ❌ W0 | ⬜ pending |
 | TBD-18 | TBD | 3 | RT-02 | T-02-18 | Channel disconnect cancels in-flight work; drain closes realtime cleanly | deterministic concurrency | `blood test --engine vm src/http/realtime_scope_tests.blood` | ❌ W0 | ⬜ pending |
 | TBD-19 | TBD | 3 | RT-03 | T-02-19 | SSE descriptor/hub fan-out/backpressure; WS upgrade/limits; idle no worker | unit/integration | `blood test src/http/sse_tests.blood src/http/realtime_tests.blood` | ❌ W0 | ⬜ pending |
-| TBD-20 | TBD | 1 | DOCS-01 | — | Docs/schemas/templates/planning contracts reconciled; drift tests green | doc/drift | `blood test src/cli/templates_tests.blood` + schema validation tests | ✅ existing, update | ⬜ pending |
+| TBD-20 | TBD | 2 | DOCS-01 | — | Docs/schemas/templates/planning contracts reconciled; drift tests green; `templates/SKILLS.md` + embedded mirror correct library-served auth + `--eject` wording | doc/drift | `blood test src/cli/templates_tests.blood` + schema validation tests | ✅ existing, update | ⬜ pending |
+| TBD-21 | TBD | 1 | TOOL-01 | — | Repo, CI, fixtures, templates and docs target Blood 0.0.24; check/test/lint green; rewrite reports no needed source edits | toolchain/CI | `blood check && blood test && blood lint` on Blood 0.0.24 after `blood pkg update` | ✅ existing, add fixture/lock checks | ⬜ pending |
+| TBD-22 | TBD | 2 | DX-01 | — | Route/channel/stream entries name only method/path/handler; tools read contract once from handler/module; legacy inline signatures error with verified patch | unit/codegen/contract | `blood test src/cli/parse_tests.blood src/cli/check_tests.blood src/cli/routes_tests.blood src/cli/map_tests.blood src/cli/gen_tests.blood` | ✅ existing, add cases | ⬜ pending |
 
 *Status: ⬜ pending · ✅ green · ❌ red · ⚠️ flaky*
 
@@ -66,12 +68,14 @@ created: "2026-12-27"
 
 ## Wave 0 Requirements
 
-- [ ] Blood v0.0.24 lock migration for repo and fixtures (`package.lock`, package manifest/grants, 0.0.23 hints/tests, docs)
+- [ ] **TOOL-01 first plan**: Blood v0.0.24 lock migration for repo/fixtures (`.github/actions/setup-blood/action.yml`, `package.lock`, package manifest/grants, 0.0.23 hints/tests/templates, fixture locks, docs/AGENTS paths) with `blood rewrite` no-op check and `blood check`/`blood test`/`blood lint` green
+- [ ] **DX-01 route syntax migration**: parser/analysis/lower/check/gen/map/sync/templates tests for `get/post/... "/path" => handler`, `channel "/path" => handler`, `stream "/path" => handler`; handler signature extraction; legacy `@kardio.*` inline-signature error + verified patch fixture; group/middleware order preserved
 - [ ] Dependency/workspace fixture with a real copy of `kardio` + generated app; generated-app `kardio check/test/lint` runner
 - [ ] Schema version decision + tests (`schemas/check.schema.json`, `schemas/map.schema.json`, new `schemas/assets.schema.json`)
 - [ ] Runtime test modules under `src/http/`: runtime, extract, middleware, scope, session, csrf, limits, problem, negotiation, security, upload, assets, crypto, health, telemetry, sse, realtime, realtime_scope
 - [ ] CLI/parser/lowering/check/gen/sync/map/templates test updates for Phase 1 placeholders and new declarations
 - [ ] Channel/verify fixture with `verify.Model`/`Spec` and `[channels] mode = "realtime"` gate tests
+- [ ] Generated app fixture uses DX-01 single-declaration route table and handler-owned signature without duplicate declarations
 - [ ] Deterministic in-memory transport/layers (`Http.Memory`, `SessionStore.Memory`, `Crypto.Memory`, `Hub.Memory`, `Telemetry.Memory`, fixed clock/RNG/MemFs)
 - [ ] Bootstrap/deprecation fixtures for `app/startup.blood`, custom opt-out, warning/error diagnostics
 - [ ] Benchmark/record hardening defaults in docs/config templates

@@ -3,17 +3,17 @@ gsd_state_version: "1.0"
 current_phase: 2
 current_phase_name: HTTP, Routing, and Channels
 status: planning
-stopped_at: Phase 2 context gathered
-last_updated: "2026-12-26T20:24:36.119Z"
-last_activity: 2026-12-26
-last_activity_desc: Phase 01 complete, transitioned to Phase 2
-state_head: 6e1459dfa41c44baed3f9e965cf1186464ca2c6e
+stopped_at: Phase 2 context updated for DX-01 and TOOL-01
+last_updated: "2026-12-26T21:18:02.778Z"
+last_activity: 2026-12-27
+state_head: d7f2e0933b13c4faa06b6f2de08e901568805f49
 progress:
   total_phases: 12
   completed_phases: 1
   total_plans: 7
   completed_plans: 7
   percent: 8
+last_activity_desc: Phase 01 complete, transitioned to Phase 2
 ---
 
 # Project State
@@ -30,7 +30,7 @@ See: .planning/PROJECT.md (updated 2026-12-26)
 Phase: 2 — HTTP, Routing, and Channels
 Plan: Not started
 Status: Ready to plan
-Last activity: 2026-12-26 — Phase 01 complete, transitioned to Phase 2
+Last activity: 2026-12-27
 
 Progress: [█░░░░░░░░░] 8%
 
@@ -46,6 +46,7 @@ Progress: [█░░░░░░░░░] 8%
 | Phase | Plans | Total | Avg/Plan |
 |-------|-------|-------|----------|
 | 01 | 7 | - | - |
+| 02 | 0 | - | - |
 
 **Recent Trend:**
 - Last 5 plans: -
@@ -96,6 +97,15 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-26T20:24:36.073Z
-Stopped at: Phase 2 context gathered
+Last session: 2026-12-26T21:18:02.707Z
+Stopped at: Phase 2 context updated for DX-01 and TOOL-01
 Resume file: /home/dzmitry/Coding/kardio/.planning/phases/02-http-routing-and-channels/02-CONTEXT.md
+
+## Rebuild Log
+
+- timestamp: 2026-12-26T21:14:58.390Z
+  kind: by-phase-table-reconciled
+  section: ## Performance Metrics
+  before: | Phase | Plans | Total | Avg/Plan | \n |-------|-------|-------|----------| \n | 01 | 7 | - | - |
+  after: | Phase | Plans | Total | Avg/Plan | \n |-------|-------|-------|----------| \n | 01 | 7 | - | - | \n | 02 | 0 | - | - |
+  reason: phase dirs on disk are canonical; rows for missing phases dropped, missing phases added
