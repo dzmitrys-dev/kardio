@@ -1,6 +1,12 @@
 # Kardio CLI contract
 
-Status: **planned** (the CLI binary is not implemented yet; this is the design contract for Phase 1).
+Status: **in progress**. This file is the contract; the implementation follows it.
+
+- **Implemented:** `new`, `gen` (action, model, job, channel, resource), `check`, `map`, `routes`,
+  `sync`.
+- **Planned:** `test`, `db`, `dev`, `build` and everything under
+  [Later-phase commands and flags](#later-phase-commands-and-flags-phase-2). Of these, `kardio test`
+  belongs to Phase 1. A planned command does not run yet.
 
 Binary name: `kardio`.
 
@@ -20,29 +26,35 @@ Binary name: `kardio`.
 
 ## Commands
 
-### `kardio new <app> [--db sqlite|postgres] [--dry-run] [--json]`
+### `kardio new <app> [--mode fullstack|api] [--db sqlite|postgres] [--dry-run] [--json]`
 
-Creates in `<app>/`:
+Defaults to `--mode fullstack`. Creates in `<app>/`:
 
-- `kardio.toml`;
-- `SKILLS.md`;
+- `kardio.toml` with `mode = "fullstack" | "api"`;
+- `SKILLS.md` tailored to the selected mode;
 - app tree (`app/routes.blood`, `app/actions/`, `app/models/`, `app/jobs/`);
+- in fullstack mode: `app/views/`, `app/assets/`, an HTML smoke route, and SEO/forms capabilities;
 - initial migration in `migrations/`;
 - smoke test in `tests/`.
 
-Refuses to overwrite a non-empty directory. With `--dry-run --json` returns the planned files
-(shape: [`../schemas/gen.schema.json`](../schemas/gen.schema.json) with `generator: "new"`).
+API mode omits `app/views/`, `app/assets/`, and SEO/form/session capabilities. Both modes share the
+same route/action/model/job layout, effects, tests, and CLI. Refuses to overwrite a non-empty
+directory. With `--dry-run --json` returns the planned files (shape:
+[`../schemas/gen.schema.json`](../schemas/gen.schema.json) with `generator: "new"`).
 
 ### `kardio check [PATH] [--json]`
 
 Incremental check:
 
 - Blood type/ownership check (`blood check` under the hood);
-- route table validity;
-- SQL fragments and schema against `migrations/`;
+- route table validity and hub/channel stream declarations;
+- SQL fragments, data-access style, and schema against `migrations/` (planned);
 - `needs` / `fails` contracts of handlers, jobs and models;
 - TLS boundary warnings for production profiles;
-- layout conventions (handlers in `app/actions/`, etc.).
+- layout conventions (handlers in `app/actions/`, routes only in `app/routes.blood`, mode-specific
+  layout);
+- fullstack view, form/session, and SEO metadata checks when `mode = "fullstack"`;
+- rejection of fullstack-only artifacts in `mode = "api"` apps.
 
 Output shape: [`../schemas/check.schema.json`](../schemas/check.schema.json).
 
@@ -83,9 +95,9 @@ Example:
 
 ### `kardio sync [--check] [--json]`
 
-Regenerates the machine-maintained sections of `SKILLS.md` from the project tree: routes, models,
-services, migration status, command cheatsheet. `--check` fails with exit `1` if the file would
-change. Output: `{ schema_version, command: "sync", ok, updated: bool, path }`.
+Regenerates the machine-maintained sections of `SKILLS.md` from the project tree: mode, routes,
+models, services, views/channels, migration status, command cheatsheet. `--check` fails with exit `1`
+if the file would change. Output: `{ schema_version, command: "sync", ok, updated: bool, path }`.
 
 ### `kardio test [TARGET...] [--changed] [--json]`
 
@@ -119,11 +131,13 @@ Failure entries include `test`, `file`, `line`, `message`, `minimized` (optional
 Kinds:
 
 - `action <Name>` — handler in `app/actions/`;
-- `model <Name> --fields "title:str,total:u64"` — model in `app/models/` + migration + test;
+- `model <Name> --fields "title:str,total:u64"` — model in `app/models/` + migration + test; in
+  `active_record` style also generates the model's typed query/save operations;
 - `job <Name>` — job in `app/jobs/`;
-- `channel <Name>` — channel declaration and handler;
+- `channel <Name>` — channel declaration, stream/subscription metadata, and handler;
 - `resource <Name> --fields "title:str,total:u64"` — model, migration, action(s), route entry,
-  smoke test and a property test scaffold.
+  smoke test and a property test scaffold; in fullstack mode also a typed view and page metadata,
+  while API mode stays JSON-only.
 
 Always safe for agents with `--dry-run --json`. Output shape:
 [`../schemas/gen.schema.json`](../schemas/gen.schema.json).
@@ -136,6 +150,9 @@ Writes atomically. Refuses to overwrite files the user edited since generation u
 - `rollback [--to VERSION]` — revert the latest (or down to) migration.
 - `status` — list applied/pending migrations and compare the live schema with
   `@derive(kardio.Table)` model definitions and `migrations/`.
+
+Migrations are shared by both `[db] style` values (`mapper` and `active_record`) and run through
+Blood's `sql.migrate`/`sql.Migration`.
 
 `status --json`:
 
@@ -155,13 +172,13 @@ Writes atomically. Refuses to overwrite files the user edited since generation u
 
 ### `kardio map [--json]`
 
-Returns routes, channels, models, jobs, migrations and the graph connecting them. Full schema:
-[`../schemas/map.schema.json`](../schemas/map.schema.json). Human mode prints a readable tree.
+Returns the app mode, routes, channels, models, jobs, migrations and the graph connecting them. Full
+schema: [`../schemas/map.schema.json`](../schemas/map.schema.json). Human mode prints a readable tree.
 
 ### `kardio routes [--json]`
 
-Lists routes and channels as compiled: method, path, handler, input/output type, `needs`, `fails`, and
-middleware.
+Lists routes, channels, and hub stream declarations as compiled: method/stream, path, handler,
+input/output type, `needs`, `fails`, mode metadata, and middleware.
 
 ### `kardio dev [--port N] [--profile dev]`
 
@@ -174,8 +191,88 @@ Interactive development loop:
 ### `kardio build --release [--target wasm32] [--out PATH]`
 
 Builds the app into a single release binary (or a `.wasm` module for pure handlers). Embeds
-migrations and static assets. Refuses production builds that enable direct TLS while Blood's TLS is
-unaudited, unless an explicit override is passed.
+migrations and fingerprinted fullstack assets (views, assets, and SEO metadata). Refuses production
+builds that enable direct TLS while Blood's TLS is unaudited, unless an explicit override is passed.
+
+## Later-phase commands and flags (Phase 2+)
+
+None of these is implemented yet. They were added by the batteries-included research and belong to
+roadmap phases 2–9.
+
+### `kardio check [--deploy] [--json]`
+
+Adds security/scope diagnostics: sharing/worker-reachable effects, auth/authz guards, CSRF/security
+headers, rate limits on auth routes, worker scope checks, and docs/schema contract checks. `--deploy`
+fails closed on insecure production defaults (placeholder secrets, insecure cookie/TLS/proxy
+settings, missing CSP/rate limits, weak crypto config) with stable codes and patch hints.
+
+### `kardio gen auth` / `kardio gen client ts`
+
+`kardio gen auth` scaffolds app-owned Blood routes/handlers/views/migrations/tests for register/
+login/logout/verify/reset/change-password, session management, default-deny guard, rate limits and
+optional magic-link/password/sudo mode using `kardio.Auth`/`kardio.SessionStore`/`kardio.Crypto`
+over Blood cryptography. `kardio gen client ts` generates a typed TypeScript client aligned with
+declared routes/channels/streams and OpenAPI.
+
+### `kardio db <seed|validate|diff|squash>`
+
+- `seed [--reset]` — idempotent seeds + generated factories/fixtures (seedable RNG, deterministic).
+- `validate` — migration checksum/integrity validation.
+- `diff` — schema diff between migrations/models and live schema.
+- `squash` — baseline/squash migrations with destructive-change warnings and rollback guidance.
+
+### `kardio worker` / `kardio schedule` / `kardio jobs`
+
+Production job runtime commands: durable DB-backed queue, failed-job table, retries/backoff/
+timeouts/heartbeat, concurrency caps, pause/resume/cancel/requeue/purge, DB leader lock for cron,
+unique/idempotency keys, job routing, continuations/checkpoints, and `kardio jobs` inspection/replay
+with `--json`.
+
+### `kardio doctor [--environment|--profile] [--json]`
+
+Validates config/profile merge, DB/migrations, storage/mail/queue/hub connectivity, asset manifest,
+and deploy preflight; exits non-zero on production blockers with stable JSON diagnostics.
+
+### `kardio console` / `kardio run` / `kardio eval`
+
+Execute against the app's real layers/profiles with deterministic test mode, read-only and JSON
+modes; no ambient global state.
+
+### `kardio query --read-only --json` / `kardio mcp`
+
+`kardio query` exposes `schema`/`models`/`explain` with pagination for agents; `kardio mcp` is a
+read-only MCP server over `map`/`check`/`routes`/`db status`/`query`/`explain`/traces. Generated
+`AGENTS.md`/`CLAUDE.md` stubs and `llms.txt` stay aligned with `SKILLS.md`.
+
+### `kardio build --release --allow-direct-tls`
+
+Explicit production override for direct TLS when the production profile sets `tls = "direct-dev"`/direct
+TLS; without it `kardio build --release` refuses (TLS-01/BUILD-03). Proxy-terminated TLS stays the
+default. `--target wasm32` names the pure-handler WASM build consistently (artifact target
+`wasm32-unknown-unknown`).
+
+### `kardio openapi` / `kardio ci`
+
+`kardio openapi` emits compile-time OpenAPI 3.1 plus problem+json schemas and versioned snapshots.
+`kardio ci` runs the local pipeline (`check`, `test --changed`, lint, drift, security audit,
+seed-smoke). Deploy artifacts (non-root multi-stage Dockerfile, systemd/Caddy/nginx examples,
+separate migrate command without auto-migrate on boot, asset manifest/SRI, reproducible builds) are
+generated by `kardio new`/`kardio gen` and documented with the zero-downtime/rollback recipe.
+
+### `kardio sync` browser client scope (Phase 7 extension)
+
+Existing `kardio sync` continues to refresh `SKILLS.md`; when an app declares channels/streams it
+also refreshes the generated minimal browser ES-module client at `app/assets/kardio-client.js`
+(marked generated section) with reconnect/heartbeat/typed payloads.
+
+### Admin panel (Phase 8)
+
+Fullstack apps configure `[admin]` in `kardio.toml` (`enabled`, `path`, `alpine = "csp"`, `audit`)
+and resources/widgets/actions in `app/admin/`. `kardio new`/`kardio gen` scaffold admin wiring;
+`kardio map --json` and `kardio sync` include admin resources/widgets/actions; `kardio check` reports
+missing auth/authz guards, unsafe masking/raw SQL, or admin artifacts in API-mode apps;
+`kardio build --release` embeds admin assets. Admin uses the CSP-safe Alpine build (`@alpinejs/csp`,
+no `unsafe-eval`) and the same transactions/audit as the app.
 
 ## Error output for agents
 

@@ -9,11 +9,35 @@ Kardio is a Blood web framework. The compilable seed is in `src/`; the target de
 - Before editing Blood code, read Blood's built-in skill:
   `~/.blood/toolchains/v0.0.23/share/skill/SKILL.md` (or run `blood guide language`,
   `blood guide effects`, `blood guide testing`).
+- Every UI task — UI-SPEC, admin panel, fullstack views, CLI presentation, design review — loads
+  `ui-ux-pro-max`: `/home/dzmitry/Coding/softchat/.claude/skills/ui-ux-pro-max/SKILL.md`; run its
+  `scripts/search.py` (`--design-system` first, then domain/UX queries) and apply the companion
+  anti-slop law
+  `/home/dzmitry/Coding/softchat/.claude/skills/anti-slop-design/references/anti-slop-law.md`.
 - Keep one canonical style: explicit `needs` / `fails`, validation through `where` refinements,
   services/layers instead of global state, tests through `provide { ... }`.
-- Blood 0.0.23 has no package-defined attributes/derives. Do not put `@kardio.*` or
-  `@derive(kardio.Table)` in `src/`; those are target-surface examples in docs only.
+- Do not put `@kardio.*` or `@derive(kardio.Table)` in `src/`; those are target-surface examples in
+  docs only. Blood 0.0.23 does support package-defined derives (`@deriver`), but derive versus
+  codegen for `kardio.Table` is an open decision (`docs/SPEC.md` §9): do not switch without approval.
 - JSON schemas in `schemas/` are stable contracts; bump `schema_version` for breaking changes.
+
+## Keep docs in step
+
+A change to user-visible behavior is done only when everything that describes it is updated in the
+same commit. Check each surface that exists:
+
+| Change | Update |
+|---|---|
+| CLI command, flag, exit code or output | `docs/CLI.md`, `README.md`, `templates/SKILLS.md`, `schemas/` |
+| Public API, syntax or generated layout | `README.md`, `docs/SPEC.md`, templates and their tests |
+| Feature becomes usable, or is dropped | status labels in `README.md`, `ROADMAP.md` and `templates/SKILLS.md` |
+| Blood upgrade or a limitation found or lifted | `docs/IMPLEMENTATION-NOTES.md`, this file |
+| Any of the above, once they exist | site pages in `site/`, recorded demos, `llms.txt`, `CHANGELOG.md` |
+
+- Never describe planned behavior as working; label it as planned.
+- Code examples in docs must pass `blood check`.
+- Prefer generating over hand-editing: regenerate `llms.txt`, demos and `GENERATED` blocks.
+- If a surface needs no change, say so in the summary instead of skipping it silently.
 
 ## Verify
 
