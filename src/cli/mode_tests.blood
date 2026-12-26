@@ -190,3 +190,115 @@ test "fullstack app with scaffold files passes mode checks" {
         // temp dir cleaned by the deferred close above
     }
 }
+
+priv fn md_replace_decl_line(text: str, prefix: str, replacement: str) -> str {
+    let out_lines: Vec<str> = []
+    for line in text.split("\n") {
+        if line.trim().starts_with(prefix) {
+            out_lines.push(replacement.clone())
+        } else {
+            out_lines.push(line.clone())
+        }
+    }
+    std.text.join(out_lines, "\n")
+}
+
+priv fn md_repeat(phrase: str, n: u64) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < n {
+        out.push(phrase)
+        i += 1
+    }
+    out
+}
+
+test "fullstack app missing view and asset reports view missing" {
+    provide { ToolRunner.Live, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-mode")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = md_new_app(t.path(), .Api)?
+        let toml_text = md_read(root, "kardio.toml")?
+        let edited = toml_text.replace("mode = \"api\"", "mode = \"fullstack\"")
+        md_write(root, "kardio.toml", edited)?
+        let cfg = load_config(root)?
+        assert cfg.mode == .Fullstack
+        let result = run_check(root, cfg, .None)?
+        assert !result.ok
+        let view_diag = md_dummy_diag()
+        for d in result.diagnostics.clone() {
+            if d.code == CODE_VIEW_MISSING && d.message == "fullstack app is missing app/views/index.blood" {
+                view_diag = d.clone()
+            }
+        }
+        assert view_diag.message == "fullstack app is missing app/views/index.blood"
+        assert view_diag.hint == .Some("Restore the fullstack scaffold or set mode = \"api\" in kardio.toml.")
+        let view_contract = md_contract(view_diag)
+        assert view_contract.kind == .View
+        assert view_contract.missing == ["app/views/index.blood"]
+        let found_css = false
+        for d in result.diagnostics.clone() {
+            if d.code == CODE_VIEW_MISSING && d.message == "fullstack app is missing app/assets/kardio.css" {
+                found_css = true
+            }
+        }
+        assert found_css
+        assert md_count(result.diagnostics, CODE_MODE_FULLSTACK_ARTIFACT) == 0
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "fullstack view missing metadata const reports seo missing" {
+    provide { ToolRunner.Live, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-mode")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = md_new_app(t.path(), .Fullstack)?
+        let view = md_read(root, "app/views/index.blood")?
+        let edited = md_replace_decl_line(view, "pub const PAGE_LANG", "// PAGE_LANG removed")
+        md_write(root, "app/views/index.blood", edited)?
+        let cfg = load_config(root)?
+        let result = run_check(root, cfg, .None)?
+        assert !result.ok
+        let diag = md_find(result.diagnostics, CODE_SEO_MISSING_METADATA)
+        assert diag.message == "view app/views/index.blood is missing PAGE_LANG"
+        assert diag.hint == .Some("Declare PAGE_TITLE, PAGE_DESCRIPTION, and PAGE_LANG in the view.")
+        let contract = md_contract(diag)
+        assert contract.kind == .Seo
+        assert contract.missing == ["PAGE_LANG"]
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "fullstack view metadata length rules are enforced" {
+    provide { ToolRunner.Live, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-mode")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = md_new_app(t.path(), .Fullstack)?
+        let view = md_read(root, "app/views/index.blood")?
+        let long_title = md_repeat("a", 60)
+        let title_line = "pub const PAGE_TITLE: str = \""
+        title_line.push(long_title)
+        title_line.push("\"")
+        let edited = md_replace_decl_line(view, "pub const PAGE_TITLE", title_line)
+        edited = md_replace_decl_line(edited, "pub const PAGE_DESCRIPTION", "pub const PAGE_DESCRIPTION: str = \"too short\"")
+        md_write(root, "app/views/index.blood", edited)?
+        let cfg = load_config(root)?
+        let result = run_check(root, cfg, .None)?
+        assert !result.ok
+        let found_desc = false
+        let found_title = false
+        for d in result.diagnostics.clone() {
+            if d.code == CODE_SEO_INVALID_METADATA && d.message == "PAGE_DESCRIPTION must be 70-155 characters" {
+                found_desc = true
+                assert md_contract(d).kind == .Seo
+            }
+            if d.code == CODE_SEO_INVALID_METADATA && d.message == "PAGE_TITLE must be at most 59 characters" {
+                found_title = true
+                assert md_contract(d).kind == .Seo
+            }
+        }
+        assert found_desc
+        assert found_title
+        // temp dir cleaned by the deferred close above
+    }
+}

@@ -516,3 +516,74 @@ test "job fails diagnostic maps to declaration and round-trips" {
         // temp dir cleaned by the deferred close above
     }
 }
+
+priv fn ct_write_prod_toml(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    ct_write(root, "kardio.toml", "[app]\nname = \"myapp\"\nmode = \"fullstack\"\nprofile = \"prod\"\n\n[server]\ntls = \"proxy\"\nbind = \"127.0.0.1:4000\"\n\n[profiles.prod]\ntls = \"direct-dev\"\nbind = \"127.0.0.1:4000\"\n")?
+}
+
+priv fn ct_diag_before(a: Diagnostic, b: Diagnostic) -> bool {
+    if a.file != b.file {
+        return a.file < b.file
+    }
+    if a.line != b.line {
+        return a.line < b.line
+    }
+    if a.column != b.column {
+        return a.column < b.column
+    }
+    a.code <= b.code
+}
+
+test "mixed diagnostics sort by file line column code across sources" {
+    provide { ToolRunner.Live, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-check")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = ct_new_app(t.path(), .Fullstack)?
+        ct_write(root, "app/actions/extra.blood", "namespace app.actions\n\npub fn extra() -> u64 {\n    \"text\"\n}\n")?
+        ct_append(root, "app/routes.blood", "\n@kardio.get(\"/ghost\")\nfn ghost() -> str\n")?
+        ct_write_prod_toml(root)?
+        let cfg = load_config(root)?
+        assert cfg.profile == "prod"
+        let result = run_check(root, cfg, .None)?
+        assert !result.ok
+        assert result.summary.errors >= 2
+        assert result.summary.warnings >= 1
+        assert ct_conforms(result)
+        assert result.diagnostics.len() >= 3
+        assert result.diagnostics[0].file == "app/actions/extra.blood"
+        assert result.diagnostics[0].code == CODE_BLOOD_ERROR
+        let last = result.diagnostics[result.diagnostics.len() - 1].clone()
+        assert last.file == "kardio.toml"
+        assert last.code == CODE_TLS_DIRECT_IN_PROD
+        assert last.severity == .Warning
+        let i: u64 = 1
+        while i < result.diagnostics.len() {
+            assert ct_diag_before(result.diagnostics[i - 1].clone(), result.diagnostics[i].clone())
+            i += 1
+        }
+        let human = render_check_human(result, OutputStyle { width: 80, use_ansi: false })
+        assert human.contains("kardio.toml:1:1: warning [kardio::tls::direct_in_prod]")
+        assert human.contains("Summary: ")
+        assert human.contains("errors")
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "warnings only human summary keeps ok counts" {
+    provide { ToolRunner.Live, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-check")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = ct_new_app(t.path(), .Fullstack)?
+        ct_write_prod_toml(root)?
+        let cfg = load_config(root)?
+        let result = run_check(root, cfg, .None)?
+        assert result.ok
+        assert result.summary.errors == 0
+        assert result.summary.warnings == 1
+        assert ct_conforms(result)
+        let human = render_check_human(result, OutputStyle { width: 80, use_ansi: false })
+        assert human.contains("warning [kardio::tls::direct_in_prod]")
+        assert human.contains(", 0 errors, 1 warning,")
+        // temp dir cleaned by the deferred close above
+    }
+}

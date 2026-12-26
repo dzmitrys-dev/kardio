@@ -196,6 +196,60 @@ priv fn ck_capability_keys(root: str) -> Vec<str> needs { std.sys.Fs } fails { s
     keys
 }
 
+/// The `(value, line)` of a `pub const <name>: str = "<value>"` view
+/// metadata declaration, when the view declares it.
+priv fn ck_metadata_decl(text: str, name: str) -> Option<(str, u64)> {
+    let prefix_pub = "pub const "
+    prefix_pub.push(name)
+    let prefix_plain = "const "
+    prefix_plain.push(name)
+    let line_no: u64 = 0
+    for raw in text.lines() {
+        line_no += 1
+        let trimmed = raw.trim()
+        let is_decl = trimmed.starts_with(prefix_pub) || trimmed.starts_with(prefix_plain)
+        if is_decl {
+            let eq = try {
+                trimmed.find("=")?
+            } catch {
+                NotFound { .. } => 999999999,
+            }
+            if eq >= trimmed.len() {
+                return .Some(("", line_no))
+            }
+            let after = trimmed[eq + 1..].clone()
+            let open = try {
+                after.find("\"")?
+            } catch {
+                NotFound { .. } => 999999999,
+            }
+            if open >= after.len() {
+                return .Some(("", line_no))
+            }
+            let close = try {
+                after.find_from("\"", open + 1)?
+            } catch {
+                NotFound { .. } => 999999999,
+            }
+            if close >= after.len() {
+                return .Some(("", line_no))
+            }
+            return .Some((after[open + 1..close].clone(), line_no))
+        }
+    }
+    .None
+}
+
+priv fn ck_char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for c in s.chars() {
+        if c > 0 {
+            n += 1
+        }
+    }
+    n
+}
+
 /// Kardio's own check rules over the project tree: route table validity,
 /// layout conventions, and app-mode artifact rejection. Returns error
 /// diagnostics (warnings come from `tls_warnings`).
@@ -400,6 +454,91 @@ pub fn own_checks(root: str, config: ProjectConfig) -> Vec<Diagnostic> needs { s
                 .Some(ck_contract(.Mode, ["api"], ["fullstack"], [], [key.clone()])),
                 .Some(hint.clone()),
             ))
+        }
+    }
+
+    if config.mode == .Fullstack {
+        let view_hint = "Restore the fullstack scaffold or set mode = \"api\" in kardio.toml."
+        if !files.contains("app/views/index.blood") {
+            diags.push(ck_diag(
+                CODE_VIEW_MISSING.clone(),
+                "fullstack app is missing app/views/index.blood",
+                "app/views/index.blood",
+                1,
+                .Some(ck_contract(.View, ["app/views/index.blood"], [], ["app/views/index.blood"], [])),
+                .Some(view_hint.clone()),
+            ))
+        }
+        if !files.contains("app/assets/kardio.css") {
+            diags.push(ck_diag(
+                CODE_VIEW_MISSING.clone(),
+                "fullstack app is missing app/assets/kardio.css",
+                "app/assets/kardio.css",
+                1,
+                .Some(ck_contract(.View, ["app/assets/kardio.css"], [], ["app/assets/kardio.css"], [])),
+                .Some(view_hint.clone()),
+            ))
+        }
+        if files.contains("app/views/index.blood") {
+            match ck_read(root, "app/views/index.blood")? {
+                .Some(view_text) => {
+                    let seo_hint = "Declare PAGE_TITLE, PAGE_DESCRIPTION, and PAGE_LANG in the view."
+                    for name in ["PAGE_TITLE", "PAGE_DESCRIPTION", "PAGE_LANG"] {
+                        match ck_metadata_decl(view_text, name) {
+                            .Some(_) => {},
+                            .None => {
+                                let message = "view app/views/index.blood is missing "
+                                message.push(name)
+                                diags.push(ck_diag(
+                                    CODE_SEO_MISSING_METADATA.clone(),
+                                    message,
+                                    "app/views/index.blood",
+                                    1,
+                                    .Some(ck_contract(.Seo, [name.clone()], [], [name.clone()], [])),
+                                    .Some(seo_hint.clone()),
+                                ))
+                            },
+                        }
+                    }
+                    match ck_metadata_decl(view_text, "PAGE_DESCRIPTION") {
+                        .Some(decl) => {
+                            let n = ck_char_count(decl.0)
+                            if n < 70 || n > 155 {
+                                let found_text = ""
+                                std.text.push_u64(mut found_text, n)
+                                diags.push(ck_diag(
+                                    CODE_SEO_INVALID_METADATA.clone(),
+                                    "PAGE_DESCRIPTION must be 70-155 characters",
+                                    "app/views/index.blood",
+                                    decl.1,
+                                    .Some(ck_contract(.Seo, ["70-155 characters"], [found_text], [], [])),
+                                    .Some("Keep PAGE_DESCRIPTION between 70 and 155 characters."),
+                                ))
+                            }
+                        },
+                        .None => {},
+                    }
+                    match ck_metadata_decl(view_text, "PAGE_TITLE") {
+                        .Some(decl) => {
+                            let n = ck_char_count(decl.0)
+                            if n > 59 {
+                                let found_text = ""
+                                std.text.push_u64(mut found_text, n)
+                                diags.push(ck_diag(
+                                    CODE_SEO_INVALID_METADATA.clone(),
+                                    "PAGE_TITLE must be at most 59 characters",
+                                    "app/views/index.blood",
+                                    decl.1,
+                                    .Some(ck_contract(.Seo, ["<=59 characters"], [found_text], [], [])),
+                                    .Some("Shorten PAGE_TITLE to at most 59 characters."),
+                                ))
+                            }
+                        },
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
         }
     }
 

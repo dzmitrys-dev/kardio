@@ -1,0 +1,225 @@
+namespace kardio.cli
+
+priv fn tt_write(root: str, rel: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_atomic_text(std.path.join(root, rel), text)?
+}
+
+priv fn tt_read(root: str, rel: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(std.path.join(root, rel))?
+}
+
+priv fn tt_toml(profile: str, tls: str, bind: str) -> str {
+    let out = "[app]\nname = \"myapp\"\nmode = \"fullstack\"\nprofile = \""
+    out.push(profile)
+    out.push("\"\n\n[server]\ntls = \"proxy\"\nbind = \"127.0.0.1:4000\"\n\n[profiles.prod]\ntls = \"")
+    out.push(tls)
+    out.push("\"\nbind = \"")
+    out.push(bind)
+    out.push("\"\n")
+    out
+}
+
+priv fn tt_new_app(tpath: str, profile: str, tls: str, bind: str) -> str needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+    let root = std.path.join(tpath, "myapp")
+    let _ = run_new(root, "myapp", .Fullstack, "sqlite", false)?
+    tt_write(root, "kardio.toml", tt_toml(profile, tls, bind))?
+    root
+}
+
+priv fn tt_dummy_diag() -> Diagnostic {
+    Diagnostic {
+        code: "",
+        severity: .Note,
+        message: "",
+        file: "",
+        line: 1,
+        column: 1,
+        symbol: .None,
+        contract: .None,
+        hint: .None,
+        patch: .None,
+    }
+}
+
+priv fn tt_find(diags: Vec<Diagnostic>, code: str) -> Diagnostic {
+    for d in diags.clone() {
+        if d.code == code {
+            return d.clone()
+        }
+    }
+    tt_dummy_diag()
+}
+
+priv fn tt_contract(diag: Diagnostic) -> Contract {
+    match diag.contract.clone() {
+        .Some(c) => c,
+        .None => Contract {
+            kind: .Route,
+            expected: [],
+            found: [],
+            missing: [],
+            unexpected: [],
+        },
+    }
+}
+
+priv fn tt_patch_diff(diag: Diagnostic) -> str {
+    match diag.patch.clone() {
+        .Some(p) => p.diff.clone(),
+        .None => ""
+    }
+}
+
+priv fn tt_apply(original: str, patch_diff: str) -> str {
+    let applied = try {
+        (diff.apply_unified(std.bytes.of_str(original), std.bytes.of_str(patch_diff))?, true)
+    } catch {
+        diff.PatchError.NotAPatch => (std.bytes.Bytes.new(), false),
+        diff.PatchError.BadHunk { .. } => (std.bytes.Bytes.new(), false),
+        diff.PatchError.Mismatch { .. } => (std.bytes.Bytes.new(), false),
+        diff.PatchError.MultiFile { .. } => (std.bytes.Bytes.new(), false),
+    }
+    if !applied.1 {
+        return ""
+    }
+    let text = try {
+        (applied.0.to_str()?, true)
+    } catch {
+        std.Malformed { .. } => ("", false),
+    }
+    text.0
+}
+
+priv fn tt_count_occurrences(text: str, needle: str) -> u64 {
+    let n: u64 = 0
+    let from: u64 = 0
+    let done = false
+    while !done {
+        let at = try {
+            text.find_from(needle, from)?
+        } catch {
+            NotFound { .. } => 999999999,
+        }
+        if at >= text.len() {
+            done = true
+            continue
+        }
+        n += 1
+        from = at + needle.len()
+    }
+    n
+}
+
+test "prod direct tls warns with exact copy contract and applying patch" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-tls")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = tt_new_app(t.path(), "prod", "direct-dev", "127.0.0.1:4000")?
+        let cfg = load_config(root)?
+        let diags = tls_warnings(root, cfg)?
+        assert diags.len() == 1
+        let diag = tt_find(diags, CODE_TLS_DIRECT_IN_PROD)
+        assert diag.code == CODE_TLS_DIRECT_IN_PROD
+        assert diag.severity == .Warning
+        assert diag.file == "kardio.toml"
+        assert diag.line == 1
+        assert diag.column == 1
+        assert diag.message == "production profile enables direct TLS without a proxy"
+        assert diag.hint == .Some("Set tls = \"proxy\" in [profiles.prod] and terminate TLS at the reverse proxy.")
+        let contract = tt_contract(diag)
+        assert contract.kind == .Tls
+        assert contract.expected == ["proxy"]
+        assert contract.found == ["direct-dev"]
+        assert contract.missing.is_empty()
+        assert contract.unexpected.is_empty()
+        let original = tt_read(root, "kardio.toml")?
+        let patch_text = tt_patch_diff(diag)
+        assert patch_text.contains("--- a/kardio.toml")
+        assert patch_text.contains("+++ b/kardio.toml")
+        let applied = tt_apply(original, patch_text)
+        assert tt_count_occurrences(applied, "tls = \"proxy\"") == 2
+        assert applied.contains("bind = \"127.0.0.1:4000\"")
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "prod direct tls with nonloopback bind warns twice with patches" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-tls")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = tt_new_app(t.path(), "prod", "direct-dev", "0.0.0.0:4000")?
+        let cfg = load_config(root)?
+        let diags = tls_warnings(root, cfg)?
+        assert diags.len() == 2
+        let direct = tt_find(diags, CODE_TLS_DIRECT_IN_PROD)
+        assert direct.code == CODE_TLS_DIRECT_IN_PROD
+        let bind_diag = tt_find(diags, CODE_TLS_NONLOOPBACK_BIND)
+        assert bind_diag.code == CODE_TLS_NONLOOPBACK_BIND
+        assert bind_diag.severity == .Warning
+        assert bind_diag.message == "production profile binds plaintext HTTP to a non-loopback address without a proxy"
+        assert bind_diag.hint == .Some("Bind production to 127.0.0.1 or a Unix socket and terminate TLS at the reverse proxy.")
+        let contract = tt_contract(bind_diag)
+        assert contract.kind == .Tls
+        assert contract.expected == ["loopback"]
+        assert contract.found == ["0.0.0.0:4000"]
+        let original = tt_read(root, "kardio.toml")?
+        let applied = tt_apply(original, tt_patch_diff(bind_diag))
+        assert tt_count_occurrences(applied, "bind = \"127.0.0.1:4000\"") == 2
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "prod proxy with nonloopback bind emits no nonloopback warning" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-tls")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = tt_new_app(t.path(), "prod", "proxy", "0.0.0.0:4000")?
+        let cfg = load_config(root)?
+        let diags = tls_warnings(root, cfg)?
+        assert diags.is_empty()
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "prod proxy loopback bind is clean" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-tls")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = tt_new_app(t.path(), "prod", "proxy", "127.0.0.1:4000")?
+        let cfg = load_config(root)?
+        let diags = tls_warnings(root, cfg)?
+        assert diags.is_empty()
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "dev and test profiles never warn" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-tls")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = tt_new_app(t.path(), "dev", "direct-dev", "0.0.0.0:4000")?
+        let dev_cfg = load_config(root)?
+        assert tls_warnings(root, dev_cfg)?.is_empty()
+        tt_write(root, "kardio.toml", tt_toml("test", "direct-dev", "0.0.0.0:4000"))?
+        let test_cfg = load_config(root)?
+        assert tls_warnings(root, test_cfg)?.is_empty()
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "run check on prod direct tls app is ok with warnings" {
+    provide { ToolRunner.Live, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-tls")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = tt_new_app(t.path(), "prod", "direct-dev", "127.0.0.1:4000")?
+        let cfg = load_config(root)?
+        let result = run_check(root, cfg, .None)?
+        assert result.ok
+        assert result.summary.errors == 0
+        assert result.summary.warnings >= 1
+        let diag = tt_find(result.diagnostics, CODE_TLS_DIRECT_IN_PROD)
+        assert diag.code == CODE_TLS_DIRECT_IN_PROD
+        assert diag.severity == .Warning
+        // temp dir cleaned by the deferred close above
+    }
+}

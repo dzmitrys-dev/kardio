@@ -1,0 +1,215 @@
+namespace kardio.cli
+
+priv fn tl_find_or(s: str, needle: str, fallback: u64) -> u64 {
+    let pos = try {
+        s.find(needle)?
+    } catch {
+        NotFound { .. } => fallback,
+    }
+    pos
+}
+
+priv fn tl_parse_port(text: str) -> u64 {
+    let trimmed = text.trim()
+    let pair: (u64, bool) = try {
+        (std.num.parse_u64(trimmed)?, true)
+    } catch {
+        std.Malformed { .. } => (4000, false),
+        std.Overflow { .. } => (4000, false),
+    }
+    pair.0
+}
+
+priv fn tl_last_colon(s: str) -> u64 {
+    let last: u64 = 999999999
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        if s.byte(i) == ':' {
+            last = i
+        }
+        i += 1
+    }
+    last
+}
+
+/// Split an effective bind into `(host, port)`, handling `[ipv6]:port`
+/// brackets and defaulting the port to 4000.
+priv fn tl_parse_bind(bind: str) -> (str, u64) {
+    if bind.starts_with("[") {
+        let close = tl_find_or(bind, "]", 999999999)
+        if close < bind.len() {
+            let host = bind[1..close].clone()
+            let rest = bind[close + 1..].clone()
+            if rest.starts_with(":") {
+                return (host, tl_parse_port(rest[1..].clone()))
+            }
+            return (host, 4000)
+        }
+        return (bind.clone(), 4000)
+    }
+    if bind.starts_with("unix:") || bind.starts_with("/") {
+        return (bind.clone(), 4000)
+    }
+    let colon = tl_last_colon(bind)
+    if colon < bind.len() {
+        let host = bind[..colon].clone()
+        let port = tl_parse_port(bind[colon + 1..].clone())
+        return (host, port)
+    }
+    (bind.clone(), 4000)
+}
+
+priv fn tl_is_loopback(host: str) -> bool {
+    host == "127.0.0.1" || host == "localhost" || host == "::1"
+}
+
+/// Set a string key in TOML text preserving comments: `set_string_with`
+/// first, `set_value` as the fallback. `None` when both edits fail.
+priv fn tl_edit_string(text: str, path: str, value: str) -> Option<str> {
+    let first = try {
+        (toml.set_string_with(text, path, value, toml.Spec.V1_1)?, true)
+    } catch {
+        toml.EditError.Parse { .. } => ("", false),
+        toml.EditError.NotFound { .. } => ("", false),
+        toml.EditError.Conflict { .. } => ("", false),
+    }
+    if first.1 {
+        return .Some(first.0)
+    }
+    let quoted = "\""
+    quoted.push(value)
+    quoted.push("\"")
+    let second = try {
+        (toml.set_value(text, path, quoted)?, true)
+    } catch {
+        toml.EditError.Parse { .. } => ("", false),
+        toml.EditError.NotFound { .. } => ("", false),
+        toml.EditError.Conflict { .. } => ("", false),
+    }
+    if second.1 {
+        .Some(second.0)
+    } else {
+        .None
+    }
+}
+
+priv fn tl_diag(code: str, message: str, hint: str, expected: Vec<str>, found: Vec<str>, patch: Option<Patch>) -> Diagnostic {
+    Diagnostic {
+        code: code.clone(),
+        severity: .Warning,
+        message: message.clone(),
+        file: "kardio.toml",
+        line: 1,
+        column: 1,
+        symbol: .None,
+        contract: .Some(Contract {
+            kind: .Tls,
+            expected: expected.clone(),
+            found: found.clone(),
+            missing: [],
+            unexpected: [],
+        }),
+        hint: .Some(hint.clone()),
+        patch: patch.clone(),
+    }
+}
+
+priv fn tl_patch_for(text: str, toml_path: str, value: str) -> Option<Patch> {
+    match tl_edit_string(text, toml_path, value) {
+        .Some(edited) => make_verified_patch(text, edited, "kardio.toml"),
+        .None => .None,
+    }
+}
+
+priv fn tl_invalid(message: str) -> CliError {
+    CliError {
+        kind: .Config,
+        code: CODE_CONFIG_INVALID.clone(),
+        message: message.clone(),
+        hint: "fix the TOML syntax in kardio.toml",
+    }
+}
+
+priv fn tl_table(parsed: toml.Value, key: str) -> toml.Value {
+    match parsed.get_table(key) {
+        .Some(v) => v,
+        .None => toml.Value.Table { entries: [] },
+    }
+}
+
+/// Production TLS boundary warnings (TLS-01, D-15). The active profile
+/// comes from `[app] profile`; only `prod` warns. Effective `[server]`
+/// values are overridden by `[profiles.prod]` keys. Direct (non-proxy)
+/// TLS in prod warns with a `kardio.toml` patch; a non-loopback plaintext
+/// bind warns only when no proxy is declared (`tls != "proxy"`). Dev and
+/// test profiles never warn.
+pub fn tls_warnings(root: str, config: ProjectConfig) -> Vec<Diagnostic> needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+    if config.profile != "prod" {
+        return []
+    }
+    let path = std.path.join(root, "kardio.toml")
+    if !std.sys.Fs.exists(path)? {
+        return []
+    }
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.Malformed { .. } => fail tl_invalid("kardio.toml is not valid UTF-8"),
+        _ => ?,
+    }
+    let parsed = try {
+        toml.parse(text)?
+    } catch {
+        toml.Error { .. } => fail tl_invalid("kardio.toml is not valid TOML"),
+    }
+    let server = tl_table(parsed, "server")
+    let profiles = tl_table(parsed, "profiles")
+    let prod = tl_table(profiles, "prod")
+    let effective_tls = match prod.get_str("tls") {
+        .Some(s) => s,
+        .None => {
+            match server.get_str("tls") {
+                .Some(s) => s,
+                .None => "proxy",
+            }
+        },
+    }
+    let effective_bind = match prod.get_str("bind") {
+        .Some(s) => s,
+        .None => {
+            match server.get_str("bind") {
+                .Some(s) => s,
+                .None => "127.0.0.1:4000",
+            }
+        },
+    }
+    let diags: Vec<Diagnostic> = []
+    if effective_tls != "proxy" {
+        diags.push(tl_diag(
+            CODE_TLS_DIRECT_IN_PROD.clone(),
+            "production profile enables direct TLS without a proxy",
+            "Set tls = \"proxy\" in [profiles.prod] and terminate TLS at the reverse proxy.",
+            ["proxy"],
+            [effective_tls.clone()],
+            tl_patch_for(text, "profiles.prod.tls", "proxy"),
+        ))
+        let parsed_bind = tl_parse_bind(effective_bind)
+        let is_unix = effective_bind.starts_with("/") || effective_bind.starts_with("unix:")
+        if !is_unix && !tl_is_loopback(parsed_bind.0) {
+            let new_bind = "127.0.0.1:"
+            let port_text = ""
+            std.text.push_u64(mut port_text, parsed_bind.1)
+            new_bind.push(port_text)
+            diags.push(tl_diag(
+                CODE_TLS_NONLOOPBACK_BIND.clone(),
+                "production profile binds plaintext HTTP to a non-loopback address without a proxy",
+                "Bind production to 127.0.0.1 or a Unix socket and terminate TLS at the reverse proxy.",
+                ["loopback"],
+                [effective_bind.clone()],
+                tl_patch_for(text, "profiles.prod.bind", new_bind),
+            ))
+        }
+    }
+    diags
+}
