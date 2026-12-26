@@ -32,11 +32,11 @@ same commit. Check each surface that exists:
 | Public API, syntax or generated layout | `README.md`, `docs/SPEC.md`, templates and their tests |
 | Feature becomes usable, or is dropped | status labels in `README.md`, `ROADMAP.md` and `templates/SKILLS.md` |
 | Blood upgrade or a limitation found or lifted | `docs/IMPLEMENTATION-NOTES.md`, this file |
-| Any of the above, once they exist | site pages in `site/`, recorded demos, `llms.txt`, `CHANGELOG.md` |
+| Any of the above | `site/src/content/docs/`, `site/src/data/status.ts`, `npm run record` in `site/` (see `site/README.md`); `CHANGELOG.md` once it exists |
 
 - Never describe planned behavior as working; label it as planned.
 - Code examples in docs must pass `blood check`.
-- Prefer generating over hand-editing: regenerate `llms.txt`, demos and `GENERATED` blocks.
+- Prefer generating over hand-editing: `npm run record` refreshes demos, the site build writes `llms.txt`, `kardio sync` fills `GENERATED` blocks.
 - If a surface needs no change, say so in the summary instead of skipping it silently.
 
 ## Verify

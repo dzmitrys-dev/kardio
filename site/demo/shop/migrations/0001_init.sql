@@ -1,0 +1,1 @@
+CREATE TABLE health_reports (id INTEGER PRIMARY KEY, status TEXT NOT NULL);

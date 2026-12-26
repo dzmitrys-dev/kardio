@@ -258,10 +258,12 @@ stable JSON shapes are defined there and in [`schemas/`](schemas).
 git clone https://github.com/dzmitrys-dev/kardio.git
 cd kardio
 
+blood pkg fetch   # once, downloads the pinned dependencies
 blood check
 blood test
 blood lint
 
+# needs Clang 16+ and LLD
 blood build kardio.cli.main -o ./kardio-bin
 ./kardio-bin new myapp --dry-run
 ```
@@ -282,6 +284,7 @@ The seed library exports:
 .
 ├── package.blood              Blood package manifest (library `kardio`)
 ├── bin/kardio.blood           CLI entry point
+├── site/                      website and docs, https://dzmitrys-dev.github.io/kardio/
 ├── src/                       v0 seed library and tests
 │   └── cli/                   `kardio` CLI implementation and tests
 ├── docs/
