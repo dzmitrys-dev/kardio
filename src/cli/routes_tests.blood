@@ -1,0 +1,338 @@
+namespace kardio.cli
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RtApp {
+    pub name: str,
+    pub profile: str,
+    pub mode: str,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RtRoute {
+    pub method: str,
+    pub path: str,
+    pub handler: str,
+    pub file: str,
+    pub input_type: Option<str>,
+    pub output_type: Option<str>,
+    pub needs: Vec<str>,
+    pub fails: Vec<str>,
+    pub middleware: Vec<str>,
+    pub mode: str,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RtChannel {
+    pub path: str,
+    pub handler: str,
+    pub file: str,
+    pub event_type: Option<str>,
+    pub needs: Vec<str>,
+    pub fails: Vec<str>,
+    pub middleware: Vec<str>,
+    pub mode: str,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RtStream {
+    pub path: str,
+    pub handler: str,
+    pub file: str,
+    pub event_type: Option<str>,
+    pub mode: str,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RtResult {
+    pub schema_version: str,
+    pub command: str,
+    pub ok: bool,
+    pub app: RtApp,
+    pub routes: Vec<RtRoute>,
+    pub channels: Vec<RtChannel>,
+    pub streams: Vec<RtStream>,
+}
+
+priv fn rt_dummy_result() -> RtResult {
+    RtResult {
+        schema_version: "",
+        command: "",
+        ok: false,
+        app: RtApp { name: "", profile: "", mode: "" },
+        routes: [],
+        channels: [],
+        streams: [],
+    }
+}
+
+priv fn rt_conforms(result: RoutesResult) -> bool {
+    let encoded = std.json.encode(result)
+    let decoded = try {
+        (std.json.decode<RtResult>(encoded)?, true)
+    } catch {
+        std.json.Bad { .. } => (rt_dummy_result(), false),
+    }
+    decoded.1 && decoded.0.routes.len() == result.routes.len() && decoded.0.channels.len() == result.channels.len() && decoded.0.streams.len() == result.streams.len() && decoded.0.app.mode == result.app.mode
+}
+
+priv fn rt_write(root: str, rel: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_atomic_text(std.path.join(root, rel), text)?
+}
+
+priv fn rt_make_fixture(tpath: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = std.path.join(tpath, "proj")
+    std.sys.Fs.make_dir_all(root)?
+    rt_write(root, "kardio.toml", "[app]\nname = \"fixture\"\nmode = \"fullstack\"\nprofile = \"dev\"\n")?
+    rt_write(root, "app/routes.blood", "middleware \"auth\" {\n@kardio.post(\"/invoices\")\nfn create_invoice(body: app.Invoice) -> app.Invoice\nmiddleware \"metrics\" {\n@kardio.channel(\"/chat\")\nfn chat(id: str) -> app.ChatEvent\n}\n@kardio.channel(\"/alerts\")\nfn alerts(id: str) -> app.AlertEvent\n}\n@kardio.stream(\"/feed\")\nfn feed() -> app.FeedEvent\n@kardio.channel(\"/public\")\nfn public_chat(id: str) -> app.PublicEvent\n\n@kardio.get(\"/health\")\nfn health() -> app.Health\n\n@kardio.get(\"/\")\nfn index() -> str\n")?
+    rt_write(root, "app/actions/create_invoice.blood", "namespace app.actions\n\npub fn create_invoice(body: app.Invoice) -> app.Invoice\n    needs { kardio.Queue, kardio.Db }\n    fails { kardio.QueueError, kardio.DbError }\n{\n    body\n}\n")?
+    rt_write(root, "app/actions/chat.blood", "namespace app.actions\n\npub fn chat(id: str) -> app.ChatEvent\n    needs { kardio.Hub }\n    fails { kardio.HubError }\n{\n    app.ChatEvent { message: id }\n}\n")?
+    rt_write(root, "app/actions/alerts.blood", "namespace app.actions\n\npub fn alerts(id: str) -> app.AlertEvent {\n    app.AlertEvent { message: id }\n}\n")?
+    rt_write(root, "app/actions/public_chat.blood", "namespace app.actions\n\npub fn public_chat(id: str) -> app.PublicEvent {\n    app.PublicEvent { message: id }\n}\n")?
+    rt_write(root, "app/actions/feed.blood", "namespace app.actions\n\npub fn feed() -> app.FeedEvent {\n    app.FeedEvent { message: \"\" }\n}\n")?
+    rt_write(root, "app/actions/health.blood", "namespace app.actions\n\npub fn health() -> app.Health {\n    app.Health { id: 0, status: \"ok\" }\n}\n")?
+    rt_write(root, "app/actions/index.blood", "namespace app.actions\n\npub fn index() -> str {\n    \"home\"\n}\n")?
+    root
+}
+
+priv fn rt_route(routes: Vec<RouteInfo>, path: str, method: str) -> RouteInfo {
+    for r in routes {
+        if r.path == path && r.method == method {
+            return r.clone()
+        }
+    }
+    RouteInfo {
+        method: "",
+        path: "",
+        handler: "",
+        file: "",
+        input_type: .None,
+        output_type: .None,
+        needs: [],
+        fails: [],
+        tables: [],
+        jobs: [],
+        middleware: [],
+    }
+}
+
+priv fn rt_channel(channels: Vec<ChannelInfo>, path: str) -> ChannelInfo {
+    for c in channels {
+        if c.path == path {
+            return c.clone()
+        }
+    }
+    ChannelInfo {
+        path: "",
+        handler: "",
+        file: "",
+        event_type: .None,
+        needs: [],
+        fails: [],
+        middleware: [],
+    }
+}
+
+priv fn rt_has_box_glyph(s: str) -> bool {
+    for c in s.chars() {
+        if c == 9474 || c == 9472 || c == 9492 || c == 9564 || c == 9484 || c == 9565 || c == 9524 || c == 9500 {
+            return true
+        }
+    }
+    false
+}
+
+test "generated fullstack routes carry mode and exact shape" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-routes")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = std.path.join(t.path(), "fsapp")
+        let gen = run_new(root, "fsapp", .Fullstack, "sqlite", false)?
+        assert gen.files.len() == 17
+        let cfg = load_config(root)?
+        let result = build_routes_result(analyze_project(root, cfg)?)
+        assert result.schema_version == "1"
+        assert result.command == "routes"
+        assert result.ok
+        assert result.app.name == "fsapp"
+        assert result.app.profile == "dev"
+        assert result.app.mode == "fullstack"
+        assert rt_conforms(result)
+        assert result.routes.len() == 2
+        assert result.routes[0].method == "GET"
+        assert result.routes[0].path == "/"
+        assert result.routes[0].handler == "index"
+        assert result.routes[0].file == "app/routes.blood"
+        assert result.routes[0].input_type.is_none()
+        assert result.routes[0].output_type == .Some("str")
+        assert result.routes[0].needs.is_empty()
+        assert result.routes[0].fails.is_empty()
+        assert result.routes[0].middleware.is_empty()
+        assert result.routes[0].mode == "fullstack"
+        assert result.routes[1].path == "/health"
+        assert result.routes[1].handler == "health"
+        assert result.routes[1].output_type == .Some("app.Health")
+        assert result.routes[1].mode == "fullstack"
+        assert result.channels.is_empty()
+        assert result.streams.is_empty()
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "api generated routes report api mode per route" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-routes")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = std.path.join(t.path(), "apiapp")
+        let gen = run_new(root, "apiapp", .Api, "sqlite", false)?
+        assert gen.files.len() == 14
+        let cfg = load_config(root)?
+        let result = build_routes_result(analyze_project(root, cfg)?)
+        assert result.app.mode == "api"
+        assert result.routes.len() == 1
+        assert result.routes[0].path == "/health"
+        assert result.routes[0].mode == "api"
+        assert result.channels.is_empty()
+        assert result.streams.is_empty()
+        assert rt_conforms(result)
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "fixture routes preserve nested middleware on routes and channels" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-routes")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = rt_make_fixture(t.path())?
+        let cfg = load_config(root)?
+        let graph = analyze_project(root, cfg)?
+        let result = build_routes_result(graph)
+        assert rt_conforms(result)
+        assert result.routes.len() == 3
+        assert result.routes[0].path == "/"
+        assert result.routes[1].path == "/health"
+        assert result.routes[2].path == "/invoices"
+        assert result.routes[2].method == "POST"
+        assert result.routes[2].middleware == ["auth"]
+        assert result.routes[2].input_type == .Some("app.Invoice")
+        assert result.routes[2].output_type == .Some("app.Invoice")
+        assert result.routes[2].needs == ["kardio.Db", "kardio.Queue"]
+        assert result.routes[2].fails == ["kardio.DbError", "kardio.QueueError"]
+        assert result.routes[2].mode == "fullstack"
+        let post = rt_route(graph.routes, "/invoices", "POST")
+        assert post.middleware == ["auth"]
+        assert result.channels.len() == 3
+        assert result.channels[0].path == "/alerts"
+        assert result.channels[1].path == "/chat"
+        assert result.channels[2].path == "/public"
+        let chat = rt_channel(result_channels(graph), "/chat")
+        assert chat.middleware == ["auth", "metrics"]
+        assert chat.handler == "chat"
+        assert chat.event_type == .Some("app.ChatEvent")
+        assert chat.needs == ["kardio.Hub"]
+        assert chat.fails == ["kardio.HubError"]
+        let alerts = rt_channel(result_channels(graph), "/alerts")
+        assert alerts.middleware == ["auth"]
+        assert alerts.event_type == .Some("app.AlertEvent")
+        assert alerts.needs.is_empty()
+        let public_ch = rt_channel(result_channels(graph), "/public")
+        assert public_ch.middleware.is_empty()
+        assert result.streams.len() == 1
+        assert result.streams[0].path == "/feed"
+        assert result.streams[0].handler == "feed"
+        assert result.streams[0].event_type == .Some("app.FeedEvent")
+        assert result.streams[0].mode == "fullstack"
+        let encoded = std.json.encode(result.clone())
+        let again = std.json.encode(build_routes_result(analyze_project(root, load_config(root)?)?))
+        assert again == encoded
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+priv fn result_channels(graph: ProjectGraph) -> Vec<ChannelInfo> {
+    graph.channels.clone()
+}
+
+test "routes supplement fills empty channel needs from compiler outline" {
+    provide { std.sys.Host, ToolRunner.Fake } {
+        let t = std.r#test.TempDir.with_prefix("kardio-routes")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = rt_make_fixture(t.path())?
+        ToolScript.queue(root, "blood", ["map", "--json", "--outline"], ToolOutput {
+            code: 0,
+            stdout: "[{\"name\":\"app.actions.alerts\",\"kind\":\"fn\",\"file\":\"app/actions/alerts.blood\",\"sig\":\"pub fn alerts(id: str) -> app.AlertEvent needs { kardio.Hub } fails { kardio.HubError }\"},{\"name\":\"app.actions.chat\",\"kind\":\"fn\",\"file\":\"app/actions/chat.blood\",\"sig\":\"pub fn chat(id: str) -> app.ChatEvent needs { kardio.Cache } fails { kardio.CacheError }\"}]",
+            stderr: "",
+        })
+        ToolScript.queue(root, "blood", ["map", "--json", "--deps"], ToolOutput {
+            code: 0,
+            stdout: "{\"modules\":[],\"deps\":[],\"outline\":[]}",
+            stderr: "",
+        })
+        let cfg = load_config(root)?
+        let graph = analyze_project(root, cfg)?
+        let supplemented = supplement_compiler_data(root, move graph)
+        let result = build_routes_result(supplemented)
+        assert result.channels.len() == 3
+        let alerts = rt_channel(supplemented.channels, "/alerts")
+        assert alerts.needs == ["kardio.Hub"]
+        assert alerts.fails == ["kardio.HubError"]
+        let chat = rt_channel(supplemented_channels(supplemented), "/chat")
+        assert chat.needs == ["kardio.Hub"]
+        assert chat.fails == ["kardio.HubError"]
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+priv fn supplemented_channels(graph: ProjectGraph) -> Vec<ChannelInfo> {
+    graph.channels.clone()
+}
+
+test "human routes renderer matches JSON order with empty section copy" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-routes")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = std.path.join(t.path(), "fsapp")
+        let gen = run_new(root, "fsapp", .Fullstack, "sqlite", false)?
+        assert gen.files.len() == 17
+        let cfg = load_config(root)?
+        let result = build_routes_result(analyze_project(root, cfg)?)
+        let plain = OutputStyle { width: 80, use_ansi: false }
+        let text = render_routes_human(result, plain)
+        assert text.contains("app: fsapp")
+        assert text.contains("\n    mode: fullstack")
+        assert text.contains("\n    GET / -> index")
+        assert text.contains("\n        mode: fullstack")
+        assert text.contains("\n    No channels declared in app/routes.blood.")
+        assert text.contains("\n    No streams declared in app/routes.blood.")
+        assert !contains_esc(text)
+        assert !rt_has_box_glyph(text)
+        assert render_routes_human(result, plain) == text
+        let styled = render_routes_human(result, OutputStyle { width: 80, use_ansi: true })
+        assert styled.contains("\x1b[1mroutes:")
+        assert styled.contains("\x1b[1mapp:")
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "human routes renderer lists fixture channels and streams indented" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-routes")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = rt_make_fixture(t.path())?
+        let cfg = load_config(root)?
+        let result = build_routes_result(analyze_project(root, cfg)?)
+        let text = render_routes_human(result, OutputStyle { width: 80, use_ansi: false })
+        assert text.contains("\n    CHANNEL /chat -> chat")
+        assert text.contains("\n    CHANNEL /alerts -> alerts")
+        assert text.contains("\n    STREAM /feed -> feed")
+        assert text.contains("\n        middleware: auth, metrics")
+        assert !text.contains("No channels declared")
+        assert !text.contains("No streams declared")
+        assert !rt_has_box_glyph(text)
+        // temp dir cleaned by the deferred close above
+    }
+}
