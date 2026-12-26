@@ -1,0 +1,236 @@
+namespace kardio.cli
+
+/// Planned file action in a `gen.schema.json` result.
+@derive(Copy, Show, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum GenAction {
+    Create,
+    Update,
+    Skip,
+}
+
+/// Stable `gen.schema.json` spelling of a planned action.
+pub fn gen_action_str(action: GenAction) -> str {
+    match action {
+        .Create => "create",
+        .Update => "update",
+        .Skip => "skip",
+    }
+}
+
+/// One planned file in a `new`/`gen` result (schemas/gen.schema.json).
+@derive(std.Json)
+pub struct GenFile {
+    pub path: str,
+    pub action: GenAction,
+    pub language: str,
+    pub diff: str,
+}
+
+/// Per-action counts in a `new`/`gen` result.
+@derive(Copy, std.Json)
+pub struct GenSummary {
+    pub created: u64,
+    pub updated: u64,
+    pub skipped: u64,
+}
+
+/// Schema-versioned result emitted by `kardio new` (and later `kardio gen`).
+@derive(std.Json)
+pub struct GenResult {
+    pub schema_version: str,
+    pub command: str,
+    pub generator: str,
+    pub target: str,
+    pub dry_run: bool,
+    pub files: Vec<GenFile>,
+    pub summary: GenSummary,
+    pub next_commands: Vec<str>,
+}
+
+/// One file chosen by the planner before any write happens.
+@derive(Show, Eq)
+pub struct PlannedFile {
+    pub path: str,
+    pub language: str,
+    pub content: str,
+}
+
+priv fn invalid_value_error(message: str, hint: str) -> CliError {
+    CliError {
+        kind: .Usage,
+        code: CODE_USAGE_INVALID_VALUE.clone(),
+        message: message.clone(),
+        hint: hint.clone(),
+    }
+}
+
+priv fn language_for_path(path: str) -> str {
+    if path.ends_with(".blood") {
+        "blood"
+    } else if path.ends_with(".sql") {
+        "sql"
+    } else if path.ends_with(".toml") {
+        "toml"
+    } else if path.ends_with(".md") {
+        "markdown"
+    } else if path.ends_with(".css") {
+        "css"
+    } else {
+        "text"
+    }
+}
+
+priv fn planned_file(path: str, content: str) -> PlannedFile fails { CliError } {
+    let checked = safe_join(".", path)?
+    let safe_path = path.clone()
+    let _ = checked
+    PlannedFile {
+        path: safe_path,
+        language: language_for_path(path),
+        content: content.clone(),
+    }
+}
+
+priv fn render_for(template: str, app_name: str, mode: AppMode, db_driver: str, page_title: str, page_description: str) -> str {
+    let fullstack = mode == .Fullstack
+    render_template(template, app_name, app_mode_str(mode), "dev", db_driver, "mapper", fullstack, fullstack, fullstack, fullstack, fullstack, fullstack, page_title, page_description)
+}
+
+/// Unified diff that creates `path` with `content` (`--- /dev/null`).
+pub fn build_create_diff(path: str, content: str) -> str fails { std.sys.IoError } {
+    let label_b = "b/"
+    label_b.push(path)
+    let bytes = diff.format_unified(std.bytes.of_str(""), std.bytes.of_str(content), "/dev/null", label_b, 3)
+    let text = try { bytes.to_str()? } catch {
+        std.Malformed { .. } => fail std.sys.IoError { kind: .Invalid, path: path.clone() },
+    }
+    text
+}
+
+priv fn page_title_for(app_name: str) -> str {
+    let out = app_name.clone()
+    out.push(" - Kardio")
+    out
+}
+
+priv fn page_description_for(app_name: str) -> str {
+    let out = "Fullstack Kardio scaffold for "
+    out.push(app_name)
+    out.push(" with a health route and next commands.")
+    out
+}
+
+/// Plan every file `kardio new` would write, sorted by path. Every path is
+/// validated through `safe_join` and every template is rendered through
+/// `render_template` (no `{{` token may remain).
+pub fn plan_new(app_name: str, mode: AppMode, db_driver: str) -> Vec<PlannedFile> fails { CliError } {
+    if !validate_app_name(app_name) {
+        let m = "invalid app name \""
+        m.push(app_name)
+        m.push("\"")
+        fail invalid_value_error(m, "use 1-50 characters: a lowercase letter or digit, then lowercase letters, digits, '-' or '_'")
+    }
+    if db_driver != "sqlite" && db_driver != "postgres" {
+        let m = "invalid value \""
+        m.push(db_driver)
+        m.push("\" for --db")
+        fail invalid_value_error(m, "use --db sqlite or --db postgres")
+    }
+    let fullstack = mode == .Fullstack
+    let page_title = page_title_for(app_name)
+    let page_description = page_description_for(app_name)
+    let planned: Vec<PlannedFile> = []
+    planned.push(planned_file("package.blood", render_for(PKG_BLOOD, app_name, mode, db_driver, page_title, page_description))?)
+    planned.push(planned_file("kardio.toml", render_for(KARDIO_TOML, app_name, mode, db_driver, page_title, page_description))?)
+    planned.push(planned_file("SKILLS.md", render_for(SKILLS_MD, app_name, mode, db_driver, page_title, page_description))?)
+    planned.push(planned_file(".gitignore", render_for(GITIGNORE, app_name, mode, db_driver, page_title, page_description))?)
+    if fullstack {
+        planned.push(planned_file("app/routes.blood", render_for(ROUTES_BLOOD, app_name, mode, db_driver, page_title, page_description))?)
+        planned.push(planned_file("app/actions/index.blood", render_for(INDEX_ACTION, app_name, mode, db_driver, page_title, page_description))?)
+        planned.push(planned_file("app/views/index.blood", render_for(VIEW_INDEX, app_name, mode, db_driver, page_title, page_description))?)
+        planned.push(planned_file("app/assets/kardio.css", render_for(ASSETS_KARDIO_CSS, app_name, mode, db_driver, page_title, page_description))?)
+        planned.push(planned_file("app/generated/routes.blood", render_for(GENERATED_ROUTES, app_name, mode, db_driver, page_title, page_description))?)
+        planned.push(planned_file("tests/smoke_tests.blood", render_for(TESTS_SMOKE, app_name, mode, db_driver, page_title, page_description))?)
+    } else {
+        planned.push(planned_file("app/routes.blood", render_for(ROUTES_BLOOD_API, app_name, mode, db_driver, page_title, page_description))?)
+        planned.push(planned_file("app/generated/routes.blood", render_for(GENERATED_ROUTES_API, app_name, mode, db_driver, page_title, page_description))?)
+        planned.push(planned_file("tests/smoke_tests.blood", render_for(TESTS_SMOKE_API, app_name, mode, db_driver, page_title, page_description))?)
+    }
+    planned.push(planned_file("app/actions/health.blood", render_for(HEALTH_ACTION, app_name, mode, db_driver, page_title, page_description))?)
+    planned.push(planned_file("app/models/health.blood", render_for(HEALTH_MODEL, app_name, mode, db_driver, page_title, page_description))?)
+    planned.push(planned_file("app/generated/models.blood", render_for(GENERATED_MODELS, app_name, mode, db_driver, page_title, page_description))?)
+    planned.push(planned_file("app/generated/jobs.blood", render_for(GENERATED_JOBS, app_name, mode, db_driver, page_title, page_description))?)
+    planned.push(planned_file("app/jobs/placeholder.blood", render_for(JOBS_PLACEHOLDER, app_name, mode, db_driver, page_title, page_description))?)
+    planned.push(planned_file("migrations/0001_init.sql", render_for(MIGRATION_0001_INIT_SQL, app_name, mode, db_driver, page_title, page_description))?)
+    planned.push(planned_file("tests/prelude.blood", render_for(TESTS_PRELUDE, app_name, mode, db_driver, page_title, page_description))?)
+    for p in planned {
+        if p.content.contains("{{") {
+            let m = "unrendered template token in "
+            m.push(p.path)
+            fail CliError {
+                kind: .Internal,
+                code: CODE_INTERNAL_ERROR.clone(),
+                message: m,
+                hint: "report this internal error with the app name and mode you used",
+            }
+        }
+    }
+    planned.sort_by { a, b => a.path.cmp(b.path) }
+    planned
+}
+
+priv fn target_not_empty_error(app_name: str) -> CliError {
+    let m = "target directory "
+    m.push(app_name)
+    m.push(" is not empty")
+    CliError {
+        kind: .Config,
+        code: CODE_NEW_TARGET_NOT_EMPTY.clone(),
+        message: m,
+        hint: "Choose a directory that does not exist or is empty.",
+    }
+}
+
+/// Build the `kardio new` result for `target_root`. The target is resolved
+/// against the cwd and refused when non-empty (dry runs included). Writing
+/// planned files lands in Task 2; a dry run never writes anything.
+pub fn run_new(target_root: str, app_name: str, mode: AppMode, db_driver: str, dry_run: bool) -> GenResult needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+    let resolved_target = resolve_path_from_cwd(target_root)?
+    if std.sys.Fs.exists(resolved_target)? {
+        let entries = std.sys.Fs.list(resolved_target)?
+        if !entries.is_empty() {
+            fail target_not_empty_error(app_name)
+        }
+    }
+    let planned = plan_new(app_name, mode, db_driver)?
+    for p in planned {
+        let dest = safe_join(resolved_target, p.path)?
+        let _ = dest
+    }
+    let files: Vec<GenFile> = []
+    for p in planned {
+        let diff_text = build_create_diff(p.path, p.content)?
+        files.push(GenFile {
+            path: p.path.clone(),
+            action: .Create,
+            language: p.language.clone(),
+            diff: diff_text,
+        })
+    }
+    let created = files.len()
+    GenResult {
+        schema_version: "1",
+        command: "new",
+        generator: "new",
+        target: app_name.clone(),
+        dry_run,
+        files,
+        summary: GenSummary {
+            created,
+            updated: 0,
+            skipped: 0,
+        },
+        next_commands: ["kardio check --json", "kardio map --json", "kardio test --changed --json"],
+    }
+}

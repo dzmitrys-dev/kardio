@@ -26,8 +26,8 @@ priv fn make_style(is_tty: bool, json: bool) -> OutputStyle needs { std.sys.Env 
     )
 }
 
-priv fn emit_failure(args: Vec<str>, command: str, err: CliError) -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
-    if args_contain(args, "--json") {
+priv fn emit_failure_json(json: bool, command: str, err: CliError) -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    if json {
         write_error_envelope_json(command, err)?
     } else {
         std.sys.Stdio.eprintln(error_block(err, make_style(std.sys.Stdio.is_tty(2), false)))
@@ -35,7 +35,61 @@ priv fn emit_failure(args: Vec<str>, command: str, err: CliError) -> u8 needs { 
     exit_code(err.kind)
 }
 
-priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+priv fn emit_failure(args: Vec<str>, command: str, err: CliError) -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    emit_failure_json(args_contain(args, "--json"), command, err)?
+}
+
+priv fn run_new_command(pc: ParsedCommand) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let app_name = match pc.app_name {
+        .Some(s) => s.clone(),
+        .None => "",
+    }
+    let mode: AppMode = match pc.mode {
+        .Some(m) => if m == "api" { .Api } else { .Fullstack },
+        .None => .Fullstack,
+    }
+    let db = match pc.db {
+        .Some(d) => d.clone(),
+        .None => "sqlite",
+    }
+    let result = try { run_new(app_name, app_name, mode, db, pc.dry_run)? } catch {
+        CliError { kind, code, message, hint } => {
+            let err = CliError { kind, code, message, hint }
+            return emit_failure_json(pc.json, "new", err)?
+        },
+        _ => ?,
+    }
+    if pc.json {
+        emit_json(result)?
+        return 0
+    }
+    let style = make_style(std.sys.Stdio.is_tty(1), false)
+    let out = ""
+    let first = true
+    for f in result.files {
+        if !first {
+            out.push("\n\n")
+        }
+        first = false
+        out.push(render_file_block(gen_action_str(f.action), f.path, f.diff, style))
+    }
+    out.push("\n\nSummary: ")
+    out.push(count_label(result.summary.created, "created", "created"))
+    out.push(", ")
+    out.push(count_label(result.summary.updated, "updated", "updated"))
+    out.push(", ")
+    out.push(count_label(result.summary.skipped, "skipped", "skipped"))
+    out.push("\n\nNext commands:")
+    for cmd in result.next_commands {
+        out.push("\n    ")
+        out.push(cmd)
+    }
+    out.push("\n")
+    std.sys.Stdio.write_out(out)?
+    0
+}
+
+priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
     let parsed = try parse_args(args)
     match parsed {
         .Ok(pc) => {
@@ -44,16 +98,21 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env } fail
                 std.sys.Stdio.write_out(render_help(pc.help_topic, style.width))?
                 0
             } else {
-                let message = "command \""
-                message.push(command_name(pc.command))
-                message.push("\" is not implemented yet")
-                let err = CliError {
-                    kind: .Internal,
-                    code: CODE_INTERNAL_ERROR.clone(),
-                    message,
-                    hint: "run kardio --help to see available commands",
+                match pc.command {
+                    .New => run_new_command(pc)?,
+                    _ => {
+                        let message = "command \""
+                        message.push(command_name(pc.command))
+                        message.push("\" is not implemented yet")
+                        let err = CliError {
+                            kind: .Internal,
+                            code: CODE_INTERNAL_ERROR.clone(),
+                            message,
+                            hint: "run kardio --help to see available commands",
+                        }
+                        emit_failure(args, command_name(pc.command), err)?
+                    },
                 }
-                emit_failure(args, command_name(pc.command), err)?
             }
         },
         .Err(err) => emit_failure(args, envelope_command(args), err)?,
@@ -61,7 +120,7 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env } fail
 }
 
 /// Process entrypoint. Returns the exit status; never calls `std.os.exit`.
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     let args = std.os.args()
     let code = try {
         dispatch(args)?

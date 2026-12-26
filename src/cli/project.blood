@@ -1,0 +1,364 @@
+namespace kardio.cli
+
+/// Application mode selected with `--mode` and persisted in `kardio.toml`.
+@derive(Copy, Show, Eq)
+pub enum AppMode {
+    Fullstack,
+    Api,
+}
+
+/// Stable `kardio.toml` spelling of an app mode.
+pub fn app_mode_str(mode: AppMode) -> str {
+    match mode {
+        .Fullstack => "fullstack",
+        .Api => "api",
+    }
+}
+
+/// Project configuration read from `kardio.toml`.
+@derive(Show, Eq)
+pub struct ProjectConfig {
+    pub root: str,
+    pub name: str,
+    pub mode: AppMode,
+    pub profile: str,
+    pub db_driver: str,
+    pub db_style: str,
+    pub queue_driver: str,
+    pub channels_adapter: str,
+    pub views_enabled: bool,
+    pub assets_enabled: bool,
+    pub seo_enabled: bool,
+    pub forms_enabled: bool,
+    pub sessions_enabled: bool,
+    pub admin_enabled: bool,
+}
+
+priv fn is_lower_byte(b: u8) -> bool {
+    b >= 'a' && b <= 'z'
+}
+
+priv fn is_upper_byte(b: u8) -> bool {
+    b >= 'A' && b <= 'Z'
+}
+
+priv fn is_digit_byte(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+/// Valid app names match `^[a-z0-9][a-z0-9_-]*$` and are 1..=50 chars, so the
+/// generated page title `<app_name> - Kardio` stays at most 59 chars.
+pub fn validate_app_name(name: str) -> bool {
+    let n = name.len()
+    if n == 0 || n > 50 {
+        return false
+    }
+    let first = name.byte(0)
+    if !is_lower_byte(first) && !is_digit_byte(first) {
+        return false
+    }
+    let i: u64 = 1
+    while i < n {
+        let b = name.byte(i)
+        if !is_lower_byte(b) && !is_digit_byte(b) && b != '-' && b != '_' {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Valid type names match `^[A-Z][A-Za-z0-9]*$` and are 1..=50 chars, keeping
+/// generated fullstack resource view metadata within the same bounds.
+pub fn validate_type_name(name: str) -> bool {
+    let n = name.len()
+    if n == 0 || n > 50 {
+        return false
+    }
+    if !is_upper_byte(name.byte(0)) {
+        return false
+    }
+    let i: u64 = 1
+    while i < n {
+        let b = name.byte(i)
+        if !is_lower_byte(b) && !is_upper_byte(b) && !is_digit_byte(b) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Valid snake names match `^[a-z][a-z0-9_]*$`.
+pub fn validate_snake_name(name: str) -> bool {
+    let n = name.len()
+    if n == 0 {
+        return false
+    }
+    if !is_lower_byte(name.byte(0)) {
+        return false
+    }
+    let i: u64 = 1
+    while i < n {
+        let b = name.byte(i)
+        if !is_lower_byte(b) && !is_digit_byte(b) && b != '_' {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn lower_byte_str(b: u8) -> str {
+    let lower = "abcdefghijklmnopqrstuvwxyz"
+    let idx = (b - 'A').to_u64()
+    lower[idx..idx + 1].clone()
+}
+
+/// Convert a CamelCase identifier to snake_case (`HealthReport` becomes
+/// `health_report`, `HTTPReport` becomes `http_report`).
+pub fn to_snake_case(ident: str) -> str {
+    let out = ""
+    let n = ident.len()
+    let i: u64 = 0
+    while i < n {
+        let b = ident.byte(i)
+        if is_upper_byte(b) {
+            let prev_lower_or_digit = false
+            let prev_upper = false
+            if i > 0 {
+                let prev = ident.byte(i - 1)
+                prev_lower_or_digit = is_lower_byte(prev) || is_digit_byte(prev)
+                prev_upper = is_upper_byte(prev)
+            }
+            let next_lower = false
+            if i + 1 < n {
+                next_lower = is_lower_byte(ident.byte(i + 1))
+            }
+            if i > 0 && (prev_lower_or_digit || (prev_upper && next_lower)) {
+                out.push("_")
+            }
+            out.push(lower_byte_str(b))
+        } else {
+            out.push(ident[i..i + 1].clone())
+        }
+        i += 1
+    }
+    out
+}
+
+/// Default table name for a model type: snake_case plus a trailing `s`.
+pub fn table_name(type_name: str) -> str {
+    let out = to_snake_case(type_name)
+    out.push("s")
+    out
+}
+
+/// Resolve `path` against the current working directory. An empty path means
+/// the cwd itself; absolute paths pass through (folded); missing trailing
+/// components of not-yet-created targets stay folded.
+pub fn resolve_path_from_cwd(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path.is_empty() {
+        std.sys.Fs.resolve(".")?
+    } else {
+        std.sys.Fs.resolve(path)?
+    }
+}
+
+priv fn config_missing_error() -> CliError {
+    CliError {
+        kind: .Config,
+        code: CODE_CONFIG_MISSING.clone(),
+        message: "kardio.toml not found",
+        hint: "run this command inside a Kardio project or pass a path inside one",
+    }
+}
+
+/// Find the enclosing project root: resolve `start` against the cwd, then walk
+/// it and each parent until a directory containing `kardio.toml` is found.
+pub fn find_project_root(start: str) -> str needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+    let abs_start = resolve_path_from_cwd(start)?
+    loop (cur: str = abs_start) {
+        let config_path = std.path.join(cur, "kardio.toml")
+        if std.sys.Fs.exists(config_path)? {
+            break cur
+        }
+        let parent_result = try std.path.parent(cur)
+        let parent = match parent_result {
+            .Ok(p) => p,
+            .Err(std.NotFound { .. }) => fail config_missing_error(),
+        }
+        if parent.is_empty() || parent == cur {
+            fail config_missing_error()
+        }
+        continue(parent)
+    }
+}
+
+priv fn invalid_path_error(rel: str) -> CliError {
+    let m = "invalid path \""
+    m.push(rel)
+    m.push("\"")
+    CliError {
+        kind: .Usage,
+        code: CODE_USAGE_INVALID_VALUE.clone(),
+        message: m,
+        hint: "use a relative path that stays inside the target directory",
+    }
+}
+
+/// Join `rel` onto `root`, rejecting empty, absolute, and `..`-escaping paths
+/// so generated writes can never leave the target directory.
+pub fn safe_join(root: str, rel: str) -> str fails { CliError } {
+    if rel.is_empty() || rel.starts_with("/") {
+        fail invalid_path_error(rel)
+    }
+    for seg in rel.split("/") {
+        if seg.is_empty() || seg == ".." {
+            fail invalid_path_error(rel)
+        }
+    }
+    let normalized = std.path.normalize(rel)
+    if normalized.is_empty() || normalized == "." || normalized.starts_with("/") || normalized == ".." || normalized.starts_with("../") {
+        fail invalid_path_error(rel)
+    }
+    let joined = if root.is_empty() {
+        normalized.clone()
+    } else {
+        std.path.join(root, normalized)
+    }
+    if !root.is_empty() {
+        let rel_check = std.path.relative(root, joined)
+        if rel_check.starts_with("..") {
+            fail invalid_path_error(rel)
+        }
+    }
+    joined
+}
+
+priv fn opt_str(table: Option<toml.Value>, key: str, fallback: str) -> str {
+    match table {
+        .Some(v) => {
+            match v.get_str(key) {
+                .Some(s) => s,
+                .None => fallback.clone(),
+            }
+        },
+        .None => fallback.clone(),
+    }
+}
+
+priv fn opt_bool(table: Option<toml.Value>, key: str, fallback: bool) -> bool {
+    match table {
+        .Some(v) => {
+            match v.get_bool(key) {
+                .Some(b) => b,
+                .None => fallback,
+            }
+        },
+        .None => fallback,
+    }
+}
+
+priv fn base_name(path: str) -> str {
+    let parts = path.split("/")
+    let i = parts.len()
+    while i > 0 {
+        i -= 1
+        let part = parts.get_cloned(i) ?? ""
+        if !part.is_empty() && part != "." && part != ".." {
+            return part
+        }
+    }
+    ""
+}
+
+priv fn config_invalid_error(message: str) -> CliError {
+    CliError {
+        kind: .Config,
+        code: CODE_CONFIG_INVALID.clone(),
+        message: message.clone(),
+        hint: "fix the TOML syntax in kardio.toml",
+    }
+}
+
+/// Load `kardio.toml` under `root`. Missing or malformed files fail with the
+/// stable config codes (exit 2); absent keys take the template defaults.
+/// Capability flags keep explicit values when present so `kardio check` can
+/// reject fullstack-only flags enabled in api mode.
+pub fn load_config(root: str) -> ProjectConfig needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+    let config_path = std.path.join(root, "kardio.toml")
+    if !std.sys.Fs.exists(config_path)? {
+        let m = "kardio.toml not found in "
+        m.push(root)
+        fail CliError {
+            kind: .Config,
+            code: CODE_CONFIG_MISSING.clone(),
+            message: m,
+            hint: "run kardio new <app> to create a project or pass a path inside one",
+        }
+    }
+    let text = try { std.sys.Fs.read_text(config_path)? } catch {
+        std.Malformed { .. } => fail config_invalid_error("kardio.toml is not valid UTF-8"),
+        _ => ?,
+    }
+    let parsed = try { toml.parse(text)? } catch {
+        toml.Error { .. } => fail config_invalid_error("kardio.toml is not valid TOML"),
+    }
+    let app_table = parsed.get_table("app")
+    let db_table = parsed.get_table("db")
+    let queue_table = parsed.get_table("queue")
+    let channels_table = parsed.get_table("channels")
+    let cap_table = parsed.get_table("capabilities")
+    let admin_table = parsed.get_table("admin")
+    let mode_str = opt_str(app_table, "mode", "fullstack")
+    let mode: AppMode = if mode_str == "api" { .Api } else { .Fullstack }
+    let fullstack_default = mode == .Fullstack
+    let mut_name = opt_str(app_table, "name", "")
+    let name = if mut_name.is_empty() { base_name(root) } else { mut_name }
+    let admin_enabled = opt_bool(cap_table, "admin", opt_bool(admin_table, "enabled", fullstack_default))
+    ProjectConfig {
+        root: root.clone(),
+        name,
+        mode,
+        profile: opt_str(app_table, "profile", "dev"),
+        db_driver: opt_str(db_table, "driver", "sqlite"),
+        db_style: opt_str(db_table, "style", "mapper"),
+        queue_driver: opt_str(queue_table, "driver", "inline"),
+        channels_adapter: opt_str(channels_table, "adapter", "memory"),
+        views_enabled: opt_bool(cap_table, "views", fullstack_default),
+        assets_enabled: opt_bool(cap_table, "assets", fullstack_default),
+        seo_enabled: opt_bool(cap_table, "seo", fullstack_default),
+        forms_enabled: opt_bool(cap_table, "forms", fullstack_default),
+        sessions_enabled: opt_bool(cap_table, "sessions", fullstack_default),
+        admin_enabled,
+    }
+}
+
+priv fn walk_into(dir: str, root: str, mut acc: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(dir)?
+    for e in entries {
+        if e.hidden || e.name.starts_with(".") {
+            continue
+        }
+        if e.kind == .Symlink {
+            continue
+        }
+        let joined = std.path.join(dir, e.name)
+        if e.kind == .Dir {
+            walk_into(joined, root, mut acc)?
+        } else if e.kind == .File {
+            let rel = std.path.normalize(std.path.relative(root, joined))
+            acc.push(rel)
+        }
+    }
+}
+
+/// Every non-hidden, non-symlink file under `root`, as paths relative to
+/// `root`, sorted lexicographically.
+pub fn walk_project_files(root: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let acc: Vec<str> = []
+    walk_into(root, root, mut acc)?
+    let sorted = sorted_strings(acc.clone())
+    sorted
+}
