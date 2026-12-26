@@ -1,0 +1,712 @@
+namespace kardio.cli
+
+/// Diagnostic severity in a `kardio check` result.
+@derive(Copy, Show, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Severity {
+    Error,
+    Warning,
+    Note,
+}
+
+/// Kind of contract a diagnostic diff describes.
+@derive(Copy, Show, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ContractKind {
+    Needs,
+    Fails,
+    Route,
+    Sql,
+    Schema,
+    Tls,
+    Mode,
+    View,
+    Seo,
+    Hub,
+}
+
+/// Contract diff attached to a diagnostic: what was expected, what the
+/// declaration holds, and what is missing or unexpected.
+@derive(std.Json)
+pub struct Contract {
+    pub kind: ContractKind,
+    pub expected: Vec<str>,
+    pub found: Vec<str>,
+    pub missing: Vec<str>,
+    pub unexpected: Vec<str>,
+}
+
+/// An applyable unified-diff patch attached to a diagnostic.
+@derive(std.Json)
+pub struct Patch {
+    pub format: str,
+    pub diff: str,
+}
+
+/// One schema-versioned check diagnostic (`schemas/check.schema.json`).
+@derive(std.Json)
+pub struct Diagnostic {
+    pub code: str,
+    pub severity: Severity,
+    pub message: str,
+    pub file: str,
+    pub line: u64,
+    pub column: u64,
+    @std.Json(omit_empty)
+    pub symbol: Option<str>,
+    @std.Json(omit_empty)
+    pub contract: Option<Contract>,
+    @std.Json(omit_empty)
+    pub hint: Option<str>,
+    @std.Json(omit_empty)
+    pub patch: Option<Patch>,
+}
+
+/// Counts over one check run.
+@derive(Copy, std.Json)
+pub struct CheckSummary {
+    pub files: u64,
+    pub errors: u64,
+    pub warnings: u64,
+    pub checked_contracts: u64,
+}
+
+/// The `kardio check --json` result object.
+@derive(std.Json)
+pub struct CheckResult {
+    pub schema_version: str,
+    pub command: str,
+    pub ok: bool,
+    pub duration_ms: u64,
+    pub summary: CheckSummary,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+/// Structured subset of `blood check --json` output: the compiler emits
+/// rendered diagnostic strings, not structured objects.
+@derive(std.Json)
+pub struct BloodCheckJson {
+    pub ok: bool,
+    pub diagnostics: Vec<str>,
+}
+
+/// One parsed compiler diagnostic string.
+@derive(Show, Eq)
+pub struct ParsedBloodDiag {
+    pub blood_code: str,
+    pub message: str,
+    pub symbol: Option<str>,
+    pub file: str,
+    pub line: u64,
+    pub column: u64,
+    pub parseable: bool,
+}
+
+priv fn dg_find_or(s: str, needle: str, fallback: u64) -> u64 {
+    let pos = try {
+        s.find(needle)?
+    } catch {
+        NotFound { .. } => fallback,
+    }
+    pos
+}
+
+priv fn dg_parse_u64_or(text: str, fallback: u64) -> u64 {
+    let trimmed = text.trim()
+    let pair = try {
+        (std.num.parse_u64(trimmed)?, true)
+    } catch {
+        std.Malformed { .. } => (fallback, false),
+        std.Overflow { .. } => (fallback, false),
+    }
+    pair.0
+}
+
+priv fn dg_at_least_one(n: u64) -> u64 {
+    if n == 0 { 1 } else { n }
+}
+
+/// Parse a `file:line:column` location (split at the last two colons).
+/// Malformed pieces fall back to line/column 1.
+priv fn dg_parse_location(loc: str) -> (str, u64, u64) {
+    let prev: u64 = 999999999
+    let last: u64 = 999999999
+    let n = loc.len()
+    let i: u64 = 0
+    while i < n {
+        if loc.byte(i) == ':' {
+            prev = last
+            last = i
+        }
+        i += 1
+    }
+    if last >= n {
+        return (loc.clone(), 1, 1)
+    }
+    let column = dg_parse_u64_or(loc[last + 1..].clone(), 1)
+    if prev >= n {
+        return (loc[..last].clone(), 1, dg_at_least_one(column))
+    }
+    let line = dg_parse_u64_or(loc[prev + 1..last].clone(), 1)
+    (loc[..prev].clone(), dg_at_least_one(line), dg_at_least_one(column))
+}
+
+/// Byte index of the last occurrence of `needle` in `s`, or `fallback`.
+/// Boundary-guarded so multibyte text never traps the slice.
+priv fn dg_find_last_sub(s: str, needle: str, fallback: u64) -> u64 {
+    let last: u64 = fallback
+    let n = s.len()
+    let m = needle.len()
+    let i: u64 = 0
+    while i + m <= n {
+        if s.is_char_boundary(i) {
+            if s.is_char_boundary(i + m) {
+                if s[i..i + m] == needle {
+                    last = i
+                }
+            }
+        }
+        i += 1
+    }
+    last
+}
+
+/// Extract the first parenthesized token (no spaces) before the last
+/// ` at ` in a diagnostic header line.
+priv fn dg_extract_symbol(header: str) -> Option<str> {
+    let cutoff = dg_find_last_sub(header, " at ", header.len())
+    let from: u64 = 0
+    let done = false
+    while !done {
+        let open = try {
+            header.find_from("(", from)?
+        } catch {
+            NotFound { .. } => 999999999,
+        }
+        if open >= header.len() {
+            done = true
+            continue
+        }
+        let close = try {
+            header.find_from(")", open + 1)?
+        } catch {
+            NotFound { .. } => 999999999,
+        }
+        if close >= header.len() {
+            done = true
+            continue
+        }
+        if open < cutoff {
+            let cand = header[open + 1..close].clone()
+            if !cand.is_empty() && !cand.contains(" ") && !cand.contains("(") {
+                return .Some(cand.clone())
+            }
+        }
+        from = close + 1
+    }
+    .None
+}
+
+/// Parse one rendered compiler diagnostic (`[check] rejected <code>: ...`
+/// or `[load] rejected <code>: ...`, with a `--> file:line:column` line).
+/// Unparseable strings keep their text verbatim with an empty location.
+pub fn parse_blood_diagnostic(raw: str) -> ParsedBloodDiag {
+    let lines = raw.lines()
+    let first = if lines.is_empty() {
+        ""
+    } else {
+        lines.get_cloned(0) ?? ""
+    }
+    let unparseable = ParsedBloodDiag {
+        blood_code: "",
+        message: raw.clone(),
+        symbol: .None,
+        file: "",
+        line: 1,
+        column: 1,
+        parseable: false,
+    }
+    if !first.starts_with("[check]") && !first.starts_with("[load]") {
+        return unparseable
+    }
+    let rej = dg_find_or(first, " rejected ", 999999999)
+    if rej >= first.len() {
+        return unparseable
+    }
+    let after = first[rej + 10..].clone()
+    let colon = dg_find_or(after, ":", 999999999)
+    if colon >= after.len() {
+        return unparseable
+    }
+    let blood_code = after[..colon].trim().clone()
+    let message = after[colon + 1..].trim().clone()
+    if blood_code.is_empty() {
+        return unparseable
+    }
+    let mut_loc: Option<(str, u64, u64)> = .None
+    for line in lines.clone() {
+        let trimmed = line.trim()
+        if trimmed.starts_with("-->") {
+            mut_loc = .Some(dg_parse_location(trimmed[3..].clone()))
+            break
+        }
+    }
+    let loc: (str, u64, u64) = match mut_loc {
+        .Some(t) => t,
+        .None => {
+            let at = dg_find_last_sub(first, " at ", 999999999)
+            if at < first.len() {
+                let rest = first[at + 4..].clone()
+                let space = dg_find_or(rest, " ", rest.len())
+                dg_parse_location(rest[..space].clone())
+            } else {
+                ("", 1, 1)
+            }
+        },
+    }
+    ParsedBloodDiag {
+        blood_code,
+        message,
+        symbol: dg_extract_symbol(first),
+        file: loc.0,
+        line: dg_at_least_one(loc.1),
+        column: dg_at_least_one(loc.2),
+        parseable: true,
+    }
+}
+
+priv fn dg_internal_error(message: str) -> CliError {
+    CliError {
+        kind: .Internal,
+        code: CODE_INTERNAL_ERROR.clone(),
+        message: message.clone(),
+        hint: "run blood check --json in the project to see the compiler output",
+    }
+}
+
+/// Map one compiler diagnostic generically: `kardio::blood::error` with the
+/// preserved message/location/symbol and no contract, hint, or patch.
+priv fn dg_generic_diag(raw: str) -> Diagnostic {
+    let parsed = parse_blood_diagnostic(raw)
+    Diagnostic {
+        code: CODE_BLOOD_ERROR.clone(),
+        severity: .Error,
+        message: parsed.message.clone(),
+        file: parsed.file.clone(),
+        line: dg_at_least_one(parsed.line),
+        column: dg_at_least_one(parsed.column),
+        symbol: parsed.symbol.clone(),
+        contract: .None,
+        hint: .None,
+        patch: .None,
+    }
+}
+
+/// Whether `path` is an existing directory.
+priv fn dg_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let result = try {
+        let _ = std.sys.Fs.list(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    result
+}
+
+/// Resolve the project root for a `kardio check [PATH]` argument: resolve
+/// the path against the cwd first, then walk from the directory itself (or
+/// a file's parent) up to the nearest `kardio.toml`; an absent path falls
+/// back to the cwd walk.
+pub fn check_root_for(path_arg: str) -> str needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+    let resolved = resolve_path_from_cwd(path_arg)?
+    if !std.sys.Fs.exists(resolved)? {
+        return find_project_root("")?
+    }
+    if dg_is_dir(resolved) {
+        return find_project_root(resolved)?
+    }
+    let parent = match try std.path.parent(resolved) {
+        .Ok(p) => p,
+        .Err(std.NotFound { .. }) => "",
+    }
+    if parent.is_empty() {
+        return find_project_root(resolved)?
+    }
+    find_project_root(parent)?
+}
+
+priv fn dg_parse_diag(message: str, fallback_file: str) -> Diagnostic {
+    let colon = dg_find_or(message, ":", 999999999)
+    let file = if colon < message.len() {
+        message[..colon].clone()
+    } else {
+        fallback_file.clone()
+    }
+    let file = if file.is_empty() { fallback_file.clone() } else { file }
+    Diagnostic {
+        code: CODE_PARSE_INVALID_DECLARATION.clone(),
+        severity: .Error,
+        message: message.clone(),
+        file,
+        line: 1,
+        column: 1,
+        symbol: .None,
+        contract: .None,
+        hint: .None,
+        patch: .None,
+    }
+}
+
+/// Read a declaration file under `root`; `(text, true)` on success,
+/// `("", false)` when absent or not valid UTF-8.
+priv fn dg_read_input(root: str, rel: str) -> (str, bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(root, rel)
+    if !std.sys.Fs.exists(path)? {
+        return ("", false)
+    }
+    let result = try {
+        (std.sys.Fs.read_text(path)?, true)
+    } catch {
+        std.Malformed { .. } => ("", false),
+        _ => ?,
+    }
+    result
+}
+
+priv fn dg_try_models(file: str, text: str) -> (Vec<ModelDecl>, Option<Diagnostic>) {
+    let result = try {
+        (parse_model_declarations(file, text)?, .None)
+    } catch {
+        CliError { message, .. } => ([], .Some(dg_parse_diag(message, file))),
+    }
+    result
+}
+
+priv fn dg_try_jobs(file: str, text: str) -> (Vec<JobDecl>, Option<Diagnostic>) {
+    let result = try {
+        (parse_job_declarations(file, text)?, .None)
+    } catch {
+        CliError { message, .. } => ([], .Some(dg_parse_diag(message, file))),
+    }
+    result
+}
+
+priv fn dg_try_routes(file: str, text: str) -> (Vec<RouteDecl>, Vec<ChannelDecl>, Vec<StreamDecl>, Option<Diagnostic>) {
+    let result = try {
+        (
+            parse_route_declarations(file, text)?,
+            parse_channel_declarations(file, text)?,
+            parse_stream_declarations(file, text)?,
+            .None,
+        )
+    } catch {
+        CliError { message, .. } => ([], [], [], .Some(dg_parse_diag(message, file))),
+    }
+    result
+}
+
+/// Read a generated file under `root`: `(exists, text)`; malformed UTF-8
+/// reads as a sentinel that can never match a manifest hash.
+priv fn dg_read_generated(root: str, rel: str) -> (bool, str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(root, rel)
+    if !std.sys.Fs.exists(path)? {
+        return (false, "")
+    }
+    let result = try {
+        (true, std.sys.Fs.read_text(path)?)
+    } catch {
+        std.Malformed { .. } => (true, "invalid-utf8-sentinel"),
+        _ => ?,
+    }
+    result
+}
+
+/// Refresh one lowered output: write when absent or manifest-matching,
+/// refuse (with a `user_edited` diagnostic) when hand-edited.
+priv fn dg_refresh_one(root: str, rel: str, lowered: str, manifest: GeneratedManifest) -> (GeneratedManifest, Option<Diagnostic>, bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let read = dg_read_generated(root, rel)?
+    let exists = read.0
+    let on_disk = read.1
+    if exists && on_disk == lowered {
+        return (manifest.clone(), .None, false)
+    }
+    let stored = manifest_hash(manifest, rel)
+    let may_write = match stored {
+        .Some(h) => h == sha256_hex(on_disk),
+        .None => !exists,
+    }
+    if may_write {
+        write_atomic_text(std.path.join(root, rel), lowered)?
+        let updated = manifest_upsert(manifest, rel, lowered)
+        return (updated, .None, true)
+    }
+    let message = "generated file "
+    message.push(rel)
+    message.push(" was edited by hand; refusing to overwrite")
+    let diag = Diagnostic {
+        code: CODE_GENERATED_USER_EDITED.clone(),
+        severity: .Error,
+        message,
+        file: rel.clone(),
+        line: 1,
+        column: 1,
+        symbol: .None,
+        contract: .None,
+        hint: .Some("Restore the generated file, delete it, or re-run kardio gen --force."),
+        patch: .None,
+    }
+    (manifest.clone(), .Some(diag), false)
+}
+
+/// Recompute the lowered `app/generated/*.blood` outputs from the current
+/// declarations and refresh them under manifest protection (D-07/D-09).
+/// Returns parse and user-edited diagnostics; never overwrites a
+/// hand-edited generated file.
+priv fn dg_refresh_lowering(root: str, files: Vec<str>) -> Vec<Diagnostic> needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+    let diags: Vec<Diagnostic> = []
+    let specs: Vec<(str, str)> = []
+
+    let models: Vec<ModelDecl> = []
+    let models_ok = true
+    for rel in files.clone() {
+        if rel.starts_with("app/models/") && rel.ends_with(".blood") {
+            let read = dg_read_input(root, rel)?
+            if read.1 {
+                let parsed = dg_try_models(rel, read.0)
+                match parsed.1 {
+                    .Some(d) => {
+                        diags.push(d)
+                        models_ok = false
+                    },
+                    .None => {},
+                }
+                for m in parsed.0.clone() {
+                    models.push(m.clone())
+                }
+            } else {
+                let msg = rel.clone()
+                msg.push(":1: declaration is missing or not valid UTF-8")
+                diags.push(dg_parse_diag(msg, rel))
+                models_ok = false
+            }
+        }
+    }
+    if models_ok {
+        specs.push(("app/generated/models.blood", lower_models(models)))
+    }
+
+    let routes: Vec<RouteDecl> = []
+    let channels: Vec<ChannelDecl> = []
+    let streams: Vec<StreamDecl> = []
+    let routes_ok = true
+    if files.contains("app/routes.blood") {
+        let read = dg_read_input(root, "app/routes.blood")?
+        if read.1 {
+            let parsed = dg_try_routes("app/routes.blood", read.0)
+            match parsed.3 {
+                .Some(d) => {
+                    diags.push(d)
+                    routes_ok = false
+                },
+                .None => {},
+            }
+            for r in parsed.0.clone() {
+                routes.push(r.clone())
+            }
+            for c in parsed.1.clone() {
+                channels.push(c.clone())
+            }
+            for s in parsed.2.clone() {
+                streams.push(s.clone())
+            }
+        } else {
+            diags.push(dg_parse_diag("app/routes.blood:1: declaration is missing or not valid UTF-8", "app/routes.blood"))
+            routes_ok = false
+        }
+    }
+    if routes_ok {
+        specs.push(("app/generated/routes.blood", lower_routes(routes, channels, streams)))
+    }
+
+    let jobs: Vec<JobDecl> = []
+    let jobs_ok = true
+    for rel in files.clone() {
+        if rel.starts_with("app/jobs/") && rel.ends_with(".blood") {
+            let read = dg_read_input(root, rel)?
+            if read.1 {
+                let parsed = dg_try_jobs(rel, read.0)
+                match parsed.1 {
+                    .Some(d) => {
+                        diags.push(d)
+                        jobs_ok = false
+                    },
+                    .None => {},
+                }
+                for j in parsed.0.clone() {
+                    jobs.push(j.clone())
+                }
+            } else {
+                let msg = rel.clone()
+                msg.push(":1: declaration is missing or not valid UTF-8")
+                diags.push(dg_parse_diag(msg, rel))
+                jobs_ok = false
+            }
+        }
+    }
+    if jobs_ok {
+        specs.push(("app/generated/jobs.blood", lower_jobs(jobs)))
+    }
+
+    let manifest = load_manifest(root)?
+    let changed = false
+    for spec in specs {
+        let step = dg_refresh_one(root, spec.0, spec.1, manifest)?
+        manifest = step.0
+        match step.1 {
+            .Some(d) => diags.push(d),
+            .None => {},
+        }
+        if step.2 {
+            changed = true
+        }
+    }
+    if changed {
+        save_manifest(root, manifest)?
+    }
+    diags
+}
+
+/// Sort diagnostics by `(file, line, column, code)`.
+priv fn dg_sorted_diagnostics(move items: Vec<Diagnostic>) -> Vec<Diagnostic> {
+    items.sort_by { a, b =>
+        let o1 = a.file.cmp(b.file)
+        let o2 = a.line.cmp(b.line)
+        let o3 = a.column.cmp(b.column)
+        o1.then(o2).then(o3).then(a.code.cmp(b.code))
+    }
+    items
+}
+
+/// Lowercase severity word for human rendering.
+priv fn dg_severity_word(severity: Severity) -> str {
+    match severity {
+        .Error => "error",
+        .Warning => "warning",
+        .Note => "note",
+    }
+}
+
+/// Human `kardio check` rendering: the exact UI-SPEC success block when
+/// there are no diagnostics, otherwise one block per diagnostic followed
+/// by the summary line. No ANSI unless the style enables it.
+pub fn render_check_human(result: CheckResult, style: OutputStyle) -> str {
+    if result.diagnostics.is_empty() {
+        let out = "No diagnostics\n    The app satisfies the checked Kardio contracts.\n\n"
+        out.push(summary_line(result.summary.files, result.summary.errors, result.summary.warnings, result.summary.checked_contracts))
+        return out
+    }
+    let out = ""
+    let first = true
+    for d in result.diagnostics.clone() {
+        if !first {
+            out.push("\n\n")
+        }
+        first = false
+        out.push(d.file)
+        out.push(":")
+        let line_text = ""
+        std.text.push_u64(mut line_text, d.line)
+        out.push(line_text)
+        out.push(":")
+        let col_text = ""
+        std.text.push_u64(mut col_text, d.column)
+        out.push(col_text)
+        out.push(": ")
+        out.push(dg_severity_word(d.severity))
+        out.push(" [")
+        out.push(d.code)
+        out.push("]")
+        if !d.message.is_empty() {
+            out.push("\n")
+            out.push(wrap_words(d.message, style.width, 4, 4))
+        }
+        match d.hint.clone() {
+            .Some(h) => {
+                out.push("\n")
+                out.push(hint_block(h, style))
+            },
+            .None => {},
+        }
+    }
+    out.push("\n\n")
+    out.push(summary_line(result.summary.files, result.summary.errors, result.summary.warnings, result.summary.checked_contracts))
+    out
+}
+
+/// Run `kardio check`: resolve the optional path argument against the cwd,
+/// refresh lowered generated files, run the Blood compiler check, run
+/// Kardio's own checks, merge and sort every diagnostic, and count the
+/// summary. `ok` is true exactly when no error diagnostic exists (D-13).
+pub fn run_check(root: str, config: ProjectConfig, path_arg: Option<str>) -> CheckResult needs { ToolRunner, std.sys.Fs } fails { CliError, std.sys.IoError } {
+    let start_ns = std.perf.now_ns()
+    let eff_root = match path_arg.clone() {
+        .Some(p) => check_root_for(p)?,
+        .None => root.clone(),
+    }
+    let files_before = walk_project_files(eff_root)?
+    let diags = dg_refresh_lowering(eff_root, files_before)?
+    let out = run_tool(eff_root, "blood", ["check", "--json"])?
+    if out.code != 0 && out.code != 1 {
+        fail dg_internal_error("blood check did not return diagnostics")
+    }
+    let blood_json = try {
+        std.json.decode<BloodCheckJson>(out.stdout.clone())?
+    } catch {
+        std.json.Bad { .. } => fail dg_internal_error("blood check did not return diagnostics"),
+    }
+    if out.code == 0 && !blood_json.ok {
+        fail dg_internal_error("blood check did not return diagnostics")
+    }
+    for raw in blood_json.diagnostics.clone() {
+        diags.push(dg_generic_diag(raw))
+    }
+    let own = own_checks(eff_root, config)?
+    for d in own.clone() {
+        diags.push(d.clone())
+    }
+    let sorted = dg_sorted_diagnostics(diags.clone())
+    let files_count: u64 = 0
+    for rel in walk_project_files(eff_root)? {
+        if rel.ends_with(".blood") {
+            files_count += 1
+        }
+    }
+    if std.sys.Fs.exists(std.path.join(eff_root, "package.blood"))? {
+        files_count += 1
+    }
+    files_count += 1
+    let errors: u64 = 0
+    let warnings: u64 = 0
+    for d in sorted.clone() {
+        if d.severity == .Error {
+            errors += 1
+        } else if d.severity == .Warning {
+            warnings += 1
+        }
+    }
+    let end_ns = std.perf.now_ns()
+    let duration_ms = (end_ns - start_ns) / 1000000
+    CheckResult {
+        schema_version: "1",
+        command: "check",
+        ok: errors == 0,
+        duration_ms,
+        summary: CheckSummary {
+            files: files_count,
+            errors,
+            warnings,
+            checked_contracts: 8,
+        },
+        diagnostics: sorted,
+    }
+}

@@ -1,0 +1,407 @@
+namespace kardio.cli
+
+/// One `pub fn` definition found by the layout scan.
+priv struct CkFnDef {
+    name: str,
+    file: str,
+    line: u64,
+}
+
+priv fn ck_diag(code: str, message: str, file: str, line: u64, contract: Option<Contract>, hint: Option<str>) -> Diagnostic {
+    Diagnostic {
+        code: code.clone(),
+        severity: .Error,
+        message: message.clone(),
+        file: file.clone(),
+        line: if line == 0 { 1 } else { line },
+        column: 1,
+        symbol: .None,
+        contract: contract.clone(),
+        hint: hint.clone(),
+        patch: .None,
+    }
+}
+
+priv fn ck_contract(kind: ContractKind, expected: Vec<str>, found: Vec<str>, missing: Vec<str>, unexpected: Vec<str>) -> Contract {
+    Contract {
+        kind,
+        expected: expected.clone(),
+        found: found.clone(),
+        missing: missing.clone(),
+        unexpected: unexpected.clone(),
+    }
+}
+
+priv fn ck_join2(a: str, b: str, sep: str) -> str {
+    let out = a.clone()
+    out.push(sep)
+    out.push(b)
+    out
+}
+
+/// Read a file by filesystem path; `None` when absent or invalid UTF-8.
+priv fn ck_read_path(path: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? {
+        return .None
+    }
+    let result = try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        _ => ?,
+    }
+    result
+}
+
+priv fn ck_read(root: str, rel: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    ck_read_path(std.path.join(root, rel))?
+}
+
+/// Parse route declarations, treating any parse failure as no routes
+/// (the lowering refresh already reported the parse diagnostic).
+priv fn ck_try_routes(text: str) -> Vec<RouteDecl> {
+    let result = try {
+        parse_route_declarations("app/routes.blood", text)?
+    } catch {
+        CliError { .. } => [],
+    }
+    result
+}
+
+priv fn ck_ident_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+/// The function name of a trimmed `pub fn <name>(...)` line, when present.
+priv fn ck_pub_fn_name(trimmed: str) -> Option<str> {
+    if !trimmed.starts_with("pub fn ") {
+        return .None
+    }
+    let rest = trimmed[7..].trim()
+    let out = ""
+    let n = rest.len()
+    let i: u64 = 0
+    while i < n {
+        let b = rest.byte(i)
+        if !ck_ident_char(b) {
+            break
+        }
+        out.push(rest[i..i + 1].clone())
+        i += 1
+    }
+    if out.is_empty() {
+        return .None
+    }
+    .Some(out.clone())
+}
+
+/// Every `pub fn` definition in the project's `.blood` files, in sorted
+/// file order then line order.
+priv fn ck_collect_defs(root: str, files: Vec<str>) -> Vec<CkFnDef> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let defs: Vec<CkFnDef> = []
+    for rel in files.clone() {
+        if !rel.ends_with(".blood") {
+            continue
+        }
+        let text = match ck_read(root, rel)? {
+            .Some(t) => t,
+            .None => continue,
+        }
+        let line_no: u64 = 0
+        for raw in text.lines() {
+            line_no += 1
+            let trimmed = raw.trim()
+            match ck_pub_fn_name(trimmed) {
+                .Some(name) => defs.push(CkFnDef { name, file: rel.clone(), line: line_no }),
+                .None => {},
+            }
+        }
+    }
+    defs
+}
+
+priv fn ck_is_route_method(word: str) -> bool {
+    word == "get" || word == "post" || word == "put" || word == "patch" || word == "delete" || word == "head" || word == "options"
+}
+
+/// Whether a line carries an `@kardio.<method>(...)` route attribute.
+priv fn ck_line_route_attr(line: str) -> bool {
+    let from: u64 = 0
+    let done = false
+    while !done {
+        let at = try {
+            line.find_from("@kardio.", from)?
+        } catch {
+            NotFound { .. } => 999999999,
+        }
+        if at >= line.len() {
+            done = true
+            continue
+        }
+        let start = at + 8
+        let word = ""
+        let i: u64 = start
+        while i < line.len() {
+            let b = line.byte(i)
+            if (b >= 'a' && b <= 'z') || b == '_' {
+                word.push(line[i..i + 1].clone())
+                i += 1
+            } else {
+                break
+            }
+        }
+        if ck_is_route_method(word) {
+            return true
+        }
+        from = start
+    }
+    false
+}
+
+/// Explicitly enabled fullstack-only capability keys in `kardio.toml`
+/// (`capabilities.views`, ..., `admin.enabled`), sorted by the caller.
+priv fn ck_capability_keys(root: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = match ck_read(root, "kardio.toml")? {
+        .Some(t) => t,
+        .None => return [],
+    }
+    let pair = try {
+        (toml.parse(text)?, true)
+    } catch {
+        toml.Error { .. } => (toml.Value.Table { entries: [] }, false),
+    }
+    if !pair.1 {
+        return []
+    }
+    let parsed = pair.0
+    let cap = match parsed.get_table("capabilities") {
+        .Some(v) => v,
+        .None => toml.Value.Table { entries: [] },
+    }
+    let keys: Vec<str> = []
+    for name in ["views", "assets", "seo", "forms", "sessions", "admin"] {
+        if cap.get_bool(name) == .Some(true) {
+            let token = "capabilities."
+            token.push(name)
+            keys.push(token)
+        }
+    }
+    let admin = match parsed.get_table("admin") {
+        .Some(v) => v,
+        .None => toml.Value.Table { entries: [] },
+    }
+    if admin.get_bool("enabled") == .Some(true) {
+        keys.push("admin.enabled")
+    }
+    keys
+}
+
+/// Kardio's own check rules over the project tree: route table validity,
+/// layout conventions, and app-mode artifact rejection. Returns error
+/// diagnostics (warnings come from `tls_warnings`).
+pub fn own_checks(root: str, config: ProjectConfig) -> Vec<Diagnostic> needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+    let diags: Vec<Diagnostic> = []
+    let files = walk_project_files(root)?
+
+    let routes: Vec<RouteDecl> = []
+    if files.contains("app/routes.blood") {
+        match ck_read(root, "app/routes.blood")? {
+            .Some(t) => {
+                routes = ck_try_routes(t)
+            },
+            .None => {},
+        }
+    }
+
+    let seen_keys: Vec<str> = []
+    let handler_names: Vec<str> = []
+    for r in routes.clone() {
+        let token = ck_join2(r.method, r.path, " ")
+        if seen_keys.contains(token.clone()) {
+            let message = "duplicate route "
+            message.push(token)
+            diags.push(ck_diag(
+                CODE_ROUTE_DUPLICATE.clone(),
+                message,
+                "app/routes.blood",
+                r.line,
+                .Some(ck_contract(.Route, ["unique method+path"], [token.clone()], [], [token.clone()])),
+                .Some("Remove or rename the duplicate route in app/routes.blood."),
+            ))
+        } else {
+            seen_keys.push(token.clone())
+        }
+        if !handler_names.contains(r.handler.clone()) {
+            handler_names.push(r.handler.clone())
+        }
+        let handler_file = "app/actions/"
+        handler_file.push(r.handler)
+        handler_file.push(".blood")
+        if !files.contains(handler_file.clone()) {
+            let message = "route "
+            message.push(token)
+            message.push(" uses handler ")
+            message.push(r.handler)
+            message.push(" with no definition in app/actions/")
+            let hint = "Add "
+            hint.push(handler_file)
+            hint.push(" or fix the handler name.")
+            diags.push(ck_diag(
+                CODE_ROUTE_UNKNOWN_ACTION.clone(),
+                message,
+                "app/routes.blood",
+                r.line,
+                .Some(ck_contract(.Route, [handler_file.clone()], [], [handler_file.clone()], [])),
+                .Some(hint),
+            ))
+        }
+    }
+
+    let defs = ck_collect_defs(root, files)?
+
+    for handler in handler_names.clone() {
+        let actions_file = "app/actions/"
+        actions_file.push(handler)
+        actions_file.push(".blood")
+        if files.contains(actions_file.clone()) {
+            continue
+        }
+        let found = false
+        for d in defs {
+            if found {
+                continue
+            }
+            if d.name == handler && !d.file.starts_with("app/actions/") {
+                let message = "handler "
+                message.push(handler)
+                message.push(" must live in app/actions/")
+                let snake_file = "app/actions/"
+                snake_file.push(to_snake_case(handler))
+                snake_file.push(".blood")
+                let hint = "Move "
+                hint.push(handler)
+                hint.push(" to ")
+                hint.push(snake_file)
+                hint.push(".")
+                diags.push(ck_diag(
+                    CODE_LAYOUT_HANDLER_OUTSIDE_ACTIONS.clone(),
+                    message,
+                    d.file,
+                    d.line,
+                    .Some(ck_contract(.Route, [snake_file.clone()], [d.file.clone()], [], [d.file.clone()])),
+                    .Some(hint),
+                ))
+                found = true
+            }
+        }
+    }
+
+    for rel in files.clone() {
+        if !rel.starts_with("app/actions/") || !rel.ends_with(".blood") {
+            continue
+        }
+        let names: Vec<str> = []
+        let second_name = ""
+        let second_line: u64 = 0
+        for d in defs {
+            if d.file == rel {
+                names.push(d.name.clone())
+                if names.len() == 2 {
+                    second_name = d.name.clone()
+                    second_line = d.line
+                }
+            }
+        }
+        if names.len() > 1 {
+            let message = rel.clone()
+            message.push(" declares multiple handlers; keep one handler per file")
+            let hint = "Split "
+            hint.push(second_name)
+            hint.push(" into its own file in app/actions/.")
+            let unexpected: Vec<str> = []
+            let skip_first = true
+            for n in names.clone() {
+                if skip_first {
+                    skip_first = false
+                    continue
+                }
+                unexpected.push(n.clone())
+            }
+            diags.push(ck_diag(
+                CODE_LAYOUT_HANDLER_OUTSIDE_ACTIONS.clone(),
+                message,
+                rel,
+                second_line,
+                .Some(ck_contract(.Route, ["one handler per file"], names, [], unexpected)),
+                .Some(hint),
+            ))
+        }
+    }
+
+    for rel in files.clone() {
+        if rel == "app/routes.blood" || !rel.ends_with(".blood") {
+            continue
+        }
+        let text = match ck_read(root, rel)? {
+            .Some(t) => t,
+            .None => continue,
+        }
+        let line_no: u64 = 0
+        for raw in text.lines() {
+            line_no += 1
+            let trimmed = raw.trim()
+            if trimmed.starts_with("//") {
+                continue
+            }
+            if ck_line_route_attr(raw) {
+                let message = "route declaration in "
+                message.push(rel)
+                message.push(" must live in app/routes.blood")
+                diags.push(ck_diag(
+                    CODE_LAYOUT_ROUTE_OUTSIDE_ROUTES.clone(),
+                    message,
+                    rel,
+                    line_no,
+                    .Some(ck_contract(.Route, ["app/routes.blood"], [rel.clone()], [], [rel.clone()])),
+                    .Some("Move the route declaration to app/routes.blood."),
+                ))
+            }
+        }
+    }
+
+    if config.mode == .Api {
+        let hint = "Remove the artifact or set mode = \"fullstack\" in kardio.toml."
+        for rel in files.clone() {
+            let artifact = rel.starts_with("app/views/") || rel.starts_with("app/assets/") || rel == "sitemap.xml" || rel == "robots.txt"
+            if artifact {
+                let message = "fullstack-only artifact "
+                message.push(rel)
+                message.push(" is not allowed in mode \"api\"")
+                diags.push(ck_diag(
+                    CODE_MODE_FULLSTACK_ARTIFACT.clone(),
+                    message,
+                    rel,
+                    1,
+                    .Some(ck_contract(.Mode, ["api"], ["fullstack"], [], [rel.clone()])),
+                    .Some(hint.clone()),
+                ))
+            }
+        }
+        let keys = sorted_strings(ck_capability_keys(root)?)
+        for key in keys.clone() {
+            let message = "fullstack-only artifact "
+            message.push(key)
+            message.push(" is not allowed in mode \"api\"")
+            diags.push(ck_diag(
+                CODE_MODE_FULLSTACK_ARTIFACT.clone(),
+                message,
+                "kardio.toml",
+                1,
+                .Some(ck_contract(.Mode, ["api"], ["fullstack"], [], [key.clone()])),
+                .Some(hint.clone()),
+            ))
+        }
+    }
+
+    diags
+}

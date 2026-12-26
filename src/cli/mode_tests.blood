@@ -1,0 +1,192 @@
+namespace kardio.cli
+
+priv fn md_write(root: str, rel: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_atomic_text(std.path.join(root, rel), text)?
+}
+
+priv fn md_read(root: str, rel: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(std.path.join(root, rel))?
+}
+
+priv fn md_new_app(tpath: str, mode: AppMode) -> str needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+    let root = std.path.join(tpath, "myapp")
+    let _ = run_new(root, "myapp", mode, "sqlite", false)?
+    root
+}
+
+priv fn md_dummy_diag() -> Diagnostic {
+    Diagnostic {
+        code: "",
+        severity: .Note,
+        message: "",
+        file: "",
+        line: 1,
+        column: 1,
+        symbol: .None,
+        contract: .None,
+        hint: .None,
+        patch: .None,
+    }
+}
+
+priv fn md_find(diags: Vec<Diagnostic>, code: str) -> Diagnostic {
+    for d in diags.clone() {
+        if d.code == code {
+            return d.clone()
+        }
+    }
+    md_dummy_diag()
+}
+
+priv fn md_count(diags: Vec<Diagnostic>, code: str) -> u64 {
+    let n: u64 = 0
+    for d in diags.clone() {
+        if d.code == code {
+            n += 1
+        }
+    }
+    n
+}
+
+/// The `unexpected` tokens of every mode-artifact diagnostic.
+priv fn md_mode_tokens(diags: Vec<Diagnostic>) -> Vec<str> {
+    let tokens: Vec<str> = []
+    for d in diags.clone() {
+        if d.code == CODE_MODE_FULLSTACK_ARTIFACT {
+            match d.contract.clone() {
+                .Some(c) => {
+                    for tok in c.unexpected.clone() {
+                        tokens.push(tok.clone())
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+    tokens
+}
+
+priv fn md_find_token(diags: Vec<Diagnostic>, token: str) -> Diagnostic {
+    for d in diags.clone() {
+        if d.code == CODE_MODE_FULLSTACK_ARTIFACT {
+            match d.contract.clone() {
+                .Some(c) => {
+                    if c.unexpected.contains(token) {
+                        return d.clone()
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+    md_dummy_diag()
+}
+
+priv fn md_contract(diag: Diagnostic) -> Contract {
+    match diag.contract.clone() {
+        .Some(c) => c,
+        .None => Contract {
+            kind: .Route,
+            expected: [],
+            found: [],
+            missing: [],
+            unexpected: [],
+        },
+    }
+}
+
+test "api app rejects fullstack artifact files" {
+    provide { ToolRunner.Live, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-mode")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = md_new_app(t.path(), .Api)?
+        md_write(root, "app/views/index.blood", "namespace app.views\n\npub fn render() -> str {\n    \"html\"\n}\n")?
+        md_write(root, "app/assets/kardio.css", "body {}\n")?
+        md_write(root, "sitemap.xml", "<urlset></urlset>\n")?
+        md_write(root, "robots.txt", "User-agent: *\n")?
+        let cfg = load_config(root)?
+        let result = run_check(root, cfg, .None)?
+        assert !result.ok
+        let tokens = md_mode_tokens(result.diagnostics)
+        assert tokens.contains("app/views/index.blood")
+        assert tokens.contains("app/assets/kardio.css")
+        assert tokens.contains("sitemap.xml")
+        assert tokens.contains("robots.txt")
+        let diag = md_find_token(result.diagnostics, "app/views/index.blood")
+        assert diag.severity == .Error
+        assert diag.message == "fullstack-only artifact app/views/index.blood is not allowed in mode \"api\""
+        assert diag.hint == .Some("Remove the artifact or set mode = \"fullstack\" in kardio.toml.")
+        let contract = md_contract(diag)
+        assert contract.kind == .Mode
+        assert contract.expected == ["api"]
+        assert contract.found == ["fullstack"]
+        assert contract.missing.is_empty()
+        assert contract.unexpected == ["app/views/index.blood"]
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "api app rejects enabled fullstack capability flags" {
+    provide { ToolRunner.Live, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-mode")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = md_new_app(t.path(), .Api)?
+        let toml_text = md_read(root, "kardio.toml")?
+        let edited = toml_text.replace("views = false", "views = true")
+        edited = edited.replace("assets = false", "assets = true")
+        edited = edited.replace("seo = false", "seo = true")
+        edited = edited.replace("forms = false", "forms = true")
+        edited = edited.replace("sessions = false", "sessions = true")
+        edited = edited.replace("admin = false", "admin = true")
+        md_write(root, "kardio.toml", edited)?
+        let cfg = load_config(root)?
+        let result = run_check(root, cfg, .None)?
+        assert !result.ok
+        let tokens = md_mode_tokens(result.diagnostics)
+        assert tokens.contains("capabilities.views")
+        assert tokens.contains("capabilities.assets")
+        assert tokens.contains("capabilities.seo")
+        assert tokens.contains("capabilities.forms")
+        assert tokens.contains("capabilities.sessions")
+        assert tokens.contains("capabilities.admin")
+        let diag = md_find_token(result.diagnostics, "capabilities.forms")
+        assert diag.message == "fullstack-only artifact capabilities.forms is not allowed in mode \"api\""
+        assert diag.hint == .Some("Remove the artifact or set mode = \"fullstack\" in kardio.toml.")
+        let contract = md_contract(diag)
+        assert contract.kind == .Mode
+        assert contract.unexpected == ["capabilities.forms"]
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "api app rejects admin section enabled" {
+    provide { ToolRunner.Live, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-mode")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = md_new_app(t.path(), .Api)?
+        let toml_text = md_read(root, "kardio.toml")?
+        let edited = toml_text.replace("enabled = false", "enabled = true")
+        md_write(root, "kardio.toml", edited)?
+        let cfg = load_config(root)?
+        let result = run_check(root, cfg, .None)?
+        assert !result.ok
+        let tokens = md_mode_tokens(result.diagnostics)
+        assert tokens.contains("admin.enabled")
+        let diag = md_find_token(result.diagnostics, "admin.enabled")
+        assert diag.message == "fullstack-only artifact admin.enabled is not allowed in mode \"api\""
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "fullstack app with scaffold files passes mode checks" {
+    provide { ToolRunner.Live, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-mode")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = md_new_app(t.path(), .Fullstack)?
+        let cfg = load_config(root)?
+        let result = run_check(root, cfg, .None)?
+        assert result.ok
+        assert md_count(result.diagnostics, CODE_MODE_FULLSTACK_ARTIFACT) == 0
+        // temp dir cleaned by the deferred close above
+    }
+}
