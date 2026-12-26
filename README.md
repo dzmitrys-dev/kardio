@@ -1,6 +1,12 @@
 <div align="center">
 
-# Kardio
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/kardio-logo-on-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/kardio-logo-on-light.svg">
+    <img alt="Kardio" src="docs/assets/kardio-logo-on-light.svg" width="360">
+  </picture>
+</h1>
 
 **A full-stack web framework for [Blood](https://github.com/anomalyco/blood).**
 
@@ -200,7 +206,8 @@ The seed library exports:
 ├── docs/
 │   ├── SPEC.md                full architecture and target surface
 │   ├── CLI.md                 commands, flags, exit codes, JSON contract
-│   └── IMPLEMENTATION-NOTES.md  what Blood 0.0.23 supports today and current gaps
+│   ├── IMPLEMENTATION-NOTES.md  what Blood 0.0.23 supports today and current gaps
+│   └── assets/                logo and mark SVGs for light and dark backgrounds
 ├── schemas/                   JSON Schemas for machine-readable CLI output
 ├── templates/                 SKILLS.md and kardio.toml templates for generated apps
 ├── ROADMAP.md                 planned milestones
