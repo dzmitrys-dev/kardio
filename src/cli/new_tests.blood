@@ -66,6 +66,10 @@ priv fn is_hex64(s: str) -> bool {
     true
 }
 
+priv fn run_tool_error(program: str) -> CliError needs { ToolRunner } {
+    try { run_tool("/tmp", program, ["--version"])?; CliError { kind: .Internal, code: "", message: "", hint: "" } } catch { CliError { kind, code, message, hint } => CliError { kind, code, message, hint } }
+}
+
 priv fn manifest_needle(path: str) -> str {
     let needle = "\"path\":\""
     needle.push(path)
@@ -421,6 +425,137 @@ test "relative real run_new writes under the resolved target" {
         assert std.sys.Fs.exists(std.path.join(target, "kardio.toml"))?
         assert std.sys.Fs.exists(std.path.join(target, "app/jobs/placeholder.blood"))?
         assert std.sys.Fs.exists(std.path.join(target, ".kardio/generated.json"))?
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "ToolRunner.Fake returns queued output and records calls" {
+    provide { ToolRunner.Fake } {
+        ToolScript.queue("/tmp/x", "git", ["init"], ToolOutput { code: 1, stdout: "out", stderr: "err" })
+        let out = ToolRunner.run("/tmp/x", "git", ["init"])?
+        assert out.code == 1
+        assert out.stdout == "out"
+        assert out.stderr == "err"
+        let calls = ToolScript.calls()
+        assert calls.len() == 1
+        assert calls[0] == ToolCall { root: "/tmp/x", program: "git", args: ["init"] }
+        let fallback = ToolRunner.run("/tmp/x", "git", ["status"])?
+        assert fallback.code == 0
+        assert fallback.stdout == ""
+        assert ToolScript.calls().len() == 2
+    }
+}
+
+test "run_tool maps missing blood to env error and unknown tools to internal" {
+    provide { ToolRunner.Fake } {
+        ToolScript.queue_missing("blood")
+        let e = run_tool_error("blood")
+        assert e.code == CODE_ENV_BLOOD_MISSING
+        assert e.kind == .Env
+        assert e.message == "blood compiler not found on PATH"
+        assert e.hint == "Install Blood 0.0.23 and ensure blood is on PATH, then re-run the command."
+        ToolScript.queue_missing("no-such-tool")
+        let e2 = run_tool_error("no-such-tool")
+        assert e2.code == CODE_INTERNAL_ERROR
+        assert e2.kind == .Internal
+    }
+}
+
+test "inside_git_repo walks ancestors for absolute and relative targets" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-new")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let plain = std.path.join(t.path(), "plain")
+        std.sys.Fs.make_dir_all(plain)?
+        assert !inside_git_repo(plain)
+        let repo = std.path.join(t.path(), "repo")
+        let sub = std.path.join(repo, "deep/nested")
+        std.sys.Fs.make_dir_all(std.path.join(repo, ".git"))?
+        std.sys.Fs.make_dir_all(sub)?
+        assert inside_git_repo(sub)
+        assert inside_git_repo(repo)
+        let cwd = std.sys.Fs.resolve(".")?
+        let rel_plain = std.path.relative(cwd, plain)
+        assert !inside_git_repo(rel_plain)
+        let rel_sub = std.path.relative(cwd, sub)
+        assert inside_git_repo(rel_sub)
+        std.sys.Fs.write_atomic(std.path.join(repo, "kardio.toml"), std.bytes.of_str("[app]\nname = \"repo\"\n"))?
+        let rel_file = std.path.relative(cwd, std.path.join(repo, "kardio.toml"))
+        assert find_project_root(rel_file)? == std.sys.Fs.resolve(repo)?
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "git init runs only outside an existing repository" {
+    provide { ToolRunner.Fake, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-new")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let repo = std.path.join(t.path(), "repo")
+        let inside_target = std.path.join(repo, "sub")
+        std.sys.Fs.make_dir_all(std.path.join(repo, ".git"))?
+        std.sys.Fs.make_dir_all(inside_target)?
+        assert !init_git_if_outside_repo(inside_target)
+        assert ToolScript.calls().is_empty()
+        let outside = std.path.join(t.path(), "outside")
+        std.sys.Fs.make_dir_all(outside)?
+        assert init_git_if_outside_repo(outside)
+        let calls = ToolScript.calls()
+        assert calls.len() == 1
+        assert calls[0].program == "git"
+        assert calls[0].args == ["init"]
+        let cwd = std.sys.Fs.resolve(".")?
+        let rel_outside = std.path.relative(cwd, outside)
+        assert init_git_if_outside_repo(rel_outside)
+        assert ToolScript.calls().len() == 2
+        let rel_inside = std.path.relative(cwd, inside_target)
+        assert !init_git_if_outside_repo(rel_inside)
+        assert ToolScript.calls().len() == 2
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "generated fullstack app passes blood check test and lint" {
+    provide { ToolRunner.Live, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-new")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = std.path.join(t.path(), "fsapp")
+        let gen = run_new(root, "fsapp", .Fullstack, "sqlite", false)?
+        assert gen.files.len() == 17
+        assert std.sys.Fs.exists(std.path.join(root, "app/jobs/placeholder.blood"))?
+        assert std.sys.Fs.exists(std.path.join(root, "app/routes.blood"))?
+        assert std.sys.Fs.exists(std.path.join(root, "app/models/health.blood"))?
+        let check = run_tool(root, "blood", ["check", "--json"])?
+        assert check.code == 0
+        assert check.stdout.contains("\"ok\":true")
+        let test_out = run_tool(root, "blood", ["test", "--json"])?
+        assert test_out.code == 0
+        assert test_out.stdout.contains("\"ok\":true")
+        let lint = run_tool(root, "blood", ["lint", "--json"])?
+        assert lint.code == 0
+        assert lint.stdout.contains("\"count\":0")
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "generated api app passes blood check test and lint" {
+    provide { ToolRunner.Live, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-new")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = std.path.join(t.path(), "apiapp")
+        let gen = run_new(root, "apiapp", .Api, "sqlite", false)?
+        assert gen.files.len() == 14
+        assert std.sys.Fs.exists(std.path.join(root, "app/jobs/placeholder.blood"))?
+        assert std.sys.Fs.exists(std.path.join(root, "app/routes.blood"))?
+        assert std.sys.Fs.exists(std.path.join(root, "app/models/health.blood"))?
+        let check = run_tool(root, "blood", ["check", "--json"])?
+        assert check.code == 0
+        assert check.stdout.contains("\"ok\":true")
+        let test_out = run_tool(root, "blood", ["test", "--json"])?
+        assert test_out.code == 0
+        assert test_out.stdout.contains("\"ok\":true")
+        let lint = run_tool(root, "blood", ["lint", "--json"])?
+        assert lint.code == 0
+        assert lint.stdout.contains("\"count\":0")
         // temp dir cleaned by the deferred close above
     }
 }

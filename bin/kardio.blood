@@ -39,7 +39,7 @@ priv fn emit_failure(args: Vec<str>, command: str, err: CliError) -> u8 needs { 
     emit_failure_json(args_contain(args, "--json"), command, err)?
 }
 
-priv fn run_new_command(pc: ParsedCommand) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+priv fn run_new_command(pc: ParsedCommand) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, ToolRunner } fails { std.sys.IoError } {
     let app_name = match pc.app_name {
         .Some(s) => s.clone(),
         .None => "",
@@ -52,12 +52,16 @@ priv fn run_new_command(pc: ParsedCommand) -> u8 needs { std.sys.Stdio, std.sys.
         .Some(d) => d.clone(),
         .None => "sqlite",
     }
-    let result = try { run_new(app_name, app_name, mode, db, pc.dry_run)? } catch {
+    let target_root = resolve_path_from_cwd(app_name)?
+    let result = try { run_new(target_root, app_name, mode, db, pc.dry_run)? } catch {
         CliError { kind, code, message, hint } => {
             let err = CliError { kind, code, message, hint }
             return emit_failure_json(pc.json, "new", err)?
         },
         _ => ?,
+    }
+    if !pc.dry_run {
+        let _ = init_git_if_outside_repo(target_root)
     }
     if pc.json {
         emit_json(result)?
@@ -89,7 +93,7 @@ priv fn run_new_command(pc: ParsedCommand) -> u8 needs { std.sys.Stdio, std.sys.
     0
 }
 
-priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, ToolRunner } fails { std.sys.IoError } {
     let parsed = try parse_args(args)
     match parsed {
         .Ok(pc) => {
@@ -120,12 +124,14 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.s
 }
 
 /// Process entrypoint. Returns the exit status; never calls `std.os.exit`.
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let args = std.os.args()
-    let code = try {
-        dispatch(args)?
-    } catch {
-        std.sys.IoError { .. } => 3,
+    let code = provide { ToolRunner.Live } {
+        try {
+            dispatch(args)?
+        } catch {
+            std.sys.IoError { .. } => 3,
+        }
     }
     code
 }

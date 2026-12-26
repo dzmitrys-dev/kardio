@@ -1,0 +1,192 @@
+namespace kardio.cli
+
+/// Captured result of running one external tool.
+@derive(Show, Eq)
+pub struct ToolOutput {
+    pub code: u8,
+    pub stdout: str,
+    pub stderr: str,
+}
+
+/// One recorded tool invocation.
+@derive(Show, Eq)
+pub struct ToolCall {
+    pub root: str,
+    pub program: str,
+    pub args: Vec<str>,
+}
+
+/// Subprocess boundary: every external tool (`blood`, `git`) runs through
+/// this service so tests can swap in `ToolRunner.Fake`.
+pub service ToolRunner {
+    fn run(root: str, program: str, args: Vec<str>) -> ToolOutput fails { std.sys.IoError }
+}
+
+/// Test scripting surface for `ToolRunner.Fake`: queue replies or missing
+/// programs, then inspect recorded calls.
+pub service ToolScript {
+    fn queue(root: str, program: str, args: Vec<str>, output: ToolOutput)
+    fn queue_missing(program: str)
+    fn calls() -> Vec<ToolCall>
+}
+
+/// Live tool runner over `std.sys.Process` (captured streams, no shell).
+pub layer ToolRunner.Live: ToolRunner needs { std.sys.Process } {
+    fn run(root: str, program: str, args: Vec<str>) -> ToolOutput fails { std.sys.IoError } {
+        let cmd = std.sys.command(program)
+        for a in args {
+            std.sys.arg(mut cmd, a)
+        }
+        std.sys.in_dir(mut cmd, root)
+        let out = std.sys.Process.run_status(cmd)?
+        let code: u8 = match out.status {
+            .Code { code } => code,
+            _ => 255,
+        }
+        ToolOutput { code, stdout: out.stdout, stderr: out.stderr }
+    }
+}
+
+priv struct FakeState {
+    queued: Vec<ToolCall>,
+    outputs: Vec<ToolOutput>,
+    missing: Vec<str>,
+    calls: Vec<ToolCall>,
+}
+
+priv fn new_fake_state() -> std.sync.Mutex<FakeState> {
+    std.sync.Mutex.new(FakeState { queued: [], outputs: [], missing: [], calls: [] })
+}
+
+/// Deterministic fake tool runner: queued replies are popped on the first
+/// matching call, missing programs fail `IoError{NotFound}`, every call is
+/// recorded, and unmatched calls return a silent success.
+pub layer ToolRunner.Fake: ToolRunner, ToolScript {
+    let state: std.sync.Mutex<FakeState> = new_fake_state()
+
+    fn queue(root: str, program: str, args: Vec<str>, output: ToolOutput) {
+        state.with { mut s =>
+            s.queued.push(ToolCall { root: root.clone(), program: program.clone(), args: args.clone() })
+            s.outputs.push(output.clone())
+        }
+    }
+
+    fn queue_missing(program: str) {
+        state.with { mut s => s.missing.push(program.clone()) }
+    }
+
+    fn calls() -> Vec<ToolCall> {
+        state.with { mut s => s.calls.clone() }
+    }
+
+    fn run(root: str, program: str, args: Vec<str>) -> ToolOutput fails { std.sys.IoError } {
+        let is_missing = state.with { mut s =>
+            s.calls.push(ToolCall { root: root.clone(), program: program.clone(), args: args.clone() })
+            s.missing.contains(program)
+        }
+        if is_missing {
+            fail std.sys.IoError { kind: .NotFound, path: program.clone() }
+        }
+        let popped: Option<ToolOutput> = state.with { mut s =>
+            let want = ToolCall { root: root.clone(), program: program.clone(), args: args.clone() }
+            let found: Option<ToolOutput> = .None
+            let idx: u64 = 0
+            while idx < s.queued.len() {
+                if s.queued[idx] == want {
+                    found = .Some(s.outputs[idx].clone())
+                    let tail_calls = s.queued.slice(idx + 1, s.queued.len())
+                    let tail_outputs = s.outputs.slice(idx + 1, s.outputs.len())
+                    s.queued = s.queued.slice(0, idx)
+                    s.outputs = s.outputs.slice(0, idx)
+                    for q in tail_calls {
+                        s.queued.push(q.clone())
+                    }
+                    for o in tail_outputs {
+                        s.outputs.push(o.clone())
+                    }
+                    break
+                }
+                idx += 1
+            }
+            found
+        }
+        match popped {
+            .Some(o) => o,
+            .None => ToolOutput { code: 0, stdout: "", stderr: "" },
+        }
+    }
+}
+
+priv fn internal_tool_error(program: str) -> CliError {
+    let m = "tool \""
+    m.push(program)
+    m.push("\" failed to run")
+    CliError {
+        kind: .Internal,
+        code: CODE_INTERNAL_ERROR.clone(),
+        message: m,
+        hint: "report this internal error with the command you ran",
+    }
+}
+
+/// Run a tool, mapping a missing `blood` binary to `kardio::env::blood_missing`
+/// (exit 2, D-02) and any other spawn failure to `kardio::internal::error`.
+pub fn run_tool(root: str, program: str, args: Vec<str>) -> ToolOutput needs { ToolRunner } fails { CliError } {
+    let result = try { ToolRunner.run(root, program, args)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => {
+            if program == "blood" {
+                fail CliError {
+                    kind: .Env,
+                    code: CODE_ENV_BLOOD_MISSING.clone(),
+                    message: "blood compiler not found on PATH",
+                    hint: "Install Blood 0.0.23 and ensure blood is on PATH, then re-run the command.",
+                }
+            }
+            fail internal_tool_error(program)
+        },
+        std.sys.IoError { .. } => fail internal_tool_error(program),
+    }
+    result
+}
+
+/// Whether `start_root` (resolved against the cwd first) is inside a git
+/// repository: walk it and each parent looking for a `.git` entry.
+pub fn inside_git_repo(start_root: str) -> bool needs { std.sys.Fs } {
+    let resolved = match try resolve_path_from_cwd(start_root) {
+        .Ok(p) => p,
+        .Err(std.sys.IoError { .. }) => start_root.clone(),
+    }
+    loop (cur: str = resolved) {
+        let git_path = std.path.join(cur, ".git")
+        let exists_result = try std.sys.Fs.exists(git_path)
+        let found = match exists_result {
+            .Ok(b) => b,
+            .Err(std.sys.IoError { .. }) => false,
+        }
+        if found {
+            break true
+        }
+        let parent_result = try std.path.parent(cur)
+        let parent = match parent_result {
+            .Ok(p) => p,
+            .Err(std.NotFound { .. }) => "",
+        }
+        if parent.is_empty() || parent == cur {
+            break false
+        }
+        continue(parent)
+    }
+}
+
+/// Run `git init` in `target_root` only when it is outside any existing git
+/// repository (D-06). A missing `git` binary or a nonzero exit never rolls
+/// back the scaffold. Returns whether init was attempted.
+pub fn init_git_if_outside_repo(target_root: str) -> bool needs { ToolRunner, std.sys.Fs } {
+    if inside_git_repo(target_root) {
+        return false
+    }
+    let _ = try { ToolRunner.run(target_root, "git", ["init"])? } catch {
+        std.sys.IoError { .. } => ToolOutput { code: 0, stdout: "", stderr: "" },
+    }
+    true
+}
