@@ -13,15 +13,15 @@ Requirements for initial release. Each maps to exactly one roadmap phase.
 
 ### CLI & Agent Contract
 
-- [ ] **CLI-01**: Every command except `kardio dev` accepts `--json`, emitting a single schema-versioned JSON object on stdout with no banner or ANSI escapes, human logs on stderr, and deterministic ordering (files by path; diagnostics by file, line, column, code)
-- [ ] **CLI-02**: Commands return exit code `0` on success, `1` when findings are reported, `2` on usage/config errors, and `3` on internal errors; JSON failures before a result exists emit an error envelope with a stable `kardio::<area>::<slug>` code, message, and hint
-- [ ] **CLI-03**: `kardio new <app> [--mode fullstack|api] [--db sqlite|postgres]` (default `fullstack`) creates `kardio.toml`, `SKILLS.md`, `app/routes.blood`, `app/actions/`, `app/models/`, `app/jobs/`, an initial migration in `migrations/`, and a smoke test in `tests/`; fullstack also creates `app/views/` and `app/assets/`, while api omits them; refuses a non-empty target directory and supports `--dry-run --json` matching `schemas/gen.schema.json`
-- [ ] **CLI-04**: `kardio sync [--check] [--json]` regenerates the machine-maintained sections of `SKILLS.md` (routes, models, services, migration status, command cheatsheet); `--check` exits `1` if the file would change
-- [ ] **CLI-05**: `kardio gen <action|model|job|channel|resource> <Name>` scaffolds from the single project template; `--dry-run --json` returns planned files, unified diffs, `create`/`update`/`skip` actions, and follow-up commands without writing; real runs write atomically and refuse to overwrite user-edited generated files unless `--force`
-- [ ] **CLI-06**: `kardio check [PATH] [--json]` runs Blood type/ownership checks plus route-table validity, SQL/schema-vs-migrations, `needs`/`fails` contracts, app-mode conventions, layout conventions (one handler per file in `app/actions/`, routes only in `app/routes.blood`), view/SEO checks when fullstack is enabled, hub stream declarations, and safety warnings, emitting `schemas/check.schema.json` diagnostics with stable codes, contract diffs (`expected`/`found`/`missing`/`unexpected`), hints, and optional unified-diff patches
-- [ ] **CLI-07**: `kardio map [--json]` returns app mode, routes, channels, models, jobs, migrations, and the connecting graph (`route -> input type -> needs -> fails -> tables -> jobs`) conforming to `schemas/map.schema.json`
-- [ ] **CLI-08**: `kardio routes [--json]` lists routes, channels, and hub stream declarations as compiled: method/stream, path, handler, input/output type, `needs`, `fails`, mode metadata, and middleware
-- [ ] **CLI-09**: `kardio test [TARGET...] [--changed] [--json]` runs only tests reachable from targets or files changed in git since the last green run, runs `pkg/verify` invariant specs, reports shrunk counterexamples with a replay token, and exits `2` on zero matches
+- [x] **CLI-01**: Every command except `kardio dev` accepts `--json`, emitting a single schema-versioned JSON object on stdout with no banner or ANSI escapes, human logs on stderr, and deterministic ordering (files by path; diagnostics by file, line, column, code)
+- [x] **CLI-02**: Commands return exit code `0` on success, `1` when findings are reported, `2` on usage/config errors, and `3` on internal errors; JSON failures before a result exists emit an error envelope with a stable `kardio::<area>::<slug>` code, message, and hint
+- [x] **CLI-03**: `kardio new <app> [--mode fullstack|api] [--db sqlite|postgres]` (default `fullstack`) creates `kardio.toml`, `SKILLS.md`, `app/routes.blood`, `app/actions/`, `app/models/`, `app/jobs/`, an initial migration in `migrations/`, and a smoke test in `tests/`; fullstack also creates `app/views/` and `app/assets/`, while api omits them; refuses a non-empty target directory and supports `--dry-run --json` matching `schemas/gen.schema.json`
+- [x] **CLI-04**: `kardio sync [--check] [--json]` regenerates the machine-maintained sections of `SKILLS.md` (routes, models, services, migration status, command cheatsheet); `--check` exits `1` if the file would change
+- [x] **CLI-05**: `kardio gen <action|model|job|channel|resource> <Name>` scaffolds from the single project template; `--dry-run --json` returns planned files, unified diffs, `create`/`update`/`skip` actions, and follow-up commands without writing; real runs write atomically and refuse to overwrite user-edited generated files unless `--force`
+- [x] **CLI-06**: `kardio check [PATH] [--json]` runs Blood type/ownership checks plus route-table validity, SQL/schema-vs-migrations, `needs`/`fails` contracts, app-mode conventions, layout conventions (one handler per file in `app/actions/`, routes only in `app/routes.blood`), view/SEO checks when fullstack is enabled, hub stream declarations, and safety warnings, emitting `schemas/check.schema.json` diagnostics with stable codes, contract diffs (`expected`/`found`/`missing`/`unexpected`), hints, and optional unified-diff patches
+- [x] **CLI-07**: `kardio map [--json]` returns app mode, routes, channels, models, jobs, migrations, and the connecting graph (`route -> input type -> needs -> fails -> tables -> jobs`) conforming to `schemas/map.schema.json`
+- [x] **CLI-08**: `kardio routes [--json]` lists routes, channels, and hub stream declarations as compiled: method/stream, path, handler, input/output type, `needs`, `fails`, mode metadata, and middleware
+- [x] **CLI-09**: `kardio test [TARGET...] [--changed] [--json]` runs only tests reachable from targets or files changed in git since the last green run, runs `pkg/verify` invariant specs, reports shrunk counterexamples with a replay token, and exits `2` on zero matches
 
 ### Docs & Contract Reconciliation (from Phase 2)
 
@@ -29,18 +29,18 @@ Requirements for initial release. Each maps to exactly one roadmap phase.
 
 ### App Modes
 
-- [ ] **MODE-01**: `kardio new <app> [--mode fullstack|api]` defaults to `fullstack`, persists `mode` in `kardio.toml`, and generates mode-appropriate templates and `SKILLS.md`; both generated apps pass `blood check`, `blood test`, and `blood lint`
-- [ ] **MODE-02**: Both modes share routes, actions, models, jobs, migrations, `needs`/`fails` effects, tests, and the same CLI; `api` omits views, assets, forms/sessions, and SEO capabilities, `fullstack` includes them, and `kardio check` rejects fullstack-only artifacts in an `api` app with a contract diagnostic
-- [ ] **MODE-03**: `kardio gen`, `kardio sync`, `kardio map --json`, and `kardio routes --json` reflect the selected mode: fullstack `gen resource` also scaffolds a view/route metadata and SEO fields, while api output stays JSON-only
+- [x] **MODE-01**: `kardio new <app> [--mode fullstack|api]` defaults to `fullstack`, persists `mode` in `kardio.toml`, and generates mode-appropriate templates and `SKILLS.md`; both generated apps pass `blood check`, `blood test`, and `blood lint`
+- [x] **MODE-02**: Both modes share routes, actions, models, jobs, migrations, `needs`/`fails` effects, tests, and the same CLI; `api` omits views, assets, forms/sessions, and SEO capabilities, `fullstack` includes them, and `kardio check` rejects fullstack-only artifacts in an `api` app with a contract diagnostic
+- [x] **MODE-03**: `kardio gen`, `kardio sync`, `kardio map --json`, and `kardio routes --json` reflect the selected mode: fullstack `gen resource` also scaffolds a view/route metadata and SEO fields, while api output stays JSON-only
 
 ### Effects & Safety
 
-- [ ] **EFFECT-01**: Every handler, job, and model declares external access in `needs { ... }` and domain failures in `fails { ... }`; `kardio check` rejects undeclared service use and unhandled failure types with a contract diagnostic and patch hint, and effects are never fetched from ambient state
-- [ ] **TLS-01**: `kardio check` reports production profiles that request direct TLS or a non-loopback plaintext bind without a proxy as a warning with a patch hint; `tls = "direct-dev"` is honored only for local development
+- [x] **EFFECT-01**: Every handler, job, and model declares external access in `needs { ... }` and domain failures in `fails { ... }`; `kardio check` rejects undeclared service use and unhandled failure types with a contract diagnostic and patch hint, and effects are never fetched from ambient state
+- [x] **TLS-01**: `kardio check` reports production profiles that request direct TLS or a non-loopback plaintext bind without a proxy as a warning with a patch hint; `tls = "direct-dev"` is honored only for local development
 
 ### Testing
 
-- [ ] **TEST-01**: `kardio new` and generators ship a deterministic test prelude (`kardio.Db.Memory`, `kardio.Queue.Inline`, `kardio.Hub.Memory`, `std.sys.Clock.Fixed`, `std.sys.MemFs`) and smoke test, so integration tests run with fixed time, in-memory files, inline queues, in-memory hub, and no Docker, ports, or network
+- [x] **TEST-01**: `kardio new` and generators ship a deterministic test prelude (`kardio.Db.Memory`, `kardio.Queue.Inline`, `kardio.Hub.Memory`, `std.sys.Clock.Fixed`, `std.sys.MemFs`) and smoke test, so integration tests run with fixed time, in-memory files, inline queues, in-memory hub, and no Docker, ports, or network
 
 ### HTTP & Routing
 
@@ -256,24 +256,24 @@ Which phases cover which requirements. Updated during roadmap creation.
 
 | Requirement | Phase | Status |
 |-------------|-------|--------|
-| CLI-01 | Phase 1 | Pending |
-| CLI-02 | Phase 1 | Pending |
-| CLI-03 | Phase 1 | Pending |
-| CLI-04 | Phase 1 | Pending |
-| CLI-05 | Phase 1 | Pending |
-| CLI-06 | Phase 1 | Pending |
-| CLI-07 | Phase 1 | Pending |
-| CLI-08 | Phase 1 | Pending |
-| CLI-09 | Phase 1 | Pending |
+| CLI-01 | Phase 1 | Complete |
+| CLI-02 | Phase 1 | Complete |
+| CLI-03 | Phase 1 | Complete |
+| CLI-04 | Phase 1 | Complete |
+| CLI-05 | Phase 1 | Complete |
+| CLI-06 | Phase 1 | Complete |
+| CLI-07 | Phase 1 | Complete |
+| CLI-08 | Phase 1 | Complete |
+| CLI-09 | Phase 1 | Complete |
 | CLI-10 | Phase 6 | Pending |
 | CLI-11 | Phase 9 | Pending |
 | DOCS-01 | Phase 2 | Pending |
-| MODE-01 | Phase 1 | Pending |
-| MODE-02 | Phase 1 | Pending |
-| MODE-03 | Phase 1 | Pending |
-| EFFECT-01 | Phase 1 | Pending |
-| TLS-01 | Phase 1 | Pending |
-| TEST-01 | Phase 1 | Pending |
+| MODE-01 | Phase 1 | Complete |
+| MODE-02 | Phase 1 | Complete |
+| MODE-03 | Phase 1 | Complete |
+| EFFECT-01 | Phase 1 | Complete |
+| TLS-01 | Phase 1 | Complete |
+| TEST-01 | Phase 1 | Complete |
 | HTTP-01 | Phase 2 | Pending |
 | HTTP-02 | Phase 2 | Pending |
 | HTTP-03 | Phase 2 | Pending |

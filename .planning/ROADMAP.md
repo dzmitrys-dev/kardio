@@ -14,7 +14,7 @@ Phases 2–9 list the relevant research additions (2026-12-26); Phase 1 remains 
 
 Decimal phases appear between their surrounding integers in numeric order.
 
-- [ ] **Phase 1: CLI and Agent Contract** - Scaffold fullstack-default or API-mode apps, check, generate, introspect, sync, and selectively test Kardio apps through a stable JSON CLI over the Blood compiler.
+- [x] **Phase 1: CLI and Agent Contract** - Scaffold fullstack-default or API-mode apps, check, generate, introspect, sync, and selectively test Kardio apps through a stable JSON CLI over the Blood compiler. (completed 2026-12-26)
 - [ ] **Phase 2: HTTP, Routing, and Channels** - Serve and test routes, middleware groups, request types, sessions/CSRF, security/HTTP hardening, crypto/health/logging primitives, and SSE/WebSocket channels over `kardio.Http` with a compiled route tree and multi-core runtime.
 - [ ] **Phase 3: Models, Migrations, and Database** - Lower models with relations/constraints to typed SQL over `pkg/sql`, shared migrations, transactions/outbox, pagination, seeds/factories, and drift checks across SQLite, PostgreSQL, and `Db.Memory`.
 - [ ] **Phase 4: Optional ActiveRecord-Style Query Layer** - Add an opt-in model-centric API and typed query composition with explicit preloads, joins, transactions, pagination, and no lazy loading or callbacks.
@@ -37,29 +37,29 @@ Decimal phases appear between their surrounding integers in numeric order.
   4. `kardio gen resource Invoice --fields "title:str,total:u64" --dry-run --json` writes nothing and returns planned files, diffs, `create`/`update`/`skip`, and next commands; a real run writes atomically and refuses to overwrite user-edited generated files without `--force`; in fullstack mode it also scaffolds a view and page metadata while API mode stays JSON-only.
   5. `kardio map --json`, `kardio routes --json`, and `kardio sync --check` expose accurate project data; `sync --check` exits 1 when `SKILLS.md` would change.
   6. `kardio test --changed --json` runs only affected tests and `pkg/verify` invariants, reporting shrunk counterexamples with replay tokens; generated tests and the smoke test run through the deterministic in-memory prelude with no Docker, ports, or network.
-**Plans:** 7 plans
+**Plans:** 7/7 plans complete
 
 Plans:
 **Wave 1**
-- [ ] 01-01-PLAN.md — CLI contract spine: entrypoint, args/help, errors, JSON/human output
+- [x] 01-01-PLAN.md — CLI contract spine: entrypoint, args/help, errors, JSON/human output
 
 **Wave 2** *(blocked on Wave 1 completion)*
-- [ ] 01-02-PLAN.md — Project model, templates, and `kardio new` fullstack/api scaffolding
+- [x] 01-02-PLAN.md — Project model, templates, and `kardio new` fullstack/api scaffolding
 
 **Wave 3** *(blocked on Wave 2 completion)*
-- [ ] 01-03-PLAN.md — `kardio gen`, manifest protection, declaration parsing and lowering
+- [x] 01-03-PLAN.md — `kardio gen`, manifest protection, declaration parsing and lowering
 
 **Wave 4** *(blocked on Wave 3 completion)*
-- [ ] 01-04-PLAN.md — Static analysis: `kardio map`, `kardio routes`, `kardio sync`
+- [x] 01-04-PLAN.md — Static analysis: `kardio map`, `kardio routes`, `kardio sync`
 
 **Wave 5** *(blocked on Wave 4 completion)*
-- [ ] 01-05-PLAN.md — `kardio check`: diagnostics, needs/fails patches, TLS warnings
+- [x] 01-05-PLAN.md — `kardio check`: diagnostics, needs/fails patches, TLS warnings
 
 **Wave 6** *(blocked on Wave 5 completion)*
-- [ ] 01-06-PLAN.md — `kardio test`, `--changed` baseline and dependency-graph selection
+- [x] 01-06-PLAN.md — `kardio test`, `--changed` baseline and dependency-graph selection
 
 **Wave 7** *(blocked on Wave 6 completion)*
-- [ ] 01-07-PLAN.md — `pkg/verify` fixture, docs updates, and phase-gate acceptance
+- [x] 01-07-PLAN.md — `pkg/verify` fixture, docs updates, and phase-gate acceptance
 **UI hint**: no
 
 ### Phase 2: HTTP, Routing, and Channels
@@ -203,7 +203,7 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6 → 7 → 8 →
 
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
-| 1. CLI and Agent Contract | 0/0 | Not started | - |
+| 1. CLI and Agent Contract | 7/7 | Complete    | 2026-12-26 |
 | 2. HTTP, Routing, and Channels | 0/0 | Not started | - |
 | 3. Models, Migrations, and Database | 0/0 | Not started | - |
 | 4. Optional ActiveRecord-Style Query Layer | 0/0 | Not started | - |
