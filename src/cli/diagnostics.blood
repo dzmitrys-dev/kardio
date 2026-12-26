@@ -247,7 +247,7 @@ pub fn parse_blood_diagnostic(raw: str) -> ParsedBloodDiag {
     for line in lines.clone() {
         let trimmed = line.trim()
         if trimmed.starts_with("-->") {
-            mut_loc = .Some(dg_parse_location(trimmed[3..].clone()))
+            mut_loc = .Some(dg_parse_location(trimmed[3..].trim()))
             break
         }
     }
@@ -300,6 +300,604 @@ priv fn dg_generic_diag(raw: str) -> Diagnostic {
         hint: .None,
         patch: .None,
     }
+}
+
+priv fn dg_is_ident_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+/// The function name of a trimmed `pub fn <name>(...)` or `fn <name>(...)`
+/// line, when present.
+priv fn dg_fn_name_of_line(trimmed: str) -> Option<str> {
+    let rest = if trimmed.starts_with("pub fn ") {
+        trimmed[7..].trim()
+    } else if trimmed.starts_with("fn ") {
+        trimmed[3..].trim()
+    } else {
+        return .None
+    }
+    let out = ""
+    let n = rest.len()
+    let i: u64 = 0
+    while i < n {
+        let b = rest.byte(i)
+        if !dg_is_ident_byte(b) {
+            break
+        }
+        out.push(rest[i..i + 1].clone())
+        i += 1
+    }
+    if out.is_empty() {
+        return .None
+    }
+    .Some(out)
+}
+
+/// The last function declared at or before 1-based `line` in `text`.
+priv fn dg_enclosing_fn(text: str, line: u64) -> Option<str> {
+    let lines = text.lines()
+    let found: Option<str> = .None
+    let i: u64 = 0
+    while i < lines.len() && i < line {
+        let raw = lines.get_cloned(i) ?? ""
+        match dg_fn_name_of_line(raw.trim()) {
+            .Some(name) => {
+                found = .Some(name)
+            },
+            .None => {},
+        }
+        i += 1
+    }
+    found
+}
+
+/// The trailing identifier of a qualified symbol (`app.actions.health`
+/// becomes `health`), when present.
+priv fn dg_symbol_fn(symbol: Option<str>) -> Option<str> {
+    match symbol {
+        .Some(s) => {
+            let last = dg_find_last_sub(s, ".", 999999999)
+            if last < s.len() {
+                let name = s[last + 1..].clone()
+                if name.is_empty() {
+                    .None
+                } else {
+                    .Some(name)
+                }
+            } else if s.is_empty() {
+                .None
+            } else {
+                .Some(s.clone())
+            }
+        },
+        .None => .None,
+    }
+}
+
+/// One backticked token at or after byte `from`: `(token, index past the
+/// closing backtick)`.
+priv fn dg_backtick_token(s: str, from: u64) -> Option<(str, u64)> {
+    let open = try {
+        s.find_from("`", from)?
+    } catch {
+        NotFound { .. } => return .None,
+    }
+    let close = try {
+        s.find_from("`", open + 1)?
+    } catch {
+        NotFound { .. } => return .None,
+    }
+    if close <= open + 1 {
+        return .None
+    }
+    .Some((s[open + 1..close].clone(), close + 1))
+}
+
+/// The service named by a `service_wiring` message: its first backticked
+/// token (`this call needs \`<Service>\``).
+priv fn dg_needs_service(message: str) -> Option<str> {
+    match dg_backtick_token(message, 0) {
+        .Some(pair) => .Some(pair.0),
+        .None => .None,
+    }
+}
+
+/// The error named by an `unhandled_failure` message. The observed compiler
+/// wording is `` `<call>` raises `<Error>\`, which is not handled here ``;
+/// fall back to the second token, then the first.
+priv fn dg_fails_error(message: str) -> Option<str> {
+    let raises = dg_find_or(message, "raises `", 999999999)
+    if raises < message.len() {
+        match dg_backtick_token(message, raises) {
+            .Some(pair) => return .Some(pair.0),
+            .None => {},
+        }
+    }
+    let first = dg_backtick_token(message, 0)
+    match first {
+        .Some(pair) => {
+            match dg_backtick_token(message, pair.1) {
+                .Some(second) => .Some(second.0),
+                .None => .Some(pair.0),
+            }
+        },
+        .None => .None,
+    }
+}
+
+/// Build a unified-diff patch from `original` to `edited` for `rel`,
+/// attaching it only when `diff.apply_unified` reproduces `edited`
+/// exactly (T-01-16).
+pub fn make_verified_patch(original: str, edited: str, rel: str) -> Option<Patch> {
+    if original == edited {
+        return .None
+    }
+    let label_a = "a/"
+    label_a.push(rel)
+    let label_b = "b/"
+    label_b.push(rel)
+    let patch_bytes = diff.format_unified(std.bytes.of_str(original), std.bytes.of_str(edited), label_a, label_b, 3)
+    let applied = try {
+        (diff.apply_unified(std.bytes.of_str(original), patch_bytes.clone())?, true)
+    } catch {
+        diff.PatchError.NotAPatch => (std.bytes.Bytes.new(), false),
+        diff.PatchError.BadHunk { .. } => (std.bytes.Bytes.new(), false),
+        diff.PatchError.Mismatch { .. } => (std.bytes.Bytes.new(), false),
+        diff.PatchError.MultiFile { .. } => (std.bytes.Bytes.new(), false),
+    }
+    if !applied.1 {
+        return .None
+    }
+    let applied_text = try {
+        (applied.0.to_str()?, true)
+    } catch {
+        std.Malformed { .. } => ("", false),
+    }
+    if !applied_text.1 || applied_text.0 != edited {
+        return .None
+    }
+    let diff_text = try {
+        (patch_bytes.to_str()?, true)
+    } catch {
+        std.Malformed { .. } => ("", false),
+    }
+    if !diff_text.1 {
+        return .None
+    }
+    .Some(Patch {
+        format: "unified_diff",
+        diff: diff_text.0,
+    })
+}
+
+/// Index of `keyword` as a standalone word in `line`, or a large fallback.
+priv fn dg_find_keyword(line: str, keyword: str) -> u64 {
+    let from: u64 = 0
+    let result: u64 = 999999999
+    let done = false
+    while !done {
+        let at = try {
+            line.find_from(keyword, from)?
+        } catch {
+            NotFound { .. } => 999999999,
+        }
+        if at >= line.len() {
+            done = true
+            continue
+        }
+        let before_ok = if at == 0 {
+            true
+        } else {
+            let b = line.byte(at - 1)
+            b == ' ' || b == '\t' || b == '('
+        }
+        let after_at = at + keyword.len()
+        let after_ok = if after_at >= line.len() {
+            false
+        } else {
+            let b = line.byte(after_at)
+            b == ' ' || b == '\t' || b == '{'
+        }
+        if before_ok && after_ok {
+            result = at
+            done = true
+            continue
+        }
+        from = at + 1
+    }
+    result
+}
+
+/// The `(open, close)` brace span of a `keyword { ... }` row on one line.
+priv fn dg_row_span(line: str, keyword: str) -> Option<(u64, u64)> {
+    let kw = dg_find_keyword(line, keyword)
+    if kw >= line.len() {
+        return .None
+    }
+    let open = try {
+        line.find_from("{", kw + keyword.len())?
+    } catch {
+        NotFound { .. } => return .None,
+    }
+    let close = try {
+        line.find_from("}", open + 1)?
+    } catch {
+        NotFound { .. } => return .None,
+    }
+    .Some((open, close))
+}
+
+priv fn dg_leading_spaces(line: str) -> str {
+    let n: u64 = 0
+    while n < line.len() && line.byte(n) == ' ' {
+        n += 1
+    }
+    line[..n].clone()
+}
+
+priv fn dg_insert_before(lines: Vec<str>, at: u64, new_lines: Vec<str>) -> str {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    let inserted = false
+    while i <= lines.len() {
+        if i == at && !inserted {
+            for n in new_lines {
+                out.push(n.clone())
+            }
+            inserted = true
+        }
+        if i < lines.len() {
+            out.push(lines.get_cloned(i) ?? "")
+        }
+        i += 1
+    }
+    std.text.join(out, "\n")
+}
+
+priv fn dg_replace_line(lines: Vec<str>, at: u64, new_lines: Vec<str>) -> str {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < lines.len() {
+        if i == at {
+            for n in new_lines {
+                out.push(n.clone())
+            }
+        } else {
+            out.push(lines.get_cloned(i) ?? "")
+        }
+        i += 1
+    }
+    std.text.join(out, "\n")
+}
+
+/// Edit `original` so `fn_name` declares `item` in its `keyword` row:
+/// insert into the existing one-line row, or insert a new row line in
+/// canonical position. Returns `None` when no safe edit exists.
+priv fn dg_edit_row(original: str, fn_name: str, keyword: str, item: str) -> Option<str> {
+    let other = if keyword == "needs" { "fails" } else { "needs" }
+    let lines = original.split("\n")
+    let fn_idx: u64 = 999999999
+    let idx: u64 = 0
+    while idx < lines.len() {
+        let raw = lines.get_cloned(idx) ?? ""
+        match dg_fn_name_of_line(raw.trim()) {
+            .Some(name) => {
+                if name == fn_name {
+                    fn_idx = idx
+                    break
+                }
+            },
+            .None => {},
+        }
+        idx += 1
+    }
+    if fn_idx >= lines.len() {
+        return .None
+    }
+    let other_idx: u64 = 999999999
+    let body_own_idx: u64 = 999999999
+    let body_inline_idx: u64 = 999999999
+    let inline_brace: u64 = 999999999
+    let j: u64 = fn_idx
+    let scanning = true
+    while j < lines.len() && scanning {
+        let line = lines.get_cloned(j) ?? ""
+        let trimmed = line.trim()
+        match dg_row_span(line, keyword) {
+            .Some(span) => {
+                let inner = line[span.0 + 1..span.1].clone()
+                let new_items: Vec<str> = []
+                for part in inner.split(",") {
+                    let t = part.trim()
+                    if !t.is_empty() {
+                        new_items.push(t.clone())
+                    }
+                }
+                if !new_items.contains(item) {
+                    new_items.push(item.clone())
+                }
+                let sorted_items = sorted_strings(new_items)
+                let rebuilt = line[..span.0 + 1].clone()
+                rebuilt.push(" ")
+                rebuilt.push(std.text.join(sorted_items, ", "))
+                rebuilt.push(" ")
+                rebuilt.push(line[span.1..].clone())
+                return .Some(dg_replace_line(lines, j, [rebuilt]))
+            },
+            .None => {},
+        }
+        if dg_find_keyword(line, keyword) < line.len() {
+            return .None
+        }
+        if other_idx >= lines.len() {
+            match dg_row_span(line, other) {
+                .Some(_) => {
+                    other_idx = j
+                },
+                .None => {},
+            }
+        }
+        if trimmed == "{" {
+            body_own_idx = j
+            scanning = false
+            continue
+        }
+        let brace = dg_find_or(line, "{", 999999999)
+        if brace < line.len() && other_idx != j {
+            body_inline_idx = j
+            inline_brace = brace
+            scanning = false
+            continue
+        }
+        if j - fn_idx > 12 {
+            scanning = false
+            continue
+        }
+        j += 1
+    }
+    let indent = if other_idx < lines.len() {
+        dg_leading_spaces(lines.get_cloned(other_idx) ?? "")
+    } else {
+        "    "
+    }
+    let row_line = indent.clone()
+    row_line.push(keyword)
+    row_line.push(" { ")
+    row_line.push(item)
+    row_line.push(" }")
+    if keyword == "needs" && other_idx < lines.len() {
+        return .Some(dg_insert_before(lines, other_idx, [row_line]))
+    }
+    if keyword == "fails" && other_idx < lines.len() {
+        return .Some(dg_insert_before(lines, other_idx + 1, [row_line]))
+    }
+    if body_own_idx < lines.len() {
+        return .Some(dg_insert_before(lines, body_own_idx, [row_line]))
+    }
+    if body_inline_idx < lines.len() {
+        let line = lines.get_cloned(body_inline_idx) ?? ""
+        let header = line[..inline_brace].trim_end().clone()
+        let suffix = line[inline_brace + 1..].trim().clone()
+        if suffix.is_empty() {
+            return .Some(dg_replace_line(lines, body_inline_idx, [header, row_line, "{"]))
+        }
+        if suffix == "}" {
+            return .Some(dg_replace_line(lines, body_inline_idx, [header, row_line, "{}"]))
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn dg_keyword(kind: ContractKind) -> str {
+    if kind == .Needs { "needs" } else { "fails" }
+}
+
+priv fn dg_contract_message(kind: ContractKind, item: str) -> str {
+    if kind == .Needs {
+        let m = "handler uses "
+        m.push(item)
+        m.push(" but does not declare it in needs")
+        m
+    } else {
+        let m = "handler can fail with "
+        m.push(item)
+        m.push(" but it is not declared in fails")
+        m
+    }
+}
+
+priv fn dg_contract_hint(kind: ContractKind, item: str) -> str {
+    if kind == .Needs {
+        let h = "Add "
+        h.push(item)
+        h.push(" to the needs row.")
+        h
+    } else {
+        let h = "Add "
+        h.push(item)
+        h.push(" to the fails row.")
+        h
+    }
+}
+
+priv fn dg_contract_diagnostic(code: str, kind: ContractKind, item: str, message: str, hint: str, file: str, line: u64, column: u64, symbol: Option<str>, found: Vec<str>, patch: Option<Patch>) -> Diagnostic {
+    let expected: Vec<str> = []
+    for f in found.clone() {
+        expected.push(f.clone())
+    }
+    if !expected.contains(item) {
+        expected.push(item.clone())
+    }
+    let expected = sorted_strings(expected)
+    Diagnostic {
+        code: code.clone(),
+        severity: .Error,
+        message: message.clone(),
+        file: file.clone(),
+        line: dg_at_least_one(line),
+        column: dg_at_least_one(column),
+        symbol: symbol.clone(),
+        contract: .Some(Contract {
+            kind,
+            expected,
+            found: found.clone(),
+            missing: [item.clone()],
+            unexpected: [],
+        }),
+        hint: .Some(hint.clone()),
+        patch: patch.clone(),
+    }
+}
+
+/// Contract diagnostic for a lowered job: retarget from
+/// `app/generated/jobs.blood` to the owning `app/jobs/<name>.blood`
+/// declaration so the patch edits the declaration, never the lowered file.
+priv fn dg_job_contract_diag(root: str, parsed: ParsedBloodDiag, kind: ContractKind, item: str) -> Diagnostic needs { std.sys.Fs } fails { std.sys.IoError } {
+    let code = if kind == .Needs { CODE_NEEDS_UNDECLARED.clone() } else { CODE_FAILS_UNHANDLED.clone() }
+    let message = dg_contract_message(kind, item)
+    let hint = dg_contract_hint(kind, item)
+    let gen_read = dg_read_input(root, "app/generated/jobs.blood")?
+    let decls: Vec<JobDecl> = []
+    for rel in walk_project_files(root)? {
+        if rel.starts_with("app/jobs/") && rel.ends_with(".blood") {
+            let read = dg_read_input(root, rel)?
+            if read.1 {
+                let parsed_jobs = dg_try_jobs(rel, read.0)
+                for j in parsed_jobs.0.clone() {
+                    decls.push(j.clone())
+                }
+            }
+        }
+    }
+    let decl: Option<JobDecl> = .None
+    if gen_read.1 {
+        let enclosing = dg_enclosing_fn(gen_read.0, parsed.line)
+        let by_symbol = dg_symbol_fn(parsed.symbol)
+        for cand in [enclosing, by_symbol] {
+            match cand {
+                .Some(name) => {
+                    for d in decls.clone() {
+                        if d.name == name && decl.is_none() {
+                            decl = .Some(d.clone())
+                        }
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+    match decl {
+        .Some(d) => {
+            let read = dg_read_input(root, d.file)?
+            let found: Vec<str> = []
+            let patch: Option<Patch> = .None
+            if read.1 {
+                match parse_handler_signature(d.file, read.0, d.name) {
+                    .Some(sig) => {
+                        if kind == .Needs {
+                            found = sig.needs.clone()
+                        } else {
+                            found = sig.fails.clone()
+                        }
+                    },
+                    .None => {
+                        if kind == .Needs {
+                            found = sorted_strings(d.needs.clone())
+                        } else {
+                            found = sorted_strings(d.fails.clone())
+                        }
+                    },
+                }
+                match dg_edit_row(read.0, d.name, dg_keyword(kind), item) {
+                    .Some(edited) => {
+                        patch = make_verified_patch(read.0, edited, d.file)
+                    },
+                    .None => {},
+                }
+            }
+            dg_contract_diagnostic(code, kind, item, message, hint, d.file, d.line, 1, parsed.symbol, found, patch)
+        },
+        .None => dg_contract_diagnostic(code, kind, item, message, hint, parsed.file, parsed.line, parsed.column, parsed.symbol, [], .None),
+    }
+}
+
+/// Contract diagnostic for an undeclared `needs` service or unhandled
+/// `fails` error in a loaded (non-generated-jobs) file.
+priv fn dg_contract_diag(root: str, parsed: ParsedBloodDiag, kind: ContractKind, item: str) -> Diagnostic needs { std.sys.Fs } fails { std.sys.IoError } {
+    if parsed.file == "app/generated/jobs.blood" {
+        return dg_job_contract_diag(root, parsed, kind, item)?
+    }
+    let code = if kind == .Needs { CODE_NEEDS_UNDECLARED.clone() } else { CODE_FAILS_UNHANDLED.clone() }
+    let message = dg_contract_message(kind, item)
+    let hint = dg_contract_hint(kind, item)
+    let found: Vec<str> = []
+    let patch: Option<Patch> = .None
+    if !parsed.file.is_empty() {
+        let read = dg_read_input(root, parsed.file)?
+        if read.1 {
+            let fn_name: Option<str> = .None
+            match dg_symbol_fn(parsed.symbol) {
+                .Some(name) => {
+                    if parse_handler_signature(parsed.file, read.0, name).is_some() {
+                        fn_name = .Some(name.clone())
+                    }
+                },
+                .None => {},
+            }
+            if fn_name.is_none() {
+                fn_name = dg_enclosing_fn(read.0, parsed.line)
+            }
+            match fn_name {
+                .Some(name) => {
+                    match parse_handler_signature(parsed.file, read.0, name) {
+                        .Some(sig) => {
+                            if kind == .Needs {
+                                found = sig.needs.clone()
+                            } else {
+                                found = sig.fails.clone()
+                            }
+                        },
+                        .None => {},
+                    }
+                    match dg_edit_row(read.0, name, dg_keyword(kind), item) {
+                        .Some(edited) => {
+                            patch = make_verified_patch(read.0, edited, parsed.file)
+                        },
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+    dg_contract_diagnostic(code, kind, item, message, hint, parsed.file, parsed.line, parsed.column, parsed.symbol, found, patch)
+}
+
+/// Normalize one compiler diagnostic into a Kardio diagnostic: known
+/// `service_wiring` / `unhandled_failure` conditions become contract
+/// diagnostics with hints and verified patches; everything else keeps the
+/// generic `kardio::blood::error` mapping.
+pub fn normalize_blood_diagnostic(root: str, raw: str) -> Diagnostic needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parsed = parse_blood_diagnostic(raw)
+    if !parsed.parseable {
+        return dg_generic_diag(raw)
+    }
+    let is_needs = parsed.blood_code == "service_wiring" && parsed.message.contains("this call needs") && parsed.message.contains("does not hold")
+    if is_needs {
+        match dg_needs_service(parsed.message) {
+            .Some(service) => return dg_contract_diag(root, parsed, .Needs, service)?,
+            .None => {},
+        }
+    }
+    let is_fails = parsed.blood_code == "unhandled_failure" || parsed.blood_code == "undeclared_failure"
+    if is_fails {
+        match dg_fails_error(parsed.message) {
+            .Some(error_name) => return dg_contract_diag(root, parsed, .Fails, error_name)?,
+            .None => {},
+        }
+    }
+    dg_generic_diag(raw)
 }
 
 /// Whether `path` is an existing directory.
@@ -596,13 +1194,89 @@ priv fn dg_severity_word(severity: Severity) -> str {
     }
 }
 
-/// Human `kardio check` rendering: the exact UI-SPEC success block when
-/// there are no diagnostics, otherwise one block per diagnostic followed
-/// by the summary line. No ANSI unless the style enables it.
+priv fn dg_indent(n: u64) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < n {
+        out.push(" ")
+        i += 1
+    }
+    out
+}
+
+priv fn dg_bold(style: OutputStyle, text: str) -> str {
+    if !style.use_ansi {
+        return text.clone()
+    }
+    let out = "\x1b[1m"
+    out.push(text)
+    out.push("\x1b[0m")
+    out
+}
+
+priv fn dg_bold_color(style: OutputStyle, code: str, text: str) -> str {
+    if !style.use_ansi {
+        return text.clone()
+    }
+    let out = "\x1b[1m"
+    out.push("\x1b[")
+    out.push(code)
+    out.push("m")
+    out.push(text)
+    out.push("\x1b[0m")
+    out
+}
+
+priv fn dg_styled_severity(style: OutputStyle, severity: Severity) -> str {
+    let code = match severity {
+        .Error => "31",
+        .Warning => "33",
+        .Note => "36",
+    }
+    dg_bold_color(style, code, dg_severity_word(severity))
+}
+
+priv fn dg_array_text(items: Vec<str>) -> str {
+    let out = "["
+    out.push(std.text.join(items, ", "))
+    out.push("]")
+    out
+}
+
+priv fn dg_contract_text(contract: Contract) -> str {
+    let out = "expected "
+    out.push(dg_array_text(contract.expected))
+    out.push("; found ")
+    out.push(dg_array_text(contract.found))
+    out.push("; missing ")
+    out.push(dg_array_text(contract.missing))
+    out.push("; unexpected ")
+    out.push(dg_array_text(contract.unexpected))
+    out
+}
+
+priv fn dg_summary_styled(summary: CheckSummary, style: OutputStyle) -> str {
+    let line = summary_line(summary.files, summary.errors, summary.warnings, summary.checked_contracts)
+    if !style.use_ansi {
+        return line
+    }
+    let out = dg_bold(style, "Summary:")
+    out.push(line[8..].clone())
+    out
+}
+
+/// Human `kardio check` rendering per the UI-SPEC: the exact success
+/// block when there are no diagnostics (headline immediately followed by
+/// the 4-space body, one blank line, then the summary), otherwise one
+/// diagnostic block each (headline, wrapped message, hint, contract,
+/// patch) separated by blank lines and finished with the summary line.
+/// ANSI only when the style enables it; nothing is ever truncated.
 pub fn render_check_human(result: CheckResult, style: OutputStyle) -> str {
+    let summary = dg_summary_styled(result.summary, style)
     if result.diagnostics.is_empty() {
-        let out = "No diagnostics\n    The app satisfies the checked Kardio contracts.\n\n"
-        out.push(summary_line(result.summary.files, result.summary.errors, result.summary.warnings, result.summary.checked_contracts))
+        let out = dg_bold_color(style, "32", "No diagnostics")
+        out.push("\n    The app satisfies the checked Kardio contracts.\n\n")
+        out.push(summary)
         return out
     }
     let out = ""
@@ -622,7 +1296,7 @@ pub fn render_check_human(result: CheckResult, style: OutputStyle) -> str {
         std.text.push_u64(mut col_text, d.column)
         out.push(col_text)
         out.push(": ")
-        out.push(dg_severity_word(d.severity))
+        out.push(dg_styled_severity(style, d.severity))
         out.push(" [")
         out.push(d.code)
         out.push("]")
@@ -637,9 +1311,33 @@ pub fn render_check_human(result: CheckResult, style: OutputStyle) -> str {
             },
             .None => {},
         }
+        match d.contract.clone() {
+            .Some(c) => {
+                out.push("\n    ")
+                out.push(dg_bold(style, "contract:"))
+                out.push(" ")
+                let wrapped = wrap_words(dg_contract_text(c), style.width, 13, 8)
+                out.push(wrapped[13..].clone())
+            },
+            .None => {},
+        }
+        match d.patch.clone() {
+            .Some(p) => {
+                out.push("\n    ")
+                out.push(dg_bold(style, "patch:"))
+                let nested = if style.width < 40 { 4 } else { 8 }
+                let styled_diff = render_diff(p.diff, style)
+                for line in styled_diff.lines() {
+                    out.push("\n")
+                    out.push(dg_indent(nested))
+                    out.push(line)
+                }
+            },
+            .None => {},
+        }
     }
     out.push("\n\n")
-    out.push(summary_line(result.summary.files, result.summary.errors, result.summary.warnings, result.summary.checked_contracts))
+    out.push(summary)
     out
 }
 
@@ -668,7 +1366,7 @@ pub fn run_check(root: str, config: ProjectConfig, path_arg: Option<str>) -> Che
         fail dg_internal_error("blood check did not return diagnostics")
     }
     for raw in blood_json.diagnostics.clone() {
-        diags.push(dg_generic_diag(raw))
+        diags.push(normalize_blood_diagnostic(eff_root, raw)?)
     }
     let own = own_checks(eff_root, config)?
     for d in own.clone() {

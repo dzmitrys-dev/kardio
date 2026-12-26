@@ -342,3 +342,177 @@ test "hand-edited generated file is refused with user edited" {
         // temp dir cleaned by the deferred close above
     }
 }
+
+priv fn ct_patch_diff(diag: Diagnostic) -> str {
+    match diag.patch.clone() {
+        .Some(p) => p.diff.clone(),
+        .None => ""
+    }
+}
+
+priv fn ct_apply(original: str, patch_diff: str) -> str {
+    let applied = try {
+        (diff.apply_unified(std.bytes.of_str(original), std.bytes.of_str(patch_diff))?, true)
+    } catch {
+        diff.PatchError.NotAPatch => (std.bytes.Bytes.new(), false),
+        diff.PatchError.BadHunk { .. } => (std.bytes.Bytes.new(), false),
+        diff.PatchError.Mismatch { .. } => (std.bytes.Bytes.new(), false),
+        diff.PatchError.MultiFile { .. } => (std.bytes.Bytes.new(), false),
+    }
+    if !applied.1 {
+        return ""
+    }
+    let text = try {
+        (applied.0.to_str()?, true)
+    } catch {
+        std.Malformed { .. } => ("", false),
+    }
+    text.0
+}
+
+test "undeclared needs patch applies and clears on recheck" {
+    provide { ToolRunner.Live, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-check")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = ct_new_app(t.path(), .Fullstack)?
+        let rel = "app/actions/health.blood"
+        ct_write(root, rel, "namespace app.actions\n\npub fn health() -> app.Health {\n    let _now = std.sys.Clock.now()\n    app.Health { id: 0, status: \"ok\" }\n}\n")?
+        let cfg = load_config(root)?
+        let first = run_check(root, cfg, .None)?
+        assert !first.ok
+        let diag = ct_find(first.diagnostics, CODE_NEEDS_UNDECLARED)
+        assert diag.message == "handler uses std.sys.Clock but does not declare it in needs"
+        assert diag.hint == .Some("Add std.sys.Clock to the needs row.")
+        let contract = ct_contract(diag)
+        assert contract.kind == .Needs
+        assert contract.missing == ["std.sys.Clock"]
+        let patch_text = ct_patch_diff(diag)
+        assert patch_text.contains("a/app/actions/health.blood")
+        let original = ct_read(root, rel)?
+        let applied = ct_apply(original, patch_text)
+        assert applied != original
+        assert applied.contains("needs { std.sys.Clock }")
+        ct_write(root, rel, applied)?
+        let second = run_check(root, cfg, .None)?
+        assert ct_count(second.diagnostics, CODE_NEEDS_UNDECLARED) == 0
+        assert second.ok
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "unhandled fails patch applies and clears on recheck" {
+    provide { ToolRunner.Live, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-check")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = ct_new_app(t.path(), .Fullstack)?
+        let rel = "app/actions/extra.blood"
+        ct_write(root, rel, "namespace app.actions\n\n@derive(Show, Eq)\npub struct ExtraError {\n    pub message: str,\n}\n\nfn boom() -> u64 fails { ExtraError } {\n    fail ExtraError { message: \"boom\" }\n}\n\npub fn extra() -> u64 {\n    boom()?\n}\n")?
+        let cfg = load_config(root)?
+        let first = run_check(root, cfg, .None)?
+        assert !first.ok
+        let diag = ct_find(first.diagnostics, CODE_FAILS_UNHANDLED)
+        assert diag.message == "handler can fail with app.actions.ExtraError but it is not declared in fails"
+        assert diag.hint == .Some("Add app.actions.ExtraError to the fails row.")
+        let contract = ct_contract(diag)
+        assert contract.kind == .Fails
+        assert contract.missing == ["app.actions.ExtraError"]
+        let patch_text = ct_patch_diff(diag)
+        assert patch_text.contains("a/app/actions/extra.blood")
+        let original = ct_read(root, rel)?
+        let applied = ct_apply(original, patch_text)
+        assert applied != original
+        assert applied.contains("fails { app.actions.ExtraError }")
+        ct_write(root, rel, applied)?
+        let second = run_check(root, cfg, .None)?
+        assert ct_count(second.diagnostics, CODE_FAILS_UNHANDLED) == 0
+        assert second.ok
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "generic compile error stays blood error without patch" {
+    provide { ToolRunner.Live, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-check")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = ct_new_app(t.path(), .Fullstack)?
+        ct_write(root, "app/actions/extra.blood", "namespace app.actions\n\npub fn extra() -> u64 {\n    \"text\"\n}\n")?
+        let cfg = load_config(root)?
+        let result = run_check(root, cfg, .None)?
+        assert !result.ok
+        let diag = ct_find(result.diagnostics, CODE_BLOOD_ERROR)
+        assert diag.file == "app/actions/extra.blood"
+        assert diag.line == 4
+        assert !diag.message.is_empty()
+        assert diag.contract.is_none()
+        assert diag.patch.is_none()
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "job needs diagnostic maps to declaration and round-trips" {
+    provide { ToolRunner.Live, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-check")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = ct_new_app(t.path(), .Fullstack)?
+        let rel = "app/jobs/send_clock.blood"
+        ct_write(root, rel, "@kardio.job(queue: \"default\", retries: 3)\nfn send_clock() -> ()\n{\n    let _ = std.sys.Clock.now()\n}\n")?
+        let cfg = load_config(root)?
+        let first = run_check(root, cfg, .None)?
+        assert !first.ok
+        let diag = ct_find(first.diagnostics, CODE_NEEDS_UNDECLARED)
+        assert diag.file == "app/jobs/send_clock.blood"
+        let contract = ct_contract(diag)
+        assert contract.missing == ["std.sys.Clock"]
+        let patch_text = ct_patch_diff(diag)
+        assert patch_text.contains("a/app/jobs/send_clock.blood")
+        assert !patch_text.contains("a/app/generated/jobs.blood")
+        let original = ct_read(root, rel)?
+        let applied = ct_apply(original, patch_text)
+        assert applied != original
+        assert applied.contains("needs { std.sys.Clock }")
+        ct_write(root, rel, applied)?
+        let second = run_check(root, cfg, .None)?
+        assert ct_count(second.diagnostics, CODE_NEEDS_UNDECLARED) == 0
+        assert ct_count(second.diagnostics, CODE_GENERATED_USER_EDITED) == 0
+        assert second.ok
+        let generated = ct_read(root, "app/generated/jobs.blood")?
+        assert generated.contains("needs { std.sys.Clock }")
+        let manifest = load_manifest(root)?
+        assert manifest_hash(manifest, "app/generated/jobs.blood") == .Some(sha256_hex(generated))
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "job fails diagnostic maps to declaration and round-trips" {
+    provide { ToolRunner.Live, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-check")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = ct_new_app(t.path(), .Fullstack)?
+        ct_write(root, "app/actions/extra.blood", "namespace app.actions\n\n@derive(Show, Eq)\npub struct BoomError {\n    pub message: str,\n}\n\npub fn boom() -> u64 fails { BoomError } {\n    fail BoomError { message: \"boom\" }\n}\n")?
+        let rel = "app/jobs/send_boom.blood"
+        ct_write(root, rel, "@kardio.job(queue: \"default\", retries: 3)\nfn send_boom() -> ()\n{\n    let _ = app.actions.boom()?\n}\n")?
+        let cfg = load_config(root)?
+        let first = run_check(root, cfg, .None)?
+        assert !first.ok
+        let diag = ct_find(first.diagnostics, CODE_FAILS_UNHANDLED)
+        assert diag.file == "app/jobs/send_boom.blood"
+        assert diag.message == "handler can fail with app.actions.BoomError but it is not declared in fails"
+        let contract = ct_contract(diag)
+        assert contract.missing == ["app.actions.BoomError"]
+        let patch_text = ct_patch_diff(diag)
+        assert patch_text.contains("a/app/jobs/send_boom.blood")
+        assert !patch_text.contains("a/app/generated/jobs.blood")
+        let original = ct_read(root, rel)?
+        let applied = ct_apply(original, patch_text)
+        assert applied != original
+        assert applied.contains("fails { app.actions.BoomError }")
+        ct_write(root, rel, applied)?
+        let second = run_check(root, cfg, .None)?
+        assert ct_count(second.diagnostics, CODE_FAILS_UNHANDLED) == 0
+        assert ct_count(second.diagnostics, CODE_GENERATED_USER_EDITED) == 0
+        assert second.ok
+        let generated = ct_read(root, "app/generated/jobs.blood")?
+        assert generated.contains("fails { app.actions.BoomError }")
+        // temp dir cleaned by the deferred close above
+    }
+}
