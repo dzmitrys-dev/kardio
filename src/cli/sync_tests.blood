@@ -1,0 +1,380 @@
+namespace kardio.cli
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct StSyncResult {
+    pub schema_version: str,
+    pub command: str,
+    pub ok: bool,
+    pub updated: bool,
+    pub path: str,
+    pub message: Option<str>,
+    pub hint: Option<str>,
+}
+
+priv fn st_dummy_result() -> StSyncResult {
+    StSyncResult {
+        schema_version: "",
+        command: "",
+        ok: false,
+        updated: false,
+        path: "",
+        message: .None,
+        hint: .None,
+    }
+}
+
+priv fn st_conforms(result: SyncResult) -> bool {
+    let encoded = std.json.encode(result)
+    let decoded = try {
+        (std.json.decode<StSyncResult>(encoded)?, true)
+    } catch {
+        std.json.Bad { .. } => (st_dummy_result(), false),
+    }
+    decoded.1 && decoded.0.command == result.command && decoded.0.ok == result.ok && decoded.0.updated == result.updated && decoded.0.path == result.path
+}
+
+priv fn st_config(root: str, mode: AppMode) -> ProjectConfig {
+    ProjectConfig {
+        root: root.clone(),
+        name: "stapp",
+        mode,
+        profile: "dev",
+        db_driver: "sqlite",
+        db_style: "mapper",
+        queue_driver: "inline",
+        channels_adapter: "memory",
+        views_enabled: mode == .Fullstack,
+        assets_enabled: mode == .Fullstack,
+        seo_enabled: mode == .Fullstack,
+        forms_enabled: mode == .Fullstack,
+        sessions_enabled: mode == .Fullstack,
+        admin_enabled: mode == .Fullstack,
+    }
+}
+
+priv fn st_graph(config: ProjectConfig) -> ProjectGraph {
+    ProjectGraph {
+        config: config.clone(),
+        routes: [
+            RouteInfo {
+                method: "GET",
+                path: "/health",
+                handler: "health",
+                file: "app/routes.blood",
+                input_type: .None,
+                output_type: .Some("app.Health"),
+                needs: ["kardio.Db"],
+                fails: [],
+                tables: [],
+                jobs: [],
+                middleware: [],
+            },
+        ],
+        channels: [],
+        streams: [],
+        models: [
+            ModelDecl {
+                name: "Health",
+                table: "health_reports",
+                fields: [
+                    ModelField { name: "id", type_name: "u64", nullable: false, primary_key: true },
+                    ModelField { name: "status", type_name: "str", nullable: false, primary_key: false },
+                ],
+                file: "app/models/health.blood",
+                line: 1,
+            },
+        ],
+        jobs: [],
+        migrations: [
+            MigrationInfo { version: "0001", name: "init", file: "migrations/0001_init.sql" },
+        ],
+        module_deps: [],
+    }
+}
+
+priv fn st_write(root: str, rel: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_atomic_text(std.path.join(root, rel), text)?
+}
+
+priv fn st_read(root: str, rel: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(std.path.join(root, rel))?
+}
+
+priv fn st_make_project(tpath: str, mode: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = std.path.join(tpath, "proj")
+    std.sys.Fs.make_dir_all(root)?
+    let toml_text = "[app]\nname = \"stapp\"\nmode = \""
+    toml_text.push(mode)
+    toml_text.push("\"\nprofile = \"dev\"\n")
+    st_write(root, "kardio.toml", toml_text)?
+    if mode == "api" {
+        st_write(root, "app/routes.blood", "@kardio.get(\"/health\")\nfn health() -> app.Health\n")?
+    } else {
+        st_write(root, "app/routes.blood", "@kardio.get(\"/health\")\nfn health() -> app.Health\n\n@kardio.get(\"/\")\nfn index() -> str\n")?
+        st_write(root, "app/actions/index.blood", "namespace app.actions\n\npub fn index() -> str {\n    \"home\"\n}\n")?
+    }
+    st_write(root, "app/actions/health.blood", "namespace app.actions\n\npub fn health() -> app.Health {\n    app.Health { id: 0, status: \"ok\" }\n}\n")?
+    st_write(root, "app/models/health.blood", "@derive(std.Json, kardio.Table(name: \"health_reports\"))\nstruct Health {\n    pub id: u64,\n    pub status: str,\n}\n")?
+    st_write(root, "migrations/0001_init.sql", "CREATE TABLE health_reports (id INTEGER PRIMARY KEY, status TEXT);\n")?
+    root
+}
+
+priv fn st_idx_of(s: str, needle: str) -> u64 {
+    try { s.find(needle)? } catch { std.NotFound { .. } => 999999999 }
+}
+
+test "compute_synced replaces only block bodies and preserves prose" {
+    let cfg = st_config("/tmp/stproj", .Fullstack)
+    let graph = st_graph(cfg)
+    let current = "PRE PROSE\n\n<!-- BEGIN GENERATED: routes -->\nOLD ROUTES\n<!-- END GENERATED: routes -->\nMID PROSE\n<!-- BEGIN GENERATED: models -->\nOLD MODELS\n<!-- END GENERATED: models -->\nPOST PROSE\n"
+    let synced = compute_synced("/tmp/stproj", cfg, graph, .Some(current))?
+    assert synced.starts_with("PRE PROSE\n\n<!-- BEGIN GENERATED: routes -->\nMode: fullstack\n")
+    assert synced.contains("<!-- END GENERATED: routes -->\nMID PROSE\n<!-- BEGIN GENERATED: models -->\n")
+    assert synced.contains("Health -> health_reports (id: u64, status: str)")
+    assert synced.contains("\nPOST PROSE\n")
+    assert !synced.contains("OLD ROUTES")
+    assert !synced.contains("OLD MODELS")
+    assert synced.contains("<!-- BEGIN GENERATED: services -->")
+    assert synced.contains("kardio.Db")
+    let again = compute_synced("/tmp/stproj", cfg, graph, .Some(synced.clone()))?
+    assert again == synced
+}
+
+test "compute_synced appends missing blocks without touching existing bytes" {
+    let cfg = st_config("/tmp/stproj", .Api)
+    let graph = st_graph(cfg)
+    let current = "ONLY PROSE\n"
+    let synced = compute_synced("/tmp/stproj", cfg, graph, .Some(current))?
+    assert synced.starts_with("ONLY PROSE\n")
+    assert synced.contains("## Routes\n\n<!-- BEGIN GENERATED: routes -->\nMode: api\n")
+    assert synced.contains("## Models\n")
+    assert synced.contains("## Services\n")
+    assert synced.contains("## Migrations\n")
+    assert synced.contains("## Commands\n")
+    assert synced.contains("kardio sync --check --json")
+    let again = compute_synced("/tmp/stproj", cfg, graph, .Some(synced.clone()))?
+    assert again == synced
+}
+
+test "compute_synced renders the template when SKILLS.md is missing" {
+    let cfg = st_config("/tmp/stproj", .Fullstack)
+    let graph = st_graph(cfg)
+    let synced = compute_synced("/tmp/stproj", cfg, graph, .None)?
+    assert synced.contains("# SKILLS")
+    assert synced.contains("stapp")
+    assert synced.contains("<!-- BEGIN GENERATED: routes -->\nMode: fullstack\nGET /health -> health\n<!-- END GENERATED: routes -->")
+    assert synced.contains("<!-- BEGIN GENERATED: models -->\nHealth -> health_reports (id: u64, status: str)\n<!-- END GENERATED: models -->")
+    assert synced.contains("<!-- BEGIN GENERATED: services -->\nkardio.Db\n<!-- END GENERATED: services -->")
+    assert synced.contains("<!-- BEGIN GENERATED: migrations -->\n0001_init (migrations/0001_init.sql)\n<!-- END GENERATED: migrations -->")
+    assert synced.contains("kardio gen <kind> <Name> --dry-run --json")
+    assert !synced.contains("{{")
+    let again = compute_synced("/tmp/stproj", cfg, graph, .Some(synced.clone()))?
+    assert again == synced
+}
+
+test "sync creates a missing SKILLS.md from the template" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-sync")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = st_make_project(t.path(), "fullstack")?
+        let cfg = load_config(root)?
+        let graph = analyze_project(root, cfg)?
+        let result = run_sync(root, cfg, graph, false)?
+        assert result.schema_version == "1"
+        assert result.command == "sync"
+        assert result.ok
+        assert result.updated
+        assert result.path == "SKILLS.md"
+        assert result.message.is_none()
+        assert result.hint.is_none()
+        assert st_conforms(result)
+        let text = st_read(root, "SKILLS.md")?
+        assert text.contains("# SKILLS")
+        assert text.contains("Mode: fullstack")
+        assert text.contains("GET /health -> health")
+        assert text.contains("GET / -> index")
+        assert text.contains("Health -> health_reports (id: u64, status: str)")
+        assert text.contains("0001_init (migrations/0001_init.sql)")
+        assert text.contains("kardio check --json")
+        assert text.contains("kardio sync --check --json")
+        assert text.contains("(no services declared)")
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "sync preserves custom prose bytes outside generated blocks" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-sync")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = st_make_project(t.path(), "fullstack")?
+        st_write(root, "SKILLS.md", "PRE PROSE\n\n<!-- BEGIN GENERATED: routes -->\nOLD ROUTES\n<!-- END GENERATED: routes -->\nMID PROSE line\n<!-- BEGIN GENERATED: models -->\nOLD MODELS\n<!-- END GENERATED: models -->\nPOST PROSE\n")?
+        let cfg = load_config(root)?
+        let graph = analyze_project(root, cfg)?
+        let result = run_sync(root, cfg, graph, false)?
+        assert result.ok
+        assert result.updated
+        let text = st_read(root, "SKILLS.md")?
+        assert text.starts_with("PRE PROSE\n\n<!-- BEGIN GENERATED: routes -->\n")
+        assert text.contains("<!-- END GENERATED: routes -->\nMID PROSE line\n<!-- BEGIN GENERATED: models -->\n")
+        assert text.contains("<!-- END GENERATED: models -->\nPOST PROSE\n")
+        assert !text.contains("OLD ROUTES")
+        assert !text.contains("OLD MODELS")
+        assert st_idx_of(text, "PRE PROSE") < st_idx_of(text, "MID PROSE line")
+        assert st_idx_of(text, "MID PROSE line") < st_idx_of(text, "POST PROSE")
+        assert text.contains("Mode: fullstack")
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "second sync is idempotent and check on a clean file writes nothing" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-sync")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = st_make_project(t.path(), "fullstack")?
+        let cfg = load_config(root)?
+        let first = run_sync(root, cfg.clone(), analyze_project(root, cfg)?, false)?
+        assert first.updated
+        let before = st_read(root, "SKILLS.md")?
+        let second = run_sync(root, cfg.clone(), analyze_project(root, cfg)?, false)?
+        assert second.ok
+        assert !second.updated
+        assert st_read(root, "SKILLS.md")? == before
+        let checked = run_sync(root, cfg.clone(), analyze_project(root, cfg)?, true)?
+        assert checked.ok
+        assert !checked.updated
+        assert checked.message.is_none()
+        assert checked.hint.is_none()
+        assert st_read(root, "SKILLS.md")? == before
+        let encoded = std.json.encode(checked)
+        assert !encoded.contains("\"message\"")
+        assert !encoded.contains("\"hint\"")
+        assert st_conforms(checked)
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "check drift exits with exact copy and writes nothing" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-sync")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = st_make_project(t.path(), "fullstack")?
+        let cfg = load_config(root)?
+        let synced = run_sync(root, cfg.clone(), analyze_project(root, cfg)?, false)?
+        assert synced.ok
+        let before = st_read(root, "SKILLS.md")?
+        st_write(root, "app/routes.blood", "@kardio.get(\"/health\")\nfn health() -> app.Health\n\n@kardio.get(\"/\")\nfn index() -> str\n\n@kardio.get(\"/extra\")\nfn extra() -> str\n")?
+        st_write(root, "app/actions/extra.blood", "namespace app.actions\n\npub fn extra() -> str {\n    \"extra\"\n}\n")?
+        let drift = run_sync(root, cfg.clone(), analyze_project(root, cfg)?, true)?
+        assert !drift.ok
+        assert !drift.updated
+        assert drift.message == .Some("SKILLS.md is out of date")
+        assert drift.hint == .Some("Run kardio sync to regenerate the managed sections.")
+        assert st_read(root, "SKILLS.md")? == before
+        let encoded = std.json.encode(drift.clone())
+        assert encoded.contains("\"ok\":false")
+        assert encoded.contains("\"message\":\"SKILLS.md is out of date\"")
+        assert encoded.contains("\"hint\":\"Run kardio sync to regenerate the managed sections.\"")
+        assert st_conforms(drift)
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "sync human rendering matches the UI-SPEC copy" {
+    let plain = OutputStyle { width: 80, use_ansi: false }
+    let clean = SyncResult {
+        schema_version: "1",
+        command: "sync",
+        ok: true,
+        updated: false,
+        path: "SKILLS.md",
+        message: .None,
+        hint: .None,
+    }
+    assert render_sync_human(clean, plain) == "SKILLS.md is up to date."
+    let updated = SyncResult {
+        schema_version: "1",
+        command: "sync",
+        ok: true,
+        updated: true,
+        path: "SKILLS.md",
+        message: .None,
+        hint: .None,
+    }
+    assert render_sync_human(updated, plain) == "SKILLS.md updated."
+    let drift = SyncResult {
+        schema_version: "1",
+        command: "sync",
+        ok: false,
+        updated: false,
+        path: "SKILLS.md",
+        message: .Some("SKILLS.md is out of date"),
+        hint: .Some("Run kardio sync to regenerate the managed sections."),
+    }
+    assert render_sync_human(drift, plain) == "SKILLS.md is out of date\n    hint: Run kardio sync to regenerate the managed sections."
+    let styled = render_sync_human(drift, OutputStyle { width: 80, use_ansi: true })
+    assert styled.contains("\x1b[1m\x1b[33mSKILLS.md is out of date")
+    assert styled.contains("hint:")
+    assert styled.contains("Run kardio sync to regenerate the managed sections.")
+}
+
+test "api mode blocks reflect the selected mode" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-sync")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = st_make_project(t.path(), "api")?
+        let cfg = load_config(root)?
+        assert cfg.mode == .Api
+        let result = run_sync(root, cfg.clone(), analyze_project(root, cfg)?, false)?
+        assert result.ok
+        let text = st_read(root, "SKILLS.md")?
+        assert text.contains("Mode: api\nGET /health -> health")
+        assert !text.contains("GET / -> index")
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "supplemented needs land in the services block" {
+    provide { std.sys.Host, ToolRunner.Fake } {
+        let t = std.r#test.TempDir.with_prefix("kardio-sync")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = st_make_project(t.path(), "fullstack")?
+        ToolScript.queue(root, "blood", ["map", "--json", "--outline"], ToolOutput {
+            code: 0,
+            stdout: "[{\"name\":\"app.actions.health\",\"kind\":\"fn\",\"file\":\"app/actions/health.blood\",\"sig\":\"pub fn health() -> app.Health needs { kardio.Db } fails { kardio.DbError }\"}]",
+            stderr: "",
+        })
+        ToolScript.queue(root, "blood", ["map", "--json", "--deps"], ToolOutput {
+            code: 0,
+            stdout: "{\"modules\":[],\"deps\":[],\"outline\":[]}",
+            stderr: "",
+        })
+        let cfg = load_config(root)?
+        let graph = analyze_project(root, cfg)?
+        assert graph.routes[1].needs.is_empty()
+        let supplemented = supplement_compiler_data(root, move graph)
+        let result = run_sync(root, cfg, supplemented, false)?
+        assert result.ok
+        let text = st_read(root, "SKILLS.md")?
+        assert text.contains("<!-- BEGIN GENERATED: services -->\nkardio.Db\n<!-- END GENERATED: services -->")
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "missing blood still syncs the static services block" {
+    provide { std.sys.Host, ToolRunner.Fake } {
+        let t = std.r#test.TempDir.with_prefix("kardio-sync")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = st_make_project(t.path(), "fullstack")?
+        st_write(root, "app/actions/health.blood", "namespace app.actions\n\npub fn health() -> app.Health\n    needs { kardio.Db }\n    fails { kardio.DbError }\n{\n    app.Health { id: 0, status: \"ok\" }\n}\n")?
+        ToolScript.queue_missing("blood")
+        let cfg = load_config(root)?
+        let graph = analyze_project(root, cfg)?
+        let supplemented = supplement_compiler_data(root, move graph)
+        let result = run_sync(root, cfg, supplemented, false)?
+        assert result.ok
+        let text = st_read(root, "SKILLS.md")?
+        assert text.contains("<!-- BEGIN GENERATED: services -->\nkardio.Db\n<!-- END GENERATED: services -->")
+        // temp dir cleaned by the deferred close above
+    }
+}

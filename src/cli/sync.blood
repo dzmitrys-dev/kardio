@@ -1,0 +1,393 @@
+namespace kardio.cli
+
+/// The `kardio sync [--check] [--json]` result. `message`/`hint` appear
+/// only on `--check` drift (`omit_empty`).
+@derive(std.Json)
+pub struct SyncResult {
+    pub schema_version: str,
+    pub command: str,
+    pub ok: bool,
+    pub updated: bool,
+    pub path: str,
+    @std.Json(omit_empty)
+    pub message: Option<str>,
+    @std.Json(omit_empty)
+    pub hint: Option<str>,
+}
+
+priv fn sy_find_or(s: str, needle: str, fallback: u64) -> u64 {
+    let pos = try {
+        s.find(needle)?
+    } catch {
+        NotFound { .. } => fallback,
+    }
+    pos
+}
+
+priv fn sy_begin_marker(name: str) -> str {
+    let marker = "<!-- BEGIN GENERATED: "
+    marker.push(name)
+    marker.push(" -->")
+    marker
+}
+
+priv fn sy_end_marker(name: str) -> str {
+    let marker = "<!-- END GENERATED: "
+    marker.push(name)
+    marker.push(" -->")
+    marker
+}
+
+priv fn sy_block_names() -> Vec<str> {
+    ["routes", "models", "services", "migrations", "commands"]
+}
+
+priv fn sy_block_title(name: str) -> str {
+    match name {
+        "routes" => "Routes",
+        "models" => "Models",
+        "services" => "Services",
+        "migrations" => "Migrations",
+        _ => "Commands",
+    }
+}
+
+priv fn sy_trim_trailing_newlines(s: str) -> str {
+    loop (cur: str = s.clone()) {
+        if cur.ends_with("\n") {
+            continue(cur[0..cur.len() - 1].clone())
+        }
+        break cur
+    }
+}
+
+priv fn sy_sorted_unique(move items: Vec<str>) -> Vec<str> {
+    let sorted = sorted_strings(move items)
+    let out: Vec<str> = []
+    for item in sorted {
+        if out.is_empty() {
+            out.push(item.clone())
+            continue
+        }
+        let last = out.get_cloned(out.len() - 1) ?? ""
+        if last != item {
+            out.push(item.clone())
+        }
+    }
+    out
+}
+
+/// The `routes` GENERATED block: mode line plus compiled routes, channels,
+/// and streams in graph order.
+pub fn sync_routes_block(graph: ProjectGraph) -> str {
+    let lines: Vec<str> = []
+    let mode_line = "Mode: "
+    mode_line.push(app_mode_str(graph.config.mode))
+    lines.push(mode_line.clone())
+    for r in graph.routes {
+        let line = r.method.clone()
+        line.push(" ")
+        line.push(r.path)
+        line.push(" -> ")
+        line.push(r.handler)
+        lines.push(line.clone())
+    }
+    for c in graph.channels {
+        let line = "CHANNEL "
+        line.push(c.path)
+        line.push(" -> ")
+        line.push(c.handler)
+        lines.push(line.clone())
+    }
+    for s in graph.streams {
+        let line = "STREAM "
+        line.push(s.path)
+        line.push(" -> ")
+        line.push(s.handler)
+        lines.push(line.clone())
+    }
+    if lines.len() == 1 {
+        lines.push("(no routes declared)")
+    }
+    std.text.join(lines, "\n")
+}
+
+/// The `models` GENERATED block: `<Model> -> <table> (<field>: <type>, ...)`.
+pub fn sync_models_block(graph: ProjectGraph) -> str {
+    if graph.models.is_empty() {
+        return "(no models declared)"
+    }
+    let lines: Vec<str> = []
+    for m in graph.models {
+        let field_texts: Vec<str> = []
+        for f in m.fields {
+            let field_line = f.name.clone()
+            field_line.push(": ")
+            field_line.push(model_field_type(f))
+            field_texts.push(field_line.clone())
+        }
+        let line = m.name.clone()
+        line.push(" -> ")
+        line.push(m.table)
+        line.push(" (")
+        line.push(std.text.join(field_texts, ", "))
+        line.push(")")
+        lines.push(line.clone())
+    }
+    std.text.join(lines, "\n")
+}
+
+/// The `services` GENERATED block: sorted unique `needs` services across
+/// all routes, channels, and jobs.
+pub fn sync_services_block(graph: ProjectGraph) -> str {
+    let all: Vec<str> = []
+    for r in graph.routes {
+        for svc in r.needs {
+            all.push(svc.clone())
+        }
+    }
+    for c in graph.channels {
+        for svc in c.needs {
+            all.push(svc.clone())
+        }
+    }
+    for j in graph.jobs {
+        for svc in j.needs {
+            all.push(svc.clone())
+        }
+    }
+    let unique = sy_sorted_unique(move all)
+    if unique.is_empty() {
+        return "(no services declared)"
+    }
+    std.text.join(unique, "\n")
+}
+
+/// The `migrations` GENERATED block: `<version>_<name> (<file>)` in file order.
+pub fn sync_migrations_block(graph: ProjectGraph) -> str {
+    if graph.migrations.is_empty() {
+        return "(no migrations declared)"
+    }
+    let lines: Vec<str> = []
+    for mig in graph.migrations {
+        let line = mig.version.clone()
+        line.push("_")
+        line.push(mig.name)
+        line.push(" (")
+        line.push(mig.file)
+        line.push(")")
+        lines.push(line.clone())
+    }
+    std.text.join(lines, "\n")
+}
+
+/// The `commands` GENERATED block: the fixed agent cheatsheet lines.
+pub fn sync_commands_block() -> str {
+    let lines: Vec<str> = [
+        "kardio check --json",
+        "kardio test --changed --json",
+        "kardio map --json",
+        "kardio routes --json",
+        "kardio gen <kind> <Name> --dry-run --json",
+        "kardio sync --check --json",
+    ]
+    std.text.join(lines, "\n")
+}
+
+priv fn sy_block_content(graph: ProjectGraph, name: str) -> str {
+    match name {
+        "routes" => sync_routes_block(graph),
+        "models" => sync_models_block(graph),
+        "services" => sync_services_block(graph),
+        "migrations" => sync_migrations_block(graph),
+        _ => sync_commands_block(),
+    }
+}
+
+priv fn sy_block_exists(text: str, name: str) -> bool {
+    let begin = sy_begin_marker(name)
+    let endm = sy_end_marker(name)
+    let bpos = sy_find_or(text, begin, 999999999)
+    if bpos >= text.len() {
+        return false
+    }
+    let rest = text[bpos + begin.len()..].clone()
+    sy_find_or(rest, endm, 999999999) < rest.len()
+}
+
+priv fn sy_replace_block(text: str, name: str, content: str) -> str {
+    let begin = sy_begin_marker(name)
+    let endm = sy_end_marker(name)
+    let bpos = sy_find_or(text, begin, 999999999)
+    if bpos >= text.len() {
+        return text.clone()
+    }
+    let after_begin = bpos + begin.len()
+    let prefix = text[0..after_begin].clone()
+    let rest = text[after_begin..].clone()
+    let epos = sy_find_or(rest, endm, 999999999)
+    if epos >= rest.len() {
+        return text.clone()
+    }
+    let suffix = rest[epos..].clone()
+    let body = sy_trim_trailing_newlines(content)
+    let out = prefix.clone()
+    out.push("\n")
+    out.push(body)
+    out.push("\n")
+    out.push(suffix)
+    out
+}
+
+priv fn sy_append_block(text: str, name: str, content: str) -> str {
+    let out = text.clone()
+    if !out.is_empty() && !out.ends_with("\n") {
+        out.push("\n")
+    }
+    if !out.is_empty() && !out.ends_with("\n\n") {
+        out.push("\n")
+    }
+    out.push("## ")
+    out.push(sy_block_title(name))
+    out.push("\n\n")
+    out.push(sy_begin_marker(name))
+    out.push("\n")
+    out.push(sy_trim_trailing_newlines(content))
+    out.push("\n")
+    out.push(sy_end_marker(name))
+    out.push("\n")
+    out
+}
+
+priv fn sy_page_title(config: ProjectConfig) -> str {
+    let title = config.name.clone()
+    title.push(" - Kardio")
+    title
+}
+
+priv fn sy_page_description(config: ProjectConfig) -> str {
+    let desc = "Fullstack Kardio scaffold for "
+    desc.push(config.name)
+    desc.push(" with a health route and next commands.")
+    desc
+}
+
+/// Compute the synced `SKILLS.md` text: a missing file renders from the
+/// embedded template; an existing file has only the bytes between each
+/// pair of GENERATED markers replaced, with missing blocks appended.
+pub fn compute_synced(root: str, config: ProjectConfig, graph: ProjectGraph, current: Option<str>) -> str fails { CliError, std.sys.IoError } {
+    let _ = root
+    let mut_text = match current {
+        .Some(t) => t.clone(),
+        .None => render_template(SKILLS_MD, config.name, app_mode_str(config.mode), config.profile, config.db_driver, config.db_style, config.views_enabled, config.assets_enabled, config.seo_enabled, config.forms_enabled, config.sessions_enabled, config.admin_enabled, sy_page_title(config), sy_page_description(config)),
+    }
+    for name in sy_block_names() {
+        let content = sy_block_content(graph, name)
+        if sy_block_exists(mut_text, name) {
+            mut_text = sy_replace_block(mut_text, name, content)
+        } else {
+            mut_text = sy_append_block(mut_text, name, content)
+        }
+    }
+    mut_text
+}
+
+priv fn sy_read_if_exists(abs_path: str) -> Option<str> needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+    if !std.sys.Fs.exists(abs_path)? {
+        return .None
+    }
+    let text = try { std.sys.Fs.read_text(abs_path)? } catch {
+        std.Malformed { .. } => {
+            let m = "file \""
+            m.push(abs_path)
+            m.push("\" is not valid UTF-8")
+            fail CliError {
+                kind: .Config,
+                code: CODE_CONFIG_INVALID.clone(),
+                message: m,
+                hint: "fix the file encoding",
+            }
+        },
+        _ => ?,
+    }
+    .Some(text)
+}
+
+/// Run `kardio sync`: regenerate the five GENERATED blocks of `SKILLS.md`.
+/// With `check_only` nothing is ever written; drift reports `ok: false`
+/// with the exact out-of-date message and hint.
+pub fn run_sync(root: str, config: ProjectConfig, graph: ProjectGraph, check_only: bool) -> SyncResult needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+    let skills_path = std.path.join(root, "SKILLS.md")
+    let current = sy_read_if_exists(skills_path)?
+    let new_text = compute_synced(root, config, graph, current)?
+    let changed = match current.clone() {
+        .Some(cur) => new_text != cur,
+        .None => true,
+    }
+    if check_only {
+        SyncResult {
+            schema_version: "1",
+            command: "sync",
+            ok: !changed,
+            updated: false,
+            path: "SKILLS.md",
+            message: if changed { .Some("SKILLS.md is out of date") } else { .None },
+            hint: if changed { .Some("Run kardio sync to regenerate the managed sections.") } else { .None },
+        }
+    } else if changed {
+        write_atomic_text(skills_path, new_text)?
+        SyncResult {
+            schema_version: "1",
+            command: "sync",
+            ok: true,
+            updated: true,
+            path: "SKILLS.md",
+            message: .None,
+            hint: .None,
+        }
+    } else {
+        SyncResult {
+            schema_version: "1",
+            command: "sync",
+            ok: true,
+            updated: false,
+            path: "SKILLS.md",
+            message: .None,
+            hint: .None,
+        }
+    }
+}
+
+priv fn sy_bold_color(style: OutputStyle, code: str, text: str) -> str {
+    if !style.use_ansi {
+        return text.clone()
+    }
+    let out = "\x1b[1m"
+    out.push("\x1b[")
+    out.push(code)
+    out.push("m")
+    out.push(text)
+    out.push("\x1b[0m")
+    out
+}
+
+/// Render the human `kardio sync` result with the UI-SPEC copy: a clean
+/// check prints `SKILLS.md is up to date.`, drift prints the bold-yellow
+/// headline with the 4-space-indented hint.
+pub fn render_sync_human(result: SyncResult, style: OutputStyle) -> str {
+    if !result.ok {
+        let hint_text = match result.hint.clone() {
+            .Some(h) => h,
+            .None => "Run kardio sync to regenerate the managed sections.",
+        }
+        let out = sy_bold_color(style, "33", "SKILLS.md is out of date")
+        out.push("\n")
+        out.push(hint_block(hint_text, style))
+        return out
+    }
+    if result.updated {
+        "SKILLS.md updated."
+    } else {
+        "SKILLS.md is up to date."
+    }
+}
