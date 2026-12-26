@@ -1,0 +1,349 @@
+namespace kardio.cli
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct TeMirrorFailure {
+    @std.Json(rename: "test")
+    pub r#test: str,
+    pub file: str,
+    pub line: u64,
+    pub message: str,
+    pub minimized: Option<str>,
+    pub replay: Option<str>,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct TeMirrorResult {
+    pub schema_version: str,
+    pub command: str,
+    pub ok: bool,
+    pub selected: u64,
+    pub passed: u64,
+    pub failed: u64,
+    pub skipped: u64,
+    pub duration_ms: u64,
+    pub failures: Vec<TeMirrorFailure>,
+}
+
+priv fn te_conforms(result: TestResult) -> bool {
+    let encoded = std.json.encode(result.clone())
+    let decoded = try {
+        (std.json.decode<TeMirrorResult>(encoded)?, true)
+    } catch {
+        std.json.Bad { .. } => (TeMirrorResult {
+            schema_version: "",
+            command: "",
+            ok: false,
+            selected: 0,
+            passed: 0,
+            failed: 0,
+            skipped: 0,
+            duration_ms: 0,
+            failures: [],
+        }, false),
+    }
+    decoded.1 && decoded.0.failures.len() == result.failures.len() && decoded.0.selected == result.selected
+}
+
+priv fn te_write(root: str, rel: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_atomic_text(std.path.join(root, rel), text)?
+}
+
+priv fn te_new_app(tpath: str) -> str needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+    let root = std.path.join(tpath, "myapp")
+    let _ = run_new(root, "myapp", .Fullstack, "sqlite", false)?
+    root
+}
+
+priv fn te_dummy_failure() -> Failure {
+    Failure {
+        r#test: "",
+        file: "",
+        line: 1,
+        message: "",
+        minimized: .None,
+        replay: .None,
+    }
+}
+
+priv fn te_find_failure(result: TestResult, name: str) -> Failure {
+    for f in result.failures.clone() {
+        if f.r#test == name {
+            return f.clone()
+        }
+    }
+    te_dummy_failure()
+}
+
+priv fn te_run_error(root: str, targets: Vec<str>) -> CliError needs { ToolRunner, std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        run_test(root, targets, false)?
+        CliError { kind: .Internal, code: "", message: "", hint: "" }
+    } catch {
+        CliError { kind, code, message, hint } => CliError { kind, code, message, hint },
+        _ => ?,
+    }
+}
+
+priv fn te_queue_blood(root: str, args: Vec<str>, code: u8, stdout: str) needs { ToolScript } {
+    ToolScript.queue(root, "blood", args, ToolOutput {
+        code,
+        stdout: stdout.clone(),
+        stderr: "",
+    })
+}
+
+test "counts map and explicit targets forward in order" {
+    provide { ToolRunner.Fake, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-test")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = te_new_app(t.path())?
+        let stdout = r##"{"ok":true,"exit_code":0,"picked":2,"passed":2,"failed":0,"skipped":0,"choices":[{"name":"app.tests.a","refusal":"","observation":{"stop":"Complete","detail":"","original":"","reduced":"","rerun":""}},{"name":"app.tests.b","refusal":"","observation":{"stop":"Complete","detail":"","original":"","reduced":"","rerun":""}}],"refusals":[]}"##
+        te_queue_blood(root, ["test", "--json", "tests/a_tests.blood", "tests/b_tests.blood"], 0, stdout)
+        let result = run_test(root, ["tests/a_tests.blood", "tests/b_tests.blood"], false)?
+        assert result.schema_version == "1"
+        assert result.command == "test"
+        assert result.ok
+        assert result.selected == 2
+        assert result.passed == 2
+        assert result.failed == 0
+        assert result.skipped == 0
+        assert result.failures.is_empty()
+        assert te_conforms(result)
+        let encoded = std.json.encode(result)
+        assert encoded.contains("\"schema_version\":\"1\"")
+        assert encoded.contains("\"command\":\"test\"")
+        assert encoded.contains("\"selected\":2")
+        let calls = ToolScript.calls()
+        assert calls.len() == 1
+        assert calls[0].program == "blood"
+        assert calls[0].args == ["test", "--json", "tests/a_tests.blood", "tests/b_tests.blood"]
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "observation failure maps replay from reduced and line from index" {
+    provide { ToolRunner.Fake, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-test")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = te_new_app(t.path())?
+        te_write(root, "tests/tape_tests.blood", "namespace app.tests\n\ntest \"seeded tape fails\" (seed: u64, mut t: std.Tape) {\n    let x = t.pick(100)\n    assert x < 10\n}\n")?
+        let stdout = r##"{"ok":false,"exit_code":1,"picked":1,"passed":0,"failed":1,"skipped":0,"choices":[{"name":"app.tests.seeded tape fails","refusal":"","observation":{"stop":"Failed","detail":"assertion_failed: 35 >= 10","original":"bt1_orig","reduced":"bt1_red","rerun":"blood test --replay bt1_red"}}],"refusals":[]}"##
+        te_queue_blood(root, ["test", "--json"], 1, stdout)
+        let result = run_test(root, [], false)?
+        assert !result.ok
+        assert result.selected == 1
+        assert result.failed == 1
+        assert result.failures.len() == 1
+        let f = result.failures[0].clone()
+        assert f.r#test == "app.tests.seeded tape fails"
+        assert f.file == "tests/tape_tests.blood"
+        assert f.line == 3
+        assert f.message == "assertion_failed: 35 >= 10"
+        assert f.replay == .Some("bt1_red")
+        assert f.minimized == .Some("bt1_red")
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "detail replay token and draws map for property failures" {
+    provide { ToolRunner.Fake, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-test")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = te_new_app(t.path())?
+        te_write(root, "tests/property_tests.blood", "namespace app.tests\n\n// invariant spec\ntest \"totals stay consistent\" {\n    assert 1 == 2\n}\n")?
+        let stdout = "{\"ok\":false,\"exit_code\":1,\"picked\":1,\"passed\":0,\"failed\":1,\"skipped\":0,\"choices\":[{\"name\":\"app.tests.totals stay consistent\",\"refusal\":\"\",\"observation\":{\"stop\":\"Failed\",\"detail\":\"assertion_failed: totals diverged\\nreplay token: bt1_prop\\ndraws [10]\",\"original\":\"\",\"reduced\":\"\",\"rerun\":\"\"}}],\"refusals\":[]}"
+        te_queue_blood(root, ["test", "--json"], 1, stdout)
+        let result = run_test(root, [], false)?
+        assert !result.ok
+        assert result.failures.len() == 1
+        let f = result.failures[0].clone()
+        assert f.file == "tests/property_tests.blood"
+        assert f.line == 4
+        assert f.replay == .Some("bt1_prop")
+        assert f.minimized == .Some("draws [10]")
+        assert f.message.contains("assertion_failed")
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "refusal entries map with text location precedence and dedupe choices" {
+    provide { ToolRunner.Fake, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-test")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = te_new_app(t.path())?
+        let why = "[check] rejected service_wiring: missing service at tests/other_tests.blood:7:5 (expr 0)"
+        let stdout = "{\"ok\":false,\"exit_code\":1,\"picked\":2,\"passed\":1,\"failed\":0,\"skipped\":0,\"choices\":[{\"name\":\"app.tests.health action returns ok\",\"refusal\":\"[check] rejected service_wiring: missing service at tests/other_tests.blood:7:5 (expr 0)\",\"observation\":null}],\"refusals\":[{\"name\":\"app.tests.health action returns ok\",\"why\":\"[check] rejected service_wiring: missing service at tests/other_tests.blood:7:5 (expr 0)\"},{\"name\":\"app.tests.lonely\",\"why\":\"[load] rejected boom at tests/lonely_tests.blood:2:1\"}]}"
+        te_queue_blood(root, ["test", "--json"], 1, stdout)
+        let result = run_test(root, [], false)?
+        assert !result.ok
+        assert result.failures.len() == 2
+        let f = te_find_failure(result, "app.tests.health action returns ok")
+        assert f.file == "tests/smoke_tests.blood"
+        assert f.line == 3
+        assert f.message == why
+        let lonely = te_find_failure(result, "app.tests.lonely")
+        assert lonely.file == "tests/lonely_tests.blood"
+        assert lonely.line == 2
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "zero matches returns no_matches error with exact copy" {
+    provide { ToolRunner.Fake, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-test")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = te_new_app(t.path())?
+        let stdout = r##"{"ok":false,"exit_code":2,"picked":0,"passed":0,"failed":0,"skipped":0,"choices":[],"refusals":[{"name":"tests/nope_tests.blood","why":"unknown test target"}]}"##
+        te_queue_blood(root, ["test", "--json", "tests/nope_tests.blood"], 2, stdout)
+        let err = te_run_error(root, ["tests/nope_tests.blood"])?
+        assert err.code == CODE_TEST_NO_MATCHES
+        assert err.code == "kardio::test::no_matches"
+        assert err.kind == .Usage
+        assert err.message == "no tests matched the requested targets"
+        assert err.hint == "Pass a test file or directory, or run kardio test without targets."
+        assert exit_code(err.kind) == 2
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "compiler refusal at picked zero becomes failure not zero matches" {
+    provide { ToolRunner.Fake, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-test")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = te_new_app(t.path())?
+        let stdout = r##"{"ok":false,"exit_code":2,"picked":0,"passed":0,"failed":0,"skipped":0,"choices":[],"refusals":[{"name":"app.tests.type error","why":"[check] rejected type_mismatch: expected str, found u64"}]}"##
+        te_queue_blood(root, ["test", "--json"], 2, stdout)
+        let result = run_test(root, [], false)?
+        assert !result.ok
+        assert result.selected == 0
+        assert result.failures.len() == 1
+        assert result.failures[0].r#test == "app.tests.type error"
+        assert result.failures[0].message.contains("rejected type_mismatch")
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "unindexed choice falls back to detail path and failures sort" {
+    provide { ToolRunner.Fake, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-test")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = te_new_app(t.path())?
+        let abs_detail = "failed at "
+        abs_detail.push(root)
+        abs_detail.push("/tests/abs_tests.blood:4:2 boom")
+        let mut_stdout = "{\"ok\":false,\"exit_code\":1,\"picked\":2,\"passed\":0,\"failed\":2,\"skipped\":0,\"choices\":[{\"name\":\"app.tests.zzz unknown\",\"refusal\":\"\",\"observation\":{\"stop\":\"Failed\",\"detail\":\"failed at tests/other_tests.blood:9:3 boom\",\"original\":\"\",\"reduced\":\"\",\"rerun\":\"\"}},{\"name\":\"app.tests.aaa unknown\",\"refusal\":\"\",\"observation\":{\"stop\":\"Failed\",\"detail\":\""
+        mut_stdout.push(abs_detail)
+        mut_stdout.push("\",\"original\":\"\",\"reduced\":\"replay_placeholder\",\"rerun\":\"\"}}],\"refusals\":[]}")
+        // the detail embedding above keeps the JSON valid (no quotes inside)
+        te_queue_blood(root, ["test", "--json"], 1, mut_stdout)
+        let result = run_test(root, [], false)?
+        assert !result.ok
+        assert result.failures.len() == 2
+        assert result.failures[0].r#test == "app.tests.aaa unknown"
+        assert result.failures[0].file == "tests/abs_tests.blood"
+        assert result.failures[0].line == 4
+        assert result.failures[1].r#test == "app.tests.zzz unknown"
+        assert result.failures[1].file == "tests/other_tests.blood"
+        assert result.failures[1].line == 9
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "missing blood and malformed json map to stable errors" {
+    provide { ToolRunner.Fake, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-test")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = te_new_app(t.path())?
+        ToolScript.queue_missing("blood")
+        let err = te_run_error(root, [])?
+        assert err.code == CODE_ENV_BLOOD_MISSING
+        assert err.kind == .Env
+        assert exit_code(err.kind) == 2
+        // temp dir cleaned by the deferred close above
+    }
+    provide { ToolRunner.Fake, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-test")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = te_new_app(t.path())?
+        te_queue_blood(root, ["test", "--json"], 2, "not json at all")
+        let err = te_run_error(root, [])?
+        assert err.code == CODE_INTERNAL_ERROR
+        assert err.kind == .Internal
+        assert exit_code(err.kind) == 3
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "human rendering matches UI-SPEC failure block and summary" {
+    let result = TestResult {
+        schema_version: "1",
+        command: "test",
+        ok: false,
+        selected: 2,
+        passed: 1,
+        failed: 1,
+        skipped: 0,
+        duration_ms: 12,
+        failures: [Failure {
+            r#test: "app.tests.seeded tape fails",
+            file: "tests/tape_tests.blood",
+            line: 3,
+            message: "assertion_failed: 35 >= 10",
+            minimized: .Some("bt1_red"),
+            replay: .Some("bt1_red"),
+        }],
+    }
+    let style = OutputStyle { width: 80, use_ansi: false }
+    let rendered = render_test_human(result, style)
+    assert rendered == "tests/tape_tests.blood:3:1: failed [app.tests.seeded tape fails]\n    assertion_failed: 35 >= 10\n    minimized: bt1_red\n    replay: bt1_red\n\nSummary: 2 selected, 1 passed, 1 failed, 0 skipped (12 ms)."
+    let clean = TestResult {
+        schema_version: "1",
+        command: "test",
+        ok: true,
+        selected: 1,
+        passed: 1,
+        failed: 0,
+        skipped: 0,
+        duration_ms: 3,
+        failures: [],
+    }
+    assert render_test_human(clean, style) == "Summary: 1 selected, 1 passed, 0 failed, 0 skipped (3 ms)."
+}
+
+test "live passing generated app and bogus target zero matches" {
+    provide { ToolRunner.Live, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-test")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = te_new_app(t.path())?
+        let result = run_test(root, [], false)?
+        assert result.ok
+        assert result.selected >= 1
+        assert result.passed >= 1
+        let err = te_run_error(root, ["tests/nope_tests.blood"])?
+        assert err.code == CODE_TEST_NO_MATCHES
+        assert exit_code(err.kind) == 2
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "live seeded tape failure reports declaration line and replay" {
+    provide { ToolRunner.Live, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-test")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = std.path.join(t.path(), "tapeprobe")
+        te_write(root, "package.blood", "Package {\n    name: \"tapeprobe\"\n    version: \"0.1.0\"\n}\n")?
+        te_write(root, "kardio.toml", "[app]\nname = \"tapeprobe\"\n")?
+        te_write(root, "tests/tape_tests.blood", "namespace app.tests\n\ntest \"seeded tape fails\" (seed: u64, mut t: std.Tape) {\n    let x = t.pick(100)\n    assert x < 10\n}\n")?
+        let result = run_test(root, [], false)?
+        assert !result.ok
+        assert result.failed >= 1
+        let f = te_find_failure(result, "app.tests.seeded tape fails")
+        assert f.file == "tests/tape_tests.blood"
+        assert f.line == 3
+        assert f.message.contains("assertion_failed")
+        assert f.replay.is_some()
+        // temp dir cleaned by the deferred close above
+    }
+}
