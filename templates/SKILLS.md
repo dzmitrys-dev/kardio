@@ -22,7 +22,7 @@ Planned, not implemented yet. Do not call these:
 
 - `kardio check --deploy` — production security preflight.
 - `kardio db status --json` — migrations and schema drift; `db seed|validate|diff|squash` for seeding/integrity.
-- `kardio gen auth` — app-owned auth scaffolding.
+- `kardio gen auth` — turns on login served by the library; `--eject <screen>` moves one screen into the app.
 - `kardio worker` / `kardio schedule` / `kardio jobs` — durable job runtime and ops.
 - `kardio doctor --profile prod --json` — config/connectivity/migration/deploy preflight.
 - `kardio console` / `kardio query --read-only --json` / `kardio mcp` — app REPL and read-only agent surfaces.
@@ -64,7 +64,8 @@ Data-access style: `{{db_style}}` (`mapper` default or optional `active_record`)
 - Tests use `provide { kardio.Db.Memory, kardio.Queue.Inline, kardio.Hub.Memory, kardio.Auth.Memory, kardio.SessionStore.Memory, kardio.Mail.Memory, kardio.Storage.Memory, kardio.Cache.Memory, std.sys.Clock.Fixed, std.sys.MemFs }`
   instead of Docker, mocks or network calls.
 - Auth is explicit: `kardio.Auth`/`kardio.SessionStore` with Blood crypto via `kardio.Crypto`, secure
-  cookies, hashed tokens, rotation/revocation, anti-enumeration, and `kardio gen auth` scaffolding.
+  cookies, hashed tokens, rotation/revocation, anti-enumeration; `kardio gen auth` serves login from
+  the library and `--eject <screen>` moves one screen into the app.
   Authorization is pure typed default-deny policy (`kardio.Authz.require`) with explicit actor/session
   values and `Scope<...>` tenant/ownership checks — never an ambient current user.
 - Crypto/security: trust Blood `std.crypto` through `kardio.Crypto` (Argon2id, AEAD, HMAC/HKDF,
