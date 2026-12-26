@@ -1,0 +1,514 @@
+namespace kardio.cli
+
+priv fn ts_write(root: str, rel: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_atomic_text(std.path.join(root, rel), text)?
+}
+
+priv fn ts_read(root: str, rel: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(std.path.join(root, rel))?
+    std.text.from_utf8_lossy(bytes)
+}
+
+priv fn ts_git(root: str, args: Vec<str>) -> ToolOutput needs { ToolRunner } fails { std.sys.IoError } {
+    ToolRunner.run(root, "git", args)?
+}
+
+priv fn ts_head(root: str) -> str needs { ToolRunner } fails { std.sys.IoError } {
+    let out = ts_git(root, ["rev-parse", "HEAD"])?
+    out.stdout.trim().clone()
+}
+
+priv fn ts_is_hex64(s: str) -> bool {
+    if s.len() != 64 {
+        return false
+    }
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        if !ok {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv const TS_CREATE_USER: str = "namespace app.actions.create_user\n\npub fn create_user() -> str {\n    let e = Email { value: \"a@example.com\" }\n    let h = app.actions.helper.helper()\n    h\n}\n"
+priv const TS_HELPER: str = "namespace app.actions.helper\n\npub fn helper() -> str {\n    \"helped\"\n}\n"
+
+/// Build and commit the standard fixture repository. Call inside a
+/// `ToolRunner.Live` provide block (or a Fake one when only the files
+/// matter, as in the direct mapping tests).
+priv fn ts_new_repo(tpath: str) -> str needs { ToolRunner, std.sys.Fs } fails { std.sys.IoError } {
+    let root = std.path.join(tpath, "repo")
+    ts_write(root, "kardio.toml", "[app]\nname = \"repo\"\nmode = \"fullstack\"\n")?
+    ts_write(root, "package.blood", "Package {\n    name: \"repo\"\n    version: \"0.1.0\"\n}\n")?
+    ts_write(root, ".gitignore", ".kardio/test-state.json\n")?
+    ts_write(root, "src/types.blood", "pub struct Email {\n    pub value: str,\n}\n")?
+    ts_write(root, "app/actions/create_user.blood", TS_CREATE_USER)?
+    ts_write(root, "app/actions/helper.blood", TS_HELPER)?
+    ts_write(root, "app/actions/orphan.blood", "namespace app.actions.orphan\n\npub fn orphan() -> str {\n    \"orphan\"\n}\n")?
+    ts_write(root, "app/views/render.blood", "namespace app.views\n\npub fn render() -> str {\n    \"page\"\n}\n")?
+    ts_write(root, "app/views/render_tests.blood", "namespace app.views\n\ntest \"render works\" {\n    assert render() == \"page\"\n}\n")?
+    ts_write(root, "app/models/health.blood", "@derive(std.Json, kardio.Table(name: \"health_reports\"))\nstruct Health {\n    pub id: u64,\n    pub status: str,\n}\n")?
+    ts_write(root, "notes/thing.blood", "not code\n")?
+    ts_write(root, "tests/create_user_tests.blood", "namespace app.tests\n\ntest \"create user works\" {\n    assert app.actions.create_user.create_user() == \"helped\"\n}\n")?
+    let _ = ts_git(root, ["init"])?
+    let _ = ts_git(root, ["config", "user.email", "t@example.com"])?
+    let _ = ts_git(root, ["config", "user.name", "Tester"])?
+    let _ = ts_git(root, ["add", "-A"])?
+    let _ = ts_git(root, ["commit", "-m", "base"])?
+    root
+}
+
+priv fn ts_queue_git(root: str, args: Vec<str>, code: u8, stdout: str) needs { ToolScript } {
+    ToolScript.queue(root, "git", args, ToolOutput {
+        code,
+        stdout: stdout.clone(),
+        stderr: "",
+    })
+}
+
+/// Queue the standard git reply set for a `--changed` run: HEAD, the
+/// prefix (twice: selection + baseline gate), verify, diff, and status
+/// (twice: selection delta + gate dirty snapshot).
+priv fn ts_queue_standard(root: str, head: str, status: str, diff_names: str) needs { ToolScript } {
+    let head_line = head.clone()
+    head_line.push("\n")
+    ts_queue_git(root, ["rev-parse", "HEAD"], 0, head_line)
+    ts_queue_git(root, ["rev-parse", "--show-prefix"], 0, "\n")
+    ts_queue_git(root, ["rev-parse", "--show-prefix"], 0, "\n")
+    let verify_arg = head.clone()
+    verify_arg.push("^{commit}")
+    ts_queue_git(root, ["rev-parse", "--verify", verify_arg], 0, head_line)
+    ts_queue_git(root, ["diff", "--name-only", head.clone(), "HEAD"], 0, diff_names)
+    ts_queue_git(root, ["status", "--porcelain"], 0, status)
+    ts_queue_git(root, ["status", "--porcelain"], 0, status)
+}
+
+priv fn ts_green_json(picked: u64, passed: u64, skipped: u64) -> str {
+    let out = "{\"ok\":true,\"exit_code\":0,\"picked\":"
+    std.text.push_u64(mut out, picked)
+    out.push(",\"passed\":")
+    std.text.push_u64(mut out, passed)
+    out.push(",\"failed\":0,\"skipped\":")
+    std.text.push_u64(mut out, skipped)
+    out.push(",\"choices\":[],\"refusals\":[]}")
+    out
+}
+
+priv fn ts_queue_blood(root: str, args: Vec<str>, code: u8, stdout: str) needs { ToolScript } {
+    ToolScript.queue(root, "blood", args, ToolOutput {
+        code,
+        stdout: stdout.clone(),
+        stderr: "",
+    })
+}
+
+priv fn ts_blood_test_args() -> Vec<str> needs { ToolScript } {
+    let found: Vec<str> = []
+    for call in ToolScript.calls() {
+        if call.program == "blood" && call.args.len() >= 2 && call.args[0] == "test" && call.args[1] == "--json" {
+            found = call.args.clone()
+        }
+    }
+    found
+}
+
+priv fn ts_seed_state(root: str, green: str, dirty: Vec<StateDirty>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    save_test_state(root, TestState {
+        schema_version: "1",
+        green_commit: green.clone(),
+        dirty: dirty.clone(),
+        fingerprint: fingerprint_of(dirty),
+    })?
+}
+
+priv fn ts_dummy_state() -> TestState {
+    TestState {
+        schema_version: "",
+        green_commit: "",
+        dirty: [],
+        fingerprint: "",
+    }
+}
+
+test "normalize git path strips the worktree prefix" {
+    assert normalize_git_path("", "app/x.blood") == .Some("app/x.blood")
+    assert normalize_git_path("myapp/", "myapp/app/x.blood") == .Some("app/x.blood")
+    assert normalize_git_path("myapp", "myapp/app/x.blood") == .Some("app/x.blood")
+    assert normalize_git_path("myapp/", "other/y.blood") == .None
+    assert normalize_git_path("myapp/", "myapp/") == .None
+}
+
+test "fingerprint is sha256 of sorted path hash lines" {
+    let dirty: Vec<StateDirty> = [
+        StateDirty { path: "b.blood", sha256: "bb" },
+        StateDirty { path: "a.blood", sha256: "aa" },
+    ]
+    assert fingerprint_of(dirty) == sha256_hex("a.blood\taa\nb.blood\tbb\n")
+    assert ts_is_hex64(fingerprint_of([]))
+}
+
+test "dirty files record modified untracked and deleted sorted" {
+    provide { ToolRunner.Live, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-state")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = ts_new_repo(t.path())?
+        ts_write(root, "app/actions/create_user.blood", "namespace app.actions.create_user\n\npub fn create_user() -> str {\n    \"changed\"\n}\n")?
+        ts_write(root, "tests/new_tests.blood", "namespace app.tests\n\ntest \"new\" {\n    assert 1 == 1\n}\n")?
+        let _ = ts_git(root, ["rm", "-q", "app/actions/helper.blood"])?
+        let dirty = match dirty_files(root)? {
+            .Some(d) => d,
+            .None => [],
+        }
+        assert dirty.len() == 3
+        assert dirty[0].path == "app/actions/create_user.blood"
+        assert dirty[0].sha256 == sha256_hex(ts_read(root, "app/actions/create_user.blood")?)
+        assert dirty[1].path == "app/actions/helper.blood"
+        assert dirty[1].sha256 == "deleted"
+        assert dirty[2].path == "tests/new_tests.blood"
+        assert dirty[2].sha256 == sha256_hex(ts_read(root, "tests/new_tests.blood")?)
+        assert ts_is_hex64(fingerprint_of(dirty))
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "changed files is none for bogus or empty green commit" {
+    provide { ToolRunner.Live, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-state")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = ts_new_repo(t.path())?
+        let bogus = TestState {
+            schema_version: "1",
+            green_commit: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+            dirty: [],
+            fingerprint: "",
+        }
+        assert changed_files(root, bogus)? == .None
+        let empty = TestState {
+            schema_version: "1",
+            green_commit: "",
+            dirty: [],
+            fingerprint: "",
+        }
+        assert changed_files(root, empty)? == .None
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "generated gitignore covers the state path" {
+    provide { ToolRunner.Live, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-state")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = std.path.join(t.path(), "genapp")
+        let _ = run_new(root, "genapp", .Fullstack, "sqlite", false)?
+        let gitignore = ts_read(root, ".gitignore")?
+        assert gitignore.contains(".kardio/test-state.json")
+        assert state_path(root).ends_with(".kardio/test-state.json")
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "map changed targets selects referencing sibling and caller tests" {
+    provide { ToolRunner.Fake, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-state")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        // Under Fake the git calls in ts_new_repo are recorded no-ops;
+        // only the files on disk matter for the static mapping.
+        let root = ts_new_repo(t.path())?
+        let cfg = load_config(root)?
+        assert map_changed_to_targets(root, cfg, ["app/actions/create_user.blood"]) == .Some(["tests/create_user_tests.blood"])
+        assert map_changed_to_targets(root, cfg, ["app/actions/helper.blood"]) == .Some(["tests/create_user_tests.blood"])
+        assert map_changed_to_targets(root, cfg, ["app/views/render.blood"]) == .Some(["app/views/render_tests.blood"])
+        assert map_changed_to_targets(root, cfg, ["tests/create_user_tests.blood"]) == .Some(["tests/create_user_tests.blood"])
+        assert map_changed_to_targets(root, cfg, ["app/actions/helper.blood", "app/views/render.blood"]) == .Some(["app/views/render_tests.blood", "tests/create_user_tests.blood"])
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "map changed targets widens config model shared deleted unknown unmapped" {
+    provide { ToolRunner.Fake, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-state")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = ts_new_repo(t.path())?
+        let cfg = load_config(root)?
+        assert map_changed_to_targets(root, cfg, ["kardio.toml"]) == .None
+        assert map_changed_to_targets(root, cfg, ["package.blood"]) == .None
+        assert map_changed_to_targets(root, cfg, ["SKILLS.md"]) == .None
+        assert map_changed_to_targets(root, cfg, ["app/models/health.blood"]) == .None
+        assert map_changed_to_targets(root, cfg, ["app/generated/models.blood"]) == .None
+        assert map_changed_to_targets(root, cfg, ["app/jobs/send_mail.blood"]) == .None
+        assert map_changed_to_targets(root, cfg, ["migrations/0002_x.sql"]) == .None
+        assert map_changed_to_targets(root, cfg, ["src/types.blood"]) == .None
+        assert map_changed_to_targets(root, cfg, ["notes/thing.blood"]) == .None
+        assert map_changed_to_targets(root, cfg, ["app/actions/orphan.blood"]) == .None
+        assert map_changed_to_targets(root, cfg, ["app/actions/ghost.blood"]) == .None
+        assert map_changed_to_targets(root, cfg, [".kardio/generated.json"]) == .None
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "missing state changed run is full ignoring explicit targets and writes baseline" {
+    provide { ToolRunner.Fake, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-state")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = provide { ToolRunner.Live } {
+            ts_new_repo(t.path())?
+        }
+        let head = provide { ToolRunner.Live } {
+            ts_head(root)?
+        }
+        ts_queue_standard(root, head, "", "")
+        ts_queue_blood(root, ["test", "--json"], 0, ts_green_json(2, 2, 0))
+        let result = run_test(root, ["tests/create_user_tests.blood"], true)?
+        assert result.ok
+        assert result.selected == 2
+        assert ts_blood_test_args() == ["test", "--json"]
+        let state = match load_test_state(root)? {
+            .Some(s) => s,
+            .None => ts_dummy_state(),
+        }
+        assert state.schema_version == "1"
+        assert state.green_commit == head
+        assert ts_is_hex64(state.fingerprint)
+        assert state.dirty.is_empty()
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "no changes since green returns zero selected without running blood" {
+    provide { ToolRunner.Fake, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-state")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = provide { ToolRunner.Live } {
+            ts_new_repo(t.path())?
+        }
+        let head = provide { ToolRunner.Live } {
+            ts_head(root)?
+        }
+        ts_seed_state(root, head, [])?
+        ts_queue_standard(root, head, "", "")
+        let result = run_test(root, [], true)?
+        assert result.ok
+        assert result.selected == 0
+        assert result.passed == 0
+        assert ts_blood_test_args().is_empty()
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "edited action maps through graph and baseline records dirty hash" {
+    provide { ToolRunner.Fake, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-state")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = provide { ToolRunner.Live } {
+            let built = ts_new_repo(t.path())?
+            ts_write(built, "app/actions/create_user.blood", "namespace app.actions.create_user\n\npub fn create_user() -> str {\n    \"v2\"\n}\n")?
+            built
+        }
+        let head = provide { ToolRunner.Live } {
+            ts_head(root)?
+        }
+        ts_seed_state(root, head, [])?
+        let status = " M app/actions/create_user.blood\n"
+        ts_queue_standard(root, head, status, "")
+        ts_queue_blood(root, ["test", "--json", "tests/create_user_tests.blood"], 0, ts_green_json(1, 1, 0))
+        let result = run_test(root, [], true)?
+        assert result.ok
+        assert ts_blood_test_args() == ["test", "--json", "tests/create_user_tests.blood"]
+        let state = match load_test_state(root)? {
+            .Some(s) => s,
+            .None => ts_dummy_state(),
+        }
+        assert state.green_commit == head
+        assert state.dirty.len() == 1
+        let edited = ts_read(root, "app/actions/create_user.blood")?
+        assert state.dirty[0].path == "app/actions/create_user.blood"
+        assert state.dirty[0].sha256 == sha256_hex(edited)
+        assert state.fingerprint == fingerprint_of(state.dirty)
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "committed diff drives selection and unchanged dirty is not reselected" {
+    provide { ToolRunner.Fake, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-state")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = provide { ToolRunner.Live } {
+            let built = ts_new_repo(t.path())?
+            ts_write(built, "app/actions/helper.blood", "namespace app.actions.helper\n\npub fn helper() -> str {\n    \"dirty-v2\"\n}\n")?
+            built
+        }
+        let head1 = provide { ToolRunner.Live } {
+            ts_head(root)?
+        }
+        let helper_dirty = ts_read(root, "app/actions/helper.blood")?
+        ts_seed_state(root, head1, [StateDirty {
+            path: "app/actions/helper.blood",
+            sha256: sha256_hex(helper_dirty),
+        }])?
+        provide { ToolRunner.Live } {
+            ts_write(root, "app/actions/create_user.blood", "namespace app.actions.create_user\n\npub fn create_user() -> str {\n    \"committed-v3\"\n}\n")?
+            let _ = ts_git(root, ["add", "app/actions/create_user.blood"])?
+            let _ = ts_git(root, ["commit", "-m", "change create_user"])?
+            ()
+        }
+        let state = match load_test_state(root)? {
+            .Some(s) => s,
+            .None => ts_dummy_state(),
+        }
+        let changed = provide { ToolRunner.Live } {
+            changed_files(root, state)?
+        }
+        assert changed == .Some(["app/actions/create_user.blood"])
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "compiler deps edge maps unseen reference and missing blood falls back statically" {
+    provide { ToolRunner.Fake, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-state")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = provide { ToolRunner.Live } {
+            let built = ts_new_repo(t.path())?
+            ts_write(built, "tests/orphan_tests.blood", "namespace app.tests\n\ntest \"orphan works\" {\n    assert 1 == 1\n}\n")?
+            built
+        }
+        let cfg = load_config(root)?
+        ToolScript.queue_missing("blood")
+        assert map_changed_to_targets(root, cfg, ["app/actions/helper.blood"]) == .Some(["tests/create_user_tests.blood"])
+        // temp dir cleaned by the deferred close above
+    }
+    provide { ToolRunner.Fake, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-state")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = provide { ToolRunner.Live } {
+            let built = ts_new_repo(t.path())?
+            ts_write(built, "tests/orphan_tests.blood", "namespace app.tests\n\ntest \"orphan works\" {\n    assert 1 == 1\n}\n")?
+            built
+        }
+        let cfg = load_config(root)?
+        ts_queue_blood(root, ["map", "--json", "--outline"], 0, "{\"outline\":[]}")
+        let deps = "{\"deps\":[{\"from\":\"app.tests\",\"to\":\"app.actions.create_user.create_user\",\"count\":1}],\"modules\":[{\"name\":\"app.tests\"}]}"
+        ts_queue_blood(root, ["map", "--json", "--deps"], 0, deps)
+        assert map_changed_to_targets(root, cfg, ["app/actions/create_user.blood"]) == .Some(["tests/create_user_tests.blood", "tests/orphan_tests.blood"])
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+priv const TS_X_V1: str = "namespace app.actions.x\n\npub fn x() -> str {\n    \"v1\"\n}\n"
+priv const TS_X_V2: str = "namespace app.actions.x\n\npub fn x() -> str {\n    \"v2\"\n}\n"
+priv const TS_X_V3: str = "namespace app.actions.x\n\npub fn x() -> str {\n    \"v3\"\n}\n"
+
+test "nested parent repo paths normalize for dirty committed and mapping" {
+    provide { ToolRunner.Fake, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-state")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let parent = std.path.join(t.path(), "parent")
+        let app = std.path.join(parent, "myapp")
+        provide { ToolRunner.Live } {
+            ts_write(app, "kardio.toml", "[app]\nname = \"myapp\"\nmode = \"fullstack\"\n")?
+            ts_write(app, "package.blood", "Package {\n    name: \"myapp\"\n    version: \"0.1.0\"\n}\n")?
+            ts_write(app, ".gitignore", ".kardio/test-state.json\n")?
+            ts_write(app, "app/actions/x.blood", TS_X_V1)?
+            ts_write(app, "tests/x_tests.blood", "namespace app.tests\n\ntest \"x works\" {\n    assert app.actions.x.x() == \"v1\"\n}\n")?
+            ts_write(parent, "other.txt", "outside\n")?
+            let _ = ts_git(parent, ["init"])?
+            let _ = ts_git(parent, ["config", "user.email", "t@example.com"])?
+            let _ = ts_git(parent, ["config", "user.name", "Tester"])?
+            let _ = ts_git(parent, ["add", "-A"])?
+            let _ = ts_git(parent, ["commit", "-m", "base"])?
+            ()
+        }
+        let head1 = provide { ToolRunner.Live } {
+            ts_head(parent)?
+        }
+        // Green --changed baseline (missing state -> full run) writes state.
+        ts_queue_git(app, ["rev-parse", "HEAD"], 0, head1)
+        ts_queue_git(app, ["rev-parse", "--show-prefix"], 0, "myapp/\n")
+        ts_queue_git(app, ["status", "--porcelain"], 0, "")
+        ts_queue_blood(app, ["test", "--json"], 0, ts_green_json(1, 1, 0))
+        let baseline = run_test(app, [], true)?
+        assert baseline.ok
+        // Edit the nested action: real git sees myapp/-prefixed paths.
+        ts_write(app, "app/actions/x.blood", TS_X_V2)?
+        provide { ToolRunner.Live } {
+            let dirty = match dirty_files(app)? {
+                .Some(d) => d,
+                .None => [],
+            }
+            assert dirty.len() == 1
+            assert dirty[0].path == "app/actions/x.blood"
+            assert dirty[0].sha256 == sha256_hex(TS_X_V2)
+            assert dirty[0].sha256 != "deleted"
+            let state0 = match load_test_state(app)? {
+                .Some(s) => s,
+                .None => ts_dummy_state(),
+            }
+            assert changed_files(app, state0)? == .Some(["app/actions/x.blood"])
+            ()
+        }
+        // Fake --changed run maps the edit to the affected test target.
+        ts_queue_git(app, ["rev-parse", "HEAD"], 0, head1)
+        ts_queue_git(app, ["rev-parse", "--show-prefix"], 0, "myapp/\n")
+        ts_queue_git(app, ["rev-parse", "--show-prefix"], 0, "myapp/\n")
+        let verify_arg = head1.clone()
+        verify_arg.push("^{commit}")
+        ts_queue_git(app, ["rev-parse", "--verify", verify_arg.clone()], 0, head1)
+        ts_queue_git(app, ["diff", "--name-only", head1.clone(), "HEAD"], 0, "")
+        ts_queue_git(app, ["status", "--porcelain"], 0, " M myapp/app/actions/x.blood\n")
+        ts_queue_git(app, ["status", "--porcelain"], 0, " M myapp/app/actions/x.blood\n")
+        ts_queue_blood(app, ["test", "--json", "tests/x_tests.blood"], 0, ts_green_json(1, 1, 0))
+        let mapped_run = run_test(app, [], true)?
+        assert mapped_run.ok
+        assert ts_blood_test_args() == ["test", "--json", "tests/x_tests.blood"]
+        let state1 = match load_test_state(app)? {
+            .Some(s) => s,
+            .None => ts_dummy_state(),
+        }
+        assert state1.dirty.len() == 1
+        assert state1.dirty[0].path == "app/actions/x.blood"
+        assert state1.dirty[0].sha256 == sha256_hex(TS_X_V2)
+        // A change elsewhere in the parent repo is filtered out.
+        ts_write(app, "app/actions/x.blood", TS_X_V3)?
+        ts_write(parent, "other.txt", "changed outside\n")?
+        ts_queue_git(app, ["rev-parse", "HEAD"], 0, head1)
+        ts_queue_git(app, ["rev-parse", "--show-prefix"], 0, "myapp/\n")
+        ts_queue_git(app, ["rev-parse", "--show-prefix"], 0, "myapp/\n")
+        ts_queue_git(app, ["rev-parse", "--verify", verify_arg], 0, head1)
+        ts_queue_git(app, ["diff", "--name-only", head1.clone(), "HEAD"], 0, "")
+        let both_status = " M myapp/app/actions/x.blood\n M other.txt\n"
+        ts_queue_git(app, ["status", "--porcelain"], 0, both_status)
+        ts_queue_git(app, ["status", "--porcelain"], 0, both_status)
+        ts_queue_blood(app, ["test", "--json", "tests/x_tests.blood"], 0, ts_green_json(1, 1, 0))
+        let filtered_run = run_test(app, [], true)?
+        assert filtered_run.ok
+        // The exact-arg queue match above already proves mapping: a
+        // full run would have sent no targets and missed the queue.
+        assert filtered_run.selected == 1
+        // Commit the v3 edit, then restore v2 on disk with a matching
+        // recorded dirty hash so only the committed diff drives
+        // changed_files — proving committed-name normalization.
+        provide { ToolRunner.Live } {
+            let _ = ts_git(parent, ["add", "myapp/app/actions/x.blood"])?
+            let _ = ts_git(parent, ["commit", "-m", "x v3"])?
+            ()
+        }
+        ts_write(app, "app/actions/x.blood", TS_X_V2)?
+        ts_seed_state(app, head1, [StateDirty {
+            path: "app/actions/x.blood",
+            sha256: sha256_hex(TS_X_V2),
+        }])?
+        provide { ToolRunner.Live } {
+            let state2 = match load_test_state(app)? {
+                .Some(s) => s,
+                .None => ts_dummy_state(),
+            }
+            assert changed_files(app, state2)? == .Some(["app/actions/x.blood"])
+            ()
+        }
+        // temp dir cleaned by the deferred close above
+    }
+}

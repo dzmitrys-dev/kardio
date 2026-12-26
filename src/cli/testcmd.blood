@@ -493,16 +493,145 @@ priv fn tcmd_run_blood(root: str, targets: Vec<str>, start_ns: u64) -> (TestResu
     (result, out.code, blood_json.exit_code)
 }
 
-/// Run the test suite for `root`: explicit targets are forwarded to
-/// `blood test` in order. With `changed`, Task 2 selection applies;
-/// until then a changed run passes through to a full run with no
-/// targets. Exits are mapped by the caller: ok `0`, failures `1`,
-/// zero matches `2` (via the `CliError`).
+priv fn tcmd_empty_config() -> ProjectConfig {
+    ProjectConfig {
+        root: "",
+        name: "",
+        mode: .Fullstack,
+        profile: "",
+        db_driver: "",
+        db_style: "",
+        queue_driver: "",
+        channels_adapter: "",
+        views_enabled: false,
+        assets_enabled: false,
+        seo_enabled: false,
+        forms_enabled: false,
+        sessions_enabled: false,
+        admin_enabled: false,
+    }
+}
+
+/// Map the changed list through the dependency graph, or widen to a
+/// full run (`.None`) when the config cannot load or the mapping asks
+/// for widening. Loading failures widen instead of failing: `blood
+/// test` itself surfaces any real project errors as failures.
+priv fn tcmd_map_changed(root: str, changed_list: Vec<str>) -> Option<Vec<str>> needs { ToolRunner, std.sys.Fs } {
+    let loaded = try {
+        (load_config(root)?, true)
+    } catch {
+        CliError { .. } => (tcmd_empty_config(), false),
+        std.sys.IoError { .. } => (tcmd_empty_config(), false),
+    }
+    if !loaded.1 {
+        return .None
+    }
+    map_changed_to_targets(root, loaded.0, changed_list)
+}
+
+priv fn tcmd_union_sorted(a: Vec<str>, b: Vec<str>) -> Vec<str> {
+    let joined: Vec<str> = a.clone()
+    for item in b.clone() {
+        joined.push(item.clone())
+    }
+    joined.sort()
+    let out: Vec<str> = []
+    for item in joined.clone() {
+        if out.is_empty() || out[out.len() - 1] != item {
+            out.push(item.clone())
+        }
+    }
+    out
+}
+
+/// Run the test suite for `root`. Without `changed`, explicit targets
+/// are forwarded to `blood test` in order. With `changed`, the green
+/// baseline (`.kardio/test-state.json`) selects affected tests through
+/// the dependency graph; a missing/corrupt state, an unresolvable
+/// green commit, or an unmappable change widens to a full run with no
+/// target filter (explicit targets never narrow a missing-baseline
+/// run). The baseline is written only after a fully green,
+/// full-coverage `--changed` run (blood exit 0, `ok`, no failures, no
+/// skips, `passed == selected`, inside a git repository). Exits are
+/// mapped by the caller: ok `0`, failures `1`, zero matches `2` (via
+/// the `CliError`).
 pub fn run_test(root: str, targets: Vec<str>, changed: bool) -> TestResult needs { ToolRunner, std.sys.Fs } fails { CliError, std.sys.IoError } {
     let start_ns = std.perf.now_ns()
-    let effective: Vec<str> = if changed { [] } else { targets.clone() }
+    if !changed {
+        let pair = tcmd_run_blood(root, targets, start_ns)?
+        return pair.0
+    }
+    let state_opt = load_test_state(root)?
+    let head_opt = current_head(root)
+    let changed_opt: Option<Vec<str>> = match state_opt.clone() {
+        .Some(st) => changed_files(root, st)?,
+        .None => .None,
+    }
+    let effective: Vec<str> = []
+    let cover: bool = false
+    match changed_opt.clone() {
+        .None => {
+            // Missing/corrupt baseline or unresolvable green commit:
+            // full run, no target filter, even with explicit targets.
+            cover = true
+        },
+        .Some(list) => {
+            if list.is_empty() && targets.is_empty() {
+                // No changes since the green baseline: nothing to run,
+                // and the baseline is never rewritten here.
+                let end_ns = std.perf.now_ns()
+                return TestResult {
+                    schema_version: "1",
+                    command: "test",
+                    ok: true,
+                    selected: 0,
+                    passed: 0,
+                    failed: 0,
+                    skipped: 0,
+                    duration_ms: (end_ns - start_ns) / 1000000,
+                    failures: [],
+                }
+            }
+            match tcmd_map_changed(root, list) {
+                .None => {
+                    cover = true
+                },
+                .Some(mapped) => {
+                    for t in tcmd_union_sorted(mapped, targets) {
+                        effective.push(t.clone())
+                    }
+                    cover = true
+                },
+            }
+        },
+    }
     let pair = tcmd_run_blood(root, effective, start_ns)?
-    pair.0
+    let result = pair.0.clone()
+    // Baseline write gate (T-01-20): only a `changed` run that covered
+    // the change set, actually invoked blood with exit 0, and finished
+    // fully green with nothing skipped or unexecuted may record the
+    // new baseline. Everything else leaves the state bytes untouched.
+    let green = result.ok && result.failed == 0 && result.skipped == 0 && result.passed == result.selected && result.failures.is_empty() && pair.1 == 0 && pair.2 == 0
+    if cover && green {
+        match head_opt.clone() {
+            .Some(head) => {
+                match dirty_files(root)? {
+                    .Some(dirty) => {
+                        let fingerprint = fingerprint_of(dirty)
+                        save_test_state(root, TestState {
+                            schema_version: "1",
+                            green_commit: head.clone(),
+                            dirty: dirty.clone(),
+                            fingerprint,
+                        })?
+                    },
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+    }
+    result
 }
 
 priv fn tcmd_bold(style: OutputStyle, text: str) -> str {

@@ -1,0 +1,786 @@
+namespace kardio.cli
+
+/// One dirty-file entry of the green baseline: a project-root-relative
+/// path and the SHA-256 of its content at the last green run (or the
+/// literal `"deleted"` when the file was missing).
+@derive(std.Json)
+pub struct StateDirty {
+    pub path: str,
+    pub sha256: str,
+}
+
+/// The local `kardio test --changed` baseline (`.kardio/test-state.json`,
+/// gitignored; D-16): the last green commit plus the dirty fingerprint
+/// captured right after that green run.
+@derive(std.Json)
+pub struct TestState {
+    pub schema_version: str,
+    pub green_commit: str,
+    pub dirty: Vec<StateDirty>,
+    pub fingerprint: str,
+}
+
+/// One project `.blood` file with its (lossily decoded) text, for the
+/// changed-file dependency mapping.
+priv struct TstFileText {
+    path: str,
+    text: str,
+}
+
+/// The baseline state file path under `root`.
+pub fn state_path(root: str) -> str {
+    std.path.join(root, ".kardio/test-state.json")
+}
+
+priv fn tst_dummy_state() -> TestState {
+    TestState {
+        schema_version: "",
+        green_commit: "",
+        dirty: [],
+        fingerprint: "",
+    }
+}
+
+/// Load the baseline state. Absent or unparseable/corrupt state returns
+/// `.None` (a full run follows); this never fails on bad content.
+pub fn load_test_state(root: str) -> Option<TestState> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = state_path(root)
+    if !std.sys.Fs.exists(path)? {
+        return .None
+    }
+    let bytes = std.sys.Fs.read(path)?
+    let text = std.text.from_utf8_lossy(bytes)
+    let decoded = try {
+        (std.json.decode<TestState>(text)?, true)
+    } catch {
+        std.json.Bad { .. } => (tst_dummy_state(), false),
+    }
+    if decoded.1 {
+        .Some(decoded.0.clone())
+    } else {
+        .None
+    }
+}
+
+/// Write the baseline state atomically (creating `.kardio/` first) as a
+/// single JSON object plus a trailing newline.
+pub fn save_test_state(root: str, state: TestState) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = std.json.encode(state.clone())
+    text.push("\n")
+    write_atomic_text(state_path(root), text)?
+}
+
+priv fn tst_git_dummy() -> ToolOutput {
+    ToolOutput { code: 0, stdout: "", stderr: "" }
+}
+
+/// Run `git` through the tool boundary; any spawn failure is `.None`.
+priv fn tst_run_git(root: str, args: Vec<str>) -> Option<ToolOutput> needs { ToolRunner } {
+    let out = try {
+        (ToolRunner.run(root, "git", args)?, true)
+    } catch {
+        std.sys.IoError { .. } => (tst_git_dummy(), false),
+    }
+    if out.1 {
+        .Some(out.0.clone())
+    } else {
+        .None
+    }
+}
+
+/// The current HEAD commit sha, trimmed, when `git rev-parse HEAD`
+/// succeeds in `root`.
+pub fn current_head(root: str) -> Option<str> needs { ToolRunner } {
+    match tst_run_git(root, ["rev-parse", "HEAD"]) {
+        .Some(out) => {
+            if out.code != 0 {
+                return .None
+            }
+            let head = out.stdout.trim()
+            if head.is_empty() {
+                .None
+            } else {
+                .Some(head.clone())
+            }
+        },
+        .None => .None,
+    }
+}
+
+/// The repository work-tree prefix of `root` (`git rev-parse
+/// --show-prefix`): `""` at the repository root, e.g. `"myapp/"` for a
+/// project nested inside a parent repository, `.None` outside a work tree.
+pub fn git_worktree_prefix(root: str) -> Option<str> needs { ToolRunner } {
+    match tst_run_git(root, ["rev-parse", "--show-prefix"]) {
+        .Some(out) => {
+            if out.code != 0 {
+                .None
+            } else {
+                .Some(out.stdout.trim().clone())
+            }
+        },
+        .None => .None,
+    }
+}
+
+/// Normalize a git-derived path to project-root-relative by stripping
+/// the work-tree `prefix`. Paths outside the project root yield `.None`
+/// (parent-repository changes elsewhere are ignored).
+pub fn normalize_git_path(prefix: str, path: str) -> Option<str> {
+    if prefix.is_empty() {
+        return .Some(path.clone())
+    }
+    let effective = if prefix.ends_with("/") { prefix.clone() } else {
+        let grown = prefix.clone()
+        grown.push("/")
+        grown.clone()
+    }
+    if path.starts_with(effective) {
+        let rest = path[effective.len()..].clone()
+        if rest.is_empty() {
+            .None
+        } else {
+            .Some(rest)
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn tst_find_or(s: str, needle: str, fallback: u64) -> u64 {
+    let pos = try {
+        s.find(needle)?
+    } catch {
+        NotFound { .. } => fallback,
+    }
+    pos
+}
+
+priv fn tst_sorted_unique(move items: Vec<str>) -> Vec<str> {
+    items.sort()
+    let out: Vec<str> = []
+    for it in items.clone() {
+        if out.is_empty() || out[out.len() - 1] != it {
+            out.push(it.clone())
+        }
+    }
+    out
+}
+
+priv fn tst_dirty_hash(dirty: Vec<StateDirty>, path: str) -> Option<str> {
+    for d in dirty.clone() {
+        if d.path == path {
+            return .Some(d.sha256.clone())
+        }
+    }
+    .None
+}
+
+priv fn tst_read_lossy(root: str, rel: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let abs = std.path.join(root, rel)
+    if !std.sys.Fs.exists(abs)? {
+        return ""
+    }
+    let bytes = std.sys.Fs.read(abs)?
+    std.text.from_utf8_lossy(bytes)
+}
+
+/// Fingerprint of a dirty set: SHA-256 of the sorted `path\tsha256\n`
+/// lines (64 lowercase hex chars).
+pub fn fingerprint_of(dirty: Vec<StateDirty>) -> str {
+    let sorted: Vec<StateDirty> = dirty.clone()
+    sorted.sort_by { a, b => a.path.cmp(b.path) }
+    let text = ""
+    for d in sorted.clone() {
+        text.push(d.path)
+        text.push("\t")
+        text.push(d.sha256)
+        text.push("\n")
+    }
+    sha256_hex(text)
+}
+
+priv fn tst_dirty_with_prefix(root: str, prefix: str) -> Option<Vec<StateDirty>> needs { ToolRunner, std.sys.Fs } fails { std.sys.IoError } {
+    let out = match tst_run_git(root, ["status", "--porcelain"]) {
+        .Some(o) => o,
+        .None => return .None,
+    }
+    if out.code != 0 {
+        return .None
+    }
+    let paths: Vec<str> = []
+    for raw in out.stdout.lines() {
+        if raw.trim().is_empty() || raw.len() < 3 {
+            continue
+        }
+        let rest = raw[3..].clone()
+        // Renames print as `orig -> new`; the new path is authoritative.
+        let arrow = tst_find_or(rest, " -> ", 999999999)
+        if arrow < rest.len() {
+            rest = rest[arrow + 4..].clone()
+        }
+        // Git quotes unusual paths; strip one pair of surrounding quotes.
+        if rest.len() >= 2 && rest.starts_with("\"") && rest.ends_with("\"") {
+            rest = rest[1..rest.len() - 1].clone()
+        }
+        match normalize_git_path(prefix, rest) {
+            .Some(rel) => {
+                if !rel.ends_with("/") {
+                    paths.push(rel.clone())
+                }
+            },
+            .None => {},
+        }
+    }
+    let sorted = tst_sorted_unique(paths.clone())
+    let dirty: Vec<StateDirty> = []
+    for rel in sorted.clone() {
+        let abs = std.path.join(root, rel)
+        let hash = if std.sys.Fs.exists(abs)? {
+            sha256_hex(tst_read_lossy(root, rel)?)
+        } else {
+            "deleted"
+        }
+        dirty.push(StateDirty { path: rel.clone(), sha256: hash })
+    }
+    .Some(dirty)
+}
+
+/// The current dirty/untracked entries under `root`, project-relative
+/// and sorted by path. `.None` when git cannot run in `root`.
+pub fn dirty_files(root: str) -> Option<Vec<StateDirty>> needs { ToolRunner, std.sys.Fs } fails { std.sys.IoError } {
+    let prefix = match git_worktree_prefix(root) {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    tst_dirty_with_prefix(root, prefix)?
+}
+
+/// Files changed since the green baseline: committed changes between
+/// the green commit and HEAD plus the dirty-delta against the recorded
+/// dirty hashes (new/changed dirty files and vanished state entries),
+/// project-root-relative, sorted unique. `.None` (full run) when the
+/// green commit is empty or unresolvable, git cannot run, or the diff
+/// fails.
+pub fn changed_files(root: str, state: TestState) -> Option<Vec<str>> needs { ToolRunner, std.sys.Fs } fails { std.sys.IoError } {
+    let prefix = match git_worktree_prefix(root) {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    if state.green_commit.is_empty() {
+        return .None
+    }
+    let verify_arg = state.green_commit.clone()
+    verify_arg.push("^{commit}")
+    match tst_run_git(root, ["rev-parse", "--verify", verify_arg]) {
+        .Some(out) => {
+            if out.code != 0 {
+                return .None
+            }
+        },
+        .None => return .None,
+    }
+    let committed: Vec<str> = []
+    match tst_run_git(root, ["diff", "--name-only", state.green_commit.clone(), "HEAD"]) {
+        .Some(out) => {
+            if out.code != 0 {
+                return .None
+            }
+            for raw in out.stdout.lines() {
+                let line = raw.trim()
+                if line.is_empty() {
+                    continue
+                }
+                match normalize_git_path(prefix, line) {
+                    .Some(rel) => committed.push(rel.clone()),
+                    .None => {},
+                }
+            }
+        },
+        .None => return .None,
+    }
+    let current_dirty = match tst_dirty_with_prefix(root, prefix)? {
+        .Some(d) => d,
+        .None => return .None,
+    }
+    let changed: Vec<str> = committed.clone()
+    for d in current_dirty.clone() {
+        match tst_dirty_hash(state.dirty, d.path) {
+            .Some(recorded) => {
+                if recorded != d.sha256 {
+                    changed.push(d.path.clone())
+                }
+            },
+            .None => changed.push(d.path.clone()),
+        }
+    }
+    for recorded in state.dirty.clone() {
+        match tst_dirty_hash(current_dirty, recorded.path) {
+            .Some(_) => {},
+            .None => changed.push(recorded.path.clone()),
+        }
+    }
+    .Some(tst_sorted_unique(changed.clone()))
+}
+
+priv fn tst_is_test_file(rel: str) -> bool {
+    if rel.ends_with("_tests.blood") {
+        return true
+    }
+    if rel.ends_with("_spec.blood") {
+        return true
+    }
+    if rel.starts_with("tests/") && rel.ends_with(".blood") {
+        return true
+    }
+    false
+}
+
+priv fn tst_is_ident_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+/// Whether `token` occurs in `text` as a whole identifier (byte-neighbour
+/// checks; multi-byte characters never count as identifier bytes).
+priv fn tst_contains_token(text: str, token: str) -> bool {
+    if token.is_empty() {
+        return false
+    }
+    let from: u64 = 0
+    let n = text.len()
+    while from < n {
+        let at = tst_find_or(text[from..].clone(), token, 999999999)
+        if at >= n {
+            return false
+        }
+        let idx = from + at
+        let before_ok = if idx == 0 { true } else { !tst_is_ident_byte(text.byte(idx - 1)) }
+        let after_idx = idx + token.len()
+        let after_ok = if after_idx >= n { true } else { !tst_is_ident_byte(text.byte(after_idx)) }
+        if before_ok && after_ok {
+            return true
+        }
+        from = idx + 1
+    }
+    false
+}
+
+priv fn tst_contains_any(text: str, tokens: Vec<str>) -> bool {
+    for tok in tokens.clone() {
+        if tst_contains_token(text, tok) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn tst_basename(path: str) -> str {
+    let base = ""
+    for seg in path.split("/") {
+        if !seg.is_empty() {
+            base = seg.clone()
+        }
+    }
+    base
+}
+
+priv fn tst_dirname(rel: str) -> str {
+    // Scan for the LAST slash.
+    let last: u64 = 0
+    let has = false
+    let i: u64 = 0
+    while i < rel.len() {
+        if rel.byte(i) == '/' {
+            last = i + 1
+            has = true
+        }
+        i += 1
+    }
+    if has {
+        rel[0..last - 1].clone()
+    } else {
+        ""
+    }
+}
+
+priv fn tst_sibling_test(rel: str) -> str {
+    let dir = tst_dirname(rel)
+    let stem = tst_stem_text(rel)
+    let out = if dir.is_empty() { stem.clone() } else {
+        let joined = dir.clone()
+        joined.push("/")
+        joined.push(stem)
+        joined.clone()
+    }
+    out.push("_tests.blood")
+    out
+}
+
+priv fn tst_stem_text(rel: str) -> str {
+    let base = tst_basename(rel)
+    if base.ends_with(".blood") {
+        base[0..base.len() - 6].clone()
+    } else {
+        base.clone()
+    }
+}
+
+priv fn tst_first_word(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if !tst_is_ident_byte(b) && b != '.' {
+            break
+        }
+        out.push(s[i..i + 1].clone())
+        i += 1
+    }
+    out
+}
+
+/// The `namespace <ns>` of a file's text, when declared on an early line.
+priv fn tst_namespace_of(text: str) -> str {
+    for raw in text.lines() {
+        let trimmed = raw.trim()
+        if trimmed.starts_with("namespace ") {
+            return tst_first_word(trimmed[10..].clone())
+        }
+        if !trimmed.is_empty() && !trimmed.starts_with("//") {
+            return ""
+        }
+    }
+    ""
+}
+
+/// Names declared by `pub struct`/`pub type`/`pub enum` lines in `text`.
+priv fn tst_declared_type_names(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in text.lines() {
+        let trimmed = raw.trim()
+        let rest = if trimmed.starts_with("pub struct ") {
+            trimmed[11..].clone()
+        } else if trimmed.starts_with("pub type ") {
+            trimmed[9..].clone()
+        } else if trimmed.starts_with("pub enum ") {
+            trimmed[9..].clone()
+        } else {
+            continue
+        }
+        let name = tst_first_word(rest.trim())
+        // A leading ident run may include dotted segments; keep the head.
+        let head = ""
+        let i: u64 = 0
+        while i < name.len() {
+            if name.byte(i) == '.' {
+                break
+            }
+            head.push(name[i..i + 1].clone())
+            i += 1
+        }
+        if !head.is_empty() {
+            out.push(head.clone())
+        }
+    }
+    out
+}
+
+priv fn tst_handler_file(handler: str) -> str {
+    let rel = "app/actions/"
+    rel.push(handler)
+    rel.push(".blood")
+    rel
+}
+
+priv fn tst_text_of(texts: Vec<TstFileText>, path: str) -> str {
+    for f in texts.clone() {
+        if f.path == path {
+            return f.text.clone()
+        }
+    }
+    ""
+}
+
+/// Symbols through which other files can reference `rel`: its stem, its
+/// namespace, its declared public type names, and — via the project
+/// graph — the handler/routes tables/jobs tied to its file.
+priv fn tst_symbols_for(rel: str, graph: ProjectGraph, texts: Vec<TstFileText>) -> Vec<str> {
+    let symbols: Vec<str> = []
+    let stem = tst_stem_text(rel)
+    if !stem.is_empty() {
+        symbols.push(stem.clone())
+    }
+    let ns = tst_namespace_of(tst_text_of(texts, rel))
+    if !ns.is_empty() {
+        symbols.push(ns.clone())
+    }
+    for name in tst_declared_type_names(tst_text_of(texts, rel)) {
+        if !symbols.contains(name.clone()) {
+            symbols.push(name.clone())
+        }
+    }
+    for route in graph.routes.clone() {
+        if tst_handler_file(route.handler) == rel {
+            if !symbols.contains(route.handler.clone()) {
+                symbols.push(route.handler.clone())
+            }
+            for t in route.tables.clone() {
+                if !symbols.contains(t.clone()) {
+                    symbols.push(t.clone())
+                }
+            }
+            for j in route.jobs.clone() {
+                if !symbols.contains(j.clone()) {
+                    symbols.push(j.clone())
+                }
+            }
+        }
+    }
+    for job in graph.jobs.clone() {
+        if job.file == rel && !symbols.contains(job.name.clone()) {
+            symbols.push(job.name.clone())
+        }
+    }
+    symbols
+}
+
+priv fn tst_ns_related(to: str, ns: str) -> bool {
+    if ns.is_empty() {
+        return false
+    }
+    if to == ns {
+        return true
+    }
+    let dotted = ns.clone()
+    dotted.push(".")
+    to.starts_with(dotted)
+}
+
+/// Whether the module graph carries a direct edge `from_ns -> ns` or a
+/// one-hop edge `from_ns -> mid -> ns`.
+priv fn tst_dep_direct_or_hop(graph: ProjectGraph, from_ns: str, ns: str) -> bool {
+    if from_ns.is_empty() || ns.is_empty() {
+        return false
+    }
+    for d in graph.module_deps.clone() {
+        if d.from == from_ns && tst_ns_related(d.to, ns) {
+            return true
+        }
+    }
+    for d1 in graph.module_deps.clone() {
+        if d1.from != from_ns {
+            continue
+        }
+        for d2 in graph.module_deps {
+            if d2.from == d1.to && tst_ns_related(d2.to, ns) {
+                return true
+            }
+        }
+        // Compiler deps may name the next hop by a qualified symbol
+        // under the static namespace; relate in both directions.
+        for d2 in graph.module_deps {
+            if tst_ns_related(d2.from, d1.to) && tst_ns_related(d2.to, ns) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Conservative widening predicate: config/manifest/migration/model/
+/// generated/job-declaration/shared-type/deleted/outside-allowed-dir
+/// changes always widen to a full run.
+priv fn tst_widens(rel: str, texts: Vec<TstFileText>, files: Vec<str>) -> bool {
+    if rel == "kardio.toml" || rel == "package.blood" || rel == "SKILLS.md" {
+        return true
+    }
+    if rel.starts_with(".kardio/") {
+        return true
+    }
+    if rel.starts_with("migrations/") {
+        return true
+    }
+    if rel.starts_with("app/models/") || rel.starts_with("app/generated/") {
+        return true
+    }
+    // Job declaration files lower into generated code; treat their
+    // edits like model edits (conservative widen).
+    if rel.starts_with("app/jobs/") {
+        return true
+    }
+    let allowed = rel.starts_with("app/actions/") || rel.starts_with("app/views/") || rel.starts_with("tests/") || rel.starts_with("src/")
+    if !allowed {
+        return true
+    }
+    // Deleted or nonexistent paths (including committed deletions
+    // whose dirty marker is "deleted") widen.
+    let exists = texts.any { f => f.path == rel }
+    if !exists && !files.contains(rel) {
+        return true
+    }
+    // Shared public type declarations referenced by another non-test
+    // file widen: their blast radius is not worth modelling.
+    let type_names = tst_declared_type_names(tst_text_of(texts, rel))
+    if type_names.is_empty() {
+        return false
+    }
+    let sibling = tst_sibling_test(rel)
+    for f in texts.clone() {
+        if f.path == rel || f.path == sibling {
+            continue
+        }
+        if tst_is_test_file(f.path) {
+            continue
+        }
+        if tst_contains_any(f.text, type_names) {
+            return true
+        }
+    }
+    false
+}
+
+/// Map one changed non-test file to affected test files: its sibling
+/// `*_tests.blood`, test files referencing it directly, and test files
+/// referencing a one-hop caller (file-symbol scan plus module-graph
+/// edges, static and compiler-supplemented).
+priv fn tst_targets_for(rel: str, graph: ProjectGraph, texts: Vec<TstFileText>, files: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let sibling = tst_sibling_test(rel)
+    if files.contains(sibling) {
+        out.push(sibling.clone())
+    }
+    let symbols = tst_symbols_for(rel, graph, texts)
+    let ns = tst_namespace_of(tst_text_of(texts, rel))
+    // Direct referencing tests (symbol scan + direct module edge).
+    for f in texts.clone() {
+        if !tst_is_test_file(f.path) {
+            continue
+        }
+        let test_ns = tst_namespace_of(f.text)
+        if tst_contains_any(f.text, symbols) || tst_dep_direct_or_hop(graph, test_ns, ns) {
+            out.push(f.path.clone())
+        }
+    }
+    // One-hop callers: non-test files referencing `rel`; tests that
+    // reference those callers (or reach them through the module graph).
+    let caller_symbols: Vec<str> = []
+    for f in texts.clone() {
+        if f.path == rel || tst_is_test_file(f.path) {
+            continue
+        }
+        if tst_contains_any(f.text, symbols) {
+            for s in tst_symbols_for(f.path, graph, texts) {
+                if !caller_symbols.contains(s.clone()) {
+                    caller_symbols.push(s.clone())
+                }
+            }
+        }
+    }
+    if !caller_symbols.is_empty() {
+        for f in texts.clone() {
+            if !tst_is_test_file(f.path) {
+                continue
+            }
+            if tst_contains_any(f.text, caller_symbols) {
+                out.push(f.path.clone())
+            }
+        }
+    }
+    tst_sorted_unique(out.clone())
+}
+
+/// Read every `.blood` file under `root` (lossy); `.None` on any read
+/// failure so the caller widens to a full run.
+priv fn tst_collect_texts(root: str, files: Vec<str>) -> Option<Vec<TstFileText>> needs { std.sys.Fs } {
+    let texts: Vec<TstFileText> = []
+    for rel in files.clone() {
+        if !rel.ends_with(".blood") {
+            continue
+        }
+        let abs = std.path.join(root, rel)
+        let read = try {
+            (std.sys.Fs.read(abs)?, true)
+        } catch {
+            std.sys.IoError { .. } => (tst_empty_bytes(), false),
+        }
+        if !read.1 {
+            return .None
+        }
+        texts.push(TstFileText {
+            path: rel.clone(),
+            text: std.text.from_utf8_lossy(read.0),
+        })
+    }
+    .Some(texts)
+}
+
+priv fn tst_empty_bytes() -> Vec<u8> {
+    []
+}
+
+priv fn tst_empty_graph(config: ProjectConfig) -> ProjectGraph {
+    ProjectGraph {
+        config: config.clone(),
+        routes: [],
+        channels: [],
+        streams: [],
+        models: [],
+        jobs: [],
+        migrations: [],
+        module_deps: [],
+    }
+}
+
+/// Map changed project-relative files to affected test targets through
+/// the dependency graph (`analyze_project` plus the optional compiler
+/// supplement; D-14/D-17). Returns `.None` (widen to a full run) for
+/// config/migration/model/shared-type/deleted/unknown changes, for
+/// analysis failures, and for any non-test change mapping to zero
+/// tests. Test files map to themselves.
+pub fn map_changed_to_targets(root: str, config: ProjectConfig, changed_list: Vec<str>) -> Option<Vec<str>> needs { ToolRunner, std.sys.Fs } {
+    let analyzed = try {
+        (analyze_project(root, config)?, true)
+    } catch {
+        CliError { .. } => (tst_empty_graph(config), false),
+        std.sys.IoError { .. } => (tst_empty_graph(config), false),
+    }
+    if !analyzed.1 {
+        return .None
+    }
+    let graph = supplement_compiler_data(root, move analyzed.0)
+    let listed = try {
+        (walk_project_files(root)?, true)
+    } catch {
+        std.sys.IoError { .. } => (tst_empty_strings(), false),
+    }
+    if !listed.1 {
+        return .None
+    }
+    let files = listed.0.clone()
+    let texts = match tst_collect_texts(root, files) {
+        .Some(collected) => collected,
+        .None => return .None,
+    }
+    let mapped: Vec<str> = []
+    for rel in changed_list.clone() {
+        if tst_widens(rel, texts, files) {
+            return .None
+        }
+        if tst_is_test_file(rel) {
+            mapped.push(rel.clone())
+            continue
+        }
+        let targets = tst_targets_for(rel, graph, texts, files)
+        if targets.is_empty() {
+            return .None
+        }
+        for t in targets.clone() {
+            mapped.push(t.clone())
+        }
+    }
+    .Some(tst_sorted_unique(mapped.clone()))
+}
+
+priv fn tst_empty_strings() -> Vec<str> {
+    []
+}

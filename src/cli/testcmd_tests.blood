@@ -347,3 +347,229 @@ test "live seeded tape failure reports declaration line and replay" {
         // temp dir cleaned by the deferred close above
     }
 }
+
+priv fn te_git(root: str, args: Vec<str>) -> ToolOutput needs { ToolRunner } fails { std.sys.IoError } {
+    ToolRunner.run(root, "git", args)?
+}
+
+priv fn te_head(root: str) -> str needs { ToolRunner } fails { std.sys.IoError } {
+    let out = te_git(root, ["rev-parse", "HEAD"])?
+    out.stdout.trim().clone()
+}
+
+priv fn te_new_repo(tpath: str) -> str needs { ToolRunner, std.sys.Fs } fails { std.sys.IoError } {
+    let root = std.path.join(tpath, "repo")
+    te_write(root, "kardio.toml", "[app]\nname = \"repo\"\nmode = \"fullstack\"\n")?
+    te_write(root, "package.blood", "Package {\n    name: \"repo\"\n    version: \"0.1.0\"\n}\n")?
+    te_write(root, ".gitignore", ".kardio/test-state.json\n")?
+    te_write(root, "app/actions/create_user.blood", "namespace app.actions.create_user\n\npub fn create_user() -> str {\n    \"created\"\n}\n")?
+    te_write(root, "tests/create_user_tests.blood", "namespace app.tests\n\ntest \"create user works\" {\n    assert app.actions.create_user.create_user() == \"created\"\n}\n")?
+    let _ = te_git(root, ["init"])?
+    let _ = te_git(root, ["config", "user.email", "t@example.com"])?
+    let _ = te_git(root, ["config", "user.name", "Tester"])?
+    let _ = te_git(root, ["add", "-A"])?
+    let _ = te_git(root, ["commit", "-m", "base"])?
+    root
+}
+
+priv fn te_queue_git(root: str, args: Vec<str>, code: u8, stdout: str) needs { ToolScript } {
+    ToolScript.queue(root, "git", args, ToolOutput {
+        code,
+        stdout: stdout.clone(),
+        stderr: "",
+    })
+}
+
+priv fn te_queue_standard(root: str, head: str, status: str) needs { ToolScript } {
+    let head_line = head.clone()
+    head_line.push("\n")
+    te_queue_git(root, ["rev-parse", "HEAD"], 0, head_line)
+    te_queue_git(root, ["rev-parse", "--show-prefix"], 0, "\n")
+    te_queue_git(root, ["rev-parse", "--show-prefix"], 0, "\n")
+    let verify_arg = head.clone()
+    verify_arg.push("^{commit}")
+    te_queue_git(root, ["rev-parse", "--verify", verify_arg], 0, head_line)
+    te_queue_git(root, ["diff", "--name-only", head.clone(), "HEAD"], 0, "")
+    te_queue_git(root, ["status", "--porcelain"], 0, status)
+    te_queue_git(root, ["status", "--porcelain"], 0, status)
+}
+
+priv fn te_green_json(picked: u64, passed: u64, skipped: u64) -> str {
+    let out = "{\"ok\":true,\"exit_code\":0,\"picked\":"
+    std.text.push_u64(mut out, picked)
+    out.push(",\"passed\":")
+    std.text.push_u64(mut out, passed)
+    out.push(",\"failed\":0,\"skipped\":")
+    std.text.push_u64(mut out, skipped)
+    out.push(",\"choices\":[],\"refusals\":[]}")
+    out
+}
+
+priv fn te_blood_test_args() -> Vec<str> needs { ToolScript } {
+    let found: Vec<str> = []
+    for call in ToolScript.calls() {
+        if call.program == "blood" && call.args.len() >= 2 && call.args[0] == "test" && call.args[1] == "--json" {
+            found = call.args.clone()
+        }
+    }
+    found
+}
+
+priv fn te_seed_state(root: str, green: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    save_test_state(root, TestState {
+        schema_version: "1",
+        green_commit: green.clone(),
+        dirty: [],
+        fingerprint: fingerprint_of([]),
+    })?
+}
+
+priv fn te_state_bytes(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(state_path(root))?
+    std.text.from_utf8_lossy(bytes)
+}
+
+test "non-changed green runs never create or update state" {
+    provide { ToolRunner.Fake, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-test")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = provide { ToolRunner.Live } {
+            te_new_repo(t.path())?
+        }
+        let head = provide { ToolRunner.Live } {
+            te_head(root)?
+        }
+        // No state yet: an explicit-target green run must not create it.
+        te_queue_blood(root, ["test", "--json", "tests/create_user_tests.blood"], 0, te_green_json(1, 1, 0))
+        let targeted = run_test(root, ["tests/create_user_tests.blood"], false)?
+        assert targeted.ok
+        assert !std.sys.Fs.exists(state_path(root))?
+        // Seeded state: a full green run must not touch the bytes.
+        te_seed_state(root, head)?
+        let before = te_state_bytes(root)?
+        te_queue_blood(root, ["test", "--json"], 0, te_green_json(1, 1, 0))
+        let full = run_test(root, [], false)?
+        assert full.ok
+        assert te_state_bytes(root)? == before
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "partial skipped passed-short and failing changed runs leave state bytes" {
+    provide { ToolRunner.Fake, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-test")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = provide { ToolRunner.Live } {
+            let built = te_new_repo(t.path())?
+            te_write(built, "app/actions/create_user.blood", "namespace app.actions.create_user\n\npub fn create_user() -> str {\n    \"v2\"\n}\n")?
+            built
+        }
+        let head = provide { ToolRunner.Live } {
+            te_head(root)?
+        }
+        te_seed_state(root, head)?
+        let before = te_state_bytes(root)?
+        let status = " M app/actions/create_user.blood\n"
+        // Skipped test: green-looking but partial.
+        te_queue_standard(root, head, status)
+        te_queue_blood(root, ["test", "--json", "tests/create_user_tests.blood"], 0, te_green_json(2, 1, 1))
+        let skipped_run = run_test(root, [], true)?
+        assert skipped_run.ok
+        assert skipped_run.skipped == 1
+        assert te_state_bytes(root)? == before
+        // Passed short of selected: also partial.
+        te_queue_standard(root, head, status)
+        te_queue_blood(root, ["test", "--json", "tests/create_user_tests.blood"], 0, te_green_json(2, 1, 0))
+        let short_run = run_test(root, [], true)?
+        assert short_run.ok
+        assert te_state_bytes(root)? == before
+        // Failing run.
+        te_queue_standard(root, head, status)
+        let failing = "{\"ok\":false,\"exit_code\":1,\"picked\":1,\"passed\":0,\"failed\":1,\"skipped\":0,\"choices\":[{\"name\":\"app.tests.create user works\",\"refusal\":\"\",\"observation\":{\"stop\":\"Failed\",\"detail\":\"assertion_failed: 1 == 2\",\"original\":\"bt1_a\",\"reduced\":\"bt1_a\",\"rerun\":\"\"}}],\"refusals\":[]}"
+        te_queue_blood(root, ["test", "--json", "tests/create_user_tests.blood"], 1, failing)
+        let failed_run = run_test(root, [], true)?
+        assert !failed_run.ok
+        assert te_state_bytes(root)? == before
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "corrupt state changed run is full ignoring targets and failing leaves bytes" {
+    provide { ToolRunner.Fake, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-test")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = provide { ToolRunner.Live } {
+            te_new_repo(t.path())?
+        }
+        let head = provide { ToolRunner.Live } {
+            te_head(root)?
+        }
+        te_write(root, ".kardio/test-state.json", "not json{{{\n")?
+        te_queue_standard(root, head, "")
+        te_queue_blood(root, ["test", "--json"], 0, te_green_json(1, 1, 0))
+        let result = run_test(root, ["tests/create_user_tests.blood"], true)?
+        assert result.ok
+        assert te_blood_test_args() == ["test", "--json"]
+        let state = match load_test_state(root)? {
+            .Some(s) => s,
+            .None => TestState {
+                schema_version: "",
+                green_commit: "",
+                dirty: [],
+                fingerprint: "",
+            },
+        }
+        assert state.green_commit == head
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "explicit targets union with mapped changed targets on green" {
+    provide { ToolRunner.Fake, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-test")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = provide { ToolRunner.Live } {
+            let built = te_new_repo(t.path())?
+            te_write(built, "app/actions/create_user.blood", "namespace app.actions.create_user\n\npub fn create_user() -> str {\n    \"v2\"\n}\n")?
+            built
+        }
+        let head = provide { ToolRunner.Live } {
+            te_head(root)?
+        }
+        te_seed_state(root, head)?
+        let status = " M app/actions/create_user.blood\n"
+        te_queue_standard(root, head, status)
+        te_queue_blood(root, ["test", "--json", "tests/create_user_tests.blood", "tests/zz_extra_tests.blood"], 0, te_green_json(2, 2, 0))
+        let result = run_test(root, ["tests/zz_extra_tests.blood"], true)?
+        assert result.ok
+        assert te_blood_test_args() == ["test", "--json", "tests/create_user_tests.blood", "tests/zz_extra_tests.blood"]
+        let state = match load_test_state(root)? {
+            .Some(s) => s,
+            .None => TestState {
+                schema_version: "",
+                green_commit: "",
+                dirty: [],
+                fingerprint: "",
+            },
+        }
+        assert state.green_commit == head
+        assert state.dirty.len() == 1
+        assert state.dirty[0].path == "app/actions/create_user.blood"
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "changed run outside a git repo is full and writes no state" {
+    provide { ToolRunner.Fake, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-test")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = te_new_app(t.path())?
+        te_queue_git(root, ["rev-parse", "HEAD"], 128, "")
+        te_queue_blood(root, ["test", "--json"], 0, te_green_json(1, 1, 0))
+        let result = run_test(root, [], true)?
+        assert result.ok
+        assert te_blood_test_args() == ["test", "--json"]
+        assert !std.sys.Fs.exists(state_path(root))?
+        // temp dir cleaned by the deferred close above
+    }
+}
