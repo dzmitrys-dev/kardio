@@ -108,6 +108,60 @@ pub fn build_create_diff(path: str, content: str) -> str fails { std.sys.IoError
     text
 }
 
+/// Write `content` to `path` atomically, creating parent directories first.
+pub fn write_atomic_text(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent_result = try std.path.parent(path)
+    let parent = match parent_result {
+        .Ok(p) => p,
+        .Err(std.NotFound { .. }) => "",
+    }
+    if !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(content))?
+}
+
+/// Lowercase hex SHA-256 digest of `content` (64 chars).
+pub fn sha256_hex(content: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(content)))
+}
+
+/// One regenerable file entry in `.kardio/generated.json` (D-09).
+@derive(std.Json)
+pub struct ManifestFile {
+    pub path: str,
+    pub sha256: str,
+}
+
+/// The generated-files manifest committed with the app (D-09).
+@derive(std.Json)
+pub struct GeneratedManifest {
+    pub schema_version: str,
+    pub files: Vec<ManifestFile>,
+}
+
+priv fn is_regenerable(path: str) -> bool {
+    path == "app/generated/models.blood" || path == "app/generated/routes.blood" || path == "app/generated/jobs.blood" || path == "migrations/0001_init.sql" || path == "tests/prelude.blood" || path == "tests/smoke_tests.blood"
+}
+
+/// Write `.kardio/generated.json` under `root` with sorted `{path, sha256}`
+/// entries for regenerable outputs only (never `kardio.toml`, `package.blood`,
+/// `SKILLS.md`, routes/actions/models/views/assets, or the jobs placeholder).
+pub fn write_generated_manifest(root: str, planned: Vec<PlannedFile>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files: Vec<ManifestFile> = []
+    for p in planned {
+        if is_regenerable(p.path) {
+            files.push(ManifestFile { path: p.path.clone(), sha256: sha256_hex(p.content) })
+        }
+    }
+    files.sort_by { a, b => a.path.cmp(b.path) }
+    let manifest = GeneratedManifest { schema_version: "1", files }
+    let text = std.json.encode(manifest)
+    text.push("\n")
+    let dest = std.path.join(root, ".kardio/generated.json")
+    write_atomic_text(dest, text)?
+}
+
 priv fn page_title_for(app_name: str) -> str {
     let out = app_name.clone()
     out.push(" - Kardio")
@@ -193,8 +247,9 @@ priv fn target_not_empty_error(app_name: str) -> CliError {
 }
 
 /// Build the `kardio new` result for `target_root`. The target is resolved
-/// against the cwd and refused when non-empty (dry runs included). Writing
-/// planned files lands in Task 2; a dry run never writes anything.
+/// against the cwd and refused when non-empty (dry runs included) before any
+/// write. Real runs write every planned file atomically plus the generated
+/// manifest; a dry run never writes anything.
 pub fn run_new(target_root: str, app_name: str, mode: AppMode, db_driver: str, dry_run: bool) -> GenResult needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
     let resolved_target = resolve_path_from_cwd(target_root)?
     if std.sys.Fs.exists(resolved_target)? {
@@ -207,6 +262,13 @@ pub fn run_new(target_root: str, app_name: str, mode: AppMode, db_driver: str, d
     for p in planned {
         let dest = safe_join(resolved_target, p.path)?
         let _ = dest
+    }
+    if !dry_run {
+        for p in planned {
+            let dest = safe_join(resolved_target, p.path)?
+            write_atomic_text(dest, p.content)?
+        }
+        write_generated_manifest(resolved_target, planned)?
     }
     let files: Vec<GenFile> = []
     for p in planned {

@@ -46,6 +46,33 @@ priv fn safe_join_error_code(rel: str) -> str {
     try { safe_join(".", rel)?; "ok" } catch { CliError { code, .. } => code.clone() }
 }
 
+priv fn idx_of(s: str, needle: str) -> u64 {
+    try { s.find(needle)? } catch { std.NotFound { .. } => 999999999 }
+}
+
+priv fn is_hex64(s: str) -> bool {
+    if s.len() != 64 {
+        return false
+    }
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        if !ok {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn manifest_needle(path: str) -> str {
+    let needle = "\"path\":\""
+    needle.push(path)
+    needle.push("\"")
+    needle
+}
+
 test "fullstack dry-run returns schema-shaped plan and writes nothing" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("kardio-new")?
@@ -298,6 +325,102 @@ test "walk_project_files skips hidden entries and sorts paths" {
         std.sys.Fs.write_atomic(std.path.join(proj, ".hidden"), std.bytes.of_str("x"))?
         let files = walk_project_files(proj)?
         assert files == ["plain.txt", "sub/a.blood"]
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "real fullstack new writes files and generated manifest" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-new")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let target = std.path.join(t.path(), "realapp")
+        let result = run_new(target, "realapp", .Fullstack, "sqlite", false)?
+        assert !result.dry_run
+        assert result.files.len() == 17
+        assert result.summary.created == 17
+        for path in ["package.blood", "kardio.toml", "SKILLS.md", ".gitignore", "app/routes.blood", "app/actions/health.blood", "app/actions/index.blood", "app/models/health.blood", "app/generated/models.blood", "app/generated/routes.blood", "app/generated/jobs.blood", "app/jobs/placeholder.blood", "app/views/index.blood", "app/assets/kardio.css", "migrations/0001_init.sql", "tests/prelude.blood", "tests/smoke_tests.blood"] {
+            assert std.sys.Fs.exists(std.path.join(target, path))?
+        }
+        let manifest = std.sys.Fs.read_text(std.path.join(target, ".kardio/generated.json"))?
+        assert manifest.contains("\"schema_version\":\"1\"")
+        for path in ["app/generated/models.blood", "app/generated/routes.blood", "app/generated/jobs.blood", "migrations/0001_init.sql", "tests/prelude.blood", "tests/smoke_tests.blood"] {
+            assert manifest.contains(manifest_needle(path))
+        }
+        for path in ["kardio.toml", "package.blood", "SKILLS.md", "app/jobs/placeholder.blood", "app/routes.blood", "app/actions/health.blood", "app/actions/index.blood", "app/models/health.blood", "app/views/index.blood", "app/assets/kardio.css", ".gitignore"] {
+            assert !manifest.contains(manifest_needle(path))
+        }
+        assert idx_of(manifest, manifest_needle("app/generated/jobs.blood")) < idx_of(manifest, manifest_needle("app/generated/models.blood"))
+        assert idx_of(manifest, manifest_needle("app/generated/models.blood")) < idx_of(manifest, manifest_needle("app/generated/routes.blood"))
+        assert idx_of(manifest, manifest_needle("app/generated/routes.blood")) < idx_of(manifest, manifest_needle("migrations/0001_init.sql"))
+        assert idx_of(manifest, manifest_needle("migrations/0001_init.sql")) < idx_of(manifest, manifest_needle("tests/prelude.blood"))
+        assert idx_of(manifest, manifest_needle("tests/prelude.blood")) < idx_of(manifest, manifest_needle("tests/smoke_tests.blood"))
+        let sha_at = idx_of(manifest, "\"sha256\":\"") + 10
+        assert is_hex64(manifest[sha_at..sha_at + 64].clone())
+        assert run_new_error_code(target, "realapp", .Fullstack, "sqlite", false)? == CODE_NEW_TARGET_NOT_EMPTY
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "real api new writes json-only layout" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-new")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let target = std.path.join(t.path(), "apiapp")
+        let result = run_new(target, "apiapp", .Api, "sqlite", false)?
+        assert result.files.len() == 14
+        assert std.sys.Fs.exists(std.path.join(target, "app/jobs/placeholder.blood"))?
+        assert std.sys.Fs.exists(std.path.join(target, "app/actions/health.blood"))?
+        assert std.sys.Fs.exists(std.path.join(target, "app/generated/routes.blood"))?
+        assert !std.sys.Fs.exists(std.path.join(target, "app/views/index.blood"))?
+        assert !std.sys.Fs.exists(std.path.join(target, "app/assets/kardio.css"))?
+        assert !std.sys.Fs.exists(std.path.join(target, "app/actions/index.blood"))?
+        let toml_text = std.sys.Fs.read_text(std.path.join(target, "kardio.toml"))?
+        assert toml_text.contains("mode = \"api\"")
+        assert toml_text.contains("views = false")
+        assert toml_text.contains("assets = false")
+        assert toml_text.contains("seo = false")
+        assert toml_text.contains("forms = false")
+        assert toml_text.contains("sessions = false")
+        assert toml_text.contains("admin = false")
+        assert toml_text.contains("enabled = false")
+        assert toml_text.contains("auth = true")
+        let routes_text = std.sys.Fs.read_text(std.path.join(target, "app/routes.blood"))?
+        assert routes_text.contains("@kardio.get(\"/health\")")
+        assert !routes_text.contains("@kardio.get(\"/\")")
+        let manifest = std.sys.Fs.read_text(std.path.join(target, ".kardio/generated.json"))?
+        assert manifest.contains(manifest_needle("app/generated/routes.blood"))
+        assert !manifest.contains(manifest_needle("app/jobs/placeholder.blood"))
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "real new with postgres renders postgres url" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-new")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let target = std.path.join(t.path(), "pgapp")
+        let result = run_new(target, "pgapp", .Fullstack, "postgres", false)?
+        assert result.target == "pgapp"
+        let toml_text = std.sys.Fs.read_text(std.path.join(target, "kardio.toml"))?
+        assert toml_text.contains("driver = \"postgres\"")
+        assert toml_text.contains("url = \"postgres://localhost:5432/pgapp\"")
+        assert toml_text.contains("mode = \"fullstack\"")
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "relative real run_new writes under the resolved target" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-new")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let target = std.path.join(t.path(), "relapp")
+        let cwd = std.sys.Fs.resolve(".")?
+        let rel = std.path.relative(cwd, target)
+        let result = run_new(rel, "relapp", .Api, "sqlite", false)?
+        assert !result.dry_run
+        assert std.sys.Fs.exists(std.path.join(target, "kardio.toml"))?
+        assert std.sys.Fs.exists(std.path.join(target, "app/jobs/placeholder.blood"))?
+        assert std.sys.Fs.exists(std.path.join(target, ".kardio/generated.json"))?
         // temp dir cleaned by the deferred close above
     }
 }

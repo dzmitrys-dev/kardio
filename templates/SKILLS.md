@@ -9,39 +9,69 @@ first; this file lists only project specifics.
 
 Always pass `--json` when calling from an agent.
 
-- `kardio check --json` — types, routes, SQL/schema, `needs`/`fails` contracts.
+- `kardio check --json` — types, routes, SQL/schema, `needs`/`fails` contracts; `--deploy` for production security preflight.
 - `kardio test --changed --json` — affected tests and invariant checks.
 - `kardio map --json` — route -> input -> needs -> fails -> tables -> jobs graph.
 - `kardio routes --json` — compiled route table.
-- `kardio db status --json` — migrations and schema drift.
-- `kardio gen <action|model|job|channel|resource> <Name> --dry-run --json` — preview codegen.
-- `kardio build --release` — single binary.
+- `kardio db status --json` — migrations and schema drift; `db seed|validate|diff|squash` for seeding/integrity.
+- `kardio gen <action|model|job|channel|resource|auth|client> <Name> --dry-run --json` — preview codegen.
+- `kardio worker` / `kardio schedule` / `kardio jobs` — durable job runtime and ops.
+- `kardio doctor --profile prod --json` — config/connectivity/migration/deploy preflight.
+- `kardio console` / `kardio query --read-only --json` / `kardio mcp` — app REPL and read-only agent surfaces.
+- `kardio openapi` / `kardio gen client ts` — compile-time OpenAPI 3.1 and typed TypeScript client.
+- `kardio ci` — local pipeline (`check`, `test --changed`, lint, drift, security audit, seed-smoke).
+- `kardio build --release` — single binary embedding migrations/assets/admin.
 
 ## Layout
 
 ```text
-kardio.toml          app config, environment profiles, enabled capabilities
+kardio.toml          app config, environment profiles, capabilities, base_url, [server], [admin]
 SKILLS.md            this file
-app/routes.blood     the only route/channel/middleware table
+app/routes.blood     the only route/channel/SSE/middleware table
 app/actions/         one handler scenario per file
 app/models/          structs, `where` refinements, `@derive` SQL/JSON mapping
 app/jobs/            background jobs and schedules
+app/views/           fullstack only: typed HTML views over `pkg/html`
+app/assets/          fullstack only: static assets + generated browser client
+app/admin/           fullstack only: admin resource/widget/action config
 migrations/          ordered SQL migrations
 tests/               in-memory integration and property tests
 ```
 
+App mode: `{{mode}}` (fullstack is the default; `api` omits views/assets/SEO/forms/sessions/admin; auth/authz stay enabled in both modes).
+Data-access style: `{{db_style}}` (`mapper` default or optional `active_record`).
+
 ## Canonical style
 
 - Validate at the type boundary: `type Email = str where ...`; untrusted input goes through a
-  parser returning `fails { kardio.ValidationError }`.
-- Every handler, job or model names effects in `needs { ... }` and errors in `fails { ... }`.
+  parser returning `fails { kardio.ValidationError }`; validation returns multiple field errors with
+  stable codes and DB constraints map to the same shape.
+- Every handler, job, model, battery call names effects in `needs { ... }` and errors in `fails { ... }`.
 - Never add ambient globals, hidden I/O, or a second routing/model DSL.
 - Request bodies, headers and path params are borrowed `view str` / `view [u8]`; take ownership only
   when needed.
-- Tests use `provide { kardio.Db.Memory, kardio.Queue.Inline, std.sys.Clock.Fixed, std.sys.MemFs }`
+- Tests use `provide { kardio.Db.Memory, kardio.Queue.Inline, kardio.Hub.Memory, kardio.Auth.Memory, kardio.SessionStore.Memory, kardio.Mail.Memory, kardio.Storage.Memory, kardio.Cache.Memory, std.sys.Clock.Fixed, std.sys.MemFs }`
   instead of Docker, mocks or network calls.
+- Auth is explicit: `kardio.Auth`/`kardio.SessionStore` with Blood crypto via `kardio.Crypto`, secure
+  cookies, hashed tokens, rotation/revocation, anti-enumeration, and `kardio gen auth` scaffolding.
+  Authorization is pure typed default-deny policy (`kardio.Authz.require`) with explicit actor/session
+  values and `Scope<...>` tenant/ownership checks — never an ambient current user.
+- Crypto/security: trust Blood `std.crypto` through `kardio.Crypto` (Argon2id, AEAD, HMAC/HKDF,
+  CSPRNG, constant-time compare); never hand-roll crypto; secrets/config are loaded at startup into
+  layer state, never read via `std.sys.Env` in handlers; `kardio check --deploy` must pass in prod.
+- Mail uses `kardio.Mail` + typed HTML/text views; uploads use `kardio.Storage` with signed URLs,
+  MIME/magic/size validation and traversal-safe local storage; cache/limits use `kardio.Cache` and
+  `kardio.RateLimit` (`429 + Retry-After`).
+- DB: use `kardio.Db.transaction` and enqueue-after-commit/outbox for atomic side effects; use
+  `Page<T>`/`PageParams` for pagination; no dynamic SQL in handlers.
+- Broadcast only through explicit `needs { kardio.Hub }`; no ambient hub/server handles. Realtime
+  clients handle reconnect/heartbeat; critical events use outbox/catch-up cursors; respect limits.
+- Fullstack HTML routes return typed `kardio.Html` views from `app/views/` over `pkg/html` (no
+  separate template DSL) and declare typed page metadata for SEO.
+- Admin uses the CSP-safe Alpine build (`@alpinejs/csp`, logic in `Alpine.data`, no `unsafe-eval`),
+  keyed lists, default-deny auth/authz, CSRF, masking/read-only, and same-transaction audit.
 - TLS terminates at the proxy (Caddy/nginx/HAProxy/Cloudflare). Do not enable direct TLS in
-  production while Blood's TLS/crypto are unaudited.
+  production unless explicitly overridden; Blood cryptography is trusted via `kardio.Crypto`.
 
 ## Profile
 
@@ -51,6 +81,22 @@ tests/               in-memory integration and property tests
 
 ## Generated project map
 
-<!-- BEGIN GENERATED: project-map -->
-(updated by `kardio sync`: routes, models, jobs, migrations)
-<!-- END GENERATED: project-map -->
+<!-- BEGIN GENERATED: routes -->
+(updated by `kardio sync`)
+<!-- END GENERATED: routes -->
+
+<!-- BEGIN GENERATED: models -->
+(updated by `kardio sync`)
+<!-- END GENERATED: models -->
+
+<!-- BEGIN GENERATED: services -->
+(updated by `kardio sync`)
+<!-- END GENERATED: services -->
+
+<!-- BEGIN GENERATED: migrations -->
+(updated by `kardio sync`)
+<!-- END GENERATED: migrations -->
+
+<!-- BEGIN GENERATED: commands -->
+(updated by `kardio sync`)
+<!-- END GENERATED: commands -->
