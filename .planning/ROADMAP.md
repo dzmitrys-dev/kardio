@@ -40,12 +40,25 @@ Decimal phases appear between their surrounding integers in numeric order.
 **Plans:** 7 plans
 
 Plans:
+**Wave 1**
 - [ ] 01-01-PLAN.md — CLI contract spine: entrypoint, args/help, errors, JSON/human output
+
+**Wave 2** *(blocked on Wave 1 completion)*
 - [ ] 01-02-PLAN.md — Project model, templates, and `kardio new` fullstack/api scaffolding
+
+**Wave 3** *(blocked on Wave 2 completion)*
 - [ ] 01-03-PLAN.md — `kardio gen`, manifest protection, declaration parsing and lowering
+
+**Wave 4** *(blocked on Wave 3 completion)*
 - [ ] 01-04-PLAN.md — Static analysis: `kardio map`, `kardio routes`, `kardio sync`
+
+**Wave 5** *(blocked on Wave 4 completion)*
 - [ ] 01-05-PLAN.md — `kardio check`: diagnostics, needs/fails patches, TLS warnings
+
+**Wave 6** *(blocked on Wave 5 completion)*
 - [ ] 01-06-PLAN.md — `kardio test`, `--changed` baseline and dependency-graph selection
+
+**Wave 7** *(blocked on Wave 6 completion)*
 - [ ] 01-07-PLAN.md — `pkg/verify` fixture, docs updates, and phase-gate acceptance
 **UI hint**: no
 
