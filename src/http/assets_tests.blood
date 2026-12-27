@@ -581,6 +581,45 @@ test "static assets deny escaping symlinks and missing files" {
     }
 }
 
+priv fn at_call_range(range: str) -> (u16, str) needs { Http } fails { std.Malformed } {
+    let headers: Vec<(str, str)> = if range.len() == 0u64 { [] } else { [("Range", range.clone())] }
+    let res: TestResponse = Http.call("GET", "/assets/app-abc.js", headers, b"")
+    (res.status, TestResponse.body_text(res)?)
+}
+
+test "static asset concurrent reads are independent per call" {
+    let h0: str = at_hex("sha384", 48u64, "00")
+    let entry_js: str = at_entry_json("/assets/app-abc.js", h0, 11u64, "text/javascript", "", "", 0u64, "", "", 0u64)
+    let manifest: AssetManifest = at_load_ok(at_manifest_of([("app/assets/app.js", entry_js)]))
+
+    provide {
+        SessionStore.Memory,
+        AtRoutes,
+        Crypto.Memory,
+        Security.Default,
+        Health.Memory,
+        Telemetry.None,
+        std.sys.Clock.Fixed,
+        std.sys.MemFs,
+        std.tasks.Tasks.Deterministic,
+        Http.Memory.Assets(manifest, "site"),
+    } {
+        at_mkdir("site/assets")?
+        at_write("site/assets/app-abc.js", "hello world")?
+
+        let got = all {
+            at_call_range("bytes=0-4")?,
+            at_call_range("bytes=6-")?,
+            at_call_range("")?,
+            at_call_range("bytes=0-0")?,
+        }
+        assert got.0 == (206u16, "hello")
+        assert got.1 == (206u16, "world")
+        assert got.2 == (200u16, "hello world")
+        assert got.3 == (206u16, "h")
+    }
+}
+
 test "asset route ids are reserved and deterministic" {
     let h0: str = at_hex("sha384", 48u64, "00")
     let manifest: AssetManifest = at_load_ok(at_manifest_of([
