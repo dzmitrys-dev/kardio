@@ -25,6 +25,7 @@ pub struct ProblemBody {
     pub status: u16,
     pub detail: str,
     pub code: str,
+    @std.Json(omit_empty) pub field: Option<str> = .None,
 }
 
 /// Empty response with `status`.
@@ -217,6 +218,98 @@ pub fn Request.cookie(req: Request, name: str) -> Option<str> {
         .Some(raw) => http.Cookie.get(raw, name),
         .None => .None,
     }
+}
+
+priv fn request_header_text(bytes: [u8]) -> Option<str> {
+    let text: str = try {
+        std.bytes.to_str(bytes)?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    .Some(text)
+}
+
+/// All request headers in wire order as `(name, value)` pairs (values
+/// OWS-trimmed, decoded as UTF-8; malformed lines are skipped). Header name
+/// casing is preserved; callers normalize as needed.
+pub fn Request.headers(req: Request) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let rx: [u8] = req.inner.rx.view_of()
+    let span: std.bytes.Span = req.inner.head.headers
+    let start: u64 = span.off.to_u64()
+    let end: u64 = start + span.len.to_u64()
+    if end > rx.len() || end <= start {
+        return out
+    }
+    let at: u64 = start
+    while at < end {
+        let eol: u64 = std.bytes.find_byte(rx, at, end, 13u8)
+        let line_end: u64 = if eol < end && eol + 1u64 < end && rx[eol + 1u64] == 10u8 { eol } else { end }
+        if line_end > at {
+            let line: [u8] = rx[at..line_end]
+            let colon: u64 = std.bytes.find_byte(line, 0, line.len(), 58u8)
+            if colon > 0u64 && colon < line.len() {
+                let name_opt: Option<str> = request_header_text(line[0..colon])
+                if name_opt is .Some(name) {
+                    let vstart: u64 = colon + 1u64
+                    let vend: u64 = line.len()
+                    if line[colon] == 58u8 {
+                        let mut_s: u64 = vstart
+                        let mut_e: u64 = vend
+                        while mut_s < mut_e && (line[mut_s] == 32u8 || line[mut_s] == 9u8) {
+                            mut_s += 1u64
+                        }
+                        while mut_e > mut_s && (line[mut_e - 1u64] == 32u8 || line[mut_e - 1u64] == 9u8) {
+                            mut_e -= 1u64
+                        }
+                        let val_opt: Option<str> = request_header_text(line[mut_s..mut_e])
+                        if val_opt is .Some(value) {
+                            out.push((name, value))
+                        }
+                    }
+                }
+            }
+        }
+        if line_end >= end {
+            break
+        }
+        at = line_end + 2u64
+    }
+    out
+}
+
+/// All cookies from the request's `Cookie` header as `(name, value)` pairs
+/// in wire order, with values trimmed and unquoted.
+pub fn Request.cookies(req: Request) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let header: str = match req.header("Cookie") {
+        .Some(h) => h,
+        .None => return out,
+    }
+    let parts: Vec<str> = header.split(";")
+    for part in parts {
+        let seg: str = part.trim()
+        if seg.len() == 0u64 {
+            continue
+        }
+        let eq: u64 = try {
+            seg.find("=")?
+        } catch {
+            std.NotFound { .. } => seg.len(),
+        }
+        if eq == 0u64 || eq >= seg.len() {
+            continue
+        }
+        let name: str = seg[0..eq].trim()
+        if name.len() == 0u64 {
+            continue
+        }
+        let val_opt = http.Cookie.get(header, name)
+        if val_opt is .Some(value) {
+            out.push((name.clone(), value))
+        }
+    }
+    out
 }
 
 /// Captured route parameter at positional slot `idx` (raw percent-encoded

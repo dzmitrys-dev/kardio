@@ -220,6 +220,38 @@ environment error envelope with exit `2`.
   deterministic `verify.property` invariant spec; it runs through both `blood test --json` and
   the built `kardio test --json` with no Docker, ports, or network.
 
+- **Phase 2 HTTP extraction boundary (Plan 02-05).** `src/http/extract.blood` decodes
+  handler inputs from `kardio.Request` and returns typed `ValidationError`s instead of trapping:
+  - **JSON bodies:** `decode_json<T>` / `extract_json<T>` call `std.json.decode_bytes<T>` inside a
+    `try`, catch `std.json.Bad` (including refined `where` field violations reported by the
+    `std.Json` derive) and map it to `ValidationError { field, message }` with
+    `field = bad.field` (or `"body"` when absent/empty) and
+    `message = "invalid value for <field>: expected <expected>"`. Raw request bytes are never
+    echoed. Validated refined fields never call `.check()` (unsupported for `str` in 0.0.24).
+    `validation_problem` renders that error as a `422 application/problem+json` RFC 9457 body
+    with `code: "validation_error"` and optional `field`.
+  - **Path params:** `extract_path_str/u64/i64/f64/bool/enum` percent-decode with
+    `std.url.decode_segment`, reject empty/control/slash/dot-ending segments, parse integers with
+    overflow-safe `std.num` parsers (negative/overflow rejected for unsigned), accept a finite
+    `f64`, and accept only `true`/`false`/`1`/`0` (ASCII case-insensitive) for `bool`. Failures
+    return `ValidationError { field: <param name>, message: "expected <type>" }`.
+  - **Query/Headers/Cookies:** `extract_query<T>`, `extract_headers<T>` and `extract_cookies<T>`
+    wrap a `@derive(std.Json)` target with snake_case fields into `kardio.Query<T>`,
+    `Headers<T>` or `Cookies<T>`. Query strings split via `http.parse_query_pairs`
+    (`application/x-www-form-urlencoded`: `+` is space, strict `%XX`/UTF-8). Header names are
+    matched ASCII case-insensitively and normalized to snake_case (`X-Request-Id` ->
+    `x_request_id`). Cookies come from the `Cookie` header through `http.Cookie.get` (trimmed,
+    unquoted). Duplicate keys are last-wins. Unknown/extra keys are **ignored** unless the target
+    struct opts into `@std.Json(deny_unknown_fields)`, which rejects them naming the key. Scalar
+    target fields are coerced from string values with bounded parsing; missing required fields or
+    invalid scalar values return `ValidationError` naming the field (never echoing the value).
+    `pkg/http` rejects malformed `%` escapes in the request target with `400` before dispatch.
+  - **Raw views:** `extract_raw_body/path/query` return borrowed `view [u8]` slices valid only for
+    the handler call; handlers that keep values clone/own them before returning. `view [u8]` body
+    opt-in is the true zero-copy path. `pkg/http` 0.0.24 has no public zero-copy `view str`
+    accessor for headers or path params (they return owned `str`), so raw `view str` header/param
+    views are not offered.
+
 ## Verification
 
 ```sh

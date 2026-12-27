@@ -1,0 +1,448 @@
+namespace kardio
+
+/// Parses a decoded path segment into a simple enum value.
+pub trait PathEnum {
+    fn from_path_text(text: str) -> Option<Self>
+}
+
+priv fn path_error(field: str, expected: str) -> ValidationError {
+    let message: str = "expected "
+    message.push(expected)
+    ValidationError { field: field.clone(), message }
+}
+
+priv fn value_error(field: str, expected: str) -> ValidationError {
+    let message: str = "invalid value for "
+    message.push(field)
+    message.push(": expected ")
+    message.push(expected)
+    ValidationError { field: field.clone(), message }
+}
+
+priv fn json_bad_to_validation(bad: std.json.Bad) -> ValidationError {
+    let field: str = match bad.field {
+        .Some(f) => if f.len() > 0u64 { f.clone() } else { "body" },
+        .None => "body",
+    }
+    value_error(field, bad.expected)
+}
+
+/// Decodes `bytes` as JSON `T`, mapping `std.json.Bad` (including refined
+/// field violations reported by the `std.Json` derive) to a
+/// `ValidationError` naming the field. Never traps and never echoes raw
+/// request bytes or secrets.
+pub fn decode_json<T: std.Json>(bytes: [u8]) -> T fails { ValidationError } {
+    let result: Result<T, std.json.Bad> = try std.json.decode_bytes<T>(bytes)
+    match result {
+        .Ok(value) => value,
+        .Err(bad) => fail json_bad_to_validation(bad),
+    }
+}
+
+/// Extracts the request body as `kardio.Json<T>`.
+pub fn extract_json<T: std.Json>(req: Request) -> Json<T> fails { ValidationError } {
+    let decoded: T = decode_json<T>(req.body_view())?
+    Json { value: decoded }
+}
+
+/// Raw borrowed body bytes for explicit `view [u8]` handler parameters.
+/// The view is valid only for the duration of the handler call.
+pub fn extract_raw_body(req: Request) -> [u8] from { req } {
+    req.body_view()
+}
+
+/// Raw borrowed path bytes for explicit `view [u8]` handler parameters.
+pub fn extract_raw_path(req: Request) -> [u8] from { req } {
+    req.path_bytes()
+}
+
+/// Raw borrowed query bytes for explicit `view [u8]` handler parameters.
+pub fn extract_raw_query(req: Request) -> [u8] from { req } {
+    req.query_bytes()
+}
+
+priv fn path_segment_ok(text: str) -> bool {
+    if text.len() == 0u64 {
+        return false
+    }
+    let last: u8 = text.byte(text.len() - 1u64)
+    if last == '.' || last == ' ' {
+        return false
+    }
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        if b < 32u8 || b == 127u8 || b == '/' || b == '\\' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn decode_path_param(req: Request, name: str, expected: str) -> str fails { ValidationError } {
+    let raw: str = match req.param(name) {
+        .Some(v) => v,
+        .None => fail path_error(name, expected),
+    }
+    let decoded: str = ""
+    let decoded_res: Result<(), std.Malformed> = try std.url.decode_segment(raw, mut decoded)
+    if decoded_res.is_err() || !path_segment_ok(decoded) {
+        fail path_error(name, expected)
+    }
+    decoded
+}
+
+/// Extracts path parameter `name` as a percent-decoded `str`.
+pub fn extract_path_str(req: Request, name: str) -> str fails { ValidationError } {
+    decode_path_param(req, name, "str")?
+}
+
+/// Extracts path parameter `name` as `u64`; negative, non-numeric and
+/// overflowing values fail `ValidationError` naming `name`.
+pub fn extract_path_u64(req: Request, name: str) -> u64 fails { ValidationError } {
+    let text: str = decode_path_param(req, name, "u64")?
+    let parsed: (u64, bool) = try {
+        (std.num.parse_u64(text)?, true)
+    } catch {
+        std.Malformed { .. } => (0u64, false),
+        std.Overflow { .. } => (0u64, false),
+    }
+    if !parsed.1 {
+        fail path_error(name, "u64")
+    }
+    parsed.0
+}
+
+/// Extracts path parameter `name` as `i64`.
+pub fn extract_path_i64(req: Request, name: str) -> i64 fails { ValidationError } {
+    let text: str = decode_path_param(req, name, "i64")?
+    let parsed: (i64, bool) = try {
+        (std.num.parse_i64(text)?, true)
+    } catch {
+        std.Malformed { .. } => (0i64, false),
+        std.Overflow { .. } => (0i64, false),
+    }
+    if !parsed.1 {
+        fail path_error(name, "i64")
+    }
+    parsed.0
+}
+
+/// Extracts path parameter `name` as a finite `f64`.
+pub fn extract_path_f64(req: Request, name: str) -> f64 fails { ValidationError } {
+    let text: str = decode_path_param(req, name, "f64")?
+    let parsed: (f64, bool) = try {
+        (std.num.parse_f64(text)?, true)
+    } catch {
+        std.Malformed { .. } => (0.0, false),
+    }
+    if !parsed.1 || !std.f64.is_finite(parsed.0) {
+        fail path_error(name, "f64")
+    }
+    parsed.0
+}
+
+/// Extracts path parameter `name` as `bool`. Accepted spellings are
+/// `true`, `false`, `1` and `0` (ASCII case-insensitive).
+pub fn extract_path_bool(req: Request, name: str) -> bool fails { ValidationError } {
+    let text: str = decode_path_param(req, name, "bool")?
+    if text.eq_ignore_ascii_case("true") || text == "1" {
+        true
+    } else if text.eq_ignore_ascii_case("false") || text == "0" {
+        false
+    } else {
+        fail path_error(name, "bool")
+    }
+}
+
+/// Extracts path parameter `name` as a simple enum implementing `PathEnum`.
+pub fn extract_path_enum<T: PathEnum>(req: Request, name: str) -> T fails { ValidationError } {
+    let text: str = decode_path_param(req, name, "enum")?
+    match PathEnum.from_path_text<T>(text) {
+        .Some(value) => value,
+        .None => fail path_error(name, "enum"),
+    }
+}
+
+/// Normalizes a wire header name to the snake_case JSON field name used by
+/// `kardio.Headers<T>` targets (lowercase, `-` becomes `_`).
+pub fn header_field_name(name: str) -> str {
+    let lowered: str = std.text.ascii_lower_str(name)
+    lowered.replace("-", "_")
+}
+
+priv fn pair_index(keys: Vec<str>, name: str) -> Option<u64> {
+    for i in 0..keys.len() {
+        if keys[i] == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn pairs_dedup(pairs: Vec<(str, str)>) -> (Vec<str>, Vec<str>) {
+    let keys: Vec<str> = []
+    let vals: Vec<str> = []
+    for pair in pairs {
+        let found: Option<u64> = pair_index(keys, pair.0)
+        if found is .Some(i) {
+            vals[i] = pair.1.clone()
+        } else {
+            keys.push(pair.0.clone())
+            vals.push(pair.1.clone())
+        }
+    }
+    (keys, vals)
+}
+
+priv fn pairs_json(keys: Vec<str>, vals: Vec<str>, raw_flags: Vec<bool>) -> str {
+    let out: str = "{"
+    for i in 0..keys.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        out.push(std.json.encode(keys[i]))
+        out.push(":")
+        if raw_flags[i] {
+            out.push(vals[i])
+        } else {
+            out.push(std.json.encode(vals[i]))
+        }
+    }
+    out.push("}")
+    out
+}
+
+priv enum ScalarCoerce {
+    Coerced(str)
+    Invalid
+    NotScalar
+}
+
+priv fn coerce_uint(raw: str, expected: str) -> ScalarCoerce {
+    if expected == "u8" {
+        let parsed: (u8, bool) = try { (std.num.parse_u8(raw)?, true) } catch { std.Malformed { .. } => (0u8, false), std.Overflow { .. } => (0u8, false) }
+        if !parsed.1 { return ScalarCoerce.Invalid }
+        let text: str = ""
+        std.text.push_u64(mut text, parsed.0.to_u64())
+        .Coerced(move text)
+    } else if expected == "u16" {
+        let parsed: (u16, bool) = try { (std.num.parse_u16(raw)?, true) } catch { std.Malformed { .. } => (0u16, false), std.Overflow { .. } => (0u16, false) }
+        if !parsed.1 { return ScalarCoerce.Invalid }
+        let text: str = ""
+        std.text.push_u64(mut text, parsed.0.to_u64())
+        .Coerced(move text)
+    } else if expected == "u32" {
+        let parsed: (u32, bool) = try { (std.num.parse_u32(raw)?, true) } catch { std.Malformed { .. } => (0u32, false), std.Overflow { .. } => (0u32, false) }
+        if !parsed.1 { return ScalarCoerce.Invalid }
+        let text: str = ""
+        std.text.push_u64(mut text, parsed.0.to_u64())
+        .Coerced(move text)
+    } else if expected == "u64" {
+        let parsed: (u64, bool) = try { (std.num.parse_u64(raw)?, true) } catch { std.Malformed { .. } => (0u64, false), std.Overflow { .. } => (0u64, false) }
+        if !parsed.1 { return ScalarCoerce.Invalid }
+        let text: str = ""
+        std.text.push_u64(mut text, parsed.0)
+        .Coerced(move text)
+    } else {
+        ScalarCoerce.NotScalar
+    }
+}
+
+priv fn coerce_int(raw: str, expected: str) -> ScalarCoerce {
+    if expected == "i8" {
+        let parsed: (i8, bool) = try { (std.num.parse_i8(raw)?, true) } catch { std.Malformed { .. } => (0i8, false), std.Overflow { .. } => (0i8, false) }
+        if !parsed.1 { return ScalarCoerce.Invalid }
+        let text: str = ""
+        std.text.push_i64(mut text, parsed.0.to_i64())
+        .Coerced(move text)
+    } else if expected == "i16" {
+        let parsed: (i16, bool) = try { (std.num.parse_i16(raw)?, true) } catch { std.Malformed { .. } => (0i16, false), std.Overflow { .. } => (0i16, false) }
+        if !parsed.1 { return ScalarCoerce.Invalid }
+        let text: str = ""
+        std.text.push_i64(mut text, parsed.0.to_i64())
+        .Coerced(move text)
+    } else if expected == "i32" {
+        let parsed: (i32, bool) = try { (std.num.parse_i32(raw)?, true) } catch { std.Malformed { .. } => (0i32, false), std.Overflow { .. } => (0i32, false) }
+        if !parsed.1 { return ScalarCoerce.Invalid }
+        let text: str = ""
+        std.text.push_i64(mut text, parsed.0.to_i64())
+        .Coerced(move text)
+    } else if expected == "i64" {
+        let parsed: (i64, bool) = try { (std.num.parse_i64(raw)?, true) } catch { std.Malformed { .. } => (0i64, false), std.Overflow { .. } => (0i64, false) }
+        if !parsed.1 { return ScalarCoerce.Invalid }
+        let text: str = ""
+        std.text.push_i64(mut text, parsed.0)
+        .Coerced(move text)
+    } else {
+        ScalarCoerce.NotScalar
+    }
+}
+
+priv fn coerce_scalar(raw: str, expected: str) -> ScalarCoerce {
+    if expected == "bool" {
+        if raw.eq_ignore_ascii_case("true") || raw == "1" {
+            .Coerced("true")
+        } else if raw.eq_ignore_ascii_case("false") || raw == "0" {
+            .Coerced("false")
+        } else {
+            .Invalid
+        }
+    } else if expected == "f64" {
+        let parsed: (f64, bool) = try { (std.num.parse_f64(raw)?, true) } catch { std.Malformed { .. } => (0.0, false) }
+        if !parsed.1 || !std.f64.is_finite(parsed.0) {
+            return ScalarCoerce.Invalid
+        }
+        let text: str = "${parsed.0}"
+        .Coerced(move text)
+    } else {
+        let unsigned: ScalarCoerce = coerce_uint(raw, expected)
+        match unsigned {
+            .NotScalar => coerce_int(raw, expected),
+            .Coerced(text) => .Coerced(move text),
+            .Invalid => .Invalid,
+        }
+    }
+}
+
+priv enum JsonRepair {
+    Coerce { field: str, text: str }
+    Reject(ValidationError)
+}
+
+priv fn repair_from_bad(
+    bad: std.json.Bad,
+    keys: Vec<str>,
+    vals: Vec<str>,
+    raw_flags: Vec<bool>,
+) -> JsonRepair {
+    match bad.field {
+        .Some(fname) => {
+            if fname.len() > 0u64 && bad.found is .Str {
+                if pair_index(keys, fname) is .Some(i) {
+                    if !raw_flags[i] {
+                        match coerce_scalar(vals[i], bad.expected) {
+                            .Coerced(text) => return JsonRepair.Coerce { field: fname.clone(), text: move text },
+                            .Invalid => return JsonRepair.Reject(value_error(fname, bad.expected)),
+                            .NotScalar => {},
+                        }
+                    }
+                }
+            }
+        },
+        .None => {},
+    }
+    JsonRepair.Reject(json_bad_to_validation(bad))
+}
+
+/// Decodes a typed struct from already-decoded `(key, value)` pairs (query,
+/// header or cookie fields). String values are coerced to the target
+/// struct's scalar fields (integers, floats, bool) based on `std.json.Bad`
+/// field/expected diagnostics; unknown fields follow the target's
+/// `std.json` rule. Duplicate keys are last-wins. Every failure is a
+/// `ValidationError` naming the field; no input value is echoed.
+pub fn decode_pairs<T: std.Json>(pairs: Vec<(str, str)>, source: str) -> T fails { ValidationError } {
+    let dedup: (Vec<str>, Vec<str>) = pairs_dedup(pairs)
+    let keys: Vec<str> = dedup.0
+    let vals: Vec<str> = dedup.1
+    let raw_flags: Vec<bool> = Vec.filled(keys.len(), false)
+    let max_attempts: u64 = keys.len() + 16u64
+    let attempt: u64 = 0
+    while attempt < max_attempts {
+        attempt += 1u64
+        let json_text: str = pairs_json(keys, vals, raw_flags)
+        let result: Result<T, std.json.Bad> = try std.json.decode<T>(json_text)
+        match result {
+            .Ok(value) => return value,
+            .Err(bad) => {
+                match repair_from_bad(bad, keys, vals, raw_flags) {
+                    .Coerce { field, text } => {
+                        if pair_index(keys, field) is .Some(i) {
+                            vals[i] = move text
+                            raw_flags[i] = true
+                            continue
+                        }
+                    },
+                    .Reject(err) => fail err,
+                }
+            },
+        }
+    }
+    fail value_error(source, "object")
+}
+
+priv fn query_error_to_validation(err: http.QueryError) -> ValidationError {
+    match err {
+        .MalformedQuery { at, detail } => {
+            let message: str = detail.clone()
+            message.push(" at byte ")
+            std.text.push_u64(mut message, at)
+            ValidationError { field: "query", message }
+        },
+        .InvalidField { name, detail } => ValidationError { field: name.clone(), message: detail.clone() },
+        .MissingField { name } => value_error(name, "query value"),
+        .DuplicateField { name } => value_error(name, "single value"),
+    }
+}
+
+/// Extracts typed query parameters as `kardio.Query<T>`. T is a
+/// `@derive(std.Json)` struct with snake_case field names matching query
+/// keys; unknown keys are ignored unless T opts into
+/// `@std.Json(deny_unknown_fields)`.
+pub fn extract_query<T: std.Json>(req: Request) -> Query<T> fails { ValidationError } {
+    let raw: str = try {
+        std.bytes.to_str(req.query_bytes())?
+    } catch {
+        std.Malformed { .. } => fail ValidationError {
+            field: "query",
+            message: "invalid value for query: expected valid UTF-8",
+        },
+    }
+    let pairs: Vec<(str, str)> = try {
+        http.parse_query_pairs(raw)?
+    } catch {
+        err => fail query_error_to_validation(err),
+    }
+    let value: T = decode_pairs<T>(pairs, "query")?
+    Query { value }
+}
+
+/// Extracts typed request headers as `kardio.Headers<T>`. Header names are
+/// matched ASCII case-insensitively and normalized to snake_case
+/// (`X-Request-Id` -> `x_request_id`) against T's fields.
+pub fn extract_headers<T: std.Json>(req: Request) -> Headers<T> fails { ValidationError } {
+    let headers: Vec<(str, str)> = req.headers()
+    let pairs: Vec<(str, str)> = []
+    for h in headers {
+        let key: str = header_field_name(h.0)
+        let value: str = h.1.clone()
+        pairs.push((move key, move value))
+    }
+    let value: T = decode_pairs<T>(pairs, "headers")?
+    Headers { value }
+}
+
+/// Extracts typed cookies as `kardio.Cookies<T>` from the request's
+/// `Cookie` header (values trimmed and unquoted by `http.Cookie.get`).
+pub fn extract_cookies<T: std.Json>(req: Request) -> Cookies<T> fails { ValidationError } {
+    let pairs: Vec<(str, str)> = req.cookies()
+    let value: T = decode_pairs<T>(pairs, "cookies")?
+    Cookies { value }
+}
+
+/// Maps a `ValidationError` to an RFC 9457 `application/problem+json` 422
+/// response with a stable `validation_error` code and the failing `field`.
+pub fn validation_problem(err: ValidationError) -> Response {
+    let payload: ProblemBody = ProblemBody {
+        title: "Unprocessable Content",
+        status: 422u16,
+        detail: err.message.clone(),
+        code: "validation_error",
+        field: .Some(err.field.clone()),
+    }
+    Response {
+        status: 422u16,
+        content_type: "application/problem+json",
+        headers: [],
+        body: .Text(std.json.encode(payload)),
+    }
+}

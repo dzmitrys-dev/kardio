@@ -77,9 +77,44 @@ pub layer HttpExchange: http.Exchange needs { Routes } {
         if meta.match_status == 404u16 || meta.route_id == http.NO_ROUTE {
             return http.Outcome.Reply(http.Response.status(404u16))
         }
-        let kreq: Request = request_from_http(req)
-        let kbody: BodyState = body_state_from_completed(body)
-        let outcome: HttpOutcome = Routes.dispatch(meta.route_id.to_u64(), kreq, kbody)
+        // Move the request's owning buffers into a local `http.Request` for the
+        // dispatch call (kardio.Request borrows it read-only) and restore them
+        // afterwards so pkg/http can reuse the receive buffer.
+        let held_allow: str = std.mem.take(mut req.allow)
+        let held_pattern: str = std.mem.take(mut req.pattern)
+        let held_rx: std.bytes.Bytes = std.mem.take(mut req.rx)
+        let local: http.Request = http.Request {
+            head: req.head,
+            body_span: req.body_span,
+            trailers: req.trailers,
+            params: req.params,
+            param_count: req.param_count,
+            route_id: req.route_id,
+            match_status: req.match_status,
+            allow: move held_allow,
+            pattern: move held_pattern,
+            rx: move held_rx,
+        }
+        let outcome: HttpOutcome = {
+            let kreq: Request = request_from_http(local)
+            let kbody: BodyState = body_state_from_completed(body)
+            Routes.dispatch(meta.route_id.to_u64(), kreq, kbody)
+        }
+        let http.Request {
+            head: _,
+            body_span: _,
+            trailers: _,
+            params: _,
+            param_count: _,
+            route_id: _,
+            match_status: _,
+            allow,
+            pattern,
+            rx,
+        } = move local
+        req.allow = move allow
+        req.pattern = move pattern
+        req.rx = move rx
         outcome_to_http(move outcome)
     }
 }
