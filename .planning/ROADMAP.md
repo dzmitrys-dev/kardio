@@ -92,7 +92,7 @@ Plans:
   12. Contract docs are reconciled before later generators multiply drift: admin appears in SPEC/CLI/README/templates/root ROADMAP; `kardio.Mail`/`kardio.MailError` are defined; SPEC §4.3 fixes `fails`; `kardio sync` browser-client scope/paths, `[app] base_url`, `[admin]`, capability/profile keys, prod channels adapter, TLS override, and WASM flag naming are consistent; `kardio check` phase/scope behavior is documented.
   13. A route in `app/routes.blood` names only its method, path and handler; parameters, result, `needs` and `fails` are written once, in the handler function. The same holds for channels and streams. `kardio check`, `routes` and `map` read the contract from the handler, and `kardio gen` writes no second copy.
   14. The repository, templates and docs target Blood 0.0.24 before Phase 3 starts; this may be a separate first step of this phase.
-**Plans:** 6/20 plans executed
+**Plans:** 7/20 plans executed
 
 Plans:
 **Wave 1**
@@ -112,7 +112,7 @@ Plans:
 - [x] 02-06-PLAN.md — kardio.Crypto over std.crypto + secret reference validation
 
 **Wave 6** *(blocked on Wave 5 completion)*
-- [ ] 02-07-PLAN.md — Sharded reactors, bounded worker pool, request scopes, drain
+- [x] 02-07-PLAN.md — Sharded reactors, bounded worker pool, request scopes, drain
 - [ ] 02-08-PLAN.md — Fails→problem+json mapping, negotiation, sanitization, group mappings
 
 **Wave 7** *(blocked on Wave 6 completion)*
@@ -154,7 +154,7 @@ Plans:
 ### Phase 2.1: CLI Output and Questions (INSERTED)
 **Goal**: People get readable output and a short dialog in `kardio new`; scripts and agents always get plain text or JSON and never a question.
 **Depends on**: Phase 2 (same `src/cli` files)
-**Requirements**: CLI-12, CLI-13, CLI-14, CLI-15
+**Requirements**: CLI-12, CLI-13, CLI-14, CLI-15, CLI-17
 **Research inputs**: `docs/research/cli-tui.md` (prototypes over `pkg/tui`, clig.dev, Turborepo, Aspire, Phoenix).
 **Success Criteria** (what must be TRUE):
   1. With piped output no command writes an escape byte, for every command, on success and on failure.
@@ -164,7 +164,8 @@ Plans:
   5. At 40 columns no message or hint is cut, and a printed patch still applies.
   6. Cancelling a question writes no file and restores the terminal.
   7. An app that depends on `kardio` needs no grant for `tui` or `terminal`.
-  8. `kardio --help` starts at most 1 ms slower, and the binary grows by less than 1 MB.
+  8. The request for a star prints at most once for each user, goes to stderr, and never appears in CI, a pipe or `--json` (`docs/research/star-invitations.md`).
+  9. `kardio --help` starts at most 1 ms slower, and the binary grows by less than 1 MB.
 **Prototype first**: move the CLI to its own package and check `blood build` and CI.
 **Plans**: TBD
 **UI hint**: no
@@ -440,7 +441,7 @@ Phases execute in numeric order: 1 → 2 → 2.1 → 2.2 → 3 → 3.1 → 4 →
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
 | 1. CLI and Agent Contract | 7/7 | Complete    | 2026-12-26 |
-| 2. HTTP, Routing, and Channels | 6/20 | In Progress | - |
+| 2. HTTP, Routing, and Channels | 7/20 | In Progress | - |
 | 2.1. CLI Output and Questions | 0/0 | Not started | - |
 | 2.2. Releases and Upgrades | 0/0 | Not started | - |
 | 3. Models, Migrations, and Database | 0/0 | Not started | - |

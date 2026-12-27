@@ -36,6 +36,7 @@ The ideology in `PROJECT.md`, as testable requirements. Research: `docs/research
 - [ ] **CLI-13**: One function picks the output mode; `--plain` and `--no-input` work on every command, and pipes, CI and `--json` never get escape codes or questions
 - [ ] **CLI-14**: Human output uses shared printed blocks over `pkg/tui` with the real terminal width and cleaned text; `check` shows a source excerpt
 - [ ] **CLI-15**: `kardio new` without arguments asks for name, mode and database on a terminal; every question has an equal flag
+- [ ] **CLI-17**: After the first passing `kardio test` the CLI prints one line that asks for a star, once for each user: only in a terminal, never in CI, with `--json` or `--dry-run`, and never again if the state cannot be saved; `KARDIO_NO_HINTS` turns it off and is documented
 - [ ] **CLI-16**: `kardio dev --tui` shows check, server, database, worker and log; the line log stays the default and uses the same events
 
 ### Releases and Upgrades
@@ -77,7 +78,7 @@ The ideology in `PROJECT.md`, as testable requirements. Research: `docs/research
 - [x] **HTTP-03**: `kardio check` lowers the route table into plain compile-time dispatch tables with no runtime route parser; headers, path params, and body slices reach handlers as borrowed `view str` / `view [u8]` without extra allocation
 - [x] **HTTP-04**: Handlers accept typed request bodies via `kardio.Json<T>` and return 201 responses via `kardio.Created<T>`; decode failures go through the validation boundary returning `kardio.ValidationError` instead of trapping
 - [ ] **HTTP-05**: Middleware is declared in `app/routes.blood` around route groups and applies to the group's routes, never ad hoc inside handlers
-- [ ] **HTTP-06**: HTTP requests execute in structured scopes; dropping the client connection cancels the request scope and its child tasks, including in-flight `needs` calls
+- [x] **HTTP-06**: HTTP requests execute in structured scopes; dropping the client connection cancels the request scope and its child tasks, including in-flight `needs` calls
 - [ ] **HTTP-07**: The default `kardio.Http` runtime runs one process with sharded non-blocking `pkg/http` reactors (SO_REUSEPORT) and a bounded `std.tasks.PoolTasks` worker pool configured by `[server] workers` (`auto` = logical cores), `max_conns`, `max_in_flight`, and `drain_ms`; the generated app starts it with no user bootstrap code, handlers stay synchronous `needs`/`fails` functions in request scopes, overload returns `503` with `Retry-After`, SIGTERM/SIGINT drains in-flight work within `drain_ms`, and the same routes run in memory through `kardio.Http.Memory`
 - [ ] **HTTP-08**: Every service reachable from a handler executed on a worker thread is a `shareable service` with thread-safe state; `kardio.Db`, `kardio.Queue`, and `kardio.Hub` (including `Db.Memory`, `Queue.Inline`, `Hub.Memory`) are shareable by contract, `kardio check` rejects non-shareable worker-reachable effects, and non-shareable `std.sys.Env`/`sql.Db` are not exposed in handler `needs` (environment is read at startup into layer state; SQL layers own shareable pool wrappers)
 - [ ] **HTTP-09**: Sessions, flash, and CSRF are explicit request primitives (no ambient globals): server/cookie session stores with rotation on login/privilege change, revocation/sign-out-everywhere, secure cookie flags (`HttpOnly`, `Secure`, `SameSite`), and CSRF verification by token plus `Origin`/`Sec-Fetch-Site` checks; tests use fixed clock/layers
@@ -373,7 +374,7 @@ Which phases cover which requirements. Updated during roadmap creation.
 | HTTP-03 | Phase 2 | Complete |
 | HTTP-04 | Phase 2 | Complete |
 | HTTP-05 | Phase 2 | Pending |
-| HTTP-06 | Phase 2 | Pending |
+| HTTP-06 | Phase 2 | Complete |
 | HTTP-07 | Phase 2 | Pending |
 | HTTP-08 | Phase 2 | Pending |
 | HTTP-09 | Phase 2 | Pending |
@@ -524,6 +525,7 @@ Which phases cover which requirements. Updated during roadmap creation.
 | CLI-13 | Phase 2.1 | Pending |
 | CLI-14 | Phase 2.1 | Pending |
 | CLI-15 | Phase 2.1 | Pending |
+| CLI-17 | Phase 2.1 | Pending |
 | CLI-16 | Phase 3.1 | Pending |
 | WEB-04 | Phase 5 | Pending |
 | WEB-05 | Phase 5 | Pending |
@@ -552,8 +554,8 @@ Which phases cover which requirements. Updated during roadmap creation.
 | REL-10 | Phase 12 | Pending |
 
 **Coverage:**
-- v1 requirements: 200 total
-- Mapped to phases: 200
+- v1 requirements: 201 total
+- Mapped to phases: 201
 - Unmapped: 0 ✓
 
 ---
