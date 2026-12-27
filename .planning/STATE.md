@@ -4,16 +4,16 @@ milestone: v0.4.1
 current_phase: 2
 current_phase_name: HTTP, Routing, and Channels
 status: executing
-stopped_at: Completed 02-27-PLAN.md
-last_updated: "2026-12-27T17:26:35.416Z"
+stopped_at: Completed 02-26-PLAN.md
+last_updated: "2026-12-27T17:31:03.690Z"
 last_activity: 2026-12-27
 last_activity_desc: Phase 2 execution started
-state_head: 5ed7567a99a451124cbff75188e2470d989bb3f8
+state_head: 56d582d3f025ea30ba472d8168bd07e412638112
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 43
-  completed_plans: 33
+  completed_plans: 34
 ---
 
 # Project State
@@ -28,7 +28,7 @@ See: .planning/PROJECT.md (updated 2026-12-26)
 ## Current Position
 
 Phase: 2 (HTTP, Routing, and Channels) — EXECUTING
-Plan: 27 of 30
+Plan: 28 of 30
 Status: Ready to execute
 Last activity: 2026-12-27 — Phase 2 execution started
 
@@ -84,6 +84,7 @@ Also planned: Phase 3 (Models, Migrations, and Database) — 6 plans
 | Phase 02 P24 | 8 min | 3 tasks | 9 files |
 | Phase 02 P25 | 5 min | 2 tasks | 2 files |
 | Phase 02 P27 | 8 min | 3 tasks | 4 files |
+| Phase 02 P26 | 3 min | 2 tasks | 2 files |
 
 ## Accumulated Context
 
@@ -181,6 +182,7 @@ Recent decisions affecting current work:
 - [Phase 02]: ConfiguredSse takes shard_id explicitly; Http.Memory.Sse passes shard 0 as its single in-memory shard identity
 - [Phase 02]: No new [server.limits] key for the SSE message cap: dedicated SSE_MAX_MESSAGE_BYTES constant used; plan 02-28 owns limits.blood/to_sse_config surface
 - [Phase 02]: Activate/open_descriptor check initial-frame overflow before subscribing, so a failed QueueOverflow replacement leaves the old connection untouched
+- [Phase 02]: Duplicate-route check keys on effective method (CHANNEL/STREAM/HEAD -> GET) via ck_effective_route_key in src/cli/checks.blood, closing WR-10
 
 ### Roadmap Evolution
 
@@ -212,8 +214,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-27T17:26:35.201Z
-Stopped at: Completed 02-27-PLAN.md
+Last session: 2026-12-27T17:31:03.482Z
+Stopped at: Completed 02-26-PLAN.md
 Resume file: None
 
 ## Rebuild Log
