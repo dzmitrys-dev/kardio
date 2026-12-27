@@ -81,7 +81,7 @@ The ideology in `PROJECT.md`, as testable requirements. Research: `docs/research
 - [x] **HTTP-06**: HTTP requests execute in structured scopes; dropping the client connection cancels the request scope and its child tasks, including in-flight `needs` calls
 - [ ] **HTTP-07**: The default `kardio.Http` runtime runs one process with sharded non-blocking `pkg/http` reactors (SO_REUSEPORT) and a bounded `std.tasks.PoolTasks` worker pool configured by `[server] workers` (`auto` = logical cores), `max_conns`, `max_in_flight`, and `drain_ms`; the generated app starts it with no user bootstrap code, handlers stay synchronous `needs`/`fails` functions in request scopes, overload returns `503` with `Retry-After`, SIGTERM/SIGINT drains in-flight work within `drain_ms`, and the same routes run in memory through `kardio.Http.Memory`
 - [ ] **HTTP-08**: Every service reachable from a handler executed on a worker thread is a `shareable service` with thread-safe state; `kardio.Db`, `kardio.Queue`, and `kardio.Hub` (including `Db.Memory`, `Queue.Inline`, `Hub.Memory`) are shareable by contract, `kardio check` rejects non-shareable worker-reachable effects, and non-shareable `std.sys.Env`/`sql.Db` are not exposed in handler `needs` (environment is read at startup into layer state; SQL layers own shareable pool wrappers)
-- [ ] **HTTP-09**: Sessions, flash, and CSRF are explicit request primitives (no ambient globals): server/cookie session stores with rotation on login/privilege change, revocation/sign-out-everywhere, secure cookie flags (`HttpOnly`, `Secure`, `SameSite`), and CSRF verification by token plus `Origin`/`Sec-Fetch-Site` checks; tests use fixed clock/layers
+- [x] **HTTP-09**: Sessions, flash, and CSRF are explicit request primitives (no ambient globals): server/cookie session stores with rotation on login/privilege change, revocation/sign-out-everywhere, secure cookie flags (`HttpOnly`, `Secure`, `SameSite`), and CSRF verification by token plus `Origin`/`Sec-Fetch-Site` checks; tests use fixed clock/layers
 - [ ] **HTTP-10**: HTTP robustness defaults protect every app out of the box: max header/request-line sizes, body caps with Buffer/Spool/Pipe/Worker plans and temp-file cleanup, idle/write timeouts, compression and inflate-ratio limits, HTTP/2 stream caps, WebSocket frame/message limits, and slow-client protection
 - [x] **HTTP-11**: Handler `fails` map deterministically to HTTP statuses and RFC 9457/problem+json bodies (plus HTML error pages in fullstack mode); content negotiation supports JSON/HTML/Markdown for typed structures with stable error codes and no stack traces in production
 - [ ] **HTTP-12**: Security baseline middleware provides CSP with nonces, standard security headers, CORS allowlists, trusted-proxy/client-IP and Host/Origin validation, with secure defaults, explicit config, and patch hints from `kardio check --deploy`
@@ -377,7 +377,7 @@ Which phases cover which requirements. Updated during roadmap creation.
 | HTTP-06 | Phase 2 | Complete |
 | HTTP-07 | Phase 2 | Pending |
 | HTTP-08 | Phase 2 | Pending |
-| HTTP-09 | Phase 2 | Pending |
+| HTTP-09 | Phase 2 | Complete |
 | HTTP-10 | Phase 2 | Pending |
 | HTTP-11 | Phase 2 | Complete |
 | HTTP-12 | Phase 2 | Pending |
