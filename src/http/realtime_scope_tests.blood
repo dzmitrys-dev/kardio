@@ -1,0 +1,143 @@
+namespace kardio
+
+// VM-pure connection scope semantics (`blood test --engine vm`).
+// No Mutex/Shared/CancelSource is reachable from these tests: the pure
+// `RealtimeScopeModel` drives close/cancel/cleanup decisions and
+// `std.tasks.Tasks.Deterministic` proves a cancelled scope stops in-flight
+// cooperative work (the host runtime wires the same decisions to
+// `RequestScopes` and per-job cancel sources in realtime_tests.blood).
+
+test "connection scope close cancels in-flight work skips queued events and disconnects once" {
+    let m: RealtimeScopeModel = realtime_scope_new()
+    m.phase = RealtimePhase.Open
+    assert realtime_scope_worker_held(m) == false
+    let p1: (RealtimeScopeModel, bool) = realtime_scope_enqueue(m, 8u64)
+    m = p1.0
+    let p2: (RealtimeScopeModel, bool) = realtime_scope_enqueue(m, 8u64)
+    m = p2.0
+    let p3: (RealtimeScopeModel, bool) = realtime_scope_enqueue(m, 8u64)
+    m = p3.0
+    assert p1.1 && p2.1 && p3.1
+    assert m.queued_events == 3u64
+    assert realtime_scope_can_dispatch(m)
+    m = realtime_scope_dispatch(m)
+    assert m.job_in_flight && m.queued_events == 2u64
+    assert !realtime_scope_can_dispatch(m)
+    assert realtime_scope_worker_held(m)
+
+    let pair: (RealtimeScopeModel, RealtimeScopePlan) = realtime_scope_close(m, RealtimeCloseReason.PeerClosed)
+    let closed: RealtimeScopeModel = pair.0
+    let plan: RealtimeScopePlan = pair.1
+    assert plan.cancel_scope
+    assert plan.cancel_in_flight
+    assert plan.skip_queued_events == 2u64
+    assert plan.schedule_disconnect
+    assert plan.clear_subscription && plan.clear_buffers && plan.remove_registry_entry
+    assert plan.close_code is Option.None
+    assert closed.cancelled && closed.phase is RealtimePhase.Closing
+    assert closed.queued_events == 0u64 && closed.skip_queued_events == 2u64
+    // A second close is idempotent: no duplicate scope cancel or disconnect.
+    let second: (RealtimeScopeModel, RealtimeScopePlan) = realtime_scope_close(closed, RealtimeCloseReason.PeerClosed)
+    closed = second.0
+    assert !second.1.cancel_scope
+    assert !second.1.schedule_disconnect
+    // Disconnect cleanup runs exactly once; worker is no longer held.
+    let fin: (RealtimeScopeModel, bool) = realtime_scope_finish_disconnect(closed)
+    let done: RealtimeScopeModel = fin.0
+    assert fin.1
+    assert done.cleanup_done && done.disconnect_calls == 1u64
+    assert done.phase is RealtimePhase.Closed
+    assert !realtime_scope_worker_held(done)
+    let fin2: (RealtimeScopeModel, bool) = realtime_scope_finish_disconnect(done)
+    assert !fin2.1
+    assert fin2.0.disconnect_calls == 1u64
+    // No queued event can be accepted after close.
+    let late: (RealtimeScopeModel, bool) = realtime_scope_enqueue(fin2.0, 8u64)
+    assert !late.1
+    assert late.0.skip_queued_events == 3u64
+}
+
+test "connection scope queue cap exact boundary and backpressure rejection" {
+    let m: RealtimeScopeModel = realtime_scope_opened(realtime_scope_new())
+    let e1: (RealtimeScopeModel, bool) = realtime_scope_enqueue(m, 2u64)
+    m = e1.0
+    assert e1.1
+    let e2: (RealtimeScopeModel, bool) = realtime_scope_enqueue(m, 2u64)
+    m = e2.0
+    assert e2.1
+    assert m.queued_events == 2u64
+    // At cap accepted; one over rejected without growing the queue.
+    let e3: (RealtimeScopeModel, bool) = realtime_scope_enqueue(m, 2u64)
+    assert !e3.1
+    assert e3.0.queued_events == 2u64
+    // Zero means unbounded in the pure model (runtime applies resolved limits).
+    let e4: (RealtimeScopeModel, bool) = realtime_scope_enqueue(m, 0u64)
+    assert e4.1
+}
+
+test "connection scope close codes and drain signal plan" {
+    assert realtime_close_code_for_reason(RealtimeCloseReason.ProtocolError) == Option.Some(1002u16)
+    assert realtime_close_code_for_reason(RealtimeCloseReason.MessageTooLarge) == Option.Some(1009u16)
+    assert realtime_close_code_for_reason(RealtimeCloseReason.QueueOverflow) == Option.Some(1013u16)
+    assert realtime_close_code_for_reason(RealtimeCloseReason.Backpressure) == Option.Some(1013u16)
+    assert realtime_close_code_for_reason(RealtimeCloseReason.WriteTimeout) == Option.Some(1001u16)
+    assert realtime_close_code_for_reason(RealtimeCloseReason.ChannelClosed) == Option.Some(1000u16)
+    assert realtime_close_code_for_reason(RealtimeCloseReason.Drain) == Option.Some(1012u16)
+    assert realtime_close_code_for_reason(RealtimeCloseReason.ForceDrain) == Option.Some(1012u16)
+    assert realtime_close_code_for_reason(RealtimeCloseReason.PeerClosed) is Option.None
+
+    let m: RealtimeScopeModel = realtime_scope_opened(realtime_scope_new())
+    let drain1: (RealtimeScopeModel, bool) = realtime_scope_begin_drain(m)
+    assert drain1.1
+    assert drain1.0.phase is RealtimePhase.Draining
+    assert drain1.0.drain_notified
+    // Drain notification is one-time.
+    let drain2: (RealtimeScopeModel, bool) = realtime_scope_begin_drain(drain1.0)
+    assert !drain2.1
+    // Drain close uses the restart close code and cancels scope work.
+    let close: (RealtimeScopeModel, RealtimeScopePlan) = realtime_scope_close(drain1.0, RealtimeCloseReason.Drain)
+    assert close.1.cancel_scope
+    assert close.1.close_code == Option.Some(1012u16)
+    assert close.1.schedule_disconnect
+    let done: (RealtimeScopeModel, bool) = realtime_scope_finish_disconnect(close.0)
+    assert done.1 && done.0.cleanup_done && done.0.disconnect_calls == 1u64
+}
+
+priv fn rts_slow_after_cancel(plan: RealtimeScopePlan) -> (bool, bool) needs { std.tasks.Tasks } {
+    scope {
+        let tok: std.tasks.CancelToken = std.tasks.scope_token()
+        if plan.cancel_scope {
+            tok.cancel()
+        }
+        let attempt: (bool, bool) = try {
+            let woke: bool = with_timeout(std.time.millis(5_000i64)) {
+                let slept: bool = try {
+                    std.tasks.sleep(std.time.millis(5_000i64))?
+                    true
+                } catch {
+                    std.tasks.Cancelled { .. } => false,
+                }
+                slept
+            }
+            (woke, false)
+        } catch {
+            std.tasks.Timeout { .. } => (false, true),
+        }
+        (attempt.0, attempt.1)
+    }
+}
+
+test "cancelled connection scope stops in-flight needs call without timing out" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let m: RealtimeScopeModel = realtime_scope_opened(realtime_scope_new())
+        m = realtime_scope_dispatch(realtime_scope_enqueue(m, 8u64).0)
+        let pair: (RealtimeScopeModel, RealtimeScopePlan) = realtime_scope_close(m, RealtimeCloseReason.QueueOverflow)
+        let plan: RealtimeScopePlan = pair.1
+        assert plan.cancel_scope && plan.cancel_in_flight
+        let res: (bool, bool) = rts_slow_after_cancel(plan)
+        // Cooperative sleep observes cancellation (false), not timeout (false).
+        assert !res.0 && !res.1
+        let done: (RealtimeScopeModel, bool) = realtime_scope_finish_disconnect(pair.0)
+        assert done.1 && done.0.cleanup_done && done.0.phase is RealtimePhase.Closed
+    }
+}
