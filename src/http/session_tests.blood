@@ -869,3 +869,124 @@ test "memory and signed cookie session stores satisfy the same handler contract"
         assert TestResponse.body_text(Http.call("GET", "/flash_notice", [], b""))? == "v:saved"
     }
 }
+
+test "session rotate then revoke memory store invalidates old and current ids" {
+    provide { SessionStore.Memory, Crypto.Memory, Security.Custom(st_settings_off()), std.sys.Clock.Fixed } {
+        let first: Session = SessionStore.open_cookie(Option.None)
+        assert Session.set(first, "user", "ada")
+        let first_header: str = SessionStore.finish(first) ?? ""
+        let old_cookie: str = st_cookie_value_from_header(first_header) ?? ""
+        assert old_cookie.len() > 0u64
+        assert SessionStore.active_count() == 1u64
+
+        // Same-request rotate-then-revoke: neither the pre-rotation id nor
+        // the post-rotation id may remain accepted afterwards.
+        let h: Session = SessionStore.open_cookie(Option.Some(old_cookie.clone()))
+        assert SessionStore.is_loaded(h)
+        assert Session.rotate(h)
+        assert Session.revoke(h)
+        let clear_header: str = SessionStore.finish(h) ?? ""
+        assert clear_header.contains("Max-Age=0")
+        // The original handle is detached once finish applied the revoke.
+        assert Session.get(h, "user") is Option.None
+        assert SessionStore.active_count() == 0u64
+
+        let replay_old: Session = SessionStore.open_cookie(Option.Some(old_cookie.clone()))
+        assert !SessionStore.is_loaded(replay_old)
+        assert Session.get(replay_old, "user") is Option.None
+        SessionStore.close(replay_old)
+    }
+}
+
+test "session rotate then revoke cookie store invalidates old and current ids" {
+    provide { SessionStore.Cookie, Crypto.Memory, Security.Custom(st_settings_off()), std.sys.Clock.Fixed } {
+        let first: Session = SessionStore.open_cookie(Option.None)
+        assert Session.set(first, "user", "ada")
+        let first_header: str = SessionStore.finish(first) ?? ""
+        let old_cookie: str = st_cookie_value_from_header(first_header) ?? ""
+        assert old_cookie.len() > 32u64
+
+        // Same-request rotate-then-revoke: the prior jti must be denied too,
+        // not just the post-rotation jti.
+        let h: Session = SessionStore.open_cookie(Option.Some(old_cookie.clone()))
+        assert SessionStore.is_loaded(h)
+        assert Session.rotate(h)
+        assert Session.revoke(h)
+        let clear_header: str = SessionStore.finish(h) ?? ""
+        assert clear_header.contains("Max-Age=0")
+        assert Session.get(h, "user") is Option.None
+
+        let replay_old: Session = SessionStore.open_cookie(Option.Some(old_cookie.clone()))
+        assert !SessionStore.is_loaded(replay_old)
+        assert Session.get(replay_old, "user") is Option.None
+        SessionStore.close(replay_old)
+    }
+}
+
+test "session revoke then rotate stale draft cannot resurrect revoked ids" {
+    provide { SessionStore.Memory, Crypto.Memory, Security.Custom(st_settings_off()), std.sys.Clock.Fixed } {
+        let first: Session = SessionStore.open_cookie(Option.None)
+        assert Session.set(first, "user", "ada")
+        let first_header: str = SessionStore.finish(first) ?? ""
+        let cookie: str = st_cookie_value_from_header(first_header) ?? ""
+        assert cookie.len() > 0u64
+
+        let stale: Session = SessionStore.open_cookie(Option.Some(cookie.clone()))
+        let main: Session = SessionStore.open_cookie(Option.Some(cookie.clone()))
+        assert SessionStore.is_loaded(stale)
+        assert Session.revoke(main)
+        let clear_header: str = SessionStore.finish(main) ?? ""
+        assert clear_header.contains("Max-Age=0")
+        assert SessionStore.active_count() == 0u64
+
+        // A stale draft finishing after revocation cannot resurrect the
+        // revoked session, even when it rotates first.
+        assert Session.rotate(stale)
+        assert Session.set(stale, "stale", "1")
+        assert SessionStore.finish(stale) is Option.None
+        assert SessionStore.active_count() == 0u64
+
+        let check: Session = SessionStore.open_cookie(Option.Some(cookie.clone()))
+        assert !SessionStore.is_loaded(check)
+        assert Session.get(check, "user") is Option.None
+        SessionStore.close(check)
+
+        // Same-draft order swap: revoke then rotate stays revoked.
+        let first2: Session = SessionStore.open_cookie(Option.None)
+        assert Session.set(first2, "user", "ada")
+        let header2: str = SessionStore.finish(first2) ?? ""
+        let cookie2: str = st_cookie_value_from_header(header2) ?? ""
+        let h2: Session = SessionStore.open_cookie(Option.Some(cookie2.clone()))
+        assert Session.revoke(h2)
+        assert !Session.rotate(h2)
+        let clear2: str = SessionStore.finish(h2) ?? ""
+        assert clear2.contains("Max-Age=0")
+        let check2: Session = SessionStore.open_cookie(Option.Some(cookie2.clone()))
+        assert !SessionStore.is_loaded(check2)
+        SessionStore.close(check2)
+        assert SessionStore.active_count() == 0u64
+    }
+    provide { SessionStore.Cookie, Crypto.Memory, Security.Custom(st_settings_off()), std.sys.Clock.Fixed } {
+        let first: Session = SessionStore.open_cookie(Option.None)
+        assert Session.set(first, "user", "ada")
+        let first_header: str = SessionStore.finish(first) ?? ""
+        let cookie: str = st_cookie_value_from_header(first_header) ?? ""
+        assert cookie.len() > 32u64
+
+        let stale: Session = SessionStore.open_cookie(Option.Some(cookie.clone()))
+        let main: Session = SessionStore.open_cookie(Option.Some(cookie.clone()))
+        assert SessionStore.is_loaded(stale)
+        assert Session.revoke(main)
+        let clear_header: str = SessionStore.finish(main) ?? ""
+        assert clear_header.contains("Max-Age=0")
+
+        assert Session.rotate(stale)
+        assert Session.set(stale, "stale", "1")
+        assert SessionStore.finish(stale) is Option.None
+
+        let check: Session = SessionStore.open_cookie(Option.Some(cookie.clone()))
+        assert !SessionStore.is_loaded(check)
+        assert Session.get(check, "user") is Option.None
+        SessionStore.close(check)
+    }
+}
