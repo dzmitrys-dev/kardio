@@ -1584,9 +1584,13 @@ priv fn runtime_start_server(shard_id: u64, settings: ServerSettings, target: Bi
 
 /// Test-callable drain lifecycle exposed by the runtime. `begin_drain`
 /// flips readiness/draining before listeners stop; `run_drain` performs the
-/// ordered shutdown (readiness -> listener shutdown -> in-flight wait up to
-/// `drain_ms` -> scope cancellation at deadline -> worker close -> handle
-/// release -> stopped); repeated calls are idempotent.
+/// ordered shutdown (readiness -> in-flight wait up to `drain_ms` ->
+/// listener shutdown -> scope cancellation at deadline -> worker close ->
+/// handle release -> stopped); repeated calls are idempotent. Listener
+/// shutdown is deliberately deferred until admitted work drains (or the
+/// deadline passes): pkg/http drain disarms the listener and releases idle
+/// keep-alive connections at once, so stopping listeners first would make
+/// the already-flipped readiness (503) unobservable on live connections.
 pub shareable service RuntimeDrain {
     fn begin_drain() -> bool
     fn run_drain(drain_ms: u64) -> u8
@@ -1634,12 +1638,28 @@ pub layer RuntimeDrain.Live: RuntimeDrain needs {
         // Idempotent: even when `begin_drain` already ran (or a retry enters
         // here), readiness is draining before `ServerHandle.shutdown`.
         Health.set_draining(true)
-        let _ = ListenerSet.shutdown_all()
         let start_ns: u64 = std.sys.Clock.now()
         Telemetry.emit(runtime_drain_event("drain_start", start_ns, 0u64, false))
         let deadline_ns: u64 = drain_deadline_ns(start_ns, drain_ms)
+        // Admitted-work wait BEFORE listener shutdown so the flipped
+        // readiness stays observable: listeners keep accepting (new work is
+        // admission-rejected with 503) and in-flight requests complete,
+        // until quiescence or the drain deadline.
         loop {
-            if WorkerBroker.in_flight() == 0u64 && ListenerSet.all_done() && RealtimeRuntime.active_count() == 0u64 {
+            if WorkerBroker.in_flight() == 0u64 && RealtimeRuntime.active_count() == 0u64 {
+                break
+            }
+            let now_ns: u64 = std.sys.Clock.now()
+            if now_ns >= deadline_ns {
+                break
+            }
+            let remaining_ns: u64 = deadline_ns - now_ns
+            let slice_ns: u64 = std.num.min<u64>(remaining_ns, 1_000_000u64)
+            std.sys.Clock.sleep(std.time.Duration { ns: slice_ns.to_i64() })
+        }
+        let _ = ListenerSet.shutdown_all()
+        loop {
+            if ListenerSet.all_done() {
                 break
             }
             let now_ns: u64 = std.sys.Clock.now()
