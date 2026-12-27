@@ -1,0 +1,566 @@
+namespace kardio
+
+// Host-effect RequestScopes, structured cancellation, and broker cancellation
+// integration tests. Blood 0.0.24 `--engine vm` refuses any test whose
+// reachable cone uses Mutex/Shared/Channel/CancelSource, so these live beside
+// the VM-pure semantic tests in scope_tests.blood and run under the native
+// engine (including the full `blood test` run).
+
+priv fn sh_empty_request() -> http.Request {
+    let empty: std.bytes.Bytes = std.bytes.Bytes.new()
+    let sp: std.bytes.Span = std.bytes.Span { off: 0u32, len: 0u32 }
+    let head: http.RequestHead = http.RequestHead {
+        method: http.Method.Get,
+        target: sp,
+        path_len: 0u32,
+        minor: 1u8,
+        headers: sp,
+        header_count: 0u32,
+        content_length: 0u64,
+        chunked: false,
+        keep_alive: false,
+    }
+    http.Request.from_wire(http.WireRequest { head, body: sp, trailers: sp }, move empty)
+}
+
+priv fn sh_parse_request(raw: str, route_id: u32) -> http.Request {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    rx.push_str(raw)
+    let scan: u64 = 0u64
+    match http.next_request(rx.view_of(), mut scan, rx.len()) {
+        http.Parsed.Whole { req } => {
+            let parsed: http.Request = http.Request.from_wire(req, move rx)
+            parsed.route_id = route_id
+            parsed.match_status = 200u16
+            parsed
+        },
+        _ => {
+            assert false
+            sh_empty_request()
+        },
+    }
+}
+
+priv fn sh_meta(req: http.Request, conn: http.ConnId, request_id: u64) -> http.RequestMeta {
+    http.RequestMeta.from_request(req, conn, request_id, 0u64, http.BodyPlan.Buffer {})
+}
+
+// --- Started confirmation gate -------------------------------------------
+
+@derive(Copy)
+priv struct SlowGateState {
+    starts: u64,
+}
+
+priv fn new_slow_gate_state() -> std.sync.Mutex<SlowGateState> {
+    std.sync.Mutex.new(SlowGateState { starts: 0u64 })
+}
+
+priv fn close_slow_gate(
+    move state: std.sync.Mutex<SlowGateState>,
+    move wake: std.sync.WaitFlag,
+) {
+    let st: SlowGateState = std.sync.Mutex.into_inner<SlowGateState>(move state)
+    let _ = st.starts
+    std.sync.WaitFlag.close(move wake)
+}
+
+priv shareable service SlowGate {
+    fn mark_started()
+    fn wait_started(timeout_ns: u64) -> bool
+    fn started_count() -> u64
+}
+
+priv layer SlowGate.Memory: SlowGate {
+    let state: std.sync.Mutex<SlowGateState> = new_slow_gate_state()
+    let wake: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    defer close_slow_gate(move state, move wake)
+
+    fn mark_started() {
+        state.with { mut s => s.starts += 1u64 }
+        wake.notify_all()
+    }
+
+    fn wait_started(timeout_ns: u64) -> bool {
+        if wake.is_set() {
+            return true
+        }
+        wake.wait_timeout(timeout_ns)
+    }
+
+    fn started_count() -> u64 {
+        state.with { s => s.starts }
+    }
+}
+
+// --- Cancellable `needs` service ----------------------------------------
+
+priv shareable service SlowWait {
+    fn wait_slow() -> u64 fails { std.tasks.Cancelled }
+}
+
+priv layer SlowWait.Live: SlowWait needs { std.tasks.Tasks } {
+    fn wait_slow() -> u64 fails { std.tasks.Cancelled } {
+        std.tasks.sleep(std.time.millis(5_000))?
+        1u64
+    }
+}
+
+// --- Test Routes layer ---------------------------------------------------
+
+priv layer ScopeTestRoutes: Routes needs { SlowGate, SlowWait } {
+    fn route_specs() -> Vec<RouteSpec> {
+        [
+            RouteSpec {
+                id: 1u64,
+                method: "POST",
+                kind: .Reply,
+                path: "/slow",
+                pattern: "/slow",
+                handler: "slow",
+                middleware: [],
+                limits: RouteLimits {},
+            },
+            RouteSpec {
+                id: 2u64,
+                method: "GET",
+                kind: .Reply,
+                path: "/fast",
+                pattern: "/fast",
+                handler: "fast",
+                middleware: [],
+                limits: RouteLimits {},
+            },
+        ]
+    }
+
+    fn dispatch(route_id: u64, _req: Request, _body: BodyState) -> HttpOutcome {
+        match route_id {
+            1u64 => {
+                SlowGate.mark_started()
+                let result: u64 = try {
+                    SlowWait.wait_slow()?
+                } catch {
+                    std.tasks.Cancelled { .. } => 0u64,
+                }
+                if result == 0u64 {
+                    HttpOutcome.Reply(Response.problem(
+                        503u16,
+                        "request_cancelled",
+                        "Service Unavailable",
+                        "request cancelled",
+                    ))
+                } else {
+                    HttpOutcome.Reply(Response.text(200u16, "slow"))
+                }
+            },
+            2u64 => HttpOutcome.Reply(Response.text(200u16, "fast")),
+            _ => HttpOutcome.Reply(Response.problem(404u16, "not_found", "Not Found", "missing")),
+        }
+    }
+}
+
+priv layer ScopeNoopRoutes: Routes {
+    fn route_specs() -> Vec<RouteSpec> { [] }
+    fn dispatch(_route_id: u64, _req: Request, _body: BodyState) -> HttpOutcome {
+        HttpOutcome.Reply(Response.empty(404u16))
+    }
+}
+
+// --- Registry tests ------------------------------------------------------
+
+test "request scopes registry registers cancels removes and bounds capacity" {
+    provide { RequestScopes.Memory } {
+        let k1: RequestKey = RequestKey.new(1u64, 10u64, 1u64)
+        let k2: RequestKey = RequestKey.new(2u64, 10u64, 1u64)
+        let s1_opt: Option<std.tasks.CancelSource> = RequestScopes.register(k1)
+        let src1: std.tasks.CancelSource = match move s1_opt {
+            .Some(s) => s,
+            .None => {
+                assert false
+                std.tasks.CancelSource.new()
+            },
+        }
+        match RequestScopes.register(k1) {
+            .None => (),
+            .Some(dup) => {
+                dup.close()
+                assert false
+            },
+        }
+        let s2_opt: Option<std.tasks.CancelSource> = RequestScopes.register(k2)
+        let src2: std.tasks.CancelSource = match move s2_opt {
+            .Some(s) => s,
+            .None => {
+                assert false
+                std.tasks.CancelSource.new()
+            },
+        }
+        assert RequestScopes.active_count() == 2u64
+        assert RequestScopes.capacity() == 1_024u64
+        assert !src1.is_cancelled()
+
+        assert RequestScopes.cancel(k1)
+        assert src1.is_cancelled()
+        assert RequestScopes.cancel(k1)
+        assert src1.is_cancelled()
+        assert !src2.is_cancelled()
+
+        assert RequestScopes.remove(k1)
+        assert !RequestScopes.remove(k1)
+        assert !RequestScopes.cancel(k1)
+        assert RequestScopes.active_count() == 1u64
+
+        assert RequestScopes.cancel_all() == 1u64
+        assert src2.is_cancelled()
+        assert RequestScopes.active_count() == 0u64
+        assert RequestScopes.cancel_all() == 0u64
+        src1.close()
+        src2.close()
+    }
+}
+
+test "request scopes capacity overflow and per-shard cancel are bounded and isolated" {
+    provide { RequestScopes.Limited(2u64) } {
+        let a: RequestKey = RequestKey.new(1u64, 1u64, 1u64)
+        let b: RequestKey = RequestKey.new(2u64, 1u64, 1u64)
+        let c: RequestKey = RequestKey.new(1u64, 1u64, 2u64)
+        let sa_opt: Option<std.tasks.CancelSource> = RequestScopes.register(a)
+        let sa: std.tasks.CancelSource = match move sa_opt {
+            .Some(s) => s,
+            .None => {
+                assert false
+                std.tasks.CancelSource.new()
+            },
+        }
+        let sb_opt: Option<std.tasks.CancelSource> = RequestScopes.register(b)
+        let sb: std.tasks.CancelSource = match move sb_opt {
+            .Some(s) => s,
+            .None => {
+                assert false
+                std.tasks.CancelSource.new()
+            },
+        }
+        match RequestScopes.register(c) {
+            .None => (),
+            .Some(over) => {
+                over.close()
+                assert false
+            },
+        }
+        assert RequestScopes.active_count() == 2u64
+        assert RequestScopes.capacity() == 2u64
+
+        assert RequestScopes.cancel_shard(1u64) == 1u64
+        assert sa.is_cancelled()
+        assert !sb.is_cancelled()
+        assert RequestScopes.active_count() == 1u64
+        assert RequestScopes.cancel_shard(99u64) == 0u64
+        assert RequestScopes.cancel_all() == 1u64
+        assert sb.is_cancelled()
+        assert RequestScopes.active_count() == 0u64
+        sa.close()
+        sb.close()
+    }
+}
+
+test "request key from pkg/http request metadata carries shard conn and request ids" {
+    let conn: http.ConnId = http.ConnId { slot: 3u32, gen: 7u32 }
+    let req: http.Request = sh_parse_request("GET /fast HTTP/1.1\r\nHost: x\r\n\r\n", 2u32)
+    let meta: http.RequestMeta = sh_meta(req, conn, 42u64)
+    let key: RequestKey = RequestKey.for_request(5u64, conn, meta)
+    assert key.shard_id == 5u64
+    assert key.conn_id == conn.raw()
+    assert key.request_id == 42u64
+}
+
+// --- Structured scope helper tests --------------------------------------
+
+test "run scoped status propagates cancellation to child task and sleeping needs call" {
+    provide { SlowWait.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+        let started: std.sync.WaitFlag = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move started)
+        let child_cancelled: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic<u64>(move child_cancelled)
+
+        let outcome: (bool, u64) = scope {
+            let canceller = fork {
+                let _ = started.wait_timeout(3_000_000_000u64)
+                src.cancel()
+            }
+            let pair: (u64, bool) = run_scoped_status(src, { =>
+                started.notify_all()
+                scope {
+                    let child = fork {
+                        let ok: bool = try {
+                            let _ = SlowWait.wait_slow()?
+                            true
+                        } catch {
+                            std.tasks.Cancelled { .. } => false,
+                        }
+                        if !ok {
+                            std.sync.Shared.with<std.sync.Atomic<u64>, ()>(
+                                child_cancelled,
+                                |a: std.sync.Atomic<u64>| {
+                                    a.store(1u64, std.sync.Ordering.Release)
+                                },
+                            )
+                        }
+                    }
+                    std.tasks.Task.join_ok<()>(move child)
+                }
+                0u64
+            })
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move canceller)
+            let flag: u64 = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(
+                child_cancelled,
+                |a: std.sync.Atomic<u64>| a.load(std.sync.Ordering.Acquire),
+            )
+            (pair.1, flag)
+        }
+        assert outcome.0
+        assert outcome.1 == 1u64
+        src.close()
+    }
+}
+
+test "run scoped timed returns timeout and cancellation stops a slow needs call" {
+    provide { SlowWait.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+        let timed: Result<u64, ScopeStop> = run_scoped_timed(src, Option.Some(0u64), { => 7u64 })
+        match timed {
+            .Err(ScopeStop.TimedOut) => (),
+            _ => assert false,
+        }
+
+        let src2: std.tasks.CancelSource = std.tasks.CancelSource.new()
+        let started: std.sync.WaitFlag = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move started)
+        let stalled: bool = scope {
+            let canceller = fork {
+                let _ = started.wait_timeout(3_000_000_000u64)
+                src2.cancel()
+            }
+            let result: Result<u64, ScopeStop> = run_scoped_timed(src2, Option.None, { =>
+                started.notify_all()
+                let outcome: Result<u64, std.tasks.Cancelled> = try {
+                    Result.Ok<u64, std.tasks.Cancelled>(SlowWait.wait_slow()?)
+                } catch {
+                    std.tasks.Cancelled { .. } => Result.Err(std.tasks.Cancelled {}),
+                }
+                match outcome {
+                    .Ok(v) => v,
+                    .Err(_) => 0u64,
+                }
+            })
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move canceller)
+            match result {
+                .Err(ScopeStop.Cancelled) => true,
+                _ => false,
+            }
+        }
+        assert stalled
+        src.close()
+        src2.close()
+    }
+}
+
+// --- Broker cancellation integration tests -------------------------------
+
+test "broker disconnect cancels in-flight handler sanitizes outcome and releases scope and slot" {
+    provide {
+        ScopeTestRoutes,
+        SlowGate.Memory,
+        SlowWait.Live,
+        HttpWorkerHandler,
+        RequestScopes.Memory,
+        WorkerBroker.Live(BrokerConfig { max_in_flight: 1u64, retry_after_secs: 1u64 }),
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let wake: http.OffloadWake = http.OffloadWake.none()
+        assert WorkerBroker.claim_reactor(0u64, 7u64, move wake)
+        let conn: http.ConnId = http.ConnId { slot: 1u32, gen: 1u32 }
+        let req: http.Request = sh_parse_request("POST /slow HTTP/1.1\r\nHost: x\r\n\r\n", 1u32)
+        let meta: http.RequestMeta = sh_meta(req, conn, 1u64)
+        let key: RequestKey = RequestKey.for_request(0u64, conn, meta)
+        let admitted: Result<(), (http.Overloaded, http.Request)> =
+            WorkerBroker.try_submit(0u64, 7u64, conn, meta, move req, http.CompletedBody.Empty)
+        assert admitted is Result.Ok(_)
+        assert WorkerBroker.in_flight() == 1u64
+        assert RequestScopes.active_count() == 1u64
+
+        scope {
+            let worker = fork {
+                let ran: bool = WorkerBroker.run_one()
+                assert ran
+            }
+            assert SlowGate.wait_started(3_000_000_000u64)
+            assert RequestScopes.cancel(key)
+            let _ = std.tasks.Task.join_ok<()>(move worker)
+        }
+        assert SlowGate.started_count() == 1u64
+        assert RequestScopes.active_count() == 0u64
+        assert WorkerBroker.in_flight() == 1u64
+
+        let out: Vec<http.OffloadResult<http.Outcome>> = Vec.new()
+        assert WorkerBroker.drain_into(7u64, mut out) == 1u64
+        assert WorkerBroker.in_flight() == 0u64
+        let status: u16 = 0u16
+        let content_type: str = ""
+        for item in move out {
+            match move item.value {
+                http.Outcome.Reply(res) => {
+                    status = res.status
+                    content_type = res.content_type.clone()
+                },
+                _ => assert false,
+            }
+        }
+        assert status == 503u16
+        assert content_type == "application/problem+json"
+
+        // Slot is reusable after the cancelled request is drained: fast route
+        // completes normally and removes its scope registration.
+        let fast: http.Request = sh_parse_request("GET /fast HTTP/1.1\r\nHost: x\r\n\r\n", 2u32)
+        let fast_meta: http.RequestMeta = sh_meta(fast, conn, 2u64)
+        let admitted2: Result<(), (http.Overloaded, http.Request)> =
+            WorkerBroker.try_submit(0u64, 7u64, conn, fast_meta, move fast, http.CompletedBody.Empty)
+        assert admitted2 is Result.Ok(_)
+        assert WorkerBroker.run_one()
+        assert RequestScopes.active_count() == 0u64
+        let out2: Vec<http.OffloadResult<http.Outcome>> = Vec.new()
+        assert WorkerBroker.drain_into(7u64, mut out2) == 1u64
+        let ok_status: u16 = 0u16
+        for item in move out2 {
+            match move item.value {
+                http.Outcome.Reply(res) => ok_status = res.status,
+                _ => assert false,
+            }
+        }
+        assert ok_status == 200u16
+        assert WorkerBroker.in_flight() == 0u64
+        WorkerBroker.release_reactor(7u64)
+        WorkerBroker.close()
+    }
+}
+
+test "broker skips queued cancelled work and releases its slot once" {
+    provide {
+        ScopeTestRoutes,
+        SlowGate.Memory,
+        SlowWait.Live,
+        HttpWorkerHandler,
+        RequestScopes.Memory,
+        WorkerBroker.Live(BrokerConfig { max_in_flight: 1u64, retry_after_secs: 1u64 }),
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let wake: http.OffloadWake = http.OffloadWake.none()
+        assert WorkerBroker.claim_reactor(0u64, 8u64, move wake)
+        let conn: http.ConnId = http.ConnId { slot: 1u32, gen: 1u32 }
+        let req: http.Request = sh_parse_request("POST /slow HTTP/1.1\r\nHost: x\r\n\r\n", 1u32)
+        let meta: http.RequestMeta = sh_meta(req, conn, 1u64)
+        let key: RequestKey = RequestKey.for_request(0u64, conn, meta)
+        let admitted: Result<(), (http.Overloaded, http.Request)> =
+            WorkerBroker.try_submit(0u64, 8u64, conn, meta, move req, http.CompletedBody.Empty)
+        assert admitted is Result.Ok(_)
+        assert RequestScopes.cancel(key)
+
+        // Worker pops the job after cancellation: dispatch is skipped.
+        assert WorkerBroker.run_one()
+        assert SlowGate.started_count() == 0u64
+        assert RequestScopes.active_count() == 0u64
+        assert WorkerBroker.in_flight() == 1u64
+        let out: Vec<http.OffloadResult<http.Outcome>> = Vec.new()
+        assert WorkerBroker.drain_into(8u64, mut out) == 1u64
+        assert WorkerBroker.in_flight() == 0u64
+        for item in move out {
+            match move item.value {
+                http.Outcome.Abort => (),
+                _ => assert false,
+            }
+        }
+        WorkerBroker.release_reactor(8u64)
+        WorkerBroker.close()
+    }
+}
+
+test "broker request timeout cancels slow handler with sanitized outcome and releases slot" {
+    provide {
+        ScopeTestRoutes,
+        SlowGate.Memory,
+        SlowWait.Live,
+        HttpWorkerHandler,
+        RequestScopes.Memory,
+        WorkerBroker.Live(BrokerConfig {
+            max_in_flight: 1u64,
+            retry_after_secs: 1u64,
+            request_timeout_ms: Option.Some(0u64),
+        }),
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let wake: http.OffloadWake = http.OffloadWake.none()
+        assert WorkerBroker.claim_reactor(0u64, 9u64, move wake)
+        let conn: http.ConnId = http.ConnId { slot: 1u32, gen: 1u32 }
+        let req: http.Request = sh_parse_request("POST /slow HTTP/1.1\r\nHost: x\r\n\r\n", 1u32)
+        let meta: http.RequestMeta = sh_meta(req, conn, 1u64)
+        let admitted: Result<(), (http.Overloaded, http.Request)> =
+            WorkerBroker.try_submit(0u64, 9u64, conn, meta, move req, http.CompletedBody.Empty)
+        assert admitted is Result.Ok(_)
+        assert WorkerBroker.run_one()
+        assert RequestScopes.active_count() == 0u64
+        assert WorkerBroker.in_flight() == 1u64
+        let out: Vec<http.OffloadResult<http.Outcome>> = Vec.new()
+        assert WorkerBroker.drain_into(9u64, mut out) == 1u64
+        assert WorkerBroker.in_flight() == 0u64
+        let status: u16 = 0u16
+        let content_type: str = ""
+        for item in move out {
+            match move item.value {
+                http.Outcome.Reply(res) => {
+                    status = res.status
+                    content_type = res.content_type.clone()
+                },
+                _ => assert false,
+            }
+        }
+        assert status == 504u16
+        assert content_type == "application/problem+json"
+        WorkerBroker.release_reactor(9u64)
+        WorkerBroker.close()
+    }
+}
+
+test "exchange on_close cancels the registered request scope by shard conn and request id" {
+    provide { ScopeNoopRoutes, HttpExchange.Shard(3u64), RequestScopes.Memory } {
+        let conn: http.ConnId = http.ConnId { slot: 4u32, gen: 2u32 }
+        let req: http.Request = sh_parse_request("GET /fast HTTP/1.1\r\nHost: x\r\n\r\n", 2u32)
+        let meta: http.RequestMeta = sh_meta(req, conn, 77u64)
+        let key: RequestKey = RequestKey.for_request(3u64, conn, meta)
+        let src_opt: Option<std.tasks.CancelSource> = RequestScopes.register(key)
+        let src: std.tasks.CancelSource = match move src_opt {
+            .Some(s) => s,
+            .None => {
+                assert false
+                std.tasks.CancelSource.new()
+            },
+        }
+        assert !src.is_cancelled()
+        http.Exchange.on_close(meta, http.StreamCloseReason.PeerClosed)
+        assert src.is_cancelled()
+        // A different shard key is not affected.
+        let other_key: RequestKey = RequestKey.new(4u64, conn.raw(), meta.request_id)
+        let other_opt: Option<std.tasks.CancelSource> = RequestScopes.register(other_key)
+        let other: std.tasks.CancelSource = match move other_opt {
+            .Some(s) => s,
+            .None => {
+                assert false
+                std.tasks.CancelSource.new()
+            },
+        }
+        http.Exchange.on_close(meta, http.StreamCloseReason.PeerClosed)
+        assert !other.is_cancelled()
+        src.close()
+        other.close()
+    }
+}

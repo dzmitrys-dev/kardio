@@ -218,6 +218,7 @@ pub struct BrokerConfig {
     pub max_in_flight: u64 = SERVER_DEFAULT_MAX_IN_FLIGHT,
     pub retry_after_secs: u64 = SERVER_DEFAULT_RETRY_AFTER_SECS,
     pub max_response_bytes: u64 = http.DEFAULT_WORKER_MAX_RESPONSE_BYTES,
+    pub request_timeout_ms: Option<u64> = Option.None,
 }
 
 /// Builds broker configuration from server settings.
@@ -226,20 +227,8 @@ pub fn broker_config(settings: ServerSettings) -> BrokerConfig {
         max_in_flight: settings.max_in_flight,
         retry_after_secs: settings.retry_after_secs,
         max_response_bytes: http.DEFAULT_WORKER_MAX_RESPONSE_BYTES,
+        request_timeout_ms: Option.None,
     }
-}
-
-/// Identity of one admitted request for duplicate-admission rejection while
-/// the request is queued/running/awaiting drain.
-@derive(Copy, Show, Eq)
-priv struct SubmissionKey {
-    shard_id: u64,
-    conn_raw: u64,
-    request_id: u64,
-}
-
-priv fn submission_key(shard_id: u64, conn: http.ConnId, meta: http.RequestMeta) -> SubmissionKey {
-    SubmissionKey { shard_id, conn_raw: conn.raw(), request_id: meta.request_id }
 }
 
 /// Per-shard completion queue and reactor wake.
@@ -255,7 +244,7 @@ priv struct ShardLane {
 /// and request buffers are consumed exactly once by dispatch, drain or close.
 priv linear struct BrokerJob {
     reactor_id: u64,
-    key: SubmissionKey,
+    key: RequestKey,
     conn: http.ConnId,
     meta: http.RequestMeta,
     req: http.Request,
@@ -263,12 +252,12 @@ priv linear struct BrokerJob {
     permit: http.OffloadPermit,
     sink: std.sync.Sink<BrokerCompletion>,
     wake: http.OffloadWake,
+    source: std.tasks.CancelSource,
 }
 
 /// One completed worker outcome awaiting the owning reactor's `drain_into`.
 /// The admission permit stays counted until the reactor harvests the outcome.
 priv linear struct BrokerCompletion {
-    key: SubmissionKey,
     conn: http.ConnId,
     value: http.Outcome,
     permit: http.OffloadPermit,
@@ -279,12 +268,12 @@ priv struct BrokerState {
     draining: bool,
     gate: http.OffloadGate,
     lanes: Vec<ShardLane>,
-    in_flight_keys: Vec<SubmissionKey>,
 }
 
 priv struct BrokerInner {
     options: http.OffloadOptions,
     max_response_bytes: u64,
+    request_timeout_ms: Option<u64>,
     work_ch: std.sync.Channel<BrokerJob>,
     state: std.sync.Mutex<BrokerState>,
 }
@@ -320,12 +309,12 @@ priv fn broker_wipe_outcome(move outcome: http.Outcome) {
 }
 
 priv fn broker_drop_completion(move completion: BrokerCompletion) {
-    let BrokerCompletion { key: _, conn: _, value, permit } = move completion
+    let BrokerCompletion { conn: _, value, permit } = move completion
     permit.release()
     broker_wipe_outcome(move value)
 }
 
-priv fn broker_cancel_job(move job: BrokerJob) {
+priv fn broker_cancel_job_local(move job: BrokerJob) {
     let BrokerJob {
         reactor_id: _,
         key: _,
@@ -336,13 +325,22 @@ priv fn broker_cancel_job(move job: BrokerJob) {
         permit,
         sink,
         wake,
+        source,
     } = move job
     if req.rx.cap() > 0u64 {
         req.rx.zeroize()
     }
+    source.cancel()
+    source.close()
     permit.release()
     sink.release()
     wake.release()
+}
+
+priv fn broker_cancel_job(move job: BrokerJob) needs { RequestScopes } {
+    let key: RequestKey = job.key
+    let _ = RequestScopes.remove(key)
+    broker_cancel_job_local(move job)
 }
 
 priv fn new_broker_inner(config: BrokerConfig) -> std.sync.Shared<BrokerInner> {
@@ -354,13 +352,13 @@ priv fn new_broker_inner(config: BrokerConfig) -> std.sync.Shared<BrokerInner> {
     let inner: BrokerInner = BrokerInner {
         options,
         max_response_bytes: config.max_response_bytes,
+        request_timeout_ms: config.request_timeout_ms,
         work_ch: std.sync.Channel.new<BrokerJob>(cap),
         state: std.sync.Mutex.new<BrokerState>(BrokerState {
             closed: false,
             draining: false,
             gate: http.OffloadGate.new(options),
             lanes: Vec.new_linear<ShardLane>(),
-            in_flight_keys: Vec.new(),
         }),
     }
     std.sync.Shared.new<BrokerInner>(move inner)
@@ -370,12 +368,12 @@ priv fn new_broker_inner(config: BrokerConfig) -> std.sync.Shared<BrokerInner> {
 /// completions, closes channels, releases the shared gate and all wakes.
 priv fn broker_release_inner(move inner: std.sync.Shared<BrokerInner>) {
     std.sync.Shared.release_with<BrokerInner>(move inner, |move inn: BrokerInner| {
-        let BrokerInner { options: _, max_response_bytes: _, work_ch, state } = move inn
+        let BrokerInner { options: _, max_response_bytes: _, request_timeout_ms: _, work_ch, state } = move inn
         let st: BrokerState = std.sync.Mutex.into_inner<BrokerState>(move state)
-        let BrokerState { closed: _, draining: _, gate, lanes, in_flight_keys: _ } = move st
+        let BrokerState { closed: _, draining: _, gate, lanes } = move st
         gate.release()
         work_ch.close_drain(|move job: BrokerJob| {
-            broker_cancel_job(move job)
+            broker_cancel_job_local(move job)
         })
         for lane in move lanes {
             let ShardLane {
@@ -411,34 +409,6 @@ priv fn broker_lane_index(st: BrokerState, reactor_id: u64) -> Option<u64> {
         }
     }
     .None
-}
-
-priv fn broker_key_present(st: BrokerState, key: SubmissionKey) -> bool {
-    for i in 0..st.in_flight_keys.len() {
-        if st.in_flight_keys[i] == key {
-            return true
-        }
-    }
-    false
-}
-
-priv fn broker_key_remove(mut st: BrokerState, key: SubmissionKey) {
-    for i in 0..st.in_flight_keys.len() {
-        if st.in_flight_keys[i] == key {
-            let _ = st.in_flight_keys.remove_copy(i) ?? SubmissionKey { shard_id: 0u64, conn_raw: 0u64, request_id: 0u64 }
-            return
-        }
-    }
-}
-
-priv fn broker_key_remove_shard(mut st: BrokerState, shard_id: u64) {
-    let kept: Vec<SubmissionKey> = Vec.new()
-    for i in 0..st.in_flight_keys.len() {
-        if st.in_flight_keys[i].shard_id != shard_id {
-            kept.push(st.in_flight_keys[i])
-        }
-    }
-    st.in_flight_keys = kept
 }
 
 priv fn broker_state_claim_reactor(
@@ -518,18 +488,15 @@ priv fn broker_state_try_submit(
     meta: http.RequestMeta,
     mut pending_req: Option<http.Request>,
     mut pending_body: Option<http.CompletedBody>,
-) -> Option<http.Overloaded> {
+) -> Option<http.Overloaded> needs { RequestScopes } {
     std.sync.Mutex.with<BrokerState, Option<http.Overloaded>>(state, |mut st: BrokerState| -> Option<http.Overloaded> {
-        let key: SubmissionKey = submission_key(shard_id, conn, meta)
+        let key: RequestKey = RequestKey.for_request(shard_id, conn, meta)
         if st.closed || st.draining {
             return Option.Some(broker_overloaded(options, st.gate.in_flight()))
         }
         let lane_idx: u64 = match broker_lane_index(st, reactor_id) {
             .Some(i) => i,
             .None => return Option.Some(broker_overloaded(options, st.gate.in_flight())),
-        }
-        if broker_key_present(st, key) {
-            return Option.Some(broker_overloaded(options, st.gate.in_flight()))
         }
         let attempt: Result<http.OffloadPermit, http.Overloaded> = try {
             Result.Ok<http.OffloadPermit, http.Overloaded>(st.gate.try_acquire()?)
@@ -540,14 +507,29 @@ priv fn broker_state_try_submit(
             .Ok(p) => p,
             .Err(err) => return Option.Some(err),
         }
+        // Register the request scope before enqueueing so disconnect/timeout
+        // cancellation reaches queued or running work. Duplicate keys and a
+        // full registry reject admission cleanly without consuming the slot.
+        let source_opt: Option<std.tasks.CancelSource> = RequestScopes.register(key)
+        let source: std.tasks.CancelSource = match source_opt {
+            .Some(src) => src,
+            .None => {
+                permit.release()
+                return Option.Some(broker_overloaded(options, st.gate.in_flight()))
+            },
+        }
         let req_opt: Option<http.Request> = std.mem.replace<Option<http.Request>>(mut pending_req, Option.None)
         let body_opt: Option<http.CompletedBody> = std.mem.replace<Option<http.CompletedBody>>(mut pending_body, Option.None)
         let .Some(req) = req_opt else {
+            let _ = RequestScopes.remove(key)
+            source.close()
             permit.release()
             return Option.Some(broker_overloaded(options, st.gate.in_flight()))
         }
         let .Some(body) = body_opt else {
             pending_req = Option.Some(move req)
+            let _ = RequestScopes.remove(key)
+            source.close()
             permit.release()
             return Option.Some(broker_overloaded(options, st.gate.in_flight()))
         }
@@ -563,12 +545,10 @@ priv fn broker_state_try_submit(
             permit,
             sink,
             wake,
+            source,
         }
         match work_ch.try_send(move job) {
-            .Ok(_) => {
-                st.in_flight_keys.push(key)
-                Option.None
-            },
+            .Ok(_) => Option.None,
             .Err(send_err) => {
                 let back: BrokerJob = match move send_err {
                     .Full { item } => move item,
@@ -576,7 +556,7 @@ priv fn broker_state_try_submit(
                 }
                 let BrokerJob {
                     reactor_id: _,
-                    key: _,
+                    key: back_key,
                     conn: _,
                     meta: _,
                     req: back_req,
@@ -584,9 +564,13 @@ priv fn broker_state_try_submit(
                     permit: back_permit,
                     sink: back_sink,
                     wake: back_wake,
+                    source: back_source,
                 } = move back
                 pending_req = Option.Some(move back_req)
                 pending_body = Option.Some(move back_body)
+                let _ = RequestScopes.remove(back_key)
+                back_source.cancel()
+                back_source.close()
                 back_permit.release()
                 back_sink.release()
                 back_wake.release()
@@ -604,7 +588,7 @@ priv fn broker_try_submit(
     meta: http.RequestMeta,
     move req: http.Request,
     move body: http.CompletedBody,
-) -> Result<(), (http.Overloaded, http.Request)> {
+) -> Result<(), (http.Overloaded, http.Request)> needs { RequestScopes } {
     let saved_head: http.RequestHead = req.head
     let pending_req: Option<http.Request> = Option.Some(move req)
     let pending_body: Option<http.CompletedBody> = Option.Some(move body)
@@ -650,23 +634,19 @@ priv fn broker_drain_into(
                 .None => return items,
             }
             let _ = st.lanes[idx].completions.drain(mut items)
-            for j in 0..items.len() {
-                broker_key_remove(mut st, items[j].key)
-            }
             items
         })
     })
     let count: u64 = items.len()
     for item in move items {
-        let BrokerCompletion { key: _, conn, value, permit } = move item
+        let BrokerCompletion { conn, value, permit } = move item
         permit.release()
         out.push(http.OffloadResult { conn, value })
     }
     count
 }
 
-/// Removes `reactor_id`'s lane and returns it for teardown outside the mutex.
-priv fn broker_release_reactor(inner: std.sync.Shared<BrokerInner>, reactor_id: u64) {
+priv fn broker_release_reactor(inner: std.sync.Shared<BrokerInner>, reactor_id: u64) needs { RequestScopes } {
     let removed: Vec<ShardLane> = std.sync.Shared.with<BrokerInner, Vec<ShardLane>>(inner, |inn: BrokerInner| -> Vec<ShardLane> {
         std.sync.Mutex.with<BrokerState, Vec<ShardLane>>(inn.state, |mut st: BrokerState| -> Vec<ShardLane> {
             let all: Vec<ShardLane> = Vec.new_linear<ShardLane>()
@@ -684,7 +664,6 @@ priv fn broker_release_reactor(inner: std.sync.Shared<BrokerInner>, reactor_id: 
             let removed: Vec<ShardLane> = Vec.new_linear<ShardLane>()
             for lane in move all {
                 if lane.reactor_id == reactor_id {
-                    broker_key_remove_shard(mut st, lane.shard_id)
                     removed.push_linear(move lane)
                 } else {
                     st.lanes.push_linear(move lane)
@@ -694,6 +673,8 @@ priv fn broker_release_reactor(inner: std.sync.Shared<BrokerInner>, reactor_id: 
         })
     })
     for lane in move removed {
+        let shard_id: u64 = lane.shard_id
+        let _ = RequestScopes.cancel_shard(shard_id)
         broker_drain_lane(Option.Some(move lane))
     }
 }
@@ -720,20 +701,24 @@ priv fn broker_max_response_bytes(inner: std.sync.Shared<BrokerInner>) -> u64 {
     std.sync.Shared.with<BrokerInner, u64>(inner, |inn: BrokerInner| -> u64 { inn.max_response_bytes })
 }
 
+priv fn broker_request_timeout(inner: std.sync.Shared<BrokerInner>) -> Option<u64> {
+    std.sync.Shared.with<BrokerInner, Option<u64>>(inner, |inn: BrokerInner| -> Option<u64> { inn.request_timeout_ms })
+}
+
 priv fn broker_stop_admission(inner: std.sync.Shared<BrokerInner>) {
     std.sync.Shared.with<BrokerInner, ()>(inner, |inn: BrokerInner| {
         std.sync.Mutex.with<BrokerState, ()>(inn.state, |mut st: BrokerState| { st.draining = true })
     })
 }
 
-priv fn broker_close(inner: std.sync.Shared<BrokerInner>) {
+priv fn broker_close(inner: std.sync.Shared<BrokerInner>) needs { RequestScopes } {
+    let _ = RequestScopes.cancel_all()
     let (_, queued, lanes): (bool, Vec<BrokerJob>, Vec<ShardLane>) =
         std.sync.Shared.with<BrokerInner, (bool, Vec<BrokerJob>, Vec<ShardLane>)>(inner, |inn: BrokerInner| -> (bool, Vec<BrokerJob>, Vec<ShardLane>) {
             let was: bool = std.sync.Mutex.with<BrokerState, bool>(inn.state, |mut st: BrokerState| -> bool {
                 let already: bool = st.closed
                 st.closed = true
                 st.draining = true
-                st.in_flight_keys.clear()
                 already
             })
             if was {
@@ -765,7 +750,7 @@ priv fn broker_close(inner: std.sync.Shared<BrokerInner>) {
             (false, move queued, move lanes)
         })
     for job in move queued {
-        broker_cancel_job(move job)
+        broker_cancel_job_local(move job)
     }
     for lane in move lanes {
         broker_drain_lane(Option.Some(move lane))
@@ -800,27 +785,26 @@ priv fn broker_lane_open(inner: std.sync.Shared<BrokerInner>, reactor_id: u64) -
     })
 }
 
-priv fn broker_run_job(inner: std.sync.Shared<BrokerInner>, move job: BrokerJob) needs { http.WorkerHandler } {
-    if !broker_lane_open(inner, job.reactor_id) || broker_is_closed(inner) {
-        broker_cancel_job(move job)
-        return
-    }
-    let BrokerJob {
-        reactor_id: _,
-        key,
-        conn,
-        meta,
-        req,
-        body,
-        permit,
-        sink,
-        wake,
-    } = move job
+priv fn broker_call_handler(
+    meta: http.RequestMeta,
+    mut req: http.Request,
+    body: http.CompletedBody,
+) -> http.Outcome needs { http.WorkerHandler } {
     let outcome: http.Outcome = http.WorkerHandler.handle(meta, mut req, body)
     if req.rx.cap() > 0u64 {
         req.rx.zeroize()
     }
-    let completion: BrokerCompletion = BrokerCompletion { key, conn, value: outcome, permit }
+    outcome
+}
+
+priv fn broker_finish_job(
+    conn: http.ConnId,
+    move permit: http.OffloadPermit,
+    move sink: std.sync.Sink<BrokerCompletion>,
+    move wake: http.OffloadWake,
+    move outcome: http.Outcome,
+) {
+    let completion: BrokerCompletion = BrokerCompletion { conn, value: outcome, permit }
     match sink.try_send(move completion) {
         .Ok(_) => {
             wake.signal()
@@ -837,7 +821,57 @@ priv fn broker_run_job(inner: std.sync.Shared<BrokerInner>, move job: BrokerJob)
     wake.release()
 }
 
-priv fn broker_run_one(inner: std.sync.Shared<BrokerInner>) -> bool needs { http.WorkerHandler } {
+priv fn broker_run_job(inner: std.sync.Shared<BrokerInner>, move job: BrokerJob)
+    needs { http.WorkerHandler, RequestScopes, std.tasks.Tasks } {
+    if !broker_lane_open(inner, job.reactor_id) || broker_is_closed(inner) {
+        broker_cancel_job(move job)
+        return
+    }
+    let BrokerJob {
+        reactor_id: _,
+        key,
+        conn,
+        meta,
+        req,
+        body,
+        permit,
+        sink,
+        wake,
+        source,
+    } = move job
+    if source.is_cancelled() {
+        if req.rx.cap() > 0u64 {
+            req.rx.zeroize()
+        }
+        let _ = RequestScopes.remove(key)
+        source.close()
+        broker_finish_job(conn, move permit, move sink, move wake, http.Outcome.Abort)
+        return
+    }
+    let timeout: Option<u64> = broker_request_timeout(inner)
+    let outcome: http.Outcome = match timeout {
+        .None => {
+            let pair: (http.Outcome, bool) = run_scoped_status(source, { => broker_call_handler(meta, mut req, body) })
+            if pair.1 {
+                outcome_to_http(stop_outcome(ScopeStop.Cancelled))
+            } else {
+                pair.0
+            }
+        },
+        .Some(ms) => {
+            match run_scoped_timed(source, Option.Some(ms), { => broker_call_handler(meta, mut req, body) }) {
+                .Ok(out) => out,
+                .Err(stop) => outcome_to_http(stop_outcome(stop)),
+            }
+        },
+    }
+    let _ = RequestScopes.remove(key)
+    source.close()
+    broker_finish_job(conn, move permit, move sink, move wake, move outcome)
+}
+
+priv fn broker_run_one(inner: std.sync.Shared<BrokerInner>) -> bool
+    needs { http.WorkerHandler, RequestScopes, std.tasks.Tasks } {
     let next: Option<BrokerJob> = broker_take_job(inner)
     match move next {
         .Some(job) => {
@@ -848,7 +882,8 @@ priv fn broker_run_one(inner: std.sync.Shared<BrokerInner>) -> bool needs { http
     }
 }
 
-priv fn broker_worker_loop(inner: std.sync.Shared<BrokerInner>) needs { http.WorkerHandler } {
+priv fn broker_worker_loop(inner: std.sync.Shared<BrokerInner>)
+    needs { http.WorkerHandler, RequestScopes, std.tasks.Tasks } {
     while !std.tasks.scope_cancelled() {
         let next: Option<BrokerJob> = broker_recv_job(inner)
         let .Some(job) = move next else { break }
@@ -881,11 +916,16 @@ pub shareable service WorkerBroker {
     fn worker_loop()
 }
 
+priv fn broker_layer_teardown(move inner: std.sync.Shared<BrokerInner>) needs { RequestScopes } {
+    let _ = RequestScopes.cancel_all()
+    broker_release_inner(move inner)
+}
+
 /// Production broker layer backed by one shared `http.OffloadGate` and
 /// `std.tasks` worker tasks.
-pub layer WorkerBroker.Live(config: BrokerConfig): WorkerBroker needs { http.WorkerHandler } {
+pub layer WorkerBroker.Live(config: BrokerConfig): WorkerBroker needs { http.WorkerHandler, RequestScopes, std.tasks.Tasks } {
     let inner: std.sync.Shared<BrokerInner> = new_broker_inner(config)
-    defer broker_release_inner(move inner)
+    defer broker_layer_teardown(move inner)
 
     fn claim_reactor(shard_id: u64, reactor_id: u64, move wake: http.OffloadWake) -> bool {
         broker_claim_reactor(inner, shard_id, reactor_id, move wake)
@@ -1238,6 +1278,7 @@ priv fn runtime_start_server(shard_id: u64, settings: ServerSettings, target: Bi
     needs {
         Routes,
         WorkerBroker,
+        RequestScopes,
         StartupCoord,
         ListenerSet,
         std.sys.Net,
@@ -1366,6 +1407,7 @@ pub fn Http.run(settings: ServerSettings) -> u8
     let exit_code: u8 = provide {
         HttpWorkerHandler,
         WorkerBroker.Live(broker_config(settings)),
+        RequestScopes.Memory,
         ListenerSet.Memory,
         StartupCoord.Memory,
     } {

@@ -1,0 +1,80 @@
+namespace kardio
+
+// VM-pure structured-scope tests. Host-effectful registry/broker cancellation
+// tests live in scope_host_tests.blood because Blood 0.0.24 --engine vm
+// refuses any test whose reachable cone uses Mutex/Shared/Channel/CancelSource.
+
+test "scope timeout returns timeout failure" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let timed_out: bool = try {
+            let _: u64 = with_timeout(std.time.millis(0)) {
+                1u64
+            }
+            false
+        } catch {
+            std.tasks.Timeout { .. } => true,
+        }
+        assert timed_out
+    }
+}
+
+priv fn scope_cancelled_sleep_check() -> (bool, bool) needs { std.tasks.Tasks } {
+    scope {
+        let tok: std.tasks.CancelToken = std.tasks.scope_token()
+        tok.cancel()
+        let attempt: (bool, bool) = try {
+            let ok: bool = with_timeout(std.time.millis(5000)) {
+                let slept: bool = try {
+                    std.tasks.sleep(std.time.millis(5000))?
+                    true
+                } catch {
+                    std.tasks.Cancelled { .. } => false,
+                }
+                slept
+            }
+            (ok, false)
+        } catch {
+            std.tasks.Timeout { .. } => (false, true),
+        }
+        (attempt.0, attempt.1)
+    }
+}
+
+test "scope token cancellation interrupts a sleeping child" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let outcome: (bool, bool) = scope_cancelled_sleep_check()
+        assert !outcome.0
+        assert !outcome.1
+    }
+}
+
+test "scope stop outcomes are sanitized problem responses" {
+    match stop_outcome(ScopeStop.Cancelled) {
+        HttpOutcome.Reply(res) => {
+            assert res.status == 503u16
+            assert res.content_type == "application/problem+json"
+            match res.body {
+                ResponseBody.Text(text) => {
+                    assert text.contains("request_cancelled")
+                    assert !text.contains("secret")
+                },
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+    match stop_outcome(ScopeStop.TimedOut) {
+        HttpOutcome.Reply(res) => {
+            assert res.status == 504u16
+            assert res.content_type == "application/problem+json"
+            match res.body {
+                ResponseBody.Text(text) => {
+                    assert text.contains("request_timeout")
+                    assert !text.contains("secret")
+                },
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+}

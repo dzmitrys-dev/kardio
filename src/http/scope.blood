@@ -1,0 +1,426 @@
+namespace kardio
+
+/// Default bound on concurrently registered request/connection scopes.
+pub const REQUEST_SCOPES_DEFAULT_CAPACITY: u64 = 1_024u64;
+
+/// Registry key for one request/connection cancellation scope. `shard_id`
+/// avoids collisions between reactor-local `ConnId`s with the same raw value
+/// on different shards.
+@derive(Copy, Show, Eq)
+pub struct RequestKey {
+    pub shard_id: u64,
+    pub conn_id: u64,
+    pub request_id: u64,
+}
+
+/// Builds a request key from its explicit parts.
+pub fn RequestKey.new(shard_id: u64, conn_id: u64, request_id: u64) -> RequestKey {
+    RequestKey { shard_id, conn_id, request_id }
+}
+
+/// Builds a request key from pkg/http connection and request metadata.
+pub fn RequestKey.for_request(shard_id: u64, conn: http.ConnId, meta: http.RequestMeta) -> RequestKey {
+    RequestKey { shard_id, conn_id: conn.raw(), request_id: meta.request_id }
+}
+
+/// Why a scoped request body stopped before completing normally.
+@derive(Copy, Show, Eq)
+pub enum ScopeStop {
+    Cancelled,
+    TimedOut,
+}
+
+/// Sanitized HTTP response for a cancelled or timed-out request. Never echoes
+/// request headers/body or internal error text.
+pub fn stop_response(stop: ScopeStop) -> Response {
+    match stop {
+        ScopeStop.Cancelled => Response.problem(
+            503u16,
+            "request_cancelled",
+            "Service Unavailable",
+            "request cancelled",
+        ),
+        ScopeStop.TimedOut => Response.problem(
+            504u16,
+            "request_timeout",
+            "Gateway Timeout",
+            "request timed out",
+        ),
+    }
+}
+
+/// Sanitized Kardio outcome for a cancelled/timed-out request.
+pub fn stop_outcome(stop: ScopeStop) -> HttpOutcome {
+    HttpOutcome.Reply(stop_response(stop))
+}
+
+priv struct ScopeEntry {
+    key: RequestKey,
+    source: std.tasks.CancelSource,
+}
+
+priv struct ScopeState {
+    capacity: u64,
+    entries: Vec<ScopeEntry>,
+}
+
+priv fn new_scope_state(capacity: u64) -> std.sync.Mutex<ScopeState> {
+    std.sync.Mutex.new(ScopeState {
+        capacity,
+        entries: Vec.new_linear<ScopeEntry>(),
+    })
+}
+
+priv fn scope_state_close(move state: std.sync.Mutex<ScopeState>) {
+    let st: ScopeState = std.sync.Mutex.into_inner<ScopeState>(move state)
+    let ScopeState { capacity: _, entries } = move st
+    for entry in move entries {
+        let ScopeEntry { key: _, source } = move entry
+        source.close()
+    }
+}
+
+priv fn scope_pop_all(mut st: ScopeState) -> Vec<ScopeEntry> {
+    let all: Vec<ScopeEntry> = Vec.new_linear<ScopeEntry>()
+    loop {
+        let item: Option<ScopeEntry> = try {
+            Option.Some(st.entries.pop_linear()?)
+        } catch {
+            std.NotFound { .. } => Option.None,
+        }
+        match item {
+            .Some(entry) => all.push_linear(move entry),
+            .None => break,
+        }
+    }
+    all
+}
+
+priv fn scope_register(
+    state: std.sync.Mutex<ScopeState>,
+    key: RequestKey,
+) -> Option<std.tasks.CancelSource> {
+    state.with { mut s =>
+        for i in 0..s.entries.len() {
+            if s.entries[i].key == key {
+                return Option.None
+            }
+        }
+        if s.entries.len() >= s.capacity {
+            return Option.None
+        }
+        let source: std.tasks.CancelSource = std.tasks.CancelSource.new()
+        let shared: std.tasks.CancelSource = source.share()
+        s.entries.push_linear(ScopeEntry { key, source })
+        Option.Some(shared)
+    }
+}
+
+priv fn scope_cancel(state: std.sync.Mutex<ScopeState>, key: RequestKey) -> bool {
+    state.with { mut s =>
+        for i in 0..s.entries.len() {
+            if s.entries[i].key == key {
+                s.entries[i].source.cancel()
+                return true
+            }
+        }
+        false
+    }
+}
+
+priv fn scope_remove(state: std.sync.Mutex<ScopeState>, key: RequestKey) -> bool {
+    let removed: Vec<ScopeEntry> = state.with { mut s =>
+        let all: Vec<ScopeEntry> = scope_pop_all(mut s)
+        let removed: Vec<ScopeEntry> = Vec.new_linear<ScopeEntry>()
+        for entry in move all {
+            if entry.key == key {
+                removed.push_linear(move entry)
+            } else {
+                s.entries.push_linear(move entry)
+            }
+        }
+        removed
+    }
+    let found: bool = removed.len() > 0u64
+    for entry in move removed {
+        let ScopeEntry { key: _, source } = move entry
+        source.close()
+    }
+    found
+}
+
+priv fn scope_cancel_all(state: std.sync.Mutex<ScopeState>) -> u64 {
+    let taken: Vec<ScopeEntry> = state.with { mut s =>
+        scope_pop_all(mut s)
+    }
+    let count: u64 = taken.len()
+    for entry in move taken {
+        let ScopeEntry { key: _, source } = move entry
+        source.cancel()
+        source.close()
+    }
+    count
+}
+
+priv fn scope_cancel_shard(state: std.sync.Mutex<ScopeState>, shard_id: u64) -> u64 {
+    let removed: Vec<ScopeEntry> = state.with { mut s =>
+        let all: Vec<ScopeEntry> = scope_pop_all(mut s)
+        let removed: Vec<ScopeEntry> = Vec.new_linear<ScopeEntry>()
+        for entry in move all {
+            if entry.key.shard_id == shard_id {
+                removed.push_linear(move entry)
+            } else {
+                s.entries.push_linear(move entry)
+            }
+        }
+        removed
+    }
+    let count: u64 = removed.len()
+    for entry in move removed {
+        let ScopeEntry { key: _, source } = move entry
+        source.cancel()
+        source.close()
+    }
+    count
+}
+
+priv fn scope_active_count(state: std.sync.Mutex<ScopeState>) -> u64 {
+    state.with { s => s.entries.len() }
+}
+
+priv fn scope_capacity(state: std.sync.Mutex<ScopeState>) -> u64 {
+    state.with { s => s.capacity }
+}
+
+priv fn scope_is_active(state: std.sync.Mutex<ScopeState>, key: RequestKey) -> bool {
+    state.with { s =>
+        for i in 0..s.entries.len() {
+            if s.entries[i].key == key {
+                return true
+            }
+        }
+        false
+    }
+}
+
+/// Shareable registry of structured request/connection scopes. Each entry
+/// owns a `CancelSource`; the shared handle returned by `register` lets the
+/// worker bind `scope_token()` cancellation to the same token. Capacity is
+/// bounded: duplicate keys and full capacity return `None` without mutating
+/// state.
+pub shareable service RequestScopes default RequestScopes.None {
+    fn register(key: RequestKey) -> Option<std.tasks.CancelSource>
+    fn cancel(key: RequestKey) -> bool
+    fn remove(key: RequestKey) -> bool
+    fn cancel_all() -> u64
+    fn cancel_shard(shard_id: u64) -> u64
+    fn active_count() -> u64
+    fn capacity() -> u64
+    fn is_active(key: RequestKey) -> bool
+}
+
+/// No-op default used when a pipeline has no request-scope registry (for
+/// example the deterministic in-memory exchange without runtime wiring).
+pub layer RequestScopes.None: RequestScopes {
+    fn register(_key: RequestKey) -> Option<std.tasks.CancelSource> {
+        Option.None
+    }
+
+    fn cancel(_key: RequestKey) -> bool {
+        false
+    }
+
+    fn remove(_key: RequestKey) -> bool {
+        false
+    }
+
+    fn cancel_all() -> u64 {
+        0u64
+    }
+
+    fn cancel_shard(_shard_id: u64) -> u64 {
+        0u64
+    }
+
+    fn active_count() -> u64 {
+        0u64
+    }
+
+    fn capacity() -> u64 {
+        0u64
+    }
+
+    fn is_active(_key: RequestKey) -> bool {
+        false
+    }
+}
+
+/// Default bounded in-memory scope registry.
+pub layer RequestScopes.Memory: RequestScopes {
+    let state: std.sync.Mutex<ScopeState> = new_scope_state(REQUEST_SCOPES_DEFAULT_CAPACITY)
+    defer scope_state_close(move state)
+
+    fn register(key: RequestKey) -> Option<std.tasks.CancelSource> {
+        scope_register(state, key)
+    }
+
+    fn cancel(key: RequestKey) -> bool {
+        scope_cancel(state, key)
+    }
+
+    fn remove(key: RequestKey) -> bool {
+        scope_remove(state, key)
+    }
+
+    fn cancel_all() -> u64 {
+        scope_cancel_all(state)
+    }
+
+    fn cancel_shard(shard_id: u64) -> u64 {
+        scope_cancel_shard(state, shard_id)
+    }
+
+    fn active_count() -> u64 {
+        scope_active_count(state)
+    }
+
+    fn capacity() -> u64 {
+        scope_capacity(state)
+    }
+
+    fn is_active(key: RequestKey) -> bool {
+        scope_is_active(state, key)
+    }
+}
+
+/// Registry layer with an explicit capacity bound (used by runtime settings
+/// and deterministic overflow tests).
+pub layer RequestScopes.Limited(capacity: u64): RequestScopes {
+    let state: std.sync.Mutex<ScopeState> = new_scope_state(capacity)
+    defer scope_state_close(move state)
+
+    fn register(key: RequestKey) -> Option<std.tasks.CancelSource> {
+        scope_register(state, key)
+    }
+
+    fn cancel(key: RequestKey) -> bool {
+        scope_cancel(state, key)
+    }
+
+    fn remove(key: RequestKey) -> bool {
+        scope_remove(state, key)
+    }
+
+    fn cancel_all() -> u64 {
+        scope_cancel_all(state)
+    }
+
+    fn cancel_shard(shard_id: u64) -> u64 {
+        scope_cancel_shard(state, shard_id)
+    }
+
+    fn active_count() -> u64 {
+        scope_active_count(state)
+    }
+
+    fn capacity() -> u64 {
+        scope_capacity(state)
+    }
+
+    fn is_active(key: RequestKey) -> bool {
+        scope_is_active(state, key)
+    }
+}
+
+/// Runs `body` in a structured `std.tasks.scope` bound to `source`'s token.
+/// A bridge task waits on `source` and cancels the enclosing scope token, so
+/// child tasks, `with_timeout` and cancellation-aware waits unwind together.
+/// Returns `(value, stopped)` where `stopped` is true when cancellation was
+/// observed before the body returned normally. The source is cancelled and
+/// the bridge joined before the scope exits (cleaning up child tasks).
+pub fn run_scoped_status<R: ?Discard>(
+    source: std.tasks.CancelSource,
+    body: () -> R from { body },
+) -> (R, bool) needs { std.tasks.Tasks } {
+    scope {
+        let tok: std.tasks.CancelToken = std.tasks.scope_token()
+        let bridge = fork {
+            source.token().wait()
+            tok.cancel()
+        }
+        let value: R = body()
+        let stopped: bool = std.tasks.scope_cancelled() || source.is_cancelled()
+        source.cancel()
+        let _ = std.tasks.Task.join<(), std.tasks.NoError>(move bridge)
+        tok.cancel()
+        (value, stopped)
+    }
+}
+
+/// Like [[run_scoped_status]], discarding the stopped flag.
+pub fn run_scoped<R: ?Discard>(
+    source: std.tasks.CancelSource,
+    body: () -> R from { body },
+) -> R needs { std.tasks.Tasks } {
+    let pair: (R, bool) = run_scoped_status(source, body)
+    pair.0
+}
+
+/// Runs `body` under both the scope cancellation source and a monotonic
+/// `timeout_ms` deadline (`0` times out immediately; `.None` disables the
+/// timeout). Returns `Err(ScopeStop)` for cancellation or timeout, after
+/// joining the timer/bridge and cleaning up child tasks.
+pub fn run_scoped_timed<R: std.Portable>(
+    source: std.tasks.CancelSource,
+    timeout_ms: Option<u64>,
+    body: () -> R from { body },
+) -> Result<R, ScopeStop> needs { std.tasks.Tasks } {
+    scope {
+        let tok: std.tasks.CancelToken = std.tasks.scope_token()
+        let bridge = fork {
+            source.token().wait()
+            tok.cancel()
+        }
+        let done: std.sync.WaitFlag = std.sync.WaitFlag.new()
+        let timed_out: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(false)
+        let timeout_ns: u64 = match timeout_ms {
+            .Some(ms) => std.u64.saturating_mul(ms, 1_000_000u64),
+            .None => std.u64.MAX / 2u64,
+        }
+        let timer = fork {
+            let expired: bool = if timeout_ns == 0u64 {
+                true
+            } else {
+                !done.wait_timeout(timeout_ns)
+            }
+            if expired {
+                std.sync.Shared.with<std.sync.Atomic<bool>, ()>(
+                    timed_out,
+                    |a: std.sync.Atomic<bool>| {
+                        a.store(true, std.sync.Ordering.Release)
+                    },
+                )
+                tok.cancel()
+            }
+        }
+        let value: R = body()
+        done.notify_all()
+        let _ = std.tasks.Task.join<(), std.tasks.NoError>(move timer)
+        let stopped: bool = std.tasks.scope_cancelled() || source.is_cancelled()
+        let was_timed_out: bool = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(
+            timed_out,
+            |a: std.sync.Atomic<bool>| a.load(std.sync.Ordering.Acquire),
+        )
+        std.sync.Shared.release_atomic<bool>(move timed_out)
+        source.cancel()
+        let _ = std.tasks.Task.join<(), std.tasks.NoError>(move bridge)
+        tok.cancel()
+        if was_timed_out {
+            Result.Err(ScopeStop.TimedOut)
+        } else if stopped {
+            Result.Err(ScopeStop.Cancelled)
+        } else {
+            Result.Ok(value)
+        }
+    }
+}
