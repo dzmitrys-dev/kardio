@@ -93,6 +93,73 @@ priv fn manifest_needle(path: str) -> str {
     needle
 }
 
+priv fn nt_copy_tree(src: str, dst: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dst)?
+    let entries = std.sys.Fs.list(src)?
+    for e in entries {
+        if e.name.starts_with(".") || e.kind == .Symlink {
+            continue
+        }
+        let from = std.path.join(src, e.name)
+        let to = std.path.join(dst, e.name)
+        if e.kind == .Dir {
+            nt_copy_tree(from, to)?
+        } else if e.kind == .File {
+            let data = std.sys.Fs.read(from)?
+            std.sys.Fs.write_atomic(to, data)?
+        }
+    }
+}
+
+/// Materialize a real Blood workspace (`kardio` package copy + generated app)
+/// so generated startup/server/helpers/tests compile against the real kardio
+/// library (no symlinks, no network). Returns the workspace root.
+priv fn nt_prepare_workspace(app_root: str, app_name: str) -> str needs { std.sys.Fs } fails { CliError, std.sys.IoError, std.Malformed } {
+    let parent_res = try std.path.parent(app_root)
+    let ws = match parent_res {
+        .Ok(p) => p,
+        .Err(std.NotFound { .. }) => {
+            assert false
+            "".clone()
+        },
+    }
+    let kardio_dir = std.path.join(ws, "kardio")
+    nt_copy_tree("src", std.path.join(kardio_dir, "src"))?
+    nt_copy_tree("bin", std.path.join(kardio_dir, "bin"))?
+    let pkg_text = std.sys.Fs.read_text("package.blood")?
+    let marker = "    grants: ["
+    let at = try {
+        pkg_text.find(marker)?
+    } catch {
+        std.NotFound { .. } => pkg_text.len(),
+    }
+    let stripped = if at < pkg_text.len() {
+        let out = pkg_text[0..at].clone()
+        out.push("}\n")
+        out
+    } else {
+        pkg_text.clone()
+    }
+    write_atomic_text(std.path.join(kardio_dir, "package.blood"), stripped)?
+    let lock = std.sys.Fs.read("package.lock")?
+    std.sys.Fs.write_atomic(std.path.join(ws, "package.lock"), lock)?
+    let ws_text = "Workspace {\n    members: [\"kardio\", \""
+    ws_text.push(app_name)
+    ws_text.push("\"]\n    grants: [\n        Grant { via: [\"http\", \"schedule\"], caps: [.Clock] },\n        Grant { via: [\"http\", \"tls\"], caps: [.Fs] },\n        Grant { via: [\"http\", \"tls.io\"], caps: [.Fs, .Net] }\n    ]\n}\n")
+    write_atomic_text(std.path.join(ws, "workspace.blood"), ws_text)?
+    let pkg = "Package {\n    name: \""
+    pkg.push(app_name)
+    pkg.push("\"\n    version: \"0.1.0\"\n    entry: \"app.generated.server.main\"\n    unloaded: [\"")
+    pkg.push(app_name)
+    pkg.push("/app/routes.blood\", \"")
+    pkg.push(app_name)
+    pkg.push("/app/models\", \"")
+    pkg.push(app_name)
+    pkg.push("/app/jobs\"]\n    deps: [\n        Dep { name: \"kardio\", source: .Path { path: \"../kardio\" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env, .Stdio, .Tty] }\n    ]\n}\n")
+    write_atomic_text(std.path.join(app_root, "package.blood"), pkg)?
+    ws
+}
+
 test "fullstack dry-run returns schema-shaped plan and writes nothing" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("kardio-new")?
@@ -104,7 +171,7 @@ test "fullstack dry-run returns schema-shaped plan and writes nothing" {
         assert result.generator == "new"
         assert result.target == "myapp"
         assert result.dry_run
-        assert result.files.len() == 17
+        assert result.files.len() == 23
         assert result.summary.created == result.files.len()
         assert result.summary.updated == 0
         assert result.summary.skipped == 0
@@ -116,8 +183,10 @@ test "fullstack dry-run returns schema-shaped plan and writes nothing" {
         }
         for f in result.files {
             assert f.action == .Create
-            assert f.diff.starts_with("--- /dev/null")
-            assert f.diff.contains("+++ b/")
+            if !f.path.ends_with(".gitkeep") {
+                assert f.diff.starts_with("--- /dev/null")
+                assert f.diff.contains("+++ b/")
+            }
         }
         let toml_file = find_gen(result.files, "kardio.toml")
         assert toml_file.path == "kardio.toml"
@@ -130,6 +199,12 @@ test "fullstack dry-run returns schema-shaped plan and writes nothing" {
         assert find_gen(result.files, "app/actions/index.blood").path == "app/actions/index.blood"
         assert find_gen(result.files, "app/jobs/placeholder.blood").path == "app/jobs/placeholder.blood"
         assert find_gen(result.files, "app/generated/jobs.blood").path == "app/generated/jobs.blood"
+        assert find_gen(result.files, "app/generated/server.blood").path == "app/generated/server.blood"
+        assert find_gen(result.files, "app/generated/http_helpers.blood").path == "app/generated/http_helpers.blood"
+        assert find_gen(result.files, "app/startup.blood").path == "app/startup.blood"
+        assert find_gen(result.files, "app/middleware/.gitkeep").path == "app/middleware/.gitkeep"
+        assert find_gen(result.files, "app/channels/.gitkeep").path == "app/channels/.gitkeep"
+        assert find_gen(result.files, "tests/channels/.gitkeep").path == "tests/channels/.gitkeep"
         assert find_gen(result.files, "migrations/0001_init.sql").path == "migrations/0001_init.sql"
         assert !std.sys.Fs.exists(target)?
         // temp dir cleaned by the deferred close above
@@ -164,6 +239,16 @@ test "fullstack plan renders mode, db, routes, and metadata" {
     assert generated.content.contains("path: \"/health\"")
     assert generated.content.contains("path: \"/\"")
     assert generated.content.contains("GeneratedLimits")
+    let pkg = find_planned(planned, "package.blood")
+    assert pkg.content.contains("entry: \"app.generated.server.main\"")
+    assert pkg.content.contains("Dep { name: \"kardio\"")
+    assert pkg.content.contains("unloaded: [\"app/routes.blood\", \"app/models\", \"app/jobs\"]")
+    assert find_planned(planned, "app/startup.blood").content.contains("pub layer Layers: kardio.Startup")
+    assert find_planned(planned, "app/generated/server.blood").content.contains("kardio.Crypto.Live")
+    assert !find_planned(planned, "app/generated/server.blood").content.contains("Crypto.Memory")
+    assert find_planned(planned, "app/generated/http_helpers.blood").content.contains("kardio.Http.call_client")
+    assert find_planned(planned, "tests/prelude.blood").content.contains("kardio.Http.Memory")
+    assert find_planned(planned, "tests/smoke_tests.blood").content.contains("kardio.Http.call(\"GET\", \"/health\"")
     let view = find_planned(planned, "app/views/index.blood")
     assert view.content.contains("pub const PAGE_TITLE: str = \"myapp - Kardio\"")
     assert view.content.contains("pub const PAGE_DESCRIPTION: str = \"Fullstack Kardio scaffold for myapp with a health route and next commands.\"")
@@ -397,22 +482,24 @@ test "real fullstack new writes files and generated manifest" {
         let target = std.path.join(t.path(), "realapp")
         let result = run_new(target, "realapp", .Fullstack, "sqlite", false)?
         assert !result.dry_run
-        assert result.files.len() == 17
-        assert result.summary.created == 17
-        for path in ["package.blood", "kardio.toml", "SKILLS.md", ".gitignore", "app/routes.blood", "app/actions/health.blood", "app/actions/index.blood", "app/models/health.blood", "app/generated/models.blood", "app/generated/routes.blood", "app/generated/jobs.blood", "app/jobs/placeholder.blood", "app/views/index.blood", "app/assets/kardio.css", "migrations/0001_init.sql", "tests/prelude.blood", "tests/smoke_tests.blood"] {
+        assert result.files.len() == 23
+        assert result.summary.created == 23
+        for path in ["package.blood", "kardio.toml", "SKILLS.md", ".gitignore", "app/routes.blood", "app/actions/health.blood", "app/actions/index.blood", "app/models/health.blood", "app/generated/models.blood", "app/generated/routes.blood", "app/generated/server.blood", "app/generated/http_helpers.blood", "app/generated/jobs.blood", "app/startup.blood", "app/jobs/placeholder.blood", "app/views/index.blood", "app/assets/kardio.css", "app/middleware/.gitkeep", "app/channels/.gitkeep", "tests/channels/.gitkeep", "migrations/0001_init.sql", "tests/prelude.blood", "tests/smoke_tests.blood"] {
             assert std.sys.Fs.exists(std.path.join(target, path))?
         }
         let manifest = std.sys.Fs.read_text(std.path.join(target, ".kardio/generated.json"))?
         assert manifest.contains("\"schema_version\":\"1\"")
-        for path in ["app/generated/models.blood", "app/generated/routes.blood", "app/generated/jobs.blood", "migrations/0001_init.sql", "tests/prelude.blood", "tests/smoke_tests.blood"] {
+        for path in ["app/generated/models.blood", "app/generated/routes.blood", "app/generated/server.blood", "app/generated/http_helpers.blood", "app/generated/jobs.blood", "migrations/0001_init.sql", "tests/prelude.blood", "tests/smoke_tests.blood"] {
             assert manifest.contains(manifest_needle(path))
         }
-        for path in ["kardio.toml", "package.blood", "SKILLS.md", "app/jobs/placeholder.blood", "app/routes.blood", "app/actions/health.blood", "app/actions/index.blood", "app/models/health.blood", "app/views/index.blood", "app/assets/kardio.css", ".gitignore"] {
+        for path in ["kardio.toml", "package.blood", "SKILLS.md", "app/startup.blood", "app/jobs/placeholder.blood", "app/routes.blood", "app/actions/health.blood", "app/actions/index.blood", "app/models/health.blood", "app/views/index.blood", "app/assets/kardio.css", "app/middleware/.gitkeep", "app/channels/.gitkeep", "tests/channels/.gitkeep", ".gitignore"] {
             assert !manifest.contains(manifest_needle(path))
         }
+        assert idx_of(manifest, manifest_needle("app/generated/http_helpers.blood")) < idx_of(manifest, manifest_needle("app/generated/jobs.blood"))
         assert idx_of(manifest, manifest_needle("app/generated/jobs.blood")) < idx_of(manifest, manifest_needle("app/generated/models.blood"))
         assert idx_of(manifest, manifest_needle("app/generated/models.blood")) < idx_of(manifest, manifest_needle("app/generated/routes.blood"))
-        assert idx_of(manifest, manifest_needle("app/generated/routes.blood")) < idx_of(manifest, manifest_needle("migrations/0001_init.sql"))
+        assert idx_of(manifest, manifest_needle("app/generated/routes.blood")) < idx_of(manifest, manifest_needle("app/generated/server.blood"))
+        assert idx_of(manifest, manifest_needle("app/generated/server.blood")) < idx_of(manifest, manifest_needle("migrations/0001_init.sql"))
         assert idx_of(manifest, manifest_needle("migrations/0001_init.sql")) < idx_of(manifest, manifest_needle("tests/prelude.blood"))
         assert idx_of(manifest, manifest_needle("tests/prelude.blood")) < idx_of(manifest, manifest_needle("tests/smoke_tests.blood"))
         let sha_at = idx_of(manifest, "\"sha256\":\"") + 10
@@ -428,10 +515,16 @@ test "real api new writes json-only layout" {
         defer std.r#test.TempDir.close_quiet(move t)
         let target = std.path.join(t.path(), "apiapp")
         let result = run_new(target, "apiapp", .Api, "sqlite", false)?
-        assert result.files.len() == 14
+        assert result.files.len() == 20
         assert std.sys.Fs.exists(std.path.join(target, "app/jobs/placeholder.blood"))?
         assert std.sys.Fs.exists(std.path.join(target, "app/actions/health.blood"))?
         assert std.sys.Fs.exists(std.path.join(target, "app/generated/routes.blood"))?
+        assert std.sys.Fs.exists(std.path.join(target, "app/generated/server.blood"))?
+        assert std.sys.Fs.exists(std.path.join(target, "app/generated/http_helpers.blood"))?
+        assert std.sys.Fs.exists(std.path.join(target, "app/startup.blood"))?
+        assert std.sys.Fs.exists(std.path.join(target, "app/middleware/.gitkeep"))?
+        assert std.sys.Fs.exists(std.path.join(target, "app/channels/.gitkeep"))?
+        assert std.sys.Fs.exists(std.path.join(target, "tests/channels/.gitkeep"))?
         assert !std.sys.Fs.exists(std.path.join(target, "app/views/index.blood"))?
         assert !std.sys.Fs.exists(std.path.join(target, "app/assets/kardio.css"))?
         assert !std.sys.Fs.exists(std.path.join(target, "app/actions/index.blood"))?
@@ -450,6 +543,10 @@ test "real api new writes json-only layout" {
         assert !routes_text.contains("get \"/\" => index")
         let manifest = std.sys.Fs.read_text(std.path.join(target, ".kardio/generated.json"))?
         assert manifest.contains(manifest_needle("app/generated/routes.blood"))
+        assert manifest.contains(manifest_needle("app/generated/server.blood"))
+        assert manifest.contains(manifest_needle("app/generated/http_helpers.blood"))
+        assert !manifest.contains(manifest_needle("app/startup.blood"))
+        assert !manifest.contains(manifest_needle("app/middleware/.gitkeep"))
         assert !manifest.contains(manifest_needle("app/jobs/placeholder.blood"))
         // temp dir cleaned by the deferred close above
     }
@@ -577,17 +674,21 @@ test "generated fullstack app passes blood check test and lint" {
         defer std.r#test.TempDir.close_quiet(move t)
         let root = std.path.join(t.path(), "fsapp")
         let gen = run_new(root, "fsapp", .Fullstack, "sqlite", false)?
-        assert gen.files.len() == 17
+        assert gen.files.len() == 23
         assert std.sys.Fs.exists(std.path.join(root, "app/jobs/placeholder.blood"))?
         assert std.sys.Fs.exists(std.path.join(root, "app/routes.blood"))?
         assert std.sys.Fs.exists(std.path.join(root, "app/models/health.blood"))?
-        let check = run_tool(root, "blood", ["check", "--json"])?
+        assert std.sys.Fs.exists(std.path.join(root, "app/startup.blood"))?
+        assert std.sys.Fs.exists(std.path.join(root, "app/generated/server.blood"))?
+        assert std.sys.Fs.exists(std.path.join(root, "app/generated/http_helpers.blood"))?
+        let ws = nt_prepare_workspace(root, "fsapp")?
+        let check = run_tool(ws, "blood", ["check", "--json", "fsapp"])?
         assert check.code == 0
         assert check.stdout.contains("\"ok\":true")
-        let test_out = run_tool(root, "blood", ["test", "--json"])?
+        let test_out = run_tool(ws, "blood", ["test", "--json", "fsapp"])?
         assert test_out.code == 0
         assert test_out.stdout.contains("\"ok\":true")
-        let lint = run_tool(root, "blood", ["lint", "--json"])?
+        let lint = run_tool(ws, "blood", ["lint", "--json", "fsapp"])?
         assert lint.code == 0
         assert lint.stdout.contains("\"count\":0")
         // temp dir cleaned by the deferred close above
@@ -600,17 +701,19 @@ test "generated api app passes blood check test and lint" {
         defer std.r#test.TempDir.close_quiet(move t)
         let root = std.path.join(t.path(), "apiapp")
         let gen = run_new(root, "apiapp", .Api, "sqlite", false)?
-        assert gen.files.len() == 14
+        assert gen.files.len() == 20
         assert std.sys.Fs.exists(std.path.join(root, "app/jobs/placeholder.blood"))?
         assert std.sys.Fs.exists(std.path.join(root, "app/routes.blood"))?
         assert std.sys.Fs.exists(std.path.join(root, "app/models/health.blood"))?
-        let check = run_tool(root, "blood", ["check", "--json"])?
+        assert std.sys.Fs.exists(std.path.join(root, "app/generated/server.blood"))?
+        let ws = nt_prepare_workspace(root, "apiapp")?
+        let check = run_tool(ws, "blood", ["check", "--json", "apiapp"])?
         assert check.code == 0
         assert check.stdout.contains("\"ok\":true")
-        let test_out = run_tool(root, "blood", ["test", "--json"])?
+        let test_out = run_tool(ws, "blood", ["test", "--json", "apiapp"])?
         assert test_out.code == 0
         assert test_out.stdout.contains("\"ok\":true")
-        let lint = run_tool(root, "blood", ["lint", "--json"])?
+        let lint = run_tool(ws, "blood", ["lint", "--json", "apiapp"])?
         assert lint.code == 0
         assert lint.stdout.contains("\"count\":0")
         // temp dir cleaned by the deferred close above

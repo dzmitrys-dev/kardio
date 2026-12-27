@@ -1,0 +1,188 @@
+namespace kardio
+
+priv fn bt_env_map() -> Map<str, str> {
+    Map.new<str, str>()
+}
+
+priv fn bt_file_map() -> Map<str, Vec<u8>> {
+    Map.new<str, Vec<u8>>()
+}
+
+priv fn bt_err_code(r: Result<BootstrapCrypto, BootstrapError>) -> str {
+    match r {
+        .Ok(_) => "ok",
+        .Err(e) => e.code.clone(),
+    }
+}
+
+priv fn bt_err_message(r: Result<BootstrapCrypto, BootstrapError>) -> str {
+    match r {
+        .Ok(_) => "",
+        .Err(e) => e.message.clone(),
+    }
+}
+
+priv fn bt_prod_refs(value: str) -> (Map<str, str>, Map<str, Vec<u8>>) {
+    let env = bt_env_map()
+    env.insert("KARDIO_SECRET_KEY", value.clone())
+    let files = bt_file_map()
+    (env, files)
+}
+
+test "bootstrap resolves injected env and file refs in order" {
+    let env = bt_env_map()
+    let first_value = "first-secret-value-0123456789abcdef"
+    env.insert("FIRST_KEY", first_value.clone())
+    let files = bt_file_map()
+    let second_value = "second-secret-value-0123456789abcde"
+    files.insert("/run/secrets/second", std.bytes.of_str(second_value))
+    let refs: Vec<str> = ["env:FIRST_KEY", "file:/run/secrets/second"]
+    let res = bootstrap_crypto_material_with("prod", "live", refs, env, files, [])
+    match res {
+        .Ok(boot) => {
+            assert boot.profile == "prod"
+            assert boot.crypto_layer == "live"
+            assert !boot.ephemeral
+            assert boot.active_key_id == "key-0"
+            assert boot.warnings.is_empty()
+            assert boot.material.keys.len() == 2u64
+            assert boot.material.keys[0].key_id == "key-0"
+            assert boot.material.keys[1].key_id == "key-1"
+            let expected_first: [u8; 32] = std.crypto.sha256(std.bytes.of_str(first_value))
+            let expected_second: [u8; 32] = std.crypto.sha256(std.bytes.of_str(second_value))
+            assert boot.material.keys[0].bytes == expected_first
+            assert boot.material.keys[1].bytes == expected_second
+            assert boot.material.keys[0].bytes != boot.material.keys[1].bytes
+        },
+        .Err(e) => {
+            let _ = e
+            assert false
+        },
+    }
+}
+
+test "bootstrap rejects literal invalid missing and placeholder refs without echo" {
+    let sentinel = "LITERAL-SECRET-SENTINEL-9f3a"
+    let env = bt_env_map()
+    let files = bt_file_map()
+    let literal = bootstrap_crypto_material_with("prod", "live", [sentinel.clone()], env, files, [])
+    assert bt_err_code(literal) == BOOTSTRAP_INVALID_SECRET_REF_CODE
+    assert !bt_err_message(literal).contains(sentinel)
+    let bad_env = bootstrap_crypto_material_with("prod", "live", ["env:BAD-NAME"], env, files, [])
+    assert bt_err_code(bad_env) == BOOTSTRAP_INVALID_SECRET_REF_CODE
+    let empty_ref = bootstrap_crypto_material_with("prod", "live", [""], env, files, [])
+    assert bt_err_code(empty_ref) == BOOTSTRAP_INVALID_SECRET_REF_CODE
+    let missing_env = bootstrap_crypto_material_with("prod", "live", ["env:MISSING_VAR"], env, files, [])
+    assert bt_err_code(missing_env) == BOOTSTRAP_SECRET_MISSING_CODE
+    let missing_file = bootstrap_crypto_material_with("prod", "live", ["file:/run/secrets/absent"], env, files, [])
+    assert bt_err_code(missing_file) == BOOTSTRAP_SECRET_MISSING_CODE
+    let good_env = bt_env_map()
+    good_env.insert("SHORT_KEY", "short")
+    let short = bootstrap_crypto_material_with("prod", "live", ["env:SHORT_KEY"], good_env, files, [])
+    assert bt_err_code(short) == BOOTSTRAP_SECRET_PLACEHOLDER_CODE
+    let placeholder_env = bt_env_map()
+    placeholder_env.insert("PLACEHOLDER_KEY", "test")
+    let placeholder = bootstrap_crypto_material_with("prod", "live", ["env:PLACEHOLDER_KEY"], placeholder_env, files, [])
+    assert bt_err_code(placeholder) == BOOTSTRAP_SECRET_PLACEHOLDER_CODE
+    assert !bt_err_message(placeholder).contains("test")
+    let change_me = bt_env_map()
+    change_me.insert("CHANGE_KEY", "change-me")
+    let change_res = bootstrap_crypto_material_with("prod", "live", ["env:CHANGE_KEY"], change_me, files, [])
+    assert bt_err_code(change_res) == BOOTSTRAP_SECRET_PLACEHOLDER_CODE
+}
+
+test "bootstrap dev without refs generates one ephemeral key and warning" {
+    let ephemeral_bytes = std.bytes.of_str("0123456789abcdef0123456789abcdef")
+    let res = bootstrap_crypto_material_with("dev", "live", [], bt_env_map(), bt_file_map(), ephemeral_bytes)
+    match res {
+        .Ok(boot) => {
+            assert boot.profile == "dev"
+            assert boot.crypto_layer == "live"
+            assert boot.ephemeral
+            assert boot.active_key_id == "dev-ephemeral"
+            assert boot.material.keys.len() == 1u64
+            assert boot.material.keys[0].key_id == "dev-ephemeral"
+            assert boot.warnings.len() == 1u64
+            assert boot.warnings[0].code == BOOTSTRAP_EPHEMERAL_KEY_DEV_CODE
+            assert !boot.warnings[0].message.contains("0123456789abcdef")
+            let expected: [u8; 32] = std.crypto.sha256(std.bytes.of_str("0123456789abcdef0123456789abcdef"))
+            assert boot.material.keys[0].bytes == expected
+        },
+        .Err(e) => {
+            let _ = e
+            assert false
+        },
+    }
+}
+
+test "bootstrap prod and dev reject crypto memory and prod fails closed" {
+    let env = bt_env_map()
+    env.insert("KARDIO_SECRET_KEY", "prod-secret-value-0123456789abcdef")
+    let files = bt_file_map()
+    let missing = bootstrap_crypto_material_with("prod", "live", [], env, files, [])
+    assert bt_err_code(missing) == BOOTSTRAP_SECRET_MISSING_CODE
+    let prod_memory = bootstrap_crypto_material_with("prod", "memory", ["env:KARDIO_SECRET_KEY"], env, files, [])
+    assert bt_err_code(prod_memory) == BOOTSTRAP_CRYPTO_MEMORY_CODE
+    let dev_memory = bootstrap_crypto_material_with("dev", "memory", [], env, files, [])
+    assert bt_err_code(dev_memory) == BOOTSTRAP_CRYPTO_MEMORY_CODE
+    // Valid prod reference resolves into a live key ring.
+    let ok = bootstrap_crypto_material_with("prod", "live", ["env:KARDIO_SECRET_KEY"], env, files, [])
+    assert bt_err_code(ok) == "ok"
+}
+
+test "bootstrap test profile selects deterministic memory and never ephemeral" {
+    let res = bootstrap_crypto_material_with("test", "live", [], bt_env_map(), bt_file_map(), [])
+    match res {
+        .Ok(boot) => {
+            assert boot.profile == "test"
+            assert boot.crypto_layer == "memory"
+            assert !boot.ephemeral
+            assert boot.active_key_id == CRYPTO_MEMORY_KEY_ID
+            assert boot.material.keys.is_empty()
+            assert boot.warnings.is_empty()
+        },
+        .Err(e) => {
+            let _ = e
+            assert false
+        },
+    }
+    let with_memory = bootstrap_crypto_material_with("test", "memory", ["env:MISSING"], bt_env_map(), bt_file_map(), [])
+    assert bt_err_code(with_memory) == "ok"
+}
+
+test "bootstrap live key material round trips hmac and aead operations" {
+    let (env, files) = bt_prod_refs("production-secret-value-0123456789")
+    let res = bootstrap_crypto_material_with("prod", "live", ["env:KARDIO_SECRET_KEY"], env, files, [])
+    let boot = match res {
+        .Ok(b) => b,
+        .Err(_) => {
+            assert false
+            BootstrapCrypto {
+                profile: "prod".clone(),
+                crypto_layer: "live".clone(),
+                ephemeral: false,
+                active_key_id: "key-0".clone(),
+                material: CryptoKeyMaterial { keys: [] },
+                warnings: [],
+            }
+        },
+    }
+    let material = boot.material
+    let active = boot.active_key_id.clone()
+    provide { Crypto.Live(material), std.sys.Random.Fixed } {
+        let data = std.bytes.of_str("bootstrap-hmac-data")
+        let tag = Crypto.hmac_sign(active, data)?
+        assert tag.len() == 32u64
+        assert Crypto.hmac_verify(active, data, tag)
+        assert !Crypto.hmac_verify(active, data, [0u8; 32])
+        let plain = std.bytes.of_str("bootstrap-aead-plaintext")
+        let aad = std.bytes.of_str("bootstrap-aad")
+        let sealed = Crypto.seal(active, aad, plain)?
+        let opened = Crypto.open(active, aad, sealed.clone())?
+        assert opened == plain
+        let tampered = sealed.clone()
+        tampered[0] = 9u8
+        let opened_bad = try Crypto.open(active, aad, tampered)
+        assert opened_bad.is_err()
+    }
+}

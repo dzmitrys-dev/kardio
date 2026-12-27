@@ -3073,6 +3073,316 @@ pub fn deploy_checks(root: str, config: ProjectConfig) -> Vec<Diagnostic> needs 
 /// Kardio's own check rules over the project tree: route table validity,
 /// layout conventions, and app-mode artifact rejection. Returns error
 /// diagnostics (warnings come from `tls_warnings`).
+/// Version-marker info parsed from `app/startup.blood` `contract_version()`.
+priv struct CkStartupVersion {
+    found_fn: bool,
+    uses_constant: bool,
+    literal: str,
+    line: u64,
+}
+
+priv fn ck_package_entry(text: str) -> Option<str> {
+    for raw in text.lines() {
+        let t = raw.trim()
+        if t.starts_with("entry") {
+            let colon = try {
+                t.find(":")?
+            } catch {
+                NotFound { .. } => 999999999,
+            }
+            if colon < t.len() {
+                match ck_first_quoted(t[colon + 1u64..].clone()) {
+                    .Some(v) => return .Some(v),
+                    .None => {},
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn ck_startup_version_info(text: str) -> CkStartupVersion {
+    let info = CkStartupVersion { found_fn: false, uses_constant: false, literal: "", line: 0u64 }
+    let line_no: u64 = 0
+    let in_fn: bool = false
+    let seen: u64 = 0
+    for raw in text.lines() {
+        line_no += 1u64
+        let t = raw.trim()
+        if !info.found_fn && t.contains("fn contract_version") {
+            info.found_fn = true
+            in_fn = true
+            continue
+        }
+        if in_fn {
+            if t.contains("kardio.STARTUP_CONTRACT_VERSION") {
+                info.uses_constant = true
+                break
+            }
+            if info.literal.len() == 0u64 && t.contains("\"") {
+                match ck_first_quoted(t) {
+                    .Some(v) => {
+                        info.literal = v.clone()
+                        info.line = line_no
+                    },
+                    .None => {},
+                }
+            }
+            if t.contains("}") {
+                break
+            }
+            seen += 1u64
+            if seen > 8u64 {
+                break
+            }
+        }
+    }
+    info
+}
+
+priv fn ck_startup_diag(
+    code: str,
+    message: str,
+    file: str,
+    line: u64,
+    expected: Vec<str>,
+    found: Vec<str>,
+    missing: Vec<str>,
+    hint: str,
+    patch: Option<Patch>,
+) -> Diagnostic {
+    Diagnostic {
+        code: code.clone(),
+        severity: .Error,
+        message: message.clone(),
+        file: file.clone(),
+        line: if line == 0u64 { 1u64 } else { line },
+        column: 1u64,
+        symbol: .None,
+        contract: .Some(ck_contract(.Mode, expected, found, missing, [])),
+        hint: .Some(hint.clone()),
+        patch: patch.clone(),
+    }
+}
+
+/// Runtime/bootstrap checks (D-31): `[server] runtime = "generated" | "custom"`
+/// validation, generated server entry requirement in generated mode, and
+/// `app/startup.blood` `kardio.Startup` contract/version-marker validation
+/// (stale/older version fails with a verified patch when mechanical).
+/// Projects with no generated runtime artifacts (neither app/startup.blood nor
+/// app/generated/server.blood nor a generated package entry) are legacy/partial
+/// fixtures and are not flagged.
+priv fn ck_startup_runtime_diags(root: str, config: ProjectConfig) -> Vec<Diagnostic> needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+    let diags: Vec<Diagnostic> = []
+    let runtime = config.runtime.clone()
+    let startup_opt = ck_read(root, "app/startup.blood")?
+    let server_exists = std.sys.Fs.exists(std.path.join(root, "app/generated/server.blood"))?
+    let pkg_opt = ck_read(root, "package.blood")?
+    let entry_opt: Option<str> = match pkg_opt.clone() {
+        .Some(p) => ck_package_entry(p),
+        .None => .None,
+    }
+    let managed: bool = runtime == "generated" && (startup_opt.is_some() || server_exists || entry_opt == .Some("app.generated.server.main"))
+    let expected_startup: Vec<str> = ["kardio.Startup layer with contract_version() and configure()"]
+    let expected_version: Vec<str> = ["kardio.STARTUP_CONTRACT_VERSION (\"1\")"]
+
+    if runtime == "custom" {
+        match pkg_opt.clone() {
+            .None => {
+                diags.push(ck_startup_diag(
+                    CODE_STARTUP_INVALID_ENTRY.clone(),
+                    "custom runtime requires package.blood with an app-owned entry",
+                    "package.blood",
+                    1u64,
+                    ["package.blood with an app-owned entry"],
+                    ["missing package.blood"],
+                    ["package.blood"],
+                    "Set [server] runtime = \"custom\" only after adding a package.blood with an app-owned entry (for example app.server.main).",
+                    .None,
+                ))
+            },
+            .Some(pkg) => {
+                match entry_opt.clone() {
+                    .None => {
+                        diags.push(ck_startup_diag(
+                            CODE_STARTUP_INVALID_ENTRY.clone(),
+                            "custom runtime requires an app-owned package.blood entry",
+                            "package.blood",
+                            1u64,
+                            ["app-owned package.blood entry"],
+                            ["no entry"],
+                            ["entry"],
+                            "Add `entry: \"app.server.main\"` (your app-owned entry) to package.blood, or set [server] runtime = \"generated\".",
+                            .None,
+                        ))
+                    },
+                    .Some(entry) => {
+                        let _ = pkg
+                        if entry == "app.generated.server.main" {
+                            diags.push(ck_startup_diag(
+                                CODE_STARTUP_INVALID_ENTRY.clone(),
+                                "custom runtime requires an app-owned package.blood entry, not app.generated.server.main",
+                                "package.blood",
+                                1u64,
+                                ["app-owned package.blood entry"],
+                                [entry.clone()],
+                                ["entry"],
+                                "Point package.blood `entry` at your own main, or set [server] runtime = \"generated\".",
+                                .None,
+                            ))
+                        }
+                    },
+                }
+            },
+        }
+        match startup_opt.clone() {
+            .Some(_) => {},
+            .None => {
+                diags.push(ck_startup_diag(
+                    CODE_STARTUP_INVALID_CONTRACT.clone(),
+                    "custom runtime requires app/startup.blood implementing kardio.Startup",
+                    "app/startup.blood",
+                    1u64,
+                    expected_startup,
+                    ["missing app/startup.blood"],
+                    ["app/startup.blood"],
+                    "Add app/startup.blood with `pub layer Layers: kardio.Startup` returning kardio.STARTUP_CONTRACT_VERSION from contract_version().",
+                    .None,
+                ))
+            },
+        }
+    } else if managed {
+        if !server_exists {
+            diags.push(ck_startup_diag(
+                CODE_STARTUP_INVALID_ENTRY.clone(),
+                "generated runtime requires app/generated/server.blood",
+                "app/generated/server.blood",
+                1u64,
+                ["app/generated/server.blood"],
+                ["missing"],
+                ["app/generated/server.blood"],
+                "Run `kardio gen` or `kardio sync` to regenerate the generated server entry, or set [server] runtime = \"custom\" with your own entry.",
+                .None,
+            ))
+        }
+        match pkg_opt.clone() {
+            .Some(_) => match entry_opt.clone() {
+                .None => {
+                    diags.push(ck_startup_diag(
+                        CODE_STARTUP_INVALID_ENTRY.clone(),
+                        "generated runtime requires package.blood entry app.generated.server.main",
+                        "package.blood",
+                        1u64,
+                        ["app.generated.server.main"],
+                        ["no entry"],
+                        ["entry"],
+                        "Set `entry: \"app.generated.server.main\"` in package.blood or rename the entry to match the generated server.",
+                        .None,
+                    ))
+                },
+                .Some(entry) => {
+                    if entry != "app.generated.server.main" {
+                        diags.push(ck_startup_diag(
+                            CODE_STARTUP_INVALID_ENTRY.clone(),
+                            "generated runtime requires package.blood entry app.generated.server.main",
+                            "package.blood",
+                            1u64,
+                            ["app.generated.server.main"],
+                            [entry.clone()],
+                            ["entry"],
+                            "Set `entry: \"app.generated.server.main\"` in package.blood, or set [server] runtime = \"custom\" and keep your own entry.",
+                            .None,
+                        ))
+                    }
+                },
+            },
+            .None => {},
+        }
+        match startup_opt.clone() {
+            .Some(_) => {},
+            .None => {
+                diags.push(ck_startup_diag(
+                    CODE_STARTUP_INVALID_CONTRACT.clone(),
+                    "generated runtime requires app/startup.blood implementing kardio.Startup",
+                    "app/startup.blood",
+                    1u64,
+                    expected_startup,
+                    ["missing app/startup.blood"],
+                    ["app/startup.blood"],
+                    "Add app/startup.blood with `pub layer Layers: kardio.Startup` returning kardio.STARTUP_CONTRACT_VERSION from contract_version().",
+                    .None,
+                ))
+            },
+        }
+    }
+
+    match startup_opt.clone() {
+        .Some(text) => {
+            let has_layer: bool = text.contains("kardio.Startup") && text.contains("layer Layers")
+            let has_version: bool = text.contains("fn contract_version")
+            let has_configure: bool = text.contains("fn configure")
+            if !has_layer || !has_version || !has_configure {
+                diags.push(ck_startup_diag(
+                    CODE_STARTUP_INVALID_CONTRACT.clone(),
+                    "app/startup.blood does not implement the kardio.Startup contract",
+                    "app/startup.blood",
+                    1u64,
+                    expected_startup,
+                    ["incomplete kardio.Startup layer"],
+                    ["pub layer Layers: kardio.Startup with contract_version() and configure()"],
+                    "Implement `pub layer Layers: kardio.Startup` with `contract_version()` and pass-through `configure(move spec: kardio.ServerSpec) -> kardio.ServerSpec`.",
+                    .None,
+                ))
+            } else {
+                let info = ck_startup_version_info(text)
+                if info.uses_constant {
+                    // Fresh template marker matches kardio.STARTUP_CONTRACT_VERSION.
+                } else if info.literal.len() == 0u64 {
+                    diags.push(ck_startup_diag(
+                        CODE_STARTUP_INVALID_CONTRACT.clone(),
+                        "app/startup.blood contract_version() has no readable version marker",
+                        "app/startup.blood",
+                        if info.line == 0u64 { 1u64 } else { info.line },
+                        expected_version,
+                        ["unreadable"],
+                        ["1"],
+                        "Return kardio.STARTUP_CONTRACT_VERSION from contract_version().",
+                        .None,
+                    ))
+                } else if info.literal != kardio.STARTUP_CONTRACT_VERSION {
+                    let edited_opt = ck_replace_span(text, info.line, info.line, "kardio.STARTUP_CONTRACT_VERSION")
+                    let patch: Option<Patch> = match edited_opt {
+                        .Some(edited) => make_verified_patch(text, edited, "app/startup.blood"),
+                        .None => .None,
+                    }
+                    let message = "app/startup.blood contract_version() is stale; expected "
+                    message.push(kardio.STARTUP_CONTRACT_VERSION)
+                    let message2 = message.clone()
+                    message2.push(" but found \"")
+                    message2.push(info.literal)
+                    message2.push("\"")
+                    let hint = "Update contract_version() to return kardio.STARTUP_CONTRACT_VERSION or \""
+                    hint.push(kardio.STARTUP_CONTRACT_VERSION)
+                    hint.push("\".")
+                    diags.push(ck_startup_diag(
+                        CODE_STARTUP_INVALID_CONTRACT.clone(),
+                        message2,
+                        "app/startup.blood",
+                        info.line,
+                        expected_version,
+                        [info.literal.clone()],
+                        [kardio.STARTUP_CONTRACT_VERSION.clone()],
+                        hint,
+                        patch,
+                    ))
+                }
+            }
+        },
+        .None => {},
+    }
+    diags
+}
+
 pub fn own_checks(root: str, config: ProjectConfig) -> Vec<Diagnostic> needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
     let diags: Vec<Diagnostic> = []
     let files = walk_project_files(root)?
@@ -3502,6 +3812,9 @@ pub fn own_checks(root: str, config: ProjectConfig) -> Vec<Diagnostic> needs { s
         }
     }
     for d in validate_secret_refs(root)? {
+        diags.push(d.clone())
+    }
+    for d in ck_startup_runtime_diags(root, config)? {
         diags.push(d.clone())
     }
 

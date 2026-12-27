@@ -59,6 +59,16 @@ tests/channels/      realtime mode: <name>_model_tests.blood pkg/verify companio
 App mode: `{{mode}}` (fullstack is the default; `api` omits views/assets/SEO/forms/sessions/admin; auth/authz stay enabled in both modes).
 Data-access style: `{{db_style}}` (`mapper` default or optional `active_record`).
 
+Runtime startup: generated mode uses the manifest-tracked `app/generated/server.blood` entry
+(`entry: "app.generated.server.main"` in `package.blood`) which loads `kardio.toml`, resolves
+`[security] secret_refs` once at startup into `Crypto.Live` (dev may generate one ephemeral key
+with a warning; prod fails closed), provides layers and calls `kardio.Http.run`.
+`[server] runtime = "custom"` selects your own `package.blood` entry instead (the generated
+server is not required). `app/startup.blood` implements the versioned `kardio.Startup` layer
+(`contract_version()` matching `kardio.STARTUP_CONTRACT_VERSION`); it is user-owned, never
+manifest-tracked and injected into the generated server's provide list. `app/generated/routes.blood`
+and `app/generated/http_helpers.blood` are regenerable (`kardio gen`/`sync`); never hand-edit them.
+
 ## Routes
 
 `app/routes.blood` is the only route table and names only method/kind, path and handler (DX-01):
@@ -100,11 +110,14 @@ stream "/orders/:id/events" => order_events
 - `[server.limits]` holds framework hardening defaults; optional `limits { ... }` blocks inside
   groups and targeted `limits <verb> "<path>" { ... }` blocks override them per route. For every
   numeric cap/timeout, `0` means explicitly disabled/unbounded, never a hidden default.
-- Build/runtime config (planned): `[app] base_url`, `[server] runtime = "generated" | "custom"`,
+- Runtime config: `[app] base_url`, `[server] runtime = "generated" | "custom"`,
   `allowed_hosts`/`allowed_origins`/`trusted_proxy_cidrs`, `[security] secret_refs` (`env:VAR` /
   `file:/path` references only; literal secrets are rejected; prod references
   `env:KARDIO_SECRET_KEY`) and `[security] crypto = "live"` (`"memory"` is test-only),
   `[channels] mode = "basic" | "realtime"` and production `adapter = "postgres"`.
+  `runtime = "custom"` opts out of the generated server and validates the user-owned entry and
+  `app/startup.blood` contract in `kardio check`; deprecated/removed surfaces warn (exit 0) or
+  fail with a verified patch (exit 1).
 
 ## Canonical style
 

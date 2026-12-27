@@ -108,9 +108,16 @@ priv fn ct_append(root: str, rel: str, extra: str) needs { std.sys.Fs } fails { 
     ct_write(root, rel, current)?
 }
 
+priv fn ct_detach_kardio(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let pkg = "Package {\n    name: \"myapp\"\n    version: \"0.1.0\"\n    entry: \"app.generated.server.main\"\n    unloaded: [\"app/routes.blood\", \"app/models\", \"app/jobs\", \"app/startup.blood\", \"app/generated/routes.blood\", \"app/generated/server.blood\", \"app/generated/http_helpers.blood\", \"tests/smoke_tests.blood\"]\n}\n"
+    ct_write(root, "package.blood", pkg)?
+    ct_write(root, "tests/prelude.blood", "namespace app.tests\n\npub bundle TestEnv = { std.sys.Clock.Fixed, std.sys.MemFs }\n")?
+}
+
 priv fn ct_new_app(tpath: str, mode: AppMode) -> str needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
     let root = std.path.join(tpath, "myapp")
     let _ = run_new(root, "myapp", mode, "sqlite", false)?
+    ct_detach_kardio(root)?
     root
 }
 
@@ -1040,6 +1047,51 @@ test "phase 2 diagnostics keep strict schema v1 sorting and contracts" {
             }
             i += 1u64
         }
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "check validates generated startup contract and custom runtime opt-out" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-check")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = ct_new_app(t.path(), .Fullstack)?
+        let cfg = load_config(root)?
+        assert cfg.runtime == "generated"
+        let clean = own_checks(root, cfg)?
+        assert ct_count(clean, CODE_STARTUP_INVALID_CONTRACT) == 0u64
+        assert ct_count(clean, CODE_STARTUP_INVALID_ENTRY) == 0u64
+        // Stale startup contract version is diagnosed with a verified patch.
+        let startup = ct_read(root, "app/startup.blood")?
+        let tampered = startup.replace(
+            "    fn contract_version() -> str {\n        kardio.STARTUP_CONTRACT_VERSION\n    }",
+            "    fn contract_version() -> str {\n        \"0\"\n    }",
+        )
+        ct_write(root, "app/startup.blood", tampered)?
+        let bad = own_checks(root, cfg)?
+        let diag = ct_find(bad, CODE_STARTUP_INVALID_CONTRACT)
+        assert diag.severity == .Error
+        assert ct_count(bad, CODE_STARTUP_INVALID_CONTRACT) == 1u64
+        let patch = ct_patch_diff(diag)
+        let fixed = ct_apply(tampered, patch)
+        assert fixed.contains("kardio.STARTUP_CONTRACT_VERSION")
+        ct_write(root, "app/startup.blood", fixed)?
+        let rechecked = own_checks(root, cfg)?
+        assert ct_count(rechecked, CODE_STARTUP_INVALID_CONTRACT) == 0u64
+        // Generated mode rejects a non-generated package entry.
+        ct_write(root, "package.blood", "Package {\n    name: \"myapp\"\n    version: \"0.1.0\"\n    entry: \"app.custom.main\"\n}\n")?
+        let wrong_entry = own_checks(root, cfg)?
+        assert ct_count(wrong_entry, CODE_STARTUP_INVALID_ENTRY) >= 1u64
+        // Custom runtime accepts an app-owned entry without the generated server.
+        let toml_text = ct_read(root, "kardio.toml")?
+        let custom_toml = toml_text.replace("runtime = \"generated\"", "runtime = \"custom\"")
+        ct_write(root, "kardio.toml", custom_toml)?
+        ct_write(root, "package.blood", "Package {\n    name: \"myapp\"\n    version: \"0.1.0\"\n    entry: \"app.server.main\"\n}\n")?
+        let custom_cfg = load_config(root)?
+        assert custom_cfg.runtime == "custom"
+        let custom = own_checks(root, custom_cfg)?
+        assert ct_count(custom, CODE_STARTUP_INVALID_ENTRY) == 0u64
+        assert ct_count(custom, CODE_STARTUP_INVALID_CONTRACT) == 0u64
         // temp dir cleaned by the deferred close above
     }
 }

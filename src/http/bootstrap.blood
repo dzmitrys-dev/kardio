@@ -1,0 +1,262 @@
+namespace kardio
+
+/// Startup-only failure from bootstrap (secret resolution, config loading,
+/// profile crypto selection). `code` matches the stable CLI/check code areas
+/// (`kardio::security::*`, `kardio::config::*`); `message` never contains a
+/// resolved secret value, environment value or raw key material.
+@derive(Show, Eq)
+pub struct BootstrapError {
+    pub code: str,
+    pub message: str,
+}
+
+/// Startup-only warning (currently the dev ephemeral-key notice). Messages
+/// never include key material.
+@derive(Show, Eq)
+pub struct BootstrapWarning {
+    pub code: str,
+    pub message: str,
+}
+
+/// Result of startup bootstrap: the resolved active key id and the
+/// ordered key ring for `Crypto.Live`. `crypto_layer` is `"live"` for prod/dev
+/// (the generated server provides only `Crypto.Live`) and `"memory"` for the
+/// deterministic `test` profile (provided by `tests/prelude.blood`, never an
+/// ephemeral key). `material` contains no secret values that can be logged
+/// (key material is never formatted by `Crypto` operations).
+pub struct BootstrapCrypto {
+    pub profile: str,
+    pub crypto_layer: str,
+    pub ephemeral: bool,
+    pub active_key_id: str,
+    pub material: kardio.CryptoKeyMaterial,
+    pub warnings: Vec<BootstrapWarning>,
+}
+
+/// Stable code for `[security] crypto = "memory"` rejected outside the test
+/// profile (shared with `kardio check --deploy`).
+pub const BOOTSTRAP_CRYPTO_MEMORY_CODE: str = "kardio::security::crypto_memory_in_prod"
+/// Stable code for an invalid/literal secret reference.
+pub const BOOTSTRAP_INVALID_SECRET_REF_CODE: str = "kardio::config::invalid_secret_ref"
+/// Stable code for a missing/unresolved secret source.
+pub const BOOTSTRAP_SECRET_MISSING_CODE: str = "kardio::security::secret_missing"
+/// Stable code for an empty/short/placeholder production secret.
+pub const BOOTSTRAP_SECRET_PLACEHOLDER_CODE: str = "kardio::security::secret_placeholder"
+/// Stable code for the dev ephemeral-key warning.
+pub const BOOTSTRAP_EPHEMERAL_KEY_DEV_CODE: str = "kardio::security::ephemeral_key_dev"
+
+priv fn boot_error(code: str, message: str) -> BootstrapError {
+    BootstrapError { code: code.clone(), message: message.clone() }
+}
+
+/// Same placeholder/short-value rule as `kardio check --deploy`: values under
+/// 32 bytes or matching common placeholders are rejected. Never returns or
+/// echoes the value.
+priv fn boot_secret_placeholder(value: Vec<u8>) -> bool {
+    if value.len() < 32u64 {
+        return true
+    }
+    let parsed = try {
+        (std.text.from_utf8(value)?, true)
+    } catch {
+        std.Malformed { .. } => ("", false),
+    }
+    if !parsed.1 {
+        return false
+    }
+    let trimmed = parsed.0.trim().clone()
+    if trimmed.len() < 32u64 {
+        return true
+    }
+    let lower = std.text.ascii_lower_str(trimmed)
+    lower == "change-me" || lower == "changeme" || lower == "change_me" || lower == "example" || lower == "test" || lower == "placeholder" || lower == "secret"
+}
+
+priv fn boot_key_id(index: u64) -> str {
+    let out = "key-"
+    std.text.push_u64(mut out, index)
+    out
+}
+
+priv fn boot_key_from_secret(index: u64, value: Vec<u8>) -> kardio.CryptoKey {
+    let digest: [u8; 32] = std.crypto.sha256(value)
+    kardio.CryptoKey { key_id: boot_key_id(index), bytes: digest }
+}
+
+priv fn boot_dev_ephemeral(value: Vec<u8>) -> kardio.CryptoKey {
+    let digest: [u8; 32] = std.crypto.sha256(value)
+    kardio.CryptoKey { key_id: "dev-ephemeral", bytes: digest }
+}
+
+/// Pure bootstrap core with injected env/file lookups and ephemeral key bytes
+/// (deterministic tests). Rules:
+/// - `test` profile selects deterministic `Crypto.Memory` (never ephemeral).
+/// - `prod`/`dev` reject `[security] crypto = "memory"` fail-closed (D-30).
+/// - `prod` requires at least one `secret_refs` entry and resolves every entry
+///   in declaration order once (entry 0 is active `key-0`).
+/// - `dev` with no refs generates one ephemeral key and one
+///   `kardio::security::ephemeral_key_dev` warning; refs are resolved like prod.
+/// - Only `env:VAR` and `file:/path` refs are accepted; literals/missing/
+///   placeholder/short values fail closed with the stable check codes.
+pub fn bootstrap_crypto_material_with(
+    profile: str,
+    crypto_setting: str,
+    refs: Vec<str>,
+    env_lookup: Map<str, str>,
+    file_lookup: Map<str, Vec<u8>>,
+    ephemeral_key: Vec<u8>,
+) -> Result<BootstrapCrypto, BootstrapError> {
+    let prof = std.text.ascii_lower_str(profile.trim())
+    if prof == "test" {
+        return Result.Ok(BootstrapCrypto {
+            profile: prof.clone(),
+            crypto_layer: "memory",
+            ephemeral: false,
+            active_key_id: CRYPTO_MEMORY_KEY_ID.clone(),
+            material: kardio.CryptoKeyMaterial { keys: [] },
+            warnings: [],
+        })
+    }
+    if crypto_setting == "memory" {
+        return Result.Err(boot_error(
+            BOOTSTRAP_CRYPTO_MEMORY_CODE,
+            "[security] crypto = \"memory\" is test-only and rejected for production/dev startup",
+        ))
+    }
+    if refs.is_empty() {
+        if prof == "prod" {
+            return Result.Err(boot_error(
+                BOOTSTRAP_SECRET_MISSING_CODE,
+                "production profile requires at least one [security] secret_refs entry",
+            ))
+        }
+        let keys: Vec<kardio.CryptoKey> = [boot_dev_ephemeral(ephemeral_key)]
+        let warnings: Vec<BootstrapWarning> = [BootstrapWarning {
+            code: BOOTSTRAP_EPHEMERAL_KEY_DEV_CODE.clone(),
+            message: "dev profile has no [security] secret_refs; generated an ephemeral key (not persisted)",
+        }]
+        return Result.Ok(BootstrapCrypto {
+            profile: prof.clone(),
+            crypto_layer: "live",
+            ephemeral: true,
+            active_key_id: "dev-ephemeral",
+            material: kardio.CryptoKeyMaterial { keys },
+            warnings,
+        })
+    }
+    let keys: Vec<kardio.CryptoKey> = []
+    let index: u64 = 0
+    for raw in refs {
+        match kardio.cli.parse_secret_ref(raw) {
+            .None => return Result.Err(boot_error(
+                BOOTSTRAP_INVALID_SECRET_REF_CODE,
+                "invalid [security] secret_refs entry: expected env:VAR or file:/path",
+            )),
+            .Some(parsed) => {
+                match kardio.cli.resolve_secret_ref_with(parsed, env_lookup, file_lookup) {
+                    .Err(err) => return Result.Err(boot_error(err.code, err.message)),
+                    .Ok(bytes) => {
+                        if boot_secret_placeholder(bytes) {
+                            return Result.Err(boot_error(
+                                BOOTSTRAP_SECRET_PLACEHOLDER_CODE,
+                                "secret resolves to an empty, placeholder, or short value (minimum 32 bytes)",
+                            ))
+                        }
+                        keys.push(boot_key_from_secret(index, bytes))
+                        index += 1u64
+                    },
+                }
+            },
+        }
+    }
+    Result.Ok(BootstrapCrypto {
+        profile: prof.clone(),
+        crypto_layer: "live",
+        ephemeral: false,
+        active_key_id: boot_key_id(0u64),
+        material: kardio.CryptoKeyMaterial { keys },
+        warnings: [],
+    })
+}
+
+/// Startup-only secret resolution called from the generated `main` (never from
+/// shareable layers or handlers): reads `std.sys.Env`/`std.sys.Fs` for
+/// `secret_refs` once and returns `CryptoKeyMaterial` for `Crypto.Live`.
+/// `dev` with no refs draws one 32-byte CSPRNG ephemeral key; `prod` missing/
+/// placeholder/literal refs fail closed with typed stable codes.
+pub fn bootstrap_crypto_material(
+    profile: str,
+    crypto_setting: str,
+    refs: Vec<str>,
+) -> Result<BootstrapCrypto, BootstrapError> needs { std.sys.Env, std.sys.Fs, std.sys.Random } {
+    let env_lookup: Map<str, str> = Map.new()
+    let file_lookup: Map<str, Vec<u8>> = Map.new()
+    let prof = std.text.ascii_lower_str(profile.trim())
+    let needs_ephemeral: bool = prof != "test" && prof != "prod" && refs.is_empty()
+    for raw in refs.clone() {
+        match kardio.cli.parse_secret_ref(raw) {
+            .Some(kardio.cli.SecretRef.Env { var }) => {
+                match std.sys.Env.var(var) {
+                    .Some(value) => env_lookup.insert(var.clone(), value),
+                    .None => {},
+                }
+            },
+            .Some(kardio.cli.SecretRef.File { path }) => {
+                let normalized = std.path.normalize(path)
+                let paths: Vec<str> = if normalized == path { [path.clone()] } else { [normalized.clone(), path.clone()] }
+                for p in paths {
+                    let exists: (bool, bool) = try {
+                        (std.sys.Fs.exists(p)?, true)
+                    } catch {
+                        std.sys.IoError { .. } => (false, false),
+                    }
+                    if exists.1 && exists.0 {
+                        let read: (Vec<u8>, bool) = try {
+                            (std.sys.Fs.read(p)?, true)
+                        } catch {
+                            std.sys.IoError { .. } => ([], false),
+                        }
+                        if read.1 {
+                            file_lookup.insert(p.clone(), read.0)
+                        }
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+    let ephemeral: Vec<u8> = if needs_ephemeral {
+        let generated: (Vec<u8>, bool) = try {
+            (std.sys.Random.bytes(32u64)?, true)
+        } catch {
+            std.os.Errno { .. } => ([], false),
+        }
+        if !generated.1 {
+            return Result.Err(boot_error(BOOTSTRAP_SECRET_MISSING_CODE, "failed to generate the dev ephemeral key"))
+        }
+        generated.0
+    } else {
+        []
+    }
+    bootstrap_crypto_material_with(prof, crypto_setting, refs, env_lookup, file_lookup, ephemeral)
+}
+
+/// Startup-only effective config loader (reads `kardio.toml` through the one
+/// shared resolver; callers never parse config in shareable layers). Errors
+/// map to `BootstrapError` with the underlying stable code; secret values are
+/// not involved.
+pub fn load_startup_config(root: str) -> Result<kardio.cli.EffectiveConfig, BootstrapError> needs { std.sys.Fs } {
+    let result: Result<kardio.cli.EffectiveConfig, BootstrapError> = try {
+        Result.Ok(kardio.cli.load_effective_config(root, Option.None)?)
+    } catch {
+        kardio.cli.CliError { kind: _, code, message, hint: _ } => Result.Err(BootstrapError {
+            code: code.clone(),
+            message: message.clone(),
+        }),
+        std.sys.IoError { .. } => Result.Err(BootstrapError {
+            code: "kardio::config::invalid",
+            message: "failed to read kardio.toml at startup",
+        }),
+    }
+    result
+}

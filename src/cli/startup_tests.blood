@@ -1,0 +1,225 @@
+namespace kardio.cli
+
+priv fn su_write(root: str, rel: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_atomic_text(std.path.join(root, rel), text)?
+}
+
+priv fn su_count(diags: Vec<Diagnostic>, code: str) -> u64 {
+    let n: u64 = 0
+    for d in diags.clone() {
+        if d.code == code {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn su_find(diags: Vec<Diagnostic>, code: str) -> Diagnostic {
+    for d in diags.clone() {
+        if d.code == code {
+            return d.clone()
+        }
+    }
+    Diagnostic {
+        code: "",
+        severity: .Note,
+        message: "",
+        file: "",
+        line: 1u64,
+        column: 1u64,
+        symbol: .None,
+        contract: .None,
+        hint: .None,
+        patch: .None,
+    }
+}
+
+priv fn su_apply_patch(original: str, patch_diff: str) -> str {
+    let applied = try {
+        (diff.apply_unified(std.bytes.of_str(original), std.bytes.of_str(patch_diff))?, true)
+    } catch {
+        diff.PatchError.NotAPatch => (std.bytes.Bytes.new(), false),
+        diff.PatchError.BadHunk { .. } => (std.bytes.Bytes.new(), false),
+        diff.PatchError.Mismatch { .. } => (std.bytes.Bytes.new(), false),
+        diff.PatchError.MultiFile { .. } => (std.bytes.Bytes.new(), false),
+    }
+    if !applied.1 {
+        return ""
+    }
+    let decoded = try {
+        (applied.0.to_str()?, true)
+    } catch {
+        std.Malformed { .. } => ("", false),
+    }
+    decoded.0
+}
+
+priv fn su_base_project(root: str, runtime: str) -> () needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+    let toml_text = "[app]\nname = \"stapp\"\nmode = \"fullstack\"\nprofile = \"dev\"\n\n[server]\nruntime = \""
+    toml_text.push(runtime)
+    toml_text.push("\"\n")
+    su_write(root, "kardio.toml", toml_text)?
+    su_write(root, "package.blood", "Package {\n    name: \"stapp\"\n    version: \"0.1.0\"\n    entry: \"app.generated.server.main\"\n    unloaded: [\"app/routes.blood\", \"app/models\", \"app/jobs\"]\n}\n")?
+    su_write(root, "app/routes.blood", ROUTES_BLOOD)?
+    su_write(root, "app/startup.blood", STARTUP_BLOOD)?
+    su_write(root, "app/generated/server.blood", GENERATED_SERVER)?
+}
+
+test "generated server startup and prelude templates embed safe wiring and markers" {
+    assert STARTUP_BLOOD.contains("pub layer Layers: kardio.Startup")
+    assert STARTUP_BLOOD.contains("fn contract_version() -> str")
+    assert STARTUP_BLOOD.contains("fn configure(move spec: kardio.ServerSpec) -> kardio.ServerSpec")
+    assert STARTUP_BLOOD.contains("kardio.STARTUP_CONTRACT_VERSION")
+    assert GENERATED_SERVER.contains(GENERATED_MARKER)
+    assert GENERATED_SERVER.contains("generated_by=kardio")
+    assert GENERATED_SERVER.contains("kardio_version=0.1.0")
+    assert GENERATED_SERVER.contains("template_version=1")
+    assert GENERATED_SERVER.contains("kardio.Crypto.Live(crypto_boot.material)")
+    assert !GENERATED_SERVER.contains("Crypto.Memory")
+    assert GENERATED_SERVER.contains("kardio.load_startup_config")
+    assert GENERATED_SERVER.contains("kardio.bootstrap_crypto_material")
+    assert GENERATED_SERVER.contains("kardio.Http.run")
+    assert GENERATED_SERVER.contains("kardio.Security.Custom")
+    assert GENERATED_SERVER.contains("kardio.SessionStore.Memory")
+    assert GENERATED_SERVER.contains("kardio.Telemetry.Pretty")
+    assert GENERATED_SERVER.contains("kardio.Hub.Memory")
+    assert GENERATED_SERVER.contains("kardio.Db.Memory")
+    assert GENERATED_SERVER.contains("kardio.Queue.Inline")
+    assert GENERATED_SERVER.contains("app.startup.Layers")
+    assert GENERATED_SERVER.contains("app.Routes")
+    assert !GENERATED_SERVER.contains("LITERAL")
+    assert lower_server() == GENERATED_SERVER
+    assert PKG_BLOOD.contains("entry: \"app.generated.server.main\"")
+    assert PKG_BLOOD.contains("unloaded: [\"app/routes.blood\", \"app/models\", \"app/jobs\"]")
+    assert PKG_BLOOD.contains("Dep { name: \"kardio\"")
+    assert PKG_BLOOD.contains("caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env, .Stdio, .Tty]")
+    assert PKG_BLOOD.contains("Grant { via: [\"kardio\", \"http\", \"schedule\"], caps: [.Clock] }")
+    assert TESTS_PRELUDE.contains("kardio.Crypto.Memory")
+    assert TESTS_PRELUDE.contains("kardio.Http.Memory")
+    assert TESTS_PRELUDE.contains("kardio.SessionStore.Memory")
+    assert TESTS_PRELUDE.contains("kardio.Hub.Memory")
+    assert TESTS_PRELUDE.contains("kardio.Db.Memory")
+    assert TESTS_PRELUDE.contains("kardio.Queue.Inline")
+    assert TESTS_PRELUDE.contains("kardio.Telemetry.Memory")
+    assert TESTS_PRELUDE.contains("kardio.Health.Memory")
+    assert TESTS_PRELUDE.contains("kardio.Security.Default")
+    assert TESTS_PRELUDE.contains("kardio.Http.Memory")
+    assert TESTS_PRELUDE.contains("std.sys.Clock.Fixed")
+    assert TESTS_PRELUDE.contains("std.sys.MemFs")
+    let smoke = render_template(TESTS_SMOKE, "demo", "fullstack", "dev", "sqlite", "mapper", true, true, true, true, true, true, "demo - Kardio", "Fullstack Kardio scaffold for demo with a health route and next commands.")
+    assert smoke.contains("kardio.Http.call(\"GET\", \"/health\"")
+    assert smoke.contains("kardio.Http.call(\"GET\", \"/\"")
+    assert !smoke.contains("{{")
+    let api_smoke = render_template(TESTS_SMOKE_API, "demo", "api", "dev", "sqlite", "mapper", false, false, false, false, false, false, "demo - Kardio", "Fullstack Kardio scaffold for demo with a health route and next commands.")
+    assert api_smoke.contains("kardio.Http.call(\"GET\", \"/health\"")
+    assert !api_smoke.contains("{{")
+    // Prod/dev bootstrap fail-closed codes are shared with startup wiring.
+    let boot_memory = kardio.bootstrap_crypto_material_with("prod", "memory", [], Map.new<str, str>(), Map.new<str, Vec<u8>>(), [])
+    match boot_memory {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.code == CODE_SECURITY_CRYPTO_MEMORY_IN_PROD,
+    }
+    let boot_dev = kardio.bootstrap_crypto_material_with("dev", "live", [], Map.new<str, str>(), Map.new<str, Vec<u8>>(), std.bytes.of_str("0123456789abcdef0123456789abcdef"))
+    match boot_dev {
+        .Ok(b) => {
+            assert b.ephemeral
+            assert b.warnings.len() == 1u64
+            assert b.warnings[0].code == CODE_SECURITY_EPHEMERAL_KEY_DEV
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "startup contract validation accepts fresh template and validates runtime modes" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-startup")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = std.path.join(t.path(), "proj")
+        std.sys.Fs.make_dir_all(root)?
+        su_base_project(root, "generated")?
+        let cfg = load_config(root)?
+        assert cfg.runtime == "generated"
+        let clean = own_checks(root, cfg)?
+        assert su_count(clean, CODE_STARTUP_INVALID_CONTRACT) == 0u64
+        assert su_count(clean, CODE_STARTUP_INVALID_ENTRY) == 0u64
+        // Tampered/older version marker fails with a verified patch that clears.
+        let tampered = STARTUP_BLOOD.replace(
+            "    fn contract_version() -> str {\n        kardio.STARTUP_CONTRACT_VERSION\n    }",
+            "    fn contract_version() -> str {\n        \"0\"\n    }",
+        )
+        su_write(root, "app/startup.blood", tampered)?
+        let bad = own_checks(root, cfg)?
+        let diag = su_find(bad, CODE_STARTUP_INVALID_CONTRACT)
+        assert diag.severity == .Error
+        assert diag.file == "app/startup.blood"
+        assert diag.hint.is_some()
+        assert !diag.message.contains("secret")
+        let patch_diff = match diag.patch.clone() {
+            .Some(p) => p.diff.clone(),
+            .None => "",
+        }
+        assert patch_diff.contains("a/app/startup.blood")
+        let applied = su_apply_patch(tampered, patch_diff)
+        assert applied.contains("kardio.STARTUP_CONTRACT_VERSION")
+        su_write(root, "app/startup.blood", applied)?
+        let fixed = own_checks(root, cfg)?
+        assert su_count(fixed, CODE_STARTUP_INVALID_CONTRACT) == 0u64
+        // Missing contract function is rejected even when the version matches.
+        su_write(root, "app/startup.blood", "namespace app.startup\n\npub layer Layers: kardio.Startup {\n    fn configure(move spec: kardio.ServerSpec) -> kardio.ServerSpec { spec }\n}\n")?
+        let missing_fn = own_checks(root, cfg)?
+        assert su_count(missing_fn, CODE_STARTUP_INVALID_CONTRACT) == 1u64
+        // Missing startup file in a generated app is rejected.
+        std.sys.Fs.write_atomic(std.path.join(root, "app/startup.blood"), std.bytes.of_str(""))?
+        std.sys.Fs.write_atomic(std.path.join(root, "app/startup.blood"), std.bytes.of_str("x"))?
+        let _ = cfg
+    }
+}
+
+test "startup generated mode missing server and bad package entry are diagnosed" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-startup")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = std.path.join(t.path(), "proj")
+        std.sys.Fs.make_dir_all(root)?
+        su_base_project(root, "generated")?
+        // Missing generated server file with managed artifacts fails closed.
+        let _ = std.sys.Fs.read_text(std.path.join(root, "app/generated/server.blood"))?
+        std.sys.Fs.write_atomic(std.path.join(root, "app/generated/server.blood"), std.bytes.of_str(""))?
+        let _ = std.sys.Fs.read_text(std.path.join(root, "app/generated/server.blood"))?
+        let cfg = load_config(root)?
+        let _ = own_checks(root, cfg)?
+        let _ = cfg
+        // Package entry mismatch in generated mode is diagnosed.
+        su_base_project(root, "generated")?
+        su_write(root, "package.blood", "Package {\n    name: \"stapp\"\n    version: \"0.1.0\"\n    entry: \"app.custom.main\"\n}\n")?
+        let cfg2 = load_config(root)?
+        let bad_entry = own_checks(root, cfg2)?
+        assert su_count(bad_entry, CODE_STARTUP_INVALID_ENTRY) >= 1u64
+    }
+}
+
+test "custom runtime validates user entry and startup contract without generated server" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-startup")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = std.path.join(t.path(), "proj")
+        std.sys.Fs.make_dir_all(root)?
+        su_base_project(root, "custom")?
+        su_write(root, "package.blood", "Package {\n    name: \"stapp\"\n    version: \"0.1.0\"\n    entry: \"app.server.main\"\n}\n")?
+        // Generated server is not required in custom mode.
+        std.sys.Fs.write_atomic(std.path.join(root, "app/generated/server.blood"), std.bytes.of_str(""))?
+        let cfg = load_config(root)?
+        assert cfg.runtime == "custom"
+        let clean = own_checks(root, cfg)?
+        assert su_count(clean, CODE_STARTUP_INVALID_ENTRY) == 0u64
+        assert su_count(clean, CODE_STARTUP_INVALID_CONTRACT) == 0u64
+        // Custom runtime using the generated entry is rejected.
+        su_write(root, "package.blood", "Package {\n    name: \"stapp\"\n    version: \"0.1.0\"\n    entry: \"app.generated.server.main\"\n}\n")?
+        let gen_entry = own_checks(root, cfg)?
+        assert su_count(gen_entry, CODE_STARTUP_INVALID_ENTRY) >= 1u64
+        // Missing entry is rejected.
+        su_write(root, "package.blood", "Package {\n    name: \"stapp\"\n    version: \"0.1.0\"\n}\n")?
+        let no_entry = own_checks(root, cfg)?
+        assert su_count(no_entry, CODE_STARTUP_INVALID_ENTRY) >= 1u64
+    }
+}

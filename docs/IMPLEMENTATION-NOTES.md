@@ -894,3 +894,90 @@ All three must pass before a commit.
   `check --deploy` with exit 0; pristine/unconfigured prod fails `secret_missing`/
   `secret_placeholder`, and prod `crypto = "memory"` fails `crypto_memory_in_prod` with a
   patch that clears on recheck.
+
+- **Phase 2 generated startup, bootstrap secrets and Startup extension (Plan 02-19, HTTP-01/HTTP-07;
+  D-29/D-30/D-31/D-32).**
+  - **`kardio.Startup` contract (`src/http/startup.blood`).** `STARTUP_CONTRACT_VERSION = "1"`;
+    `ServerSpec { contract_version, profile, settings: kardio.ServerSettings }` (all fields pub,
+    derives `Show, Eq`); `shareable service Startup` with default pass-through `contract_version()`
+    returning `STARTUP_CONTRACT_VERSION` and `configure(move spec: ServerSpec) -> ServerSpec`
+    returning `spec`; `Startup.Default` is the pass-through layer. New optional hooks must keep
+    defaults so existing startup layers compile; required hook changes bump
+    `STARTUP_CONTRACT_VERSION` and follow the deprecation policy (D-32). Generated
+    `app/generated/server.blood` embeds `STARTUP_CONTRACT_VERSION`, checks
+    `kardio.Startup.contract_version() == kardio.STARTUP_CONTRACT_VERSION` fail-closed (exit 2),
+    and injects `app.startup.Layers` into its outer `provide { ... }`.
+  - **User-owned `app/startup.blood` template.** `namespace app.startup`, `pub layer Layers:
+    kardio.Startup` with `contract_version()` returning `kardio.STARTUP_CONTRACT_VERSION` (or the
+    literal `"1"`) and pass-through `configure`. Never manifest-tracked or overwritten;
+    `kardio check` validates the layer/contract version marker: missing/partial/mismatched
+    version emits `kardio::startup::invalid_contract` (error, hint; stale literal version gets a
+    verified patch updating the return line to `kardio.STARTUP_CONTRACT_VERSION`). Generated
+    `package.blood` uses `entry: "app.generated.server.main"` and
+    `unloaded: ["app/routes.blood", "app/models", "app/jobs"]`; the `kardio` dependency declares
+    caps `.Clock .Fs .Net .Process .Random .Scheduler .Env .Stdio .Tty` and grants for
+    `http -> schedule` (`.Clock`), `http -> tls` (`.Fs`), `http -> tls.io` (`.Fs, .Net`).
+    No `toolchain` auto-download is added.
+  - **`[server] runtime = "generated" | "custom"` (default `"generated"`).** Parsed by
+    `ProjectConfig.runtime` (`load_config`) and the effective-config resolver. Generated mode
+    requires `app/generated/server.blood` and the generated `package.blood` entry (missing server
+    or wrong/missing entry = `kardio::startup::invalid_entry`; hand-edited generated files still
+    fail `kardio::generated::user_edited`). Custom mode validates a non-empty app-owned
+    `package.blood` entry (not `app.generated.server.main`) and still validates
+    `app/startup.blood`; `app/generated/server.blood` is not required. Projects with no generated
+    runtime artifacts (no startup file, no generated server, no generated package entry) are
+    treated as legacy/partial fixtures and are not flagged.
+  - **Startup-only secret resolution (`src/http/bootstrap.blood`).** `[security] secret_refs`
+    entries accept only `env:VAR` (`[A-Za-z_][A-Za-z0-9_]*`, ≤128 bytes) or `file:/path` /
+    `file:relative-path` (non-empty, no NUL/control bytes); literal values are rejected with
+    `kardio::config::invalid_secret_ref` and messages/hints never echo the value. Secrets are
+    resolved once at startup by the generated `main` through injected `std.sys.Env`/`std.sys.Fs`
+    (never inside shareable layers or handlers) using the same `parse_secret_ref` /
+    `resolve_secret_ref_with` seam as `kardio check --deploy`. Resolution preserves reference
+    order: entry 0 is the active key with key id `"key-0"`; later entries are reserved for
+    Phase 5 rotation (`"key-1"`, ...). Each resolved value must be at least 32 bytes and not a
+    placeholder (`change-me`, `changeme`, `change_me`, `example`, `test`, `placeholder`,
+    `secret`); key material is `SHA-256(value)` as a 32-byte `CryptoKey`, and key bytes are never
+    logged, printed or included in error messages. Missing/unresolved refs fail closed with
+    `kardio::security::secret_missing`; empty/short/placeholder prod values fail
+    `kardio::security::secret_placeholder`. In `dev` with an empty `secret_refs` list one
+    32-byte CSPRNG ephemeral key (`"dev-ephemeral"`) is generated and one stable warning
+    `kardio::security::ephemeral_key_dev` is emitted without key material; `prod` with empty
+    refs fails `secret_missing` (never ephemeral). The `test` profile selects deterministic
+    `Crypto.Memory` (`active_key_id = "test"`, empty material, no ephemeral key/warning).
+    `[security] crypto = "memory"` is rejected fail-closed for `prod` and `dev` with
+    `kardio::security::crypto_memory_in_prod`; generated servers provide only
+    `kardio.Crypto.Live(material)` and never reference `Crypto.Memory` (tests provide
+    `Crypto.Memory` through `tests/prelude.blood`).
+  - **Generated server, helpers and layout.** `plan_new` adds `app/startup.blood`,
+    `app/generated/server.blood`, `app/generated/http_helpers.blood`, `app/middleware/.gitkeep`,
+    `app/channels/.gitkeep` and `tests/channels/.gitkeep` (hidden markers keep empty directories
+    while `walk_project_files` skips hidden entries deterministically). `app/generated/server.blood`
+    is thin: it loads the effective profile via `kardio.load_startup_config(".")`, calls
+    `kardio.Startup.configure`, resolves secrets through `kardio.bootstrap_crypto_material`,
+    provides `app.Routes`, `Crypto.Live`, `Security.Custom`, `Telemetry.Pretty`,
+    `SessionStore.Memory`, `Hub.Memory`, `Db.Memory`, `Queue.Inline` under
+    `std.sys.Host`/`std.tasks.PoolTasks`/`app.startup.Layers`, and calls `kardio.Http.run`. It
+    contains no project logic or hardcoded secrets. All generated files carry the versioned
+    header `// kardio:generated generated_by=kardio kardio_version=0.1.0 template_version=1`
+    (`GENERATED_MARKER`/`KARDIO_TEMPLATE_VERSION` in `templates.blood`). `tests/prelude.blood`
+    now provides the deterministic bundle `app.Routes`, `Security.Default`, `Db.Memory`,
+    `Queue.Inline`, `Hub.Memory`, `SessionStore.Memory`, `Crypto.Memory`, `Telemetry.Memory`,
+    `Health.Memory`, `Http.Memory`, `Clock.Fixed`, `MemFs`; fullstack/API smoke tests call
+    `kardio.Http.call` through `Http.Memory` (health JSON and fullstack view) with no sockets or
+    network. `templates/SKILLS.md` + `SKILLS_MD` mirror the runtime/startup/custom notes
+    byte-for-byte.
+  - **Manifest/regenerable tracking.** `is_regenerable` tracks `app/generated/{server,routes,
+    http_helpers,models,jobs}.blood`, `migrations/0001_init.sql`, `tests/prelude.blood` and
+    `tests/smoke_tests.blood`; `app/startup.blood`, flat `app/routes.blood`, `app/middleware/*`,
+    `app/channels/*` (except `gen channel`-created modules/specs), `.gitkeep` files and
+    `package.blood` are not manifest-tracked. `dg_refresh_lowering` refreshes
+    `app/generated/server.blood` and `app/generated/http_helpers.blood` alongside routes when
+    managed generated artifacts exist (startup file/server/helpers present), using atomic writes
+    and manifest checks; a deleted manifest-tracked generated file is regenerated, while a
+    hand-edited one still yields `kardio::generated::user_edited` and is never overwritten.
+    `startup_tests.blood` validates rendered templates and runtime/startup checks;
+    `bootstrap_tests.blood` covers injected env/file resolution, ordering/key ids, placeholder/
+    literal/missing fail-closed errors, dev ephemeral warning, test profile selection and
+    `Crypto.Live` HMAC/AEAD round-trips; `new_tests.blood` compiles generated fullstack/API app
+    templates in a real temporary `kardio` workspace (check/test/lint green).
