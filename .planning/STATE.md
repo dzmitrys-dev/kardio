@@ -4,16 +4,16 @@ milestone: v0.4.1
 current_phase: 2
 current_phase_name: HTTP, Routing, and Channels
 status: executing
-stopped_at: Completed 02-26-PLAN.md
-last_updated: "2026-12-27T17:31:03.690Z"
+stopped_at: Completed 02-28-PLAN.md
+last_updated: "2026-12-27T17:37:44.729Z"
 last_activity: 2026-12-27
 last_activity_desc: Phase 2 execution started
-state_head: 56d582d3f025ea30ba472d8168bd07e412638112
+state_head: 6869247350bc46ef2703a082b8047ea50d04a0bb
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 43
-  completed_plans: 34
+  completed_plans: 35
 ---
 
 # Project State
@@ -28,7 +28,7 @@ See: .planning/PROJECT.md (updated 2026-12-26)
 ## Current Position
 
 Phase: 2 (HTTP, Routing, and Channels) — EXECUTING
-Plan: 28 of 30
+Plan: 29 of 30
 Status: Ready to execute
 Last activity: 2026-12-27 — Phase 2 execution started
 
@@ -85,6 +85,7 @@ Also planned: Phase 3 (Models, Migrations, and Database) — 6 plans
 | Phase 02 P25 | 5 min | 2 tasks | 2 files |
 | Phase 02 P27 | 8 min | 3 tasks | 4 files |
 | Phase 02 P26 | 3 min | 2 tasks | 2 files |
+| Phase 02 P28 | 6 min | 3 tasks | 8 files |
 
 ## Accumulated Context
 
@@ -183,6 +184,8 @@ Recent decisions affecting current work:
 - [Phase 02]: No new [server.limits] key for the SSE message cap: dedicated SSE_MAX_MESSAGE_BYTES constant used; plan 02-28 owns limits.blood/to_sse_config surface
 - [Phase 02]: Activate/open_descriptor check initial-frame overflow before subscribing, so a failed QueueOverflow replacement leaves the old connection untouched
 - [Phase 02]: Duplicate-route check keys on effective method (CHANNEL/STREAM/HEAD -> GET) via ck_effective_route_key in src/cli/checks.blood, closing WR-10
+- [Phase 02]: Zero timeouts rejected at effective-config parse; deploy-only prod parse stays lenient so check --deploy flags them with patches (02-28)
+- [Phase 02]: Spool single rule: spool_cap shared by route_policy_for registration and select_body_plan dispatch; spool-zero fails boot as RouteConflict.InvalidPattern (02-28)
 
 ### Roadmap Evolution
 
@@ -214,8 +217,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-27T17:31:03.482Z
-Stopped at: Completed 02-26-PLAN.md
+Last session: 2026-12-27T17:37:41.511Z
+Stopped at: Completed 02-28-PLAN.md
 Resume file: None
 
 ## Rebuild Log
