@@ -1,0 +1,323 @@
+namespace kardio
+
+/// Buffered response body owned by Kardio.
+@derive(Show, Eq)
+pub enum ResponseBody {
+    Empty,
+    Text(str),
+    Bytes(Vec<u8>),
+}
+
+/// Kardio-owned HTTP response (wraps no `pkg/http` type in its public
+/// surface). Converted to `http.Response` only at the exchange boundary.
+@derive(Show, Eq)
+pub struct Response {
+    pub status: u16,
+    pub content_type: str,
+    pub headers: Vec<(str, str)>,
+    pub body: ResponseBody,
+}
+
+/// RFC 9457-style problem payload used by `Response.problem`.
+@derive(Show, Eq, std.Json)
+pub struct ProblemBody {
+    pub title: str,
+    pub status: u16,
+    pub detail: str,
+    pub code: str,
+}
+
+/// Empty response with `status`.
+pub fn Response.empty(status: u16) -> Response {
+    Response { status, content_type: "", headers: [], body: .Empty }
+}
+
+/// `204 No Content`.
+pub fn Response.no_content() -> Response {
+    Response.empty(204u16)
+}
+
+/// `text/plain; charset=utf-8` response.
+pub fn Response.text(status: u16, move text: str) -> Response {
+    Response {
+        status,
+        content_type: "text/plain; charset=utf-8",
+        headers: [],
+        body: .Text(move text),
+    }
+}
+
+/// `application/json` response with `value` encoded by `std.json`.
+pub fn Response.json<T: std.Json>(status: u16, value: T) -> Response {
+    Response {
+        status,
+        content_type: "application/json",
+        headers: [],
+        body: .Text(std.json.encode(value)),
+    }
+}
+
+/// `text/html; charset=utf-8` response with raw `html` text.
+pub fn Response.html(status: u16, move html: str) -> Response {
+    Response {
+        status,
+        content_type: "text/html; charset=utf-8",
+        headers: [],
+        body: .Text(move html),
+    }
+}
+
+/// `application/octet-stream` response with `bytes`.
+pub fn Response.bytes(status: u16, move bytes: Vec<u8>) -> Response {
+    Response {
+        status,
+        content_type: "application/octet-stream",
+        headers: [],
+        body: .Bytes(move bytes),
+    }
+}
+
+/// `application/problem+json` response with a stable `code`, `title` and
+/// safe `detail` (never echo raw secrets or request bodies here).
+pub fn Response.problem(status: u16, code: str, title: str, detail: str) -> Response {
+    let payload: ProblemBody = ProblemBody {
+        title: title.clone(),
+        status,
+        detail: detail.clone(),
+        code: code.clone(),
+    }
+    Response {
+        status,
+        content_type: "application/problem+json",
+        headers: [],
+        body: .Text(std.json.encode(payload)),
+    }
+}
+
+/// Sets or replaces `name` (ASCII case-insensitive) on `r`.
+pub fn Response.with_header(move r: Response, name: str, value: str) -> Response {
+    let Response { status, content_type, headers, body } = move r
+    let out: Vec<(str, str)> = []
+    let replaced: bool = false
+    for pair in move headers {
+        if pair.0.eq_ignore_ascii_case(name) {
+            if !replaced {
+                out.push((name.clone(), value.clone()))
+                replaced = true
+            }
+        } else {
+            out.push(move pair)
+        }
+    }
+    if !replaced {
+        out.push((name.clone(), value.clone()))
+    }
+    Response { status, content_type, headers: move out, body: move body }
+}
+
+/// Replaces `r.content_type`.
+pub fn Response.with_content_type(move r: Response, ct: str) -> Response {
+    let Response { status, content_type: _, headers, body } = move r
+    Response { status, content_type: ct.clone(), headers: move headers, body: move body }
+}
+
+/// First header value named `name` (ASCII case-insensitive), including
+/// `Content-Type`, or `None`.
+pub fn Response.header(r: Response, name: str) -> Option<str> {
+    if name.eq_ignore_ascii_case("content-type") {
+        return if r.content_type.len() > 0u64 { .Some(r.content_type.clone()) } else { .None }
+    }
+    for pair in r.headers {
+        if pair.0.eq_ignore_ascii_case(name) {
+            return .Some(pair.1.clone())
+        }
+    }
+    .None
+}
+
+/// Maps a `Created<T>` handler return to HTTP 201 with JSON `value`.
+pub fn response_from_created<T: std.Json>(created: Created<T>) -> Response {
+    Response.json(201u16, created.value)
+}
+
+/// Maps a `Html` handler return to a HTTP 200 HTML response.
+pub fn response_from_html(move html: Html) -> Response {
+    Response {
+        status: 200u16,
+        content_type: "text/html; charset=utf-8",
+        headers: [],
+        body: .Text(move html.body),
+    }
+}
+
+/// Request metadata supplied by the runtime alongside `Request`.
+@derive(Eq)
+pub struct RequestMeta {
+    pub request_id: u64,
+    pub conn_id: u64,
+    pub start_ns: u64,
+    pub route_id: u64,
+    pub match_status: u16,
+    pub trace: Option<std.log.SpanContext>,
+    pub cancelled: bool,
+}
+
+/// Completed request body state.
+@derive(Show, Eq)
+pub enum BodyState {
+    Empty,
+    Buffered,
+    Spooled { path: str, len: u64 },
+}
+
+/// Kardio-owned request wrapper over `pkg/http`'s `Request` (kept out of
+/// app-facing signatures). Holds a read-only view for the duration of the
+/// exchange call: path/query/body reads are zero-copy borrows.
+@derive(Copy)
+pub struct Request {
+    priv inner: view http.Request,
+}
+
+/// Wraps a borrowed `pkg/http` request for one exchange call.
+pub fn request_from_http(req: http.Request) -> Request from { req } {
+    Request { inner: req }
+}
+
+/// HTTP method name (`GET`, `POST`, ...).
+pub fn Request.method(req: Request) -> str {
+    http.method_name(req.inner.method())
+}
+
+/// Raw request path bytes borrowed from the request buffer (no copy).
+pub fn Request.path_bytes(req: Request) -> [u8] from { req } {
+    req.inner.path()
+}
+
+/// Raw query bytes borrowed from the request buffer (no copy, no `?`).
+pub fn Request.query_bytes(req: Request) -> [u8] from { req } {
+    req.inner.query()
+}
+
+/// Borrowed body bytes (`view [u8]`) for raw opt-in handlers and typed
+/// decoders. The view ends with the handler call.
+pub fn Request.body_view(req: Request) -> [u8] from { req } {
+    req.inner.body_bytes()
+}
+
+/// OWS-trimmed value of the first header named `name` (ASCII
+/// case-insensitive), or `None`.
+pub fn Request.header(req: Request, name: str) -> Option<str> {
+    req.inner.header(name)
+}
+
+/// Trimmed, unquoted cookie value named `name` from the `Cookie` header,
+/// or `None`.
+pub fn Request.cookie(req: Request, name: str) -> Option<str> {
+    match req.inner.header("Cookie") {
+        .Some(raw) => http.Cookie.get(raw, name),
+        .None => .None,
+    }
+}
+
+/// Captured route parameter at positional slot `idx` (raw percent-encoded
+/// text), or `None`.
+pub fn Request.param_at(req: Request, idx: u64) -> Option<str> {
+    req.inner.param(idx)
+}
+
+/// Captured route parameter named `name` (raw percent-encoded text), looked
+/// up from the matched route pattern, or `None`.
+pub fn Request.param(req: Request, name: str) -> Option<str> {
+    let pattern: str = match req.inner.route_pattern() {
+        .Some(p) => p.to_owned(),
+        .None => return .None,
+    }
+    let segs: Vec<str> = pattern.split("/")
+    let idx: u64 = 0
+    for seg in segs {
+        if seg.starts_with("{") && seg.ends_with("}") && seg.len() >= 3u64 {
+            let inner: str = seg[1..seg.len() - 1u64].clone()
+            if inner == name {
+                return req.inner.param(idx)
+            }
+            idx += 1u64
+        } else if seg.starts_with("*") && seg.len() >= 2u64 {
+            let inner: str = seg[1..].clone()
+            if inner == name {
+                return req.inner.param(idx)
+            }
+            idx += 1u64
+        }
+    }
+    .None
+}
+
+/// Runtime match status (`200`, `404` or `405`).
+pub fn Request.match_status(req: Request) -> u16 {
+    req.inner.match_status
+}
+
+/// Matched route id, or `0` when unmatched.
+pub fn Request.route_id(req: Request) -> u64 {
+    req.inner.route_id.to_u64()
+}
+
+/// Typed handler outcome before translation to `http.Outcome`.
+@derive(Show, Eq)
+pub enum HttpOutcome {
+    Reply(Response),
+    Abort,
+}
+
+/// Translates a Kardio response into `pkg/http`'s response type.
+pub fn response_to_http(move r: Response) -> http.Response {
+    let Response { status, content_type, headers, body } = move r
+    let out: http.Response = http.Response {
+        status,
+        content_type: "",
+        headers: "",
+        body: match move body {
+            ResponseBody.Empty => http.Body.Empty,
+            ResponseBody.Text(s) => http.Body.Text(move s),
+            ResponseBody.Bytes(b) => http.Body.Bytes(move b),
+        },
+    }
+    let result: http.Response = out
+    if content_type.len() > 0u64 {
+        result = result.with_content_type(content_type)
+    }
+    for pair in headers {
+        result = result.with_added_header(pair.0, pair.1)
+    }
+    result
+}
+
+/// Translates a Kardio outcome into `pkg/http`'s outcome type.
+pub fn outcome_to_http(move outcome: HttpOutcome) -> http.Outcome {
+    match move outcome {
+        HttpOutcome.Reply(res) => http.Outcome.Reply(response_to_http(move res)),
+        HttpOutcome.Abort => http.Outcome.Abort,
+    }
+}
+
+/// Mirrors `pkg/http` metadata into the Kardio-owned wrapper.
+pub fn request_meta_from_http(meta: http.RequestMeta) -> RequestMeta {
+    RequestMeta {
+        request_id: meta.request_id,
+        conn_id: meta.conn_id.raw(),
+        start_ns: meta.start_ns,
+        route_id: meta.route_id.to_u64(),
+        match_status: meta.match_status,
+        trace: meta.trace,
+        cancelled: meta.cancelled,
+    }
+}
+
+/// Mirrors `pkg/http`'s completed body into the Kardio-owned wrapper.
+pub fn body_state_from_completed(body: http.CompletedBody) -> BodyState {
+    match body {
+        .Empty => BodyState.Empty,
+        .Buffered => BodyState.Buffered,
+        .Spooled { path, len } => BodyState.Spooled { path: path.clone(), len },
+    }
+}

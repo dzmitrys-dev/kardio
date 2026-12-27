@@ -1,0 +1,85 @@
+namespace kardio
+
+priv fn exchange_method(name: str) -> Option<http.Method> {
+    if name.eq_ignore_ascii_case("GET") {
+        .Some(http.Method.Get)
+    } else if name.eq_ignore_ascii_case("POST") {
+        .Some(http.Method.Post)
+    } else if name.eq_ignore_ascii_case("PUT") {
+        .Some(http.Method.Put)
+    } else if name.eq_ignore_ascii_case("PATCH") {
+        .Some(http.Method.Patch)
+    } else if name.eq_ignore_ascii_case("DELETE") {
+        .Some(http.Method.Delete)
+    } else if name.eq_ignore_ascii_case("HEAD") {
+        .Some(http.Method.Head)
+    } else if name.eq_ignore_ascii_case("OPTIONS") {
+        .Some(http.Method.Options)
+    } else if name.eq_ignore_ascii_case("CONNECT") {
+        .Some(http.Method.Connect)
+    } else if name.eq_ignore_ascii_case("TRACE") {
+        .Some(http.Method.Trace)
+    } else if name.eq_ignore_ascii_case("QUERY") {
+        .Some(http.Method.Query)
+    } else {
+        .None
+    }
+}
+
+/// Per-reactor `pkg/http.Exchange` layer translating compiled
+/// `kardio.Routes` route specs and Kardio request/response wrappers to
+/// `pkg/http`. Non-shareable: one instance is provided per reactor/worker
+/// scope, never stored in shared state.
+pub layer HttpExchange: http.Exchange needs { Routes } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let specs: Vec<RouteSpec> = Routes.route_specs()
+        let index: u64 = 0
+        for spec in specs {
+            let meth: http.Method = match exchange_method(spec.method) {
+                .Some(m) => m,
+                .None => fail http.RouteConflict.InvalidPattern {
+                    index,
+                    path: spec.path.clone(),
+                    reason: "unsupported HTTP method",
+                },
+            }
+            if spec.id >= http.NO_ROUTE.to_u64() {
+                fail http.RouteConflict.InvalidPattern {
+                    index,
+                    path: spec.path.clone(),
+                    reason: "route id out of range",
+                }
+            }
+            match spec.kind {
+                RouteKind.Reply => {
+                    let policy: http.RoutePolicy = http.RoutePolicy {}
+                    b.add(meth, spec.pattern, spec.id.to_u32(), policy)?
+                },
+                RouteKind.Sse => {
+                    b.add_stream(meth, spec.pattern, spec.id.to_u32())?
+                },
+                RouteKind.Upgrade => {
+                    let policy: http.RoutePolicy = http.RoutePolicy {
+                        route_kind: http.RouteKind.Upgrade,
+                    }
+                    b.add(meth, spec.pattern, spec.id.to_u32(), policy)?
+                },
+            }
+            index += 1u64
+        }
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        if meta.match_status == 405u16 {
+            let allow: str = req.allow.clone()
+            return http.Outcome.Reply(http.Response.wrong_method(allow))
+        }
+        if meta.match_status == 404u16 || meta.route_id == http.NO_ROUTE {
+            return http.Outcome.Reply(http.Response.status(404u16))
+        }
+        let kreq: Request = request_from_http(req)
+        let kbody: BodyState = body_state_from_completed(body)
+        let outcome: HttpOutcome = Routes.dispatch(meta.route_id.to_u64(), kreq, kbody)
+        outcome_to_http(move outcome)
+    }
+}

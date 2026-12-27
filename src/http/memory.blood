@@ -1,0 +1,102 @@
+namespace kardio
+
+/// Response captured from an in-memory `kardio.Http` call.
+@derive(Show, Eq)
+pub struct TestResponse {
+    pub status: u16,
+    pub headers: Vec<(str, str)>,
+    pub body: Vec<u8>,
+}
+
+/// First response header named `name` (ASCII case-insensitive), or `None`.
+pub fn TestResponse.header(r: TestResponse, name: str) -> Option<str> {
+    for pair in r.headers {
+        if pair.0.eq_ignore_ascii_case(name) {
+            return .Some(pair.1.clone())
+        }
+    }
+    .None
+}
+
+/// Response body decoded as UTF-8 fails `std.Malformed` for non-UTF-8 bytes.
+pub fn TestResponse.body_text(r: TestResponse) -> str fails { std.Malformed } {
+    std.bytes.to_str(r.body)?
+}
+
+/// HTTP facade. The `Http.Memory` layer runs the same
+/// `Routes` -> `HttpExchange` -> `pkg/http` pipeline in memory (no sockets,
+/// ports or network) and is the canonical deterministic test entry point.
+pub service Http {
+    fn call(method: str, path: str, headers: Vec<(str, str)>, body: [u8]) -> TestResponse
+}
+
+priv fn memory_method(name: str) -> Option<http.Method> {
+    if name.eq_ignore_ascii_case("GET") {
+        .Some(http.Method.Get)
+    } else if name.eq_ignore_ascii_case("POST") {
+        .Some(http.Method.Post)
+    } else if name.eq_ignore_ascii_case("PUT") {
+        .Some(http.Method.Put)
+    } else if name.eq_ignore_ascii_case("PATCH") {
+        .Some(http.Method.Patch)
+    } else if name.eq_ignore_ascii_case("DELETE") {
+        .Some(http.Method.Delete)
+    } else if name.eq_ignore_ascii_case("HEAD") {
+        .Some(http.Method.Head)
+    } else if name.eq_ignore_ascii_case("OPTIONS") {
+        .Some(http.Method.Options)
+    } else if name.eq_ignore_ascii_case("CONNECT") {
+        .Some(http.Method.Connect)
+    } else if name.eq_ignore_ascii_case("TRACE") {
+        .Some(http.Method.Trace)
+    } else if name.eq_ignore_ascii_case("QUERY") {
+        .Some(http.Method.Query)
+    } else {
+        .None
+    }
+}
+
+priv fn memory_test_request(
+    meth: http.Method,
+    path: str,
+    headers: Vec<(str, str)>,
+    body: [u8],
+) -> http.TestReq {
+    let req: http.TestReq = http.TestReq.new(meth, path)
+    let out: http.TestReq = req
+    for pair in headers {
+        out = out.header(pair.0, pair.1)
+    }
+    if body.len() > 0u64 {
+        out = out.body_bytes(body)
+    }
+    out
+}
+
+priv fn memory_test_response(res: http.TestRes) -> TestResponse {
+    TestResponse {
+        status: res.status,
+        headers: res.headers.clone(),
+        body: res.body.clone(),
+    }
+}
+
+/// Deterministic in-memory `Http` layer. Each call builds its own request and
+/// response state; there is no socket, port, network or global storage.
+pub layer Http.Memory: Http needs { Routes } {
+    fn call(method: str, path: str, headers: Vec<(str, str)>, body: [u8]) -> TestResponse {
+        let meth: http.Method = match memory_method(method) {
+            .Some(m) => m,
+            .None => return TestResponse {
+                status: 501u16,
+                headers: [],
+                body: std.bytes.of_str("unsupported method"),
+            },
+        }
+        let treq: http.TestReq = memory_test_request(meth, path, headers, body)
+        let res: http.TestRes = provide { HttpExchange } {
+            http.call_exchange(treq)
+        }
+        memory_test_response(res)
+    }
+}

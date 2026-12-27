@@ -1,0 +1,159 @@
+namespace kardio
+
+/// How a route is executed by the HTTP runtime.
+@derive(Copy, Show, Eq)
+pub enum RouteKind {
+    Reply,
+    Sse,
+    Upgrade,
+}
+
+/// Per-route limit overrides resolved from `limits { ... }` blocks at
+/// lowering time. Absent fields inherit the effective server limits.
+@derive(Show, Eq)
+pub struct RouteLimits {
+    pub max_body: Option<u64> = .None,
+    pub max_chunked_wire: Option<u64> = .None,
+    pub body_buffer_bytes: Option<u64> = .None,
+    pub body_spool_bytes: Option<u64> = .None,
+    pub body_plan: Option<str> = .None,
+    pub read_progress_ms: Option<u64> = .None,
+    pub write_ms: Option<u64> = .None,
+}
+
+/// Empty limit overrides (all fields inherit server defaults).
+pub fn empty_route_limits() -> RouteLimits {
+    RouteLimits {}
+}
+
+/// One compile-time route entry. `path` is the declared path
+/// (`/users/:id`); `pattern` is the normalized `pkg/http` pattern
+/// (`/users/{id}`). `id` is assigned deterministically by lowering and is
+/// the only value dispatch matches on at runtime.
+@derive(Show, Eq)
+pub struct RouteSpec {
+    pub id: u64,
+    pub method: str,
+    pub kind: RouteKind,
+    pub path: str,
+    pub pattern: str,
+    pub handler: str,
+    pub middleware: Vec<str>,
+    pub limits: RouteLimits,
+}
+
+/// Ordered route table produced by lowering.
+@derive(Show, Eq)
+pub struct RouteTable {
+    pub specs: Vec<RouteSpec>,
+}
+
+/// Empty route table.
+pub fn route_table_new() -> RouteTable {
+    RouteTable { specs: [] }
+}
+
+/// Appends `spec` to `table`.
+pub fn route_table_add(mut table: RouteTable, move spec: RouteSpec) {
+    table.specs.push(move spec)
+}
+
+/// Shareable service implemented by the generated plain-Blood layer
+/// (`app/generated/routes.blood` in apps, a test layer in tests). Dispatch
+/// matches on the compiled route id; there is no runtime path parser.
+pub shareable service Routes {
+    fn route_specs() -> Vec<RouteSpec>
+    fn dispatch(route_id: u64, req: Request, body: BodyState) -> HttpOutcome
+}
+
+priv fn route_param_name_ok(name: str) -> bool {
+    if name.len() == 0u64 {
+        return false
+    }
+    let b0: u8 = name.byte(0)
+    if !((b0 >= 'a' && b0 <= 'z') || (b0 >= 'A' && b0 <= 'Z') || b0 == '_') {
+        return false
+    }
+    for i in 0..name.len() {
+        let b: u8 = name.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn route_literal_segment_ok(seg: str) -> bool {
+    if seg.len() == 0u64 {
+        return false
+    }
+    for i in 0..seg.len() {
+        let b: u8 = seg.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-' || b == '.' || b == '~') {
+            return false
+        }
+    }
+    true
+}
+
+/// Validate a declared route path and translate it into `pkg/http`
+/// `RouterBuilder` pattern syntax: `:name` single-segment params become
+/// `{name}`, a terminal `*name` catch-all stays `*name`, and literal
+/// segments stay verbatim. Returns `None` for invalid patterns (missing
+/// leading slash, empty segments, duplicate param names, non-terminal
+/// catch-all, or invalid characters).
+pub fn normalize_route_pattern(path: str) -> Option<str> {
+    if path.len() == 0u64 || !path.starts_with("/") {
+        return .None
+    }
+    for i in 0..path.len() {
+        let b: u8 = path.byte(i)
+        if b <= ' ' || b == '"' || b == '\\' {
+            return .None
+        }
+    }
+    if path == "/" {
+        return .Some("/")
+    }
+    let body: str = path[1..].clone()
+    let segs: Vec<str> = body.split("/")
+    let count: u64 = segs.len()
+    let params: Vec<str> = []
+    let parts: Vec<str> = []
+    let idx: u64 = 0
+    while idx < count {
+        let seg: str = segs.get_cloned(idx) ?? ""
+        if seg.len() == 0u64 {
+            return .None
+        }
+        if seg.starts_with(":") {
+            let nm: str = seg[1..].clone()
+            if !route_param_name_ok(nm) || params.contains(nm) {
+                return .None
+            }
+            let piece: str = "{"
+            piece.push(nm)
+            piece.push("}")
+            params.push(nm.clone())
+            parts.push(piece)
+        } else if seg.starts_with("*") {
+            let nm: str = seg[1..].clone()
+            if !route_param_name_ok(nm) || idx + 1u64 != count || params.contains(nm) {
+                return .None
+            }
+            let piece: str = "*"
+            piece.push(nm)
+            params.push(nm.clone())
+            parts.push(piece)
+        } else {
+            if !route_literal_segment_ok(seg) {
+                return .None
+            }
+            parts.push(seg.clone())
+        }
+        idx += 1u64
+    }
+    let out: str = "/"
+    out.push(std.text.join(parts, "/"))
+    .Some(out)
+}

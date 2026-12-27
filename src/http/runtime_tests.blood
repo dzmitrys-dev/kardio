@@ -1,0 +1,189 @@
+namespace kardio
+
+@derive(Show, Eq, std.Json)
+priv struct TestUser {
+    pub id: u64,
+    pub email: str,
+}
+
+@derive(Show, Eq, std.Json)
+priv struct NewTestUser {
+    pub email: str,
+}
+
+priv fn rt_create_user(req: Request) -> Created<TestUser> fails { ValidationError } {
+    let raw: [u8] = req.body_view()
+    let parsed_result: Result<NewTestUser, std.json.Bad> = try std.json.decode_bytes<NewTestUser>(raw)
+    let parsed: NewTestUser = match parsed_result {
+        .Ok(v) => v,
+        .Err(bad) => {
+            let field: str = match bad.field {
+                .Some(f) => f.clone(),
+                .None => "body",
+            }
+            let detail: str = "invalid value for "
+            detail.push(field)
+            detail.push(": expected ")
+            detail.push(bad.expected.clone())
+            fail ValidationError { field, message: detail }
+        },
+    }
+    if parsed.email.len() == 0u64 {
+        fail ValidationError { field: "email", message: "must not be empty" }
+    }
+    Created { value: TestUser { id: 1u64, email: parsed.email.clone() } }
+}
+
+priv fn rt_validation_response(err: ValidationError) -> Response {
+    let detail: str = "invalid value for "
+    detail.push(err.field)
+    detail.push(": ")
+    detail.push(err.message)
+    Response.problem(422u16, "validation_error", "Unprocessable Content", detail)
+}
+
+priv fn rt_create_outcome(req: Request) -> HttpOutcome {
+    let result: Result<Created<TestUser>, ValidationError> = try rt_create_user(req)
+    match result {
+        .Ok(created) => HttpOutcome.Reply(response_from_created(created)),
+        .Err(err) => HttpOutcome.Reply(rt_validation_response(err)),
+    }
+}
+
+priv fn rt_get_outcome(req: Request) -> HttpOutcome {
+    let raw: str = match req.param("id") {
+        .Some(v) => v,
+        .None => return HttpOutcome.Reply(Response.problem(404u16, "not_found", "Not Found", "missing id")),
+    }
+    let decoded: str = ""
+    let decoded_res: Result<(), std.Malformed> = try std.url.decode_segment(raw, mut decoded)
+    if decoded_res.is_err() {
+        return HttpOutcome.Reply(Response.problem(422u16, "validation_error", "Unprocessable Content", "invalid id"))
+    }
+    let parsed: (u64, bool) = try {
+        (std.num.parse_u64(decoded)?, true)
+    } catch {
+        std.Malformed { .. } => (0u64, false),
+        std.Overflow { .. } => (0u64, false),
+    }
+    if !parsed.1 {
+        return HttpOutcome.Reply(Response.problem(422u16, "validation_error", "Unprocessable Content", "invalid id"))
+    }
+    HttpOutcome.Reply(Response.json(200u16, TestUser { id: parsed.0, email: "ada@example.com" }))
+}
+
+priv layer TestRoutes: Routes {
+    fn route_specs() -> Vec<RouteSpec> {
+        [
+            RouteSpec {
+                id: 1u64,
+                method: "POST",
+                kind: .Reply,
+                path: "/users",
+                pattern: "/users",
+                handler: "test_create_user",
+                middleware: [],
+                limits: RouteLimits {},
+            },
+            RouteSpec {
+                id: 2u64,
+                method: "GET",
+                kind: .Reply,
+                path: "/users/:id",
+                pattern: "/users/{id}",
+                handler: "test_get_user",
+                middleware: [],
+                limits: RouteLimits {},
+            },
+        ]
+    }
+
+    fn dispatch(route_id: u64, req: Request, _body: BodyState) -> HttpOutcome {
+        match route_id {
+            1u64 => rt_create_outcome(req),
+            2u64 => rt_get_outcome(req),
+            _ => HttpOutcome.Reply(Response.problem(404u16, "not_found", "Not Found", "route not found")),
+        }
+    }
+}
+
+test "runtime memory post users returns 201 created json" {
+    provide { TestRoutes, Http.Memory } {
+        let raw = "{\"email\":\"ada@example.com\"}"
+        let body: [u8] = raw
+        let headers: Vec<(str, str)> = [("Content-Type", "application/json")]
+        let res = Http.call("POST", "/users", headers, body)
+        assert res.status == 201u16
+        assert TestResponse.header(res, "Content-Type") == .Some("application/json")
+        let parsed = std.json.decode<TestUser>(TestResponse.body_text(res)?)?
+        assert parsed.id == 1u64
+        assert parsed.email == "ada@example.com"
+    }
+}
+
+test "runtime memory get users id returns typed json" {
+    provide { TestRoutes, Http.Memory } {
+        let res = Http.call("GET", "/users/42", [], b"")
+        assert res.status == 200u16
+        let parsed = std.json.decode<TestUser>(TestResponse.body_text(res)?)?
+        assert parsed.id == 42u64
+        assert parsed.email == "ada@example.com"
+    }
+}
+
+test "runtime memory unknown path returns 404" {
+    provide { TestRoutes, Http.Memory } {
+        let res = Http.call("GET", "/missing", [], b"")
+        assert res.status == 404u16
+    }
+}
+
+test "runtime memory wrong method returns 405 with allow" {
+    provide { TestRoutes, Http.Memory } {
+        let res = Http.call("DELETE", "/users", [], b"")
+        assert res.status == 405u16
+        assert TestResponse.header(res, "Allow") == .Some("POST")
+    }
+}
+
+test "runtime memory invalid json maps to validation boundary outcome" {
+    provide { TestRoutes, Http.Memory } {
+        let raw = "{\"email\":"
+        let body: [u8] = raw
+        let headers: Vec<(str, str)> = [("Content-Type", "application/json")]
+        let res = Http.call("POST", "/users", headers, body)
+        assert res.status == 422u16
+        assert TestResponse.header(res, "Content-Type") == .Some("application/problem+json")
+        let text = TestResponse.body_text(res)?
+        assert text.contains("validation_error")
+        assert text.contains("invalid value for")
+    }
+}
+
+test "runtime memory malformed path param returns validation error" {
+    provide { TestRoutes, Http.Memory } {
+        let res = Http.call("GET", "/users/not-a-number", [], b"")
+        assert res.status == 422u16
+        assert TestResponse.header(res, "Content-Type") == .Some("application/problem+json")
+    }
+}
+
+test "runtime memory unknown method returns 501" {
+    provide { TestRoutes, Http.Memory } {
+        let res = Http.call("BREW", "/users", [], b"")
+        assert res.status == 501u16
+    }
+}
+
+test "route pattern helper normalizes params and rejects invalid patterns" {
+    assert normalize_route_pattern("/") == .Some("/")
+    assert normalize_route_pattern("/users") == .Some("/users")
+    assert normalize_route_pattern("/users/:id") == .Some("/users/{id}")
+    assert normalize_route_pattern("/a/:id/b/:other") == .Some("/a/{id}/b/{other}")
+    assert normalize_route_pattern("/files/*rest") == .Some("/files/*rest")
+    assert normalize_route_pattern("/users/:id:extra").is_none()
+    assert normalize_route_pattern("/users/:id/orders/:id").is_none()
+    assert normalize_route_pattern("/files/*rest/more").is_none()
+    assert normalize_route_pattern("/users//x").is_none()
+    assert normalize_route_pattern("users/:id").is_none()
+}
