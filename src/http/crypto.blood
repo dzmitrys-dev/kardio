@@ -22,14 +22,26 @@ pub const CRYPTO_ARGON2_MAX_PARALLELISM: u32 = 4
 pub const CRYPTO_ARGON2_SALT_LEN: u64 = 16
 pub const CRYPTO_ARGON2_TAG_LEN: u64 = 32
 
-/// Input caps; oversized untrusted values fail with `CryptoError` before
+/// Size caps; oversized untrusted values fail with `CryptoError` before
 /// allocating.
 pub const CRYPTO_MAX_PASSWORD_LEN: u64 = 1024
 pub const CRYPTO_MAX_RANDOM_BYTES: u64 = 4096
 pub const CRYPTO_MIN_TOKEN_BYTES: u64 = 16
+pub const CRYPTO_MAX_KEY_ID_LEN: u64 = 128
+pub const CRYPTO_MAX_HKDF_LEN: u64 = 4096
+pub const CRYPTO_MAX_AAD_LEN: u64 = 65536
+pub const CRYPTO_MAX_AEAD_PLAIN_LEN: u64 = 1048576
+pub const CRYPTO_HMAC_TAG_LEN: u64 = 32
+pub const CRYPTO_AEAD_NONCE_LEN: u64 = 12
+pub const CRYPTO_AEAD_TAG_LEN: u64 = 16
+pub const CRYPTO_AEAD_SEALED_OVERHEAD: u64 = 2 + CRYPTO_MAX_KEY_ID_LEN + CRYPTO_AEAD_NONCE_LEN + CRYPTO_AEAD_TAG_LEN
+pub const CRYPTO_MAX_SEALED_LEN: u64 = CRYPTO_MAX_AEAD_PLAIN_LEN + CRYPTO_AEAD_SEALED_OVERHEAD
+/// Sealed envelope format version bytes: 1 = AES-GCM, 2 = ChaCha20-Poly1305.
+pub const CRYPTO_AEAD_VERSION_AES_GCM: u8 = 1
+pub const CRYPTO_AEAD_VERSION_CHACHA20_POLY1305: u8 = 2
 
 /// One named 32-byte key inside a `Crypto` key ring. Key material is never
-/// formatted or exposed by any `Crypto` operation.
+/// formatted or exposed by any `Crypto` operation (no `Show`/`Json` derive).
 pub struct CryptoKey {
     pub key_id: str,
     pub bytes: [u8; 32],
@@ -61,6 +73,36 @@ pub shareable service Crypto {
     fn random_token(bytes: u64) -> str fails { CryptoError }
     /// `n` CSPRNG bytes (`n <= CRYPTO_MAX_RANDOM_BYTES`).
     fn random_bytes(n: u64) -> Vec<u8> fails { CryptoError }
+    /// HMAC-SHA-256 over `data` with the key ring entry `key_id`; fixed 32-byte
+    /// tag, unknown key ids fail `CryptoError`.
+    fn hmac_sign(key_id: str, data: [u8]) -> Vec<u8> fails { CryptoError }
+    /// Verify a fixed 32-byte HMAC-SHA-256 tag in constant time. Unknown key
+    /// ids, wrong lengths and wrong tags return `false`.
+    fn hmac_verify(key_id: str, data: [u8], tag: [u8]) -> bool
+    /// HKDF-SHA-256 derive from key `key_id` with `salt` and per-purpose `info`
+    /// (`len <= CRYPTO_MAX_HKDF_LEN`).
+    fn hkdf_derive(key_id: str, salt: [u8], info: [u8], len: u64) -> Vec<u8> fails { CryptoError }
+    /// AES-256-GCM seal of `plain` bound to `aad` and `key_id`, with a fresh
+    /// random 96-bit nonce. Envelope: version(1) | key-id-len(1) | key-id |
+    /// nonce(12) | ciphertext | tag(16); header+`aad` are authenticated.
+    fn seal(key_id: str, aad: [u8], plain: [u8]) -> Vec<u8> fails { CryptoError }
+    /// Open an AES-GCM envelope created by `seal` for `key_id`; wrong key,
+    /// wrong AAD, tampered/truncated bytes fail `CryptoError`.
+    fn open(key_id: str, aad: [u8], sealed: [u8]) -> Vec<u8> fails { CryptoError }
+    /// ChaCha20-Poly1305 seal with the same envelope rules but version byte 2.
+    fn seal_chacha(key_id: str, aad: [u8], plain: [u8]) -> Vec<u8> fails { CryptoError }
+    /// Open a ChaCha20-Poly1305 envelope created by `seal_chacha`.
+    fn open_chacha(key_id: str, aad: [u8], sealed: [u8]) -> Vec<u8> fails { CryptoError }
+    /// Constant-time byte-slice equality; unequal lengths return `false`
+    /// without an early content exit.
+    fn ct_equal(a: [u8], b: [u8]) -> bool
+    /// Lowercase hex SHA-256 digest of `data` (64 chars).
+    fn sha256_hex(data: [u8]) -> str
+    /// Lowercase hex SHA-512 digest of `data` (128 chars).
+    fn sha512_hex(data: [u8]) -> str
+    /// Overwrite `data` in place with `std.crypto.Wipe` (caller keeps the
+    /// buffer; no secret bytes are copied out).
+    fn wipe(mut data: Vec<u8>)
 }
 
 priv struct CryptoState {
@@ -126,6 +168,28 @@ priv fn cp_live_random(n: u64) -> Vec<u8> needs { std.sys.Random } fails { Crypt
         fail ce_err("operating system random source failed")
     }
     result.0
+}
+
+priv fn cp_lookup_key(keys: [CryptoKey], key_id: str) -> Option<[u8; 32]> {
+    if key_id.is_empty() || key_id.len() > CRYPTO_MAX_KEY_ID_LEN {
+        return .None
+    }
+    let found: Option<[u8; 32]> = .None
+    for k in keys {
+        if k.key_id == key_id {
+            found = .Some(k.bytes)
+        }
+    }
+    found
+}
+
+priv fn cp_key_or_fail(state: std.sync.Mutex<CryptoState>, key_id: str) -> [u8; 32] fails { CryptoError } {
+    let found = state.with { s => cp_lookup_key(s.keys, key_id) }
+    if found is .Some(k) {
+        k
+    } else {
+        fail ce_err("unknown key id")
+    }
 }
 
 priv fn cp_parse_u32(text: str) -> Option<u32> {
@@ -323,6 +387,356 @@ priv fn cp_needs_rehash(encoded: str) -> bool {
     }
 }
 
+priv fn cp_tag32_vec(tag: [u8; 32]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in tag {
+        out.push(b)
+    }
+    out
+}
+
+priv fn cp_hmac_sign_key(key: [u8; 32], data: [u8]) -> Vec<u8> {
+    let tag = std.crypto.hmac_sha256(key, data)
+    cp_tag32_vec(tag)
+}
+
+priv fn cp_hmac_verify_state(s: CryptoState, key_id: str, data: [u8], tag: [u8]) -> bool {
+    if tag.len() != CRYPTO_HMAC_TAG_LEN {
+        return false
+    }
+    let key = match cp_lookup_key(s.keys, key_id) {
+        .Some(k) => k,
+        .None => return false,
+    }
+    let expected = std.crypto.hmac_sha256(key, data)
+    std.crypto.ct_eq(expected, tag)
+}
+
+priv fn cp_hkdf_key(key: [u8; 32], salt: [u8], info: [u8], len: u64) -> Vec<u8> fails { CryptoError } {
+    if len > CRYPTO_MAX_HKDF_LEN {
+        fail ce_err("hkdf output length exceeds cap")
+    }
+    let prk = std.crypto.hkdf_sha256_extract(salt, key)
+    let result: (Vec<u8>, bool) = try {
+        (std.crypto.hkdf_sha256_expand(prk, info, len)?, true)
+    } catch {
+        std.crypto.HkdfError.OutputTooLong => ([], false),
+    }
+    if !result.1 || result.0.len() != len {
+        fail ce_err("hkdf expansion failed")
+    }
+    result.0
+}
+
+priv fn cp_slice_bytes(src: [u8], start: u64, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < len {
+        out.push(src[start + i])
+        i += 1
+    }
+    out
+}
+
+priv fn cp_header(version: u8, key_id: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push(version)
+    out.push(key_id.len().to_u8())
+    let kb = std.bytes.of_str(key_id)
+    for b in kb {
+        out.push(b)
+    }
+    out
+}
+
+priv fn cp_bound_aad(header: [u8], aad: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in header {
+        out.push(b)
+    }
+    for b in aad {
+        out.push(b)
+    }
+    out
+}
+
+priv struct ParsedEnvelope {
+    header: Vec<u8>,
+    nonce: Vec<u8>,
+    ciphertext: Vec<u8>,
+}
+
+priv fn cp_parse_envelope(sealed: [u8], expected_version: u8, expected_key_id: str) -> ParsedEnvelope fails { CryptoError } {
+    let min_len = 2 + CRYPTO_AEAD_NONCE_LEN + CRYPTO_AEAD_TAG_LEN
+    if sealed.len() < min_len {
+        fail ce_err("sealed ciphertext is truncated")
+    }
+    if sealed.len() > CRYPTO_MAX_SEALED_LEN {
+        fail ce_err("sealed ciphertext exceeds cap")
+    }
+    let version = sealed[0]
+    if version != expected_version {
+        fail ce_err("unsupported sealed ciphertext version")
+    }
+    let key_id_len = sealed[1].to_u64()
+    if key_id_len == 0 || key_id_len > CRYPTO_MAX_KEY_ID_LEN {
+        fail ce_err("invalid sealed key id")
+    }
+    let header_len = 2 + key_id_len
+    if sealed.len() < header_len + CRYPTO_AEAD_NONCE_LEN + CRYPTO_AEAD_TAG_LEN {
+        fail ce_err("sealed ciphertext is truncated")
+    }
+    let key_bytes = cp_slice_bytes(sealed, 2, key_id_len)
+    let parsed_id: (str, bool) = try {
+        (std.text.from_utf8_slice(key_bytes)?, true)
+    } catch {
+        std.Malformed { .. } => ("", false),
+    }
+    if !parsed_id.1 {
+        fail ce_err("invalid sealed key id encoding")
+    }
+    if parsed_id.0 != expected_key_id {
+        fail ce_err("sealed ciphertext key id mismatch")
+    }
+    let ciphertext_len = sealed.len() - header_len - CRYPTO_AEAD_NONCE_LEN
+    if ciphertext_len < CRYPTO_AEAD_TAG_LEN {
+        fail ce_err("sealed ciphertext is truncated")
+    }
+    if ciphertext_len - CRYPTO_AEAD_TAG_LEN > CRYPTO_MAX_AEAD_PLAIN_LEN {
+        fail ce_err("sealed ciphertext exceeds cap")
+    }
+    ParsedEnvelope {
+        header: cp_slice_bytes(sealed, 0, header_len),
+        nonce: cp_slice_bytes(sealed, header_len, CRYPTO_AEAD_NONCE_LEN),
+        ciphertext: cp_slice_bytes(sealed, header_len + CRYPTO_AEAD_NONCE_LEN, ciphertext_len),
+    }
+}
+
+priv fn cp_array12(v: Vec<u8>) -> [u8; 12] fails { CryptoError } {
+    if v.len() != CRYPTO_AEAD_NONCE_LEN {
+        fail ce_err("invalid nonce length")
+    }
+    let out: [u8; 12] = [0u8; 12]
+    let i: u64 = 0
+    while i < 12 {
+        out[i] = v.get_cloned(i) ?? 0u8
+        i += 1
+    }
+    out
+}
+
+priv fn cp_check_aead_inputs(key_id: str, aad: [u8], plain: [u8]) -> bool fails { CryptoError } {
+    if key_id.is_empty() || key_id.len() > CRYPTO_MAX_KEY_ID_LEN {
+        fail ce_err("invalid key id")
+    }
+    if aad.len() > CRYPTO_MAX_AAD_LEN {
+        fail ce_err("aad exceeds cap")
+    }
+    if plain.len() > CRYPTO_MAX_AEAD_PLAIN_LEN {
+        fail ce_err("plaintext exceeds cap")
+    }
+    true
+}
+
+priv fn cp_seal_aes_key(key: [u8; 32], key_id: str, aad: [u8], plain: [u8], nonce: Vec<u8>) -> Vec<u8> fails { CryptoError } {
+    let _ = cp_check_aead_inputs(key_id, aad, plain)?
+    if nonce.len() != CRYPTO_AEAD_NONCE_LEN {
+        fail ce_err("invalid nonce length")
+    }
+    let header = cp_header(CRYPTO_AEAD_VERSION_AES_GCM, key_id)
+    let bound = cp_bound_aad(header, aad)
+    let out = std.bytes.Bytes.new()
+    let ok = try {
+        let _ = std.crypto.aes_gcm_seal(key, nonce, bound, plain, mut out)?
+        true
+    } catch {
+        std.crypto.AeadError.BadTag
+        | std.crypto.AeadError.InvalidKeyLength
+        | std.crypto.AeadError.InvalidNonceLength
+        | std.crypto.AeadError.InputTooLong => false,
+    }
+    if !ok {
+        fail ce_err("sealed encryption failed")
+    }
+    let sealed: Vec<u8> = []
+    for b in header {
+        sealed.push(b)
+    }
+    for b in nonce {
+        sealed.push(b)
+    }
+    for b in out.view_of() {
+        sealed.push(b)
+    }
+    sealed
+}
+
+priv fn cp_open_aes_key(key: [u8; 32], key_id: str, aad: [u8], sealed: [u8]) -> Vec<u8> fails { CryptoError } {
+    if aad.len() > CRYPTO_MAX_AAD_LEN {
+        fail ce_err("aad exceeds cap")
+    }
+    let env = cp_parse_envelope(sealed, CRYPTO_AEAD_VERSION_AES_GCM, key_id)?
+    let bound = cp_bound_aad(env.header, aad)
+    let out = std.bytes.Bytes.new()
+    let ok = try {
+        let _ = std.crypto.aes_gcm_open(key, env.nonce, bound, env.ciphertext, mut out)?
+        true
+    } catch {
+        std.crypto.AeadError.BadTag
+        | std.crypto.AeadError.InvalidKeyLength
+        | std.crypto.AeadError.InvalidNonceLength
+        | std.crypto.AeadError.InputTooLong => false,
+    }
+    if !ok {
+        fail ce_err("sealed ciphertext failed authentication")
+    }
+    out.into_vec()
+}
+
+priv fn cp_seal_chacha_key(key: [u8; 32], key_id: str, aad: [u8], plain: [u8], nonce: Vec<u8>) -> Vec<u8> fails { CryptoError } {
+    let _ = cp_check_aead_inputs(key_id, aad, plain)?
+    let nonce_arr = cp_array12(nonce)?
+    let header = cp_header(CRYPTO_AEAD_VERSION_CHACHA20_POLY1305, key_id)
+    let bound = cp_bound_aad(header, aad)
+    let out = std.bytes.Bytes.new()
+    let ok = try {
+        let _ = std.crypto.chacha20_poly1305_seal(key, nonce_arr, bound, plain, mut out)?
+        true
+    } catch {
+        std.crypto.AeadSealError.InputTooLong => false,
+    }
+    if !ok {
+        fail ce_err("sealed encryption failed")
+    }
+    let sealed: Vec<u8> = []
+    for b in header {
+        sealed.push(b)
+    }
+    for b in nonce_arr {
+        sealed.push(b)
+    }
+    for b in out.view_of() {
+        sealed.push(b)
+    }
+    sealed
+}
+
+priv fn cp_open_chacha_key(key: [u8; 32], key_id: str, aad: [u8], sealed: [u8]) -> Vec<u8> fails { CryptoError } {
+    if aad.len() > CRYPTO_MAX_AAD_LEN {
+        fail ce_err("aad exceeds cap")
+    }
+    let env = cp_parse_envelope(sealed, CRYPTO_AEAD_VERSION_CHACHA20_POLY1305, key_id)?
+    let nonce_arr = cp_array12(env.nonce)?
+    let bound = cp_bound_aad(env.header, aad)
+    let out = std.bytes.Bytes.new()
+    let ok = try {
+        let _ = std.crypto.chacha20_poly1305_open(key, nonce_arr, bound, env.ciphertext, mut out)?
+        true
+    } catch {
+        std.crypto.AeadOpenError.BadTag | std.crypto.AeadOpenError.InputTooLong => false,
+    }
+    if !ok {
+        fail ce_err("sealed ciphertext failed authentication")
+    }
+    out.into_vec()
+}
+
+/// Raw AES-GCM seal pass-through to `std.crypto.aes_gcm_seal` (unaudited
+/// pre-alpha backend). Advanced callers manage nonce uniqueness and AAD; the
+/// result is ciphertext followed by a 16-byte tag.
+pub fn raw_aes_gcm_seal(key: [u8], nonce: [u8; 12], aad: [u8], plain: [u8]) -> Vec<u8> fails { CryptoError } {
+    if aad.len() > CRYPTO_MAX_AAD_LEN {
+        fail ce_err("aad exceeds cap")
+    }
+    if plain.len() > CRYPTO_MAX_AEAD_PLAIN_LEN {
+        fail ce_err("plaintext exceeds cap")
+    }
+    let out = std.bytes.Bytes.new()
+    let ok = try {
+        let _ = std.crypto.aes_gcm_seal(key, nonce, aad, plain, mut out)?
+        true
+    } catch {
+        std.crypto.AeadError.BadTag
+        | std.crypto.AeadError.InvalidKeyLength
+        | std.crypto.AeadError.InvalidNonceLength
+        | std.crypto.AeadError.InputTooLong => false,
+    }
+    if !ok {
+        fail ce_err("sealed encryption failed")
+    }
+    out.into_vec()
+}
+
+/// Raw AES-GCM open pass-through to `std.crypto.aes_gcm_open`. Never reuse a
+/// nonce with a key; tampering fails `CryptoError`.
+pub fn raw_aes_gcm_open(key: [u8], nonce: [u8; 12], aad: [u8], sealed: [u8]) -> Vec<u8> fails { CryptoError } {
+    if aad.len() > CRYPTO_MAX_AAD_LEN {
+        fail ce_err("aad exceeds cap")
+    }
+    if sealed.len() > CRYPTO_MAX_SEALED_LEN {
+        fail ce_err("sealed ciphertext exceeds cap")
+    }
+    let out = std.bytes.Bytes.new()
+    let ok = try {
+        let _ = std.crypto.aes_gcm_open(key, nonce, aad, sealed, mut out)?
+        true
+    } catch {
+        std.crypto.AeadError.BadTag
+        | std.crypto.AeadError.InvalidKeyLength
+        | std.crypto.AeadError.InvalidNonceLength
+        | std.crypto.AeadError.InputTooLong => false,
+    }
+    if !ok {
+        fail ce_err("sealed ciphertext failed authentication")
+    }
+    out.into_vec()
+}
+
+/// Raw ChaCha20-Poly1305 seal pass-through to
+/// `std.crypto.chacha20_poly1305_seal` (unaudited backend); advanced callers
+/// manage nonce uniqueness.
+pub fn raw_chacha20_poly1305_seal(key: [u8; 32], nonce: [u8; 12], aad: [u8], plain: [u8]) -> Vec<u8> fails { CryptoError } {
+    if aad.len() > CRYPTO_MAX_AAD_LEN {
+        fail ce_err("aad exceeds cap")
+    }
+    if plain.len() > CRYPTO_MAX_AEAD_PLAIN_LEN {
+        fail ce_err("plaintext exceeds cap")
+    }
+    let out = std.bytes.Bytes.new()
+    let ok = try {
+        let _ = std.crypto.chacha20_poly1305_seal(key, nonce, aad, plain, mut out)?
+        true
+    } catch {
+        std.crypto.AeadSealError.InputTooLong => false,
+    }
+    if !ok {
+        fail ce_err("sealed encryption failed")
+    }
+    out.into_vec()
+}
+
+/// Raw ChaCha20-Poly1305 open pass-through to
+/// `std.crypto.chacha20_poly1305_open`.
+pub fn raw_chacha20_poly1305_open(key: [u8; 32], nonce: [u8; 12], aad: [u8], sealed: [u8]) -> Vec<u8> fails { CryptoError } {
+    if aad.len() > CRYPTO_MAX_AAD_LEN {
+        fail ce_err("aad exceeds cap")
+    }
+    if sealed.len() > CRYPTO_MAX_SEALED_LEN {
+        fail ce_err("sealed ciphertext exceeds cap")
+    }
+    let out = std.bytes.Bytes.new()
+    let ok = try {
+        let _ = std.crypto.chacha20_poly1305_open(key, nonce, aad, sealed, mut out)?
+        true
+    } catch {
+        std.crypto.AeadOpenError.BadTag | std.crypto.AeadOpenError.InputTooLong => false,
+    }
+    if !ok {
+        fail ce_err("sealed ciphertext failed authentication")
+    }
+    out.into_vec()
+}
+
 /// Production/dev `Crypto` layer over `std.crypto` and `std.sys.Random`.
 /// Key material comes from startup bootstrap (`CryptoKeyMaterial`); this
 /// layer never reads the environment or filesystem.
@@ -358,6 +772,58 @@ pub layer Crypto.Live(material: CryptoKeyMaterial): Crypto needs { std.sys.Rando
             fail ce_err("random byte request exceeds cap")
         }
         cp_live_random(n)?
+    }
+
+    fn hmac_sign(key_id: str, data: [u8]) -> Vec<u8> fails { CryptoError } {
+        let key = cp_key_or_fail(state, key_id)?
+        cp_hmac_sign_key(key, data)
+    }
+
+    fn hmac_verify(key_id: str, data: [u8], tag: [u8]) -> bool {
+        state.with { s => cp_hmac_verify_state(s, key_id, data, tag) }
+    }
+
+    fn hkdf_derive(key_id: str, salt: [u8], info: [u8], len: u64) -> Vec<u8> fails { CryptoError } {
+        let key = cp_key_or_fail(state, key_id)?
+        cp_hkdf_key(key, salt, info, len)?
+    }
+
+    fn seal(key_id: str, aad: [u8], plain: [u8]) -> Vec<u8> fails { CryptoError } {
+        let key = cp_key_or_fail(state, key_id)?
+        let nonce = cp_live_random(CRYPTO_AEAD_NONCE_LEN)?
+        cp_seal_aes_key(key, key_id, aad, plain, nonce)?
+    }
+
+    fn open(key_id: str, aad: [u8], sealed: [u8]) -> Vec<u8> fails { CryptoError } {
+        let key = cp_key_or_fail(state, key_id)?
+        cp_open_aes_key(key, key_id, aad, sealed)?
+    }
+
+    fn seal_chacha(key_id: str, aad: [u8], plain: [u8]) -> Vec<u8> fails { CryptoError } {
+        let key = cp_key_or_fail(state, key_id)?
+        let nonce = cp_live_random(CRYPTO_AEAD_NONCE_LEN)?
+        cp_seal_chacha_key(key, key_id, aad, plain, nonce)?
+    }
+
+    fn open_chacha(key_id: str, aad: [u8], sealed: [u8]) -> Vec<u8> fails { CryptoError } {
+        let key = cp_key_or_fail(state, key_id)?
+        cp_open_chacha_key(key, key_id, aad, sealed)?
+    }
+
+    fn ct_equal(a: [u8], b: [u8]) -> bool {
+        std.crypto.ct_eq(a, b)
+    }
+
+    fn sha256_hex(data: [u8]) -> str {
+        std.enc.hex_str(std.crypto.sha256(data))
+    }
+
+    fn sha512_hex(data: [u8]) -> str {
+        std.enc.hex_str(std.crypto.sha512(data))
+    }
+
+    fn wipe(mut data: Vec<u8>) {
+        std.crypto.Wipe.wipe_in_place(mut data)
     }
 }
 
@@ -398,6 +864,58 @@ pub layer Crypto.Memory: Crypto {
         }
         state.with { mut s => cp_memory_bytes(mut s, n) }
     }
+
+    fn hmac_sign(key_id: str, data: [u8]) -> Vec<u8> fails { CryptoError } {
+        let key = cp_key_or_fail(state, key_id)?
+        cp_hmac_sign_key(key, data)
+    }
+
+    fn hmac_verify(key_id: str, data: [u8], tag: [u8]) -> bool {
+        state.with { s => cp_hmac_verify_state(s, key_id, data, tag) }
+    }
+
+    fn hkdf_derive(key_id: str, salt: [u8], info: [u8], len: u64) -> Vec<u8> fails { CryptoError } {
+        let key = cp_key_or_fail(state, key_id)?
+        cp_hkdf_key(key, salt, info, len)?
+    }
+
+    fn seal(key_id: str, aad: [u8], plain: [u8]) -> Vec<u8> fails { CryptoError } {
+        let key = cp_key_or_fail(state, key_id)?
+        let nonce = state.with { mut s => cp_memory_bytes(mut s, CRYPTO_AEAD_NONCE_LEN) }
+        cp_seal_aes_key(key, key_id, aad, plain, nonce)?
+    }
+
+    fn open(key_id: str, aad: [u8], sealed: [u8]) -> Vec<u8> fails { CryptoError } {
+        let key = cp_key_or_fail(state, key_id)?
+        cp_open_aes_key(key, key_id, aad, sealed)?
+    }
+
+    fn seal_chacha(key_id: str, aad: [u8], plain: [u8]) -> Vec<u8> fails { CryptoError } {
+        let key = cp_key_or_fail(state, key_id)?
+        let nonce = state.with { mut s => cp_memory_bytes(mut s, CRYPTO_AEAD_NONCE_LEN) }
+        cp_seal_chacha_key(key, key_id, aad, plain, nonce)?
+    }
+
+    fn open_chacha(key_id: str, aad: [u8], sealed: [u8]) -> Vec<u8> fails { CryptoError } {
+        let key = cp_key_or_fail(state, key_id)?
+        cp_open_chacha_key(key, key_id, aad, sealed)?
+    }
+
+    fn ct_equal(a: [u8], b: [u8]) -> bool {
+        std.crypto.ct_eq(a, b)
+    }
+
+    fn sha256_hex(data: [u8]) -> str {
+        std.enc.hex_str(std.crypto.sha256(data))
+    }
+
+    fn sha512_hex(data: [u8]) -> str {
+        std.enc.hex_str(std.crypto.sha512(data))
+    }
+
+    fn wipe(mut data: Vec<u8>) {
+        std.crypto.Wipe.wipe_in_place(mut data)
+    }
 }
 
 /// Test-only deterministic `Crypto` layer seeded with an explicit `seed`,
@@ -434,5 +952,57 @@ pub layer Crypto.Memory.Seeded(seed: u64): Crypto {
             fail ce_err("random byte request exceeds cap")
         }
         state.with { mut s => cp_memory_bytes(mut s, n) }
+    }
+
+    fn hmac_sign(key_id: str, data: [u8]) -> Vec<u8> fails { CryptoError } {
+        let key = cp_key_or_fail(state, key_id)?
+        cp_hmac_sign_key(key, data)
+    }
+
+    fn hmac_verify(key_id: str, data: [u8], tag: [u8]) -> bool {
+        state.with { s => cp_hmac_verify_state(s, key_id, data, tag) }
+    }
+
+    fn hkdf_derive(key_id: str, salt: [u8], info: [u8], len: u64) -> Vec<u8> fails { CryptoError } {
+        let key = cp_key_or_fail(state, key_id)?
+        cp_hkdf_key(key, salt, info, len)?
+    }
+
+    fn seal(key_id: str, aad: [u8], plain: [u8]) -> Vec<u8> fails { CryptoError } {
+        let key = cp_key_or_fail(state, key_id)?
+        let nonce = state.with { mut s => cp_memory_bytes(mut s, CRYPTO_AEAD_NONCE_LEN) }
+        cp_seal_aes_key(key, key_id, aad, plain, nonce)?
+    }
+
+    fn open(key_id: str, aad: [u8], sealed: [u8]) -> Vec<u8> fails { CryptoError } {
+        let key = cp_key_or_fail(state, key_id)?
+        cp_open_aes_key(key, key_id, aad, sealed)?
+    }
+
+    fn seal_chacha(key_id: str, aad: [u8], plain: [u8]) -> Vec<u8> fails { CryptoError } {
+        let key = cp_key_or_fail(state, key_id)?
+        let nonce = state.with { mut s => cp_memory_bytes(mut s, CRYPTO_AEAD_NONCE_LEN) }
+        cp_seal_chacha_key(key, key_id, aad, plain, nonce)?
+    }
+
+    fn open_chacha(key_id: str, aad: [u8], sealed: [u8]) -> Vec<u8> fails { CryptoError } {
+        let key = cp_key_or_fail(state, key_id)?
+        cp_open_chacha_key(key, key_id, aad, sealed)?
+    }
+
+    fn ct_equal(a: [u8], b: [u8]) -> bool {
+        std.crypto.ct_eq(a, b)
+    }
+
+    fn sha256_hex(data: [u8]) -> str {
+        std.enc.hex_str(std.crypto.sha256(data))
+    }
+
+    fn sha512_hex(data: [u8]) -> str {
+        std.enc.hex_str(std.crypto.sha512(data))
+    }
+
+    fn wipe(mut data: Vec<u8>) {
+        std.crypto.Wipe.wipe_in_place(mut data)
     }
 }

@@ -120,6 +120,17 @@ test "crypto live layer constructs from key material and uses host random" {
         assert token.len() == 22
         let decoded = ct_url_token_decodes(token)?
         assert decoded.len() == 16
+        let data = std.bytes.of_str("live message")
+        let tag = Crypto.hmac_sign("live", data)?
+        assert tag.len() == 32
+        assert Crypto.hmac_verify("live", data, tag)
+        assert !Crypto.hmac_verify("test", data, tag)
+        let aad = std.bytes.of_str("live-aad")
+        let plain = std.bytes.of_str("live plain")
+        let sealed = Crypto.seal("live", aad, plain)?
+        assert Crypto.open("live", aad, sealed)? == plain
+        let unknown = try Crypto.seal("missing", aad, plain)
+        assert unknown.is_err()
     }
 }
 
@@ -136,4 +147,208 @@ test "crypto memory service is shareable across concurrent tasks" {
         let token = ct_parallel_token()
         assert token.len() == 22
     }
+}
+
+test "crypto hmac sign verify round trips and rejects tampering" {
+    provide { Crypto.Memory } {
+        let data = std.bytes.of_str("message")
+        let tag = Crypto.hmac_sign("test", data)?
+        assert tag.len() == 32
+        assert Crypto.hmac_verify("test", data, tag)
+        assert !Crypto.hmac_verify("test", std.bytes.of_str("messagf"), tag)
+        let tampered: Vec<u8> = []
+        let i: u64 = 0
+        while i < tag.len() {
+            let b = tag.get_cloned(i) ?? 0u8
+            if i == 0 {
+                tampered.push(if b == 0u8 { 1u8 } else { 0u8 })
+            } else {
+                tampered.push(b)
+            }
+            i += 1
+        }
+        assert !Crypto.hmac_verify("test", data, tampered)
+        assert !Crypto.hmac_verify("test", data, std.bytes.of_str("short"))
+        assert !Crypto.hmac_verify("test-old", data, tag)
+        assert !Crypto.hmac_verify("unknown", data, tag)
+        let unknown = try Crypto.hmac_sign("unknown", data)
+        assert unknown.is_err()
+        let empty_data = std.bytes.of_str("")
+        let empty_tag = Crypto.hmac_sign("test", empty_data)?
+        assert Crypto.hmac_verify("test", empty_data, empty_tag)
+    }
+}
+
+test "crypto hkdf derive is deterministic and purpose separated" {
+    provide { Crypto.Memory } {
+        let salt = std.bytes.of_str("salt")
+        let info_a = std.bytes.of_str("info-a")
+        let info_b = std.bytes.of_str("info-b")
+        let a = Crypto.hkdf_derive("test", salt, info_a, 32)?
+        let b = Crypto.hkdf_derive("test", salt, info_a, 32)?
+        assert a == b
+        assert a.len() == 32
+        let c = Crypto.hkdf_derive("test", salt, info_b, 32)?
+        assert c != a
+        let d = Crypto.hkdf_derive("test-old", salt, info_a, 32)?
+        assert d != a
+        let other_salt = Crypto.hkdf_derive("test", std.bytes.of_str("other-salt"), info_a, 32)?
+        assert other_salt != a
+        let empty_salt = Crypto.hkdf_derive("test", std.bytes.of_str(""), info_a, 16)?
+        assert empty_salt.len() == 16
+        let unknown = try Crypto.hkdf_derive("unknown", salt, info_a, 16)
+        assert unknown.is_err()
+        let over_cap = try Crypto.hkdf_derive("test", salt, info_a, CRYPTO_MAX_HKDF_LEN + 1)
+        assert over_cap.is_err()
+    }
+}
+
+test "crypto aead aes gcm seal open round trips and rejects tampering" {
+    provide { Crypto.Memory } {
+        let aad = std.bytes.of_str("aad-v1")
+        let plain = std.bytes.of_str("top secret plaintext")
+        let sealed = Crypto.seal("test", aad, plain)?
+        assert sealed.len() == plain.len() + 2 + 4 + 12 + 16
+        assert (sealed.get_cloned(0) ?? 0u8) == CRYPTO_AEAD_VERSION_AES_GCM
+        assert (sealed.get_cloned(1) ?? 0u8) == 4u8
+        assert (sealed.get_cloned(2) ?? 0u8) == 116u8
+        assert (sealed.get_cloned(3) ?? 0u8) == 101u8
+        assert (sealed.get_cloned(4) ?? 0u8) == 115u8
+        assert (sealed.get_cloned(5) ?? 0u8) == 116u8
+        assert Crypto.open("test", aad, sealed)? == plain
+        let sealed_again = Crypto.seal("test", aad, plain)?
+        assert sealed_again != sealed
+        assert Crypto.open("test", aad, sealed_again)? == plain
+        let wrong_aad = try Crypto.open("test", std.bytes.of_str("aad-v2"), sealed)
+        assert wrong_aad.is_err()
+        let wrong_key = try Crypto.open("test-old", aad, sealed)
+        assert wrong_key.is_err()
+        let unknown_key = try Crypto.open("unknown", aad, sealed)
+        assert unknown_key.is_err()
+        let oversized = try Crypto.seal("test", aad, std.rand.stream_bytes(1u64, CRYPTO_MAX_AEAD_PLAIN_LEN + 1))
+        assert oversized.is_err()
+        let oversized_open = try Crypto.open("test", aad, std.rand.stream_bytes(2u64, CRYPTO_MAX_SEALED_LEN + 1))
+        assert oversized_open.is_err()
+        let tampered: Vec<u8> = []
+        let i: u64 = 0
+        while i < sealed.len() {
+            let b = sealed.get_cloned(i) ?? 0u8
+            if i == 18u64 {
+                tampered.push(if b == 0u8 { 1u8 } else { 0u8 })
+            } else {
+                tampered.push(b)
+            }
+            i += 1
+        }
+        let tamper = try Crypto.open("test", aad, tampered)
+        assert tamper.is_err()
+        let truncated: Vec<u8> = []
+        let j: u64 = 0
+        while j + 1 < sealed.len() {
+            truncated.push(sealed.get_cloned(j) ?? 0u8)
+            j += 1
+        }
+        let trunc = try Crypto.open("test", aad, truncated)
+        assert trunc.is_err()
+        let empty_plain: Vec<u8> = []
+        let empty_sealed = Crypto.seal("test", aad, empty_plain)?
+        let empty_open = Crypto.open("test", aad, empty_sealed)?
+        assert empty_open.is_empty()
+        match wrong_aad {
+            .Err(e) => assert !e.message.contains("top secret plaintext"),
+            .Ok(_) => {},
+        }
+    }
+}
+
+test "crypto aead chacha20 poly1305 envelope round trips and separates versions" {
+    provide { Crypto.Memory } {
+        let aad = std.bytes.of_str("chacha-aad")
+        let plain = std.bytes.of_str("chacha secret")
+        let sealed = Crypto.seal_chacha("test", aad, plain)?
+        assert (sealed.get_cloned(0) ?? 0u8) == CRYPTO_AEAD_VERSION_CHACHA20_POLY1305
+        assert Crypto.open_chacha("test", aad, sealed)? == plain
+        let sealed_again = Crypto.seal_chacha("test", aad, plain)?
+        assert sealed_again != sealed
+        let tampered: Vec<u8> = []
+        let ti: u64 = 0
+        while ti < sealed.len() {
+            let b = sealed.get_cloned(ti) ?? 0u8
+            if ti == 18u64 {
+                tampered.push(if b == 0u8 { 1u8 } else { 0u8 })
+            } else {
+                tampered.push(b)
+            }
+            ti += 1
+        }
+        let tamper = try Crypto.open_chacha("test", aad, tampered)
+        assert tamper.is_err()
+        let wrong_aad = try Crypto.open_chacha("test", std.bytes.of_str("other"), sealed)
+        assert wrong_aad.is_err()
+        let aes_envelope = Crypto.seal("test", aad, plain)?
+        let wrong_algo = try Crypto.open_chacha("test", aad, aes_envelope)
+        assert wrong_algo.is_err()
+        let wrong_algo_aes = try Crypto.open("test", aad, sealed)
+        assert wrong_algo_aes.is_err()
+        let empty_plain: Vec<u8> = []
+        let empty_sealed = Crypto.seal_chacha("test", aad, empty_plain)?
+        let empty_open = Crypto.open_chacha("test", aad, empty_sealed)?
+        assert empty_open.is_empty()
+    }
+}
+
+test "crypto constant time compare hashes known vectors and wipe" {
+    provide { Crypto.Memory } {
+        assert Crypto.ct_equal(std.bytes.of_str("same"), std.bytes.of_str("same"))
+        assert !Crypto.ct_equal(std.bytes.of_str("same"), std.bytes.of_str("diff"))
+        assert !Crypto.ct_equal(std.bytes.of_str("short"), std.bytes.of_str("longer"))
+        assert Crypto.ct_equal(std.bytes.of_str(""), std.bytes.of_str(""))
+        assert Crypto.sha256_hex(std.bytes.of_str("abc")) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        assert Crypto.sha256_hex(std.bytes.of_str("")) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        assert Crypto.sha512_hex(std.bytes.of_str("abc")) == "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
+        let v: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+        Crypto.wipe(mut v)
+        for b in v {
+            assert b == 0u8
+        }
+    }
+}
+
+test "crypto memory nonce sequence is reproducible across fresh provide and advances" {
+    let first = ""
+    provide { Crypto.Memory } {
+        let sealed = Crypto.seal("test", std.bytes.of_str("aad"), std.bytes.of_str("plain"))?
+        first = std.enc.hex_str(sealed)
+    }
+    let second = ""
+    provide { Crypto.Memory } {
+        let sealed = Crypto.seal("test", std.bytes.of_str("aad"), std.bytes.of_str("plain"))?
+        second = std.enc.hex_str(sealed)
+    }
+    assert first == second
+    let a = ""
+    let b = ""
+    provide { Crypto.Memory } {
+        let sealed = Crypto.seal("test", std.bytes.of_str("aad"), std.bytes.of_str("plain"))?
+        a = std.enc.hex_str(sealed)
+        let sealed2 = Crypto.seal("test", std.bytes.of_str("aad"), std.bytes.of_str("plain"))?
+        b = std.enc.hex_str(sealed2)
+    }
+    assert a != b
+    assert a == first
+}
+
+test "crypto raw aead pass through helpers round trip" {
+    let key = [5u8; 32]
+    let nonce = [7u8; 12]
+    let aad = std.bytes.of_str("raw-aad")
+    let plain = std.bytes.of_str("raw plain")
+    let sealed = raw_aes_gcm_seal(key, nonce, aad, plain)?
+    assert raw_aes_gcm_open(key, nonce, aad, sealed)? == plain
+    let wrong_aad = try raw_aes_gcm_open(key, nonce, std.bytes.of_str("wrong"), sealed)
+    assert wrong_aad.is_err()
+    let chacha_sealed = raw_chacha20_poly1305_seal(key, nonce, aad, plain)?
+    assert raw_chacha20_poly1305_open(key, nonce, aad, chacha_sealed)? == plain
+    let chacha_bad = try raw_chacha20_poly1305_open(key, nonce, aad, std.bytes.of_str("x"))
+    assert chacha_bad.is_err()
 }
