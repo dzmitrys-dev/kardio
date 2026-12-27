@@ -9,14 +9,14 @@ export const works = [
 ];
 
 export const planned = [
-  { name: 'HTTP server', what: 'Routing, middleware, sessions, channels. Until then an app can be checked and tested, but not served.' },
-  { name: 'Database', what: 'Migrations, generated SQL, transactions for SQLite and PostgreSQL.' },
-  { name: 'Pages, mail and files', what: 'HTML views, forms, mail, file storage, cache, rate limits.' },
-  { name: 'Login and access rules', what: 'Sign-in with OAuth and company SSO; one rule both checks a record and filters a list.' },
-  { name: 'Background jobs', what: 'A durable queue on PostgreSQL or SQLite, a worker, a scheduler.' },
-  { name: 'Redis, events and brokers', what: 'Redis as a job backend, typed events over RabbitMQ and Kafka.' },
-  { name: 'Realtime', what: 'A pub/sub hub with presence and notifications.' },
-  { name: 'Admin panel', what: 'Built from the models.' },
-  { name: 'Microservices', what: 'Move a module to its own process with one config line.' },
-  { name: 'OpenAPI and a TypeScript client', what: 'Generated from the route table.' },
+  { name: 'HTTP server (Phase 2)', what: 'Routing, middleware, sessions/CSRF, security and HTTP hardening, health/telemetry, crypto and SSE/WebSocket channels. Until then an app can be checked and tested, but not served.' },
+  { name: 'Database (Phase 3)', what: 'Models, migrations, generated SQL and transactions for SQLite and PostgreSQL.' },
+  { name: 'Pages and files (Phase 5)', what: 'HTML views, fingerprinted assets, forms, mail (kardio.Mail), file storage, cache, rate limits and SEO.' },
+  { name: 'Login and access rules (Phase 6)', what: 'Sign-in served by the library with OAuth and company SSO, plus one rule that both checks a record and filters a list.' },
+  { name: 'Jobs and builds (Phase 7)', what: 'A durable queue on PostgreSQL or SQLite, a worker, a scheduler, OTel export, and single-binary or WASM builds.' },
+  { name: 'Redis, events and brokers (Phase 8)', what: 'Redis as a job backend, typed events over RabbitMQ and Kafka.' },
+  { name: 'Realtime hub (Phase 9)', what: 'A pub/sub hub with presence, a PostgreSQL adapter, a generated browser client and notifications.' },
+  { name: 'Admin panel (Phase 10)', what: 'Automatic Alpine.js admin built from the models, configured in [admin] and app/admin/.' },
+  { name: 'Microservices (Phase 11)', what: 'Move a module to its own process with one config line.' },
+  { name: 'Hardening and ecosystem (Phase 12)', what: 'OpenAPI and a TypeScript client, agent surfaces, benchmarks and package publication.' },
 ];

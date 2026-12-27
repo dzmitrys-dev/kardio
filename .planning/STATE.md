@@ -93,7 +93,7 @@ None yet.
 ### Blockers/Concerns
 
 - Open questions from docs/SPEC.md §9: `kardio.Table` as compiler derive vs codegen step; `kardio check --json` envelope shape; pin `linq` version/API and resolve `kardio.Db` vs `sql.Db` bridge plus join/preload coverage before Phase 4; documented `Db.Memory` parity subset; hub browser-client packaging/presence semantics; channel/hub model-spec format; WASM packaging for pure routes.
-- Blood 0.0.23 limitations (no package-defined attributes/derives, no generic CRUD service op) must be handled by codegen/plain wrappers.
+- Blood 0.0.24 limitations (no package-defined attributes on functions, `sql.Table` refuses refined fields, no generic CRUD service op) must be handled by codegen/plain wrappers.
 
 ## Deferred Items
 

@@ -15,11 +15,11 @@ Requirements for initial release. Each maps to exactly one roadmap phase.
 
 The ideology in `PROJECT.md`, as testable requirements. Research: `docs/research/magic-and-performance.md`.
 
-- [ ] **DX-01**: A route, channel or stream in `app/routes.blood` names only its method, path and handler; its parameters, result, `needs` and `fails` are written once, in the handler function, and every tool reads them from there
+- [ ] **DX-01**: A route, channel or stream in `app/routes.blood` names only its method, path and handler (D-34: `get "/users/:id" => get_user`, `channel "/rooms/:room_id" => room`, `stream "/orders/:id/events" => order_events`; legacy inline declarations error with a verified patch); its parameters, result, `needs` and `fails` are written once, in the handler function, and every tool reads them from there
 - [ ] **DX-02**: One `kardio.Db` call locks a row, applies a function and saves the result in one transaction
 - [ ] **DX-03**: `kardio explain <symbol>` shows the convention that applies, its source and how to override it; a default can be changed by config, by replacing one function or layer, or by ejecting one unit, without taking over the rest
 - [ ] **DX-04**: Reference tasks measure hand-written lines, files touched and repeated facts per feature; CI fails on an unapproved increase
-- [ ] **TOOL-01**: Kardio, its templates and docs target Blood 0.0.24 before Phase 3 starts
+- [ ] **TOOL-01**: Kardio, its templates and docs target Blood 0.0.24 before Phase 3 starts (D-35)
 
 ### CLI & Agent Contract
 
@@ -35,7 +35,7 @@ The ideology in `PROJECT.md`, as testable requirements. Research: `docs/research
 
 ### Docs & Contract Reconciliation (from Phase 2)
 
-- [ ] **DOCS-01**: Before later generators multiply contract drift, reconcile `docs/SPEC.md`, `docs/CLI.md`, `README.md`, `ROADMAP.md`, `.planning/*`, and `templates/*`: include the admin contract in SPEC/CLI/README/templates and root ROADMAP; define `kardio.Mail`/`kardio.MailError`; fix SPEC §4.3 `fails`; define `kardio sync` browser-client scope/paths; add `[app] base_url`, `[admin]`, capability keys, consistent profile keys, and production `channels.adapter = "postgres"`; name the TLS override flag and unify WASM flag naming; make `kardio check` scope-aware; link the research report from affected docs
+- [ ] **DOCS-01**: Before later generators multiply contract drift, reconcile `docs/SPEC.md`, `docs/CLI.md`, `README.md`, `ROADMAP.md`, `.planning/*`, and `templates/*` (D-33; after TOOL-01 and before runtime API work): include the admin contract in SPEC/CLI/README/templates and root ROADMAP; define `kardio.Mail`/`kardio.MailError`; fix SPEC §4.3 `fails`; define `kardio sync` browser-client scope/paths (`app/assets/kardio-client.js`, Phase 9); add `[app] base_url`, `[admin]`, capability keys, consistent profile keys, and production `channels.adapter = "postgres"`; name the TLS override flag (`--allow-direct-tls`) and unify WASM flag naming (`--target wasm32`); make `kardio check` scope-aware; link the research report from affected docs; keep `templates/SKILLS.md` library-served auth + `--eject <screen>` wording
 
 ### App Modes
 

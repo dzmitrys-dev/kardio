@@ -118,9 +118,10 @@ environment error envelope with exit `2`.
   piped/`--json` output has zero escapes. Ordering is deterministic (files by path, diagnostics
   by `(file, line, column, code)`).
 - **Template embedding.** `src/cli/templates.blood` mirrors `templates/kardio.toml` and
-  `templates/SKILLS.md`; a drift test (`src/cli/templates_tests.blood`) fails when the embedded
-  constants and the template files diverge. `kardio sync` regenerates only the GENERATED blocks
-  of an app's `SKILLS.md`; template prose lives in the templates above.
+  `templates/SKILLS.md` byte-for-byte; a drift test (`src/cli/templates_tests.blood`) fails when
+  the embedded constants and the template files diverge and asserts the Phase 2 config keys,
+  DX-01 grammar and layout tokens. `kardio sync` regenerates only the GENERATED blocks of an app's
+  `SKILLS.md`; template prose lives in the templates above.
 - **Lowering layout.** Generated apps keep target-surface declarations `unloaded` in
   `package.blood` (`app/routes.blood`, `app/models`, `app/jobs`); `kardio gen`/`kardio check`
   lower them to plain Blood under `app/generated/{models,routes,jobs}.blood` so the app passes
@@ -161,6 +162,21 @@ environment error envelope with exit `2`.
   effective `tls != "proxy"` warns (`kardio::tls::direct_in_prod`) and a non-loopback,
   non-Unix-socket bind without a proxy warns (`kardio::tls::nonloopback_bind`), each with a
   verified `kardio.toml` patch. Dev/test profiles are silent; warnings never fail `check`.
+- **Frozen schema policy (Phase 2, D-34/AGENTS).** `schemas/check.schema.json` and
+  `schemas/map.schema.json` stay at `"schema_version": "1"` with their existing strict shapes
+  (`additionalProperties: false`, code pattern `^kardio::[a-z0-9_]+::[a-z0-9_]+$`). Phase 2
+  diagnostics reuse the existing `contract.kind` enum values: `route` for route, middleware,
+  legacy-signature, health-route and security-route issues; `hub` for channel, realtime and topic
+  issues; `needs` for shareable-service/worker-reachable issues; `tls` for TLS and deploy security;
+  `mode` for layout/mode artifacts. No new required fields and no unlisted fields are added. The
+  new `kardio routes --json` `builtin: true` marker is a documented CLI shape field only, not a
+  `map.schema.json` change. If an implementation later finds a new field unavoidable, bump **both**
+  schemas to `"schema_version": "2"`, update mirror tests and docs in the same commit.
+  `schemas/assets.schema.json` is a separate, new version-1 contract (draft 2020-12) for the
+  static asset manifest at `.kardio/assets.json`: logical asset path to a strict entry
+  (`url`, `content_hash`, `size`, `mime`, `sri` with SHA-384 default, optional `precompressed`
+  `br`/`gzip`/`zstd` variants). Phase 2 loads an embedded/provided manifest without per-request
+  directory scans; Phase 5 writes/fingerprints it.
 - **Phase 2 config template contract (`templates/kardio.toml`, mirrored in `KARDIO_TOML`).**
   `templates/kardio.toml` is the canonical config surface and `src/cli/templates.blood`
   `KARDIO_TOML`/`SKILLS_MD` mirror both templates byte-for-byte (enforced by
