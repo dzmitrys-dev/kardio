@@ -85,7 +85,7 @@ priv layer TestRoutes: Routes {
 }
 
 test "runtime memory post users returns 201 created json" {
-    provide { TestRoutes, Crypto.Memory, Security.Default, Http.Memory } {
+    provide { TestRoutes, Crypto.Memory, Security.Default, Http.Memory, Telemetry.None, std.sys.Clock.Fixed } {
         let raw = "{\"email\":\"ada@example.com\"}"
         let body: [u8] = raw
         let headers: Vec<(str, str)> = [("Content-Type", "application/json")]
@@ -99,7 +99,7 @@ test "runtime memory post users returns 201 created json" {
 }
 
 test "runtime memory get users id returns typed json" {
-    provide { TestRoutes, Crypto.Memory, Security.Default, Http.Memory } {
+    provide { TestRoutes, Crypto.Memory, Security.Default, Http.Memory, Telemetry.None, std.sys.Clock.Fixed } {
         let res = Http.call("GET", "/users/42", [], b"")
         assert res.status == 200u16
         let parsed = std.json.decode<TestUser>(TestResponse.body_text(res)?)?
@@ -109,14 +109,14 @@ test "runtime memory get users id returns typed json" {
 }
 
 test "runtime memory unknown path returns 404" {
-    provide { TestRoutes, Crypto.Memory, Security.Default, Http.Memory } {
+    provide { TestRoutes, Crypto.Memory, Security.Default, Http.Memory, Telemetry.None, std.sys.Clock.Fixed } {
         let res = Http.call("GET", "/missing", [], b"")
         assert res.status == 404u16
     }
 }
 
 test "runtime memory wrong method returns 405 with allow" {
-    provide { TestRoutes, Crypto.Memory, Security.Default, Http.Memory } {
+    provide { TestRoutes, Crypto.Memory, Security.Default, Http.Memory, Telemetry.None, std.sys.Clock.Fixed } {
         let res = Http.call("DELETE", "/users", [], b"")
         assert res.status == 405u16
         assert TestResponse.header(res, "Allow") == .Some("POST")
@@ -124,7 +124,7 @@ test "runtime memory wrong method returns 405 with allow" {
 }
 
 test "runtime memory invalid json maps to validation boundary outcome" {
-    provide { TestRoutes, Crypto.Memory, Security.Default, Http.Memory } {
+    provide { TestRoutes, Crypto.Memory, Security.Default, Http.Memory, Telemetry.None, std.sys.Clock.Fixed } {
         let raw = "{\"email\":"
         let body: [u8] = raw
         let headers: Vec<(str, str)> = [("Content-Type", "application/json")]
@@ -140,7 +140,7 @@ test "runtime memory invalid json maps to validation boundary outcome" {
 }
 
 test "runtime memory malformed path param returns validation error" {
-    provide { TestRoutes, Crypto.Memory, Security.Default, Http.Memory } {
+    provide { TestRoutes, Crypto.Memory, Security.Default, Http.Memory, Telemetry.None, std.sys.Clock.Fixed } {
         let res = Http.call("GET", "/users/not-a-number", [], b"")
         assert res.status == 422u16
         assert TestResponse.header(res, "Content-Type") == .Some("application/problem+json")
@@ -148,7 +148,7 @@ test "runtime memory malformed path param returns validation error" {
 }
 
 test "runtime memory unknown method returns 501" {
-    provide { TestRoutes, Crypto.Memory, Security.Default, Http.Memory } {
+    provide { TestRoutes, Crypto.Memory, Security.Default, Http.Memory, Telemetry.None, std.sys.Clock.Fixed } {
         let res = Http.call("BREW", "/users", [], b"")
         assert res.status == 501u16
     }
@@ -254,6 +254,8 @@ test "worker broker admits bounded jobs overloads and releases slots once" {
         RequestScopes.Memory,
         WorkerBroker.Live(BrokerConfig { max_in_flight: 1u64, retry_after_secs: 2u64 }),
         std.tasks.Tasks = std.tasks.PoolTasks,
+        Telemetry.Memory,
+        std.sys.Clock.Fixed,
     } {
         let wake1: http.OffloadWake = http.OffloadWake.none()
         assert WorkerBroker.claim_reactor(0u64, 7u64, move wake1)
@@ -294,6 +296,15 @@ test "worker broker admits bounded jobs overloads and releases slots once" {
                 assert back.route_id == 1u32
             },
         }
+        let overload_events: Vec<TelemetryEvent> = Telemetry.events()
+        assert overload_events.len() >= 1u64
+        assert overload_events[0].kind == "worker"
+        assert overload_events[0].name == "worker_overload"
+        assert overload_events[0].level == TelemetryLevel.Warn
+        let overload_counters: Vec<CounterEvent> = Telemetry.counters()
+        assert overload_counters.len() >= 1u64
+        assert overload_counters[0].name == "worker.overloads"
+
         assert WorkerBroker.in_flight() == 1u64
 
         assert WorkerBroker.run_one()
@@ -355,6 +366,8 @@ test "worker broker routes completions to the originating shard lane" {
         RequestScopes.Memory,
         WorkerBroker.Live(BrokerConfig { max_in_flight: 4u64, retry_after_secs: 1u64 }),
         std.tasks.Tasks = std.tasks.PoolTasks,
+        Telemetry.None,
+        std.sys.Clock.Fixed,
     } {
         let wake_a: http.OffloadWake = http.OffloadWake.none()
         let wake_b: http.OffloadWake = http.OffloadWake.none()
@@ -405,6 +418,8 @@ test "worker broker close rejects admission and drops queued work without dispat
         RequestScopes.Memory,
         WorkerBroker.Live(BrokerConfig { max_in_flight: 2u64, retry_after_secs: 1u64 }),
         std.tasks.Tasks = std.tasks.PoolTasks,
+        Telemetry.None,
+        std.sys.Clock.Fixed,
     } {
         let wake: http.OffloadWake = http.OffloadWake.none()
         assert WorkerBroker.claim_reactor(0u64, 5u64, move wake)
@@ -426,12 +441,61 @@ test "worker broker close rejects admission and drops queued work without dispat
     }
 }
 
+test "worker dispatch offload telemetry carries propagated request context" {
+    provide {
+        BrokerRoutes,
+        HttpWorkerHandler,
+        Security.Default,
+        Crypto.Memory,
+        RequestScopes.Memory,
+        Telemetry.Memory,
+        WorkerBroker.Live(BrokerConfig { max_in_flight: 2u64, retry_after_secs: 1u64 }),
+        std.sys.Clock.Fixed,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let wake: http.OffloadWake = http.OffloadWake.none()
+        assert WorkerBroker.claim_reactor(0u64, 21u64, move wake)
+        let conn: http.ConnId = http.ConnId { slot: 3u32, gen: 1u32 }
+        let req: http.Request = rt_parse_http_request("POST /ok HTTP/1.1\r\nHost: x\r\n\r\n", 1u32)
+        let meta: http.RequestMeta = rt_meta(req, conn, 5u64)
+        let key: RequestTraceKey = request_trace_key(meta)
+        Telemetry.put_context(key, RequestTraceContext {
+            request_id: "worker-req-5",
+            trace_id: "trace-w5",
+            span_id: "span-w5",
+            parent_span_id: .None,
+            method: "POST",
+            path: "/ok",
+            route_id: 1u64,
+            start_ns: 0u64,
+            traceparent: .None,
+        })
+        assert (WorkerBroker.try_submit(0u64, 21u64, conn, meta, move req, http.CompletedBody.Empty) is Result.Ok(_))
+        assert WorkerBroker.run_one()
+        let events: Vec<TelemetryEvent> = Telemetry.events()
+        assert events.len() == 1u64
+        assert events[0].kind == "worker"
+        assert events[0].name == "worker_offload"
+        assert events[0].request_id == .Some("worker-req-5")
+        assert events[0].trace_id == .Some("trace-w5")
+        assert events[0].span_id == .Some("span-w5")
+        let counters: Vec<CounterEvent> = Telemetry.counters()
+        assert counters.len() == 1u64
+        assert counters[0].name == "worker.offloaded"
+        assert counters[0].delta == 1u64
+        let out: Vec<http.OffloadResult<http.Outcome>> = Vec.new()
+        assert WorkerBroker.drain_into(21u64, mut out) == 1u64
+        WorkerBroker.release_reactor(21u64)
+        WorkerBroker.close()
+    }
+}
+
 test "broker dispatch matches Http.Memory route outcome" {
     let raw = "{\"email\":\"ada@example.com\"}"
     let raw_req = "POST /users HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 27\r\n\r\n{\"email\":\"ada@example.com\"}"
     let expected_status: u16 = 201u16
     let expected_email: str = "ada@example.com"
-    provide { TestRoutes, Crypto.Memory, Security.Default, Http.Memory } {
+    provide { TestRoutes, Crypto.Memory, Security.Default, Http.Memory, Telemetry.None, std.sys.Clock.Fixed } {
         let body: [u8] = raw
         let headers: Vec<(str, str)> = [("Content-Type", "application/json")]
         let mem_res: TestResponse = Http.call("POST", "/users", headers, body)
@@ -444,6 +508,8 @@ test "broker dispatch matches Http.Memory route outcome" {
             RequestScopes.Memory,
             WorkerBroker.Live(BrokerConfig { max_in_flight: 1u64, retry_after_secs: 1u64 }),
             std.tasks.Tasks = std.tasks.PoolTasks,
+        Telemetry.None,
+        std.sys.Clock.Fixed,
         } {
             let wake: http.OffloadWake = http.OffloadWake.none()
             assert WorkerBroker.claim_reactor(0u64, 9u64, move wake)
@@ -740,6 +806,7 @@ test "drain sequence flips readiness before listener shutdown and is idempotent"
         RuntimeDrain.Live,
         std.sys.Clock.Fixed,
         std.tasks.Tasks = std.tasks.PoolTasks,
+        Telemetry.Memory,
     } {
         assert !RuntimeState.is_draining()
         assert !RuntimeDrain.wait_drain_finished(0u64)
@@ -756,6 +823,12 @@ test "drain sequence flips readiness before listener shutdown and is idempotent"
 
         let code: u8 = RuntimeDrain.run_drain(0u64)
         assert code == 0u8
+        let drain_events: Vec<TelemetryEvent> = Telemetry.events()
+        assert drain_events.len() == 2u64
+        assert drain_events[0].kind == "runtime"
+        assert drain_events[0].name == "drain_start"
+        assert drain_events[1].kind == "runtime"
+        assert drain_events[1].name == "drain_stop"
         assert RuntimeState.is_stopped()
         assert RuntimeState.shutdown_observed_draining()
         let log: Vec<u8> = RuntimeState.phase_log()
@@ -795,6 +868,7 @@ test "drain rejects new admission while in-flight request completes within drain
         RuntimeDrain.Live,
         std.sys.Clock.Fixed,
         std.tasks.Tasks = std.tasks.PoolTasks,
+        Telemetry.None,
     } {
         let wake: http.OffloadWake = http.OffloadWake.none()
         assert WorkerBroker.claim_reactor(0u64, 11u64, move wake)
@@ -868,6 +942,7 @@ test "drain deadline cancels running and queued slow work releases slots and for
         RuntimeDrain.Live,
         std.sys.Clock.Fixed,
         std.tasks.Tasks = std.tasks.PoolTasks,
+        Telemetry.None,
     } {
         let wake: http.OffloadWake = http.OffloadWake.none()
         assert WorkerBroker.claim_reactor(0u64, 12u64, move wake)

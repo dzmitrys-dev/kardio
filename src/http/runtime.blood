@@ -588,8 +588,9 @@ priv fn broker_try_submit(
     meta: http.RequestMeta,
     move req: http.Request,
     move body: http.CompletedBody,
-) -> Result<(), (http.Overloaded, http.Request)> needs { RequestScopes } {
+) -> Result<(), (http.Overloaded, http.Request)> needs { RequestScopes, Telemetry, std.sys.Clock } {
     let saved_head: http.RequestHead = req.head
+    let trace_key: RequestTraceKey = request_trace_key(meta)
     let pending_req: Option<http.Request> = Option.Some(move req)
     let pending_body: Option<http.CompletedBody> = Option.Some(move body)
     let err_opt: Option<http.Overloaded> = std.sync.Shared.with<BrokerInner, Option<http.Overloaded>>(inner, |inn: BrokerInner| -> Option<http.Overloaded> {
@@ -608,6 +609,15 @@ priv fn broker_try_submit(
     match err_opt {
         .None => Result.Ok(()),
         .Some(err) => {
+            let ctx_opt: Option<RequestTraceContext> = Telemetry.peek_context(trace_key)
+            let overload_event: TelemetryEvent = worker_overload_event(
+                ctx_opt,
+                std.sys.Clock.now(),
+                err.in_flight,
+                err.max_in_flight,
+            )
+            Telemetry.emit(overload_event)
+            Telemetry.add_counter("worker.overloads", 1u64, [])
             let back_req: http.Request = match move pending_req {
                 .Some(r) => move r,
                 .None => http.Request {
@@ -923,7 +933,7 @@ priv fn broker_layer_teardown(move inner: std.sync.Shared<BrokerInner>) needs { 
 
 /// Production broker layer backed by one shared `http.OffloadGate` and
 /// `std.tasks` worker tasks.
-pub layer WorkerBroker.Live(config: BrokerConfig): WorkerBroker needs { http.WorkerHandler, RequestScopes, std.tasks.Tasks } {
+pub layer WorkerBroker.Live(config: BrokerConfig): WorkerBroker needs { http.WorkerHandler, RequestScopes, Telemetry, std.tasks.Tasks, std.sys.Clock } {
     let inner: std.sync.Shared<BrokerInner> = new_broker_inner(config)
     defer broker_layer_teardown(move inner)
 
@@ -1473,6 +1483,8 @@ priv fn runtime_start_server(shard_id: u64, settings: ServerSettings, target: Bi
     needs {
         Routes,
         Security,
+        Telemetry,
+        Crypto,
         WorkerBroker,
         RequestScopes,
         StartupCoord,
@@ -1578,6 +1590,7 @@ pub layer RuntimeDrain.Live: RuntimeDrain needs {
     WorkerBroker,
     RequestScopes,
     DrainHooks,
+    Telemetry,
     std.sys.Clock,
 } {
     fn begin_drain() -> bool {
@@ -1603,6 +1616,7 @@ pub layer RuntimeDrain.Live: RuntimeDrain needs {
         }
         let _ = ListenerSet.shutdown_all()
         let start_ns: u64 = std.sys.Clock.now()
+        Telemetry.emit(runtime_drain_event("drain_start", start_ns, 0u64, false))
         let deadline_ns: u64 = drain_deadline_ns(start_ns, drain_ms)
         loop {
             if WorkerBroker.in_flight() == 0u64 && ListenerSet.all_done() {
@@ -1622,6 +1636,9 @@ pub layer RuntimeDrain.Live: RuntimeDrain needs {
         if timed_out {
             DrainHooks.on_force_close()
         }
+        let end_ns: u64 = std.sys.Clock.now()
+        let elapsed_ns: u64 = if end_ns >= start_ns { end_ns - start_ns } else { 0u64 }
+        Telemetry.emit(runtime_drain_event("drain_stop", end_ns, elapsed_ns, timed_out))
         WorkerBroker.close()
         RuntimeState.mark_workers_stopped()
         let _ = ListenerSet.wait_done(10_000_000u64)
@@ -1664,6 +1681,8 @@ pub fn Http.run(settings: ServerSettings) -> u8
     needs {
         Routes,
         Security,
+        Telemetry,
+        Crypto,
         std.tasks.Tasks,
         std.sys.Net,
         std.sys.Unix,

@@ -260,3 +260,81 @@ test "handshake wrapper runs middleware chain once before open and can reject" {
 // request, send SIGTERM, confirm /health/ready flips to 503 before listeners
 // stop, the in-flight request completes within drain_ms (or is cancelled at
 // the deadline), the process exits 0, and no orphan process/socket remains.
+
+// ---------------------------------------------------------------------------
+// Telemetry lifecycle event builders (Plan 02-10, pure VM-safe helpers).
+// ---------------------------------------------------------------------------
+
+priv fn rt_telemetry_field(event: TelemetryEvent, name: str) -> Option<str> {
+    for field in event.fields {
+        if field.name == name {
+            return .Some(field.value.clone())
+        }
+    }
+    .None
+}
+
+test "telemetry lifecycle builders expose deterministic request outcome fields" {
+    let ctx: RequestTraceContext = RequestTraceContext {
+        request_id: "req-1",
+        trace_id: "trace-1",
+        span_id: "span-1",
+        parent_span_id: .None,
+        method: "GET",
+        path: "/ok",
+        route_id: 3u64,
+        start_ns: 100u64,
+        traceparent: .None,
+    }
+    let start: TelemetryEvent = request_start_event(ctx)
+    assert start.kind == "request"
+    assert start.name == "request_start"
+    assert start.level == TelemetryLevel.Info
+    assert start.timestamp_ns == 100u64
+    assert start.request_id == .Some("req-1")
+    assert start.trace_id == .Some("trace-1")
+    assert start.span_id == .Some("span-1")
+    assert rt_telemetry_field(start, "method") == .Some("GET")
+    assert rt_telemetry_field(start, "path") == .Some("/ok")
+    assert rt_telemetry_field(start, "route_id") == .Some("3")
+
+    let end: TelemetryEvent = request_end_event(ctx, 201u16, 350u64, "completed", .None)
+    assert end.name == "request_end"
+    assert end.level == TelemetryLevel.Info
+    assert end.timestamp_ns == 350u64
+    assert rt_telemetry_field(end, "status") == .Some("201")
+    assert rt_telemetry_field(end, "duration_ns") == .Some("250")
+    assert rt_telemetry_field(end, "outcome") == .Some("completed")
+    assert rt_telemetry_field(end, "reason") is .None
+
+    let cancelled: TelemetryEvent = request_end_event(ctx, 499u16, 200u64, "cancelled", .Some("peer_closed"))
+    assert cancelled.level == TelemetryLevel.Warn
+    assert cancelled.message == "request cancelled"
+    assert rt_telemetry_field(cancelled, "reason") == .Some("peer_closed")
+    let drained: TelemetryEvent = request_end_event(ctx, 503u16, 200u64, "drained", .Some("shutdown"))
+    assert drained.message == "request drained"
+    assert rt_telemetry_field(drained, "status") == .Some("503")
+    let err_end: TelemetryEvent = request_end_event(ctx, 500u16, 200u64, "completed", .None)
+    assert err_end.level == TelemetryLevel.Error
+
+    let span: SpanRecord = request_span_record(ctx, 350u64, 201u16, false)
+    assert span.name == "http.request"
+    assert span.status == SpanStatus.Ok
+    assert span.start_ns == 100u64
+    assert span.end_ns == 350u64
+    let failed_span: SpanRecord = request_span_record(ctx, 350u64, 500u16, true)
+    assert failed_span.status == SpanStatus.Error
+
+    assert stream_close_reason_name(http.StreamCloseReason.PeerClosed) == "peer_closed"
+    assert stream_close_reason_name(http.StreamCloseReason.Shutdown) == "shutdown"
+    let overload: TelemetryEvent = worker_overload_event(.Some(ctx), 400u64, 64u64, 64u64)
+    assert overload.kind == "worker"
+    assert overload.name == "worker_overload"
+    assert overload.level == TelemetryLevel.Warn
+    assert rt_telemetry_field(overload, "in_flight") == .Some("64")
+    let drain_ev: TelemetryEvent = runtime_drain_event("drain_stop", 500u64, 250u64, false)
+    assert drain_ev.kind == "runtime"
+    assert drain_ev.name == "drain_stop"
+    assert rt_telemetry_field(drain_ev, "duration_ns") == .Some("250")
+    assert rt_telemetry_field(drain_ev, "outcome") == .Some("completed")
+}

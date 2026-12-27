@@ -68,17 +68,22 @@ priv fn exchange_register_routes(mut b: http.RouterBuilder) needs { Routes } fai
     }
 }
 
-/// Early `check_head` gate: Host/unsafe-Origin allowlist validation and
-/// fail-closed CORS preflight before body buffering or worker dispatch.
-/// Rejections become canonical problem responses (security headers are added
-/// by `on_send`).
+/// Early `check_head` gate: creates the validated request/trace context and
+/// emits `request_start`, then runs Host/unsafe-Origin allowlist validation
+/// and fail-closed CORS preflight before body buffering or worker dispatch.
+/// Rejections become canonical problem responses (security headers and
+/// request-end telemetry are added by `on_send`).
 priv fn exchange_check_head(
     meta: http.RequestMeta,
     req: http.Request,
-) -> http.ExchangeHeadVerdict needs { Security } {
-    let _ = meta
+) -> http.ExchangeHeadVerdict needs { Security, Crypto, Telemetry, std.sys.Clock } {
     let settings: SecuritySettings = Security.settings()
     let kreq: Request = request_from_http(req)
+    let trusted: bool = inbound_request_context_trusted(settings, Option.None)
+    let route_id: u64 = if meta.route_id == http.NO_ROUTE { 0u64 } else { meta.route_id.to_u64() }
+    let ctx: RequestTraceContext = build_request_trace_context(kreq, route_id, trusted)
+    Telemetry.emit(request_start_event(ctx))
+    Telemetry.put_context(request_trace_key(meta), move ctx)
     match validate_request_headers(settings, kreq) {
         RequestGate.RejectHost => {
             return http.ExchangeHeadVerdict.Reply(response_to_http(host_rejected_response(
@@ -100,13 +105,55 @@ priv fn exchange_check_head(
 
 /// Pre-send hook shared by every response path: deterministic security
 /// headers with a fresh per-response CSP nonce (never overwriting existing
-/// handler headers) and the `X-Request-ID` hook field.
-priv fn exchange_on_send(meta: http.RequestMeta, mut head: http.ResponseHead) needs { Security } {
+/// handler headers), the validated `X-Request-ID` response header (and
+/// optional traceparent policy header), and `request_end` telemetry with
+/// status/duration/span/counter.
+priv fn exchange_on_send(meta: http.RequestMeta, mut head: http.ResponseHead) needs { Security, Telemetry, Crypto, std.sys.Clock } {
+    let settings: SecuritySettings = Security.settings()
     apply_security_headers_to_head(mut head, Security.response_headers())
-    if !head.headers.contains("X-Request-ID") && meta.request_id > 0u64 {
-        let value: str = "req-"
-        std.text.push_u64(mut value, meta.request_id)
-        head.headers.set("X-Request-ID", value) ?? ()
+    let key: RequestTraceKey = request_trace_key(meta)
+    match Telemetry.take_context(key) {
+        .Some(ctx) => {
+            head.headers.set("X-Request-ID", ctx.request_id) ?? ()
+            if settings.trace_response_header {
+                match ctx.traceparent {
+                    .Some(tp) => head.headers.set("traceparent", tp) ?? (),
+                    .None => (),
+                }
+            }
+            let now_ns: u64 = std.sys.Clock.now()
+            Telemetry.emit(request_end_event(ctx, head.status, now_ns, "completed", .None))
+            Telemetry.record_span(request_span_record(ctx, now_ns, head.status, head.status >= 500u16))
+            Telemetry.add_counter("http.server.requests", 1u64, request_counter_labels(ctx, head.status))
+        },
+        .None => {
+            // Defensive: every normal request goes through check_head first.
+            if !head.headers.contains("X-Request-ID") {
+                head.headers.set("X-Request-ID", generate_request_id()) ?? ()
+            }
+        },
+    }
+}
+
+/// Close hook: when the client disconnects (or the server shuts down) before
+/// a response is sent, removes the request context and emits a deterministic
+/// cancelled/drained `request_end` event plus errored span.
+priv fn exchange_on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) needs { Telemetry, std.sys.Clock } {
+    let key: RequestTraceKey = request_trace_key(meta)
+    match Telemetry.take_context(key) {
+        .Some(ctx) => {
+            let now_ns: u64 = std.sys.Clock.now()
+            let drained: bool = match reason {
+                http.StreamCloseReason.Shutdown => true,
+                _ => false,
+            }
+            let outcome: str = if drained { "drained" } else { "cancelled" }
+            let status: u16 = if drained { 503u16 } else { 499u16 }
+            let reason_name: str = stream_close_reason_name(reason)
+            Telemetry.emit(request_end_event(ctx, status, now_ns, outcome, .Some(reason_name)))
+            Telemetry.record_span(request_span_record(ctx, now_ns, status, true))
+        },
+        .None => (),
     }
 }
 
@@ -181,7 +228,7 @@ priv fn exchange_handle_inline(
 /// `kardio.Routes` route specs and Kardio request/response wrappers to
 /// `pkg/http`. Non-shareable: one instance is provided per reactor/worker
 /// scope, never stored in shared state.
-pub layer HttpExchange: http.Exchange needs { Routes, Security } {
+pub layer HttpExchange: http.Exchange needs { Routes, Security, Telemetry, Crypto, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         exchange_register_routes(mut b)?
     }
@@ -198,13 +245,15 @@ pub layer HttpExchange: http.Exchange needs { Routes, Security } {
         exchange_on_send(meta, mut head)
     }
 
-    fn on_close(_meta: http.RequestMeta, _reason: http.StreamCloseReason) {}
+    fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
+        exchange_on_close(meta, reason)
+    }
 }
 
 /// Per-shard exchange layer carrying the logical shard id used by request
 /// scope keys (and per-shard runtime wiring). Still one non-shareable
 /// instance per reactor; never stored in shared state.
-pub layer HttpExchange.Shard(shard_id: u64): http.Exchange needs { Routes, RequestScopes, Security } {
+pub layer HttpExchange.Shard(shard_id: u64): http.Exchange needs { Routes, RequestScopes, Security, Telemetry, Crypto, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let _ = shard_id
         exchange_register_routes(mut b)?
@@ -226,16 +275,25 @@ pub layer HttpExchange.Shard(shard_id: u64): http.Exchange needs { Routes, Reque
         let _ = RequestScopes.remove(key)
     }
 
-    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+    fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
         let key: RequestKey = RequestKey.for_request(shard_id, meta.conn_id, meta)
         let _ = RequestScopes.cancel(key)
+        exchange_on_close(meta, reason)
     }
 }
 
-/// Shareable worker handler invoked on broker workers: runs the same
-/// `kardio.Routes.dispatch` pipeline through the `HttpExchange` wrappers.
-pub layer HttpWorkerHandler: http.WorkerHandler needs { Routes, Security } {
+/// Shareable worker handler invoked on broker workers: propagates the request
+/// trace context into worker dispatch (`worker_offload` telemetry), runs the
+/// same `kardio.Routes.dispatch` pipeline and applies CORS.
+pub layer HttpWorkerHandler: http.WorkerHandler needs { Routes, Security, Telemetry, std.sys.Clock } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        match Telemetry.peek_context(request_trace_key(meta)) {
+            .Some(ctx) => {
+                Telemetry.emit(worker_offload_event(ctx, std.sys.Clock.now()))
+                Telemetry.add_counter("worker.offloaded", 1u64, [])
+            },
+            .None => (),
+        }
         let kreq: Request = request_from_http(req)
         let kbody: BodyState = body_state_from_completed(body)
         let outcome: HttpOutcome = Routes.dispatch(meta.route_id.to_u64(), kreq, kbody)

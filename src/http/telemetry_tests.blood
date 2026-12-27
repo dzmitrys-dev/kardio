@@ -566,3 +566,477 @@ test "telemetry json sink round trips encode decode and sanitizes control charac
     let snap: TelemetrySnapshot = TelemetrySnapshot { events: [], spans: [], counters: [], dropped: 0u64 }
     assert std.json.encode(snap).contains("\"dropped\":0")
 }
+
+
+// ---------------------------------------------------------------------------
+// Task 2: request lifecycle telemetry, X-Request-ID and trace propagation.
+// ---------------------------------------------------------------------------
+
+priv fn tt_custom_handler() -> HttpOutcome needs { Telemetry } {
+    Telemetry.emit(TelemetryEvent {
+        kind: "custom",
+        name: "custom_event",
+        level: TelemetryLevel.Info,
+        message: "handler emit",
+        timestamp_ns: 5u64,
+        request_id: .None,
+        trace_id: .None,
+        span_id: .None,
+        fields: [
+            TelemetryField { name: "authorization", value: "Bearer HANDLER_SECRET_MARKER" },
+            TelemetryField { name: "note", value: "safe-handler-value" },
+        ],
+    })
+    Telemetry.record_span(SpanRecord {
+        name: "custom.span",
+        trace_id: "trace-c",
+        span_id: "span-c",
+        parent_span_id: .None,
+        start_ns: 1u64,
+        end_ns: 2u64,
+        status: SpanStatus.Ok,
+        fields: [TelemetryField { name: "password", value: "SPAN_HANDLER_SECRET" }],
+    })
+    Telemetry.add_counter("custom.counter", 2u64, [TelemetryField { name: "token", value: "COUNTER_HANDLER_SECRET" }])
+    HttpOutcome.Reply(Response.text(200u16, "custom-ok"))
+}
+
+priv fn tt_slow_handler() -> HttpOutcome needs { std.sys.Clock.TestControl } {
+    std.sys.Clock.Test.advance(std.time.millis(5i64))
+    HttpOutcome.Reply(Response.text(200u16, "slow-ok"))
+}
+
+priv layer TtRoutes: Routes needs { Telemetry, std.sys.Clock.TestControl } {
+    fn route_specs() -> Vec<RouteSpec> {
+        [
+            RouteSpec {
+                id: 1u64,
+                method: "GET",
+                kind: .Reply,
+                path: "/ok",
+                pattern: "/ok",
+                handler: "ok",
+                middleware: [],
+                limits: RouteLimits {},
+            },
+            RouteSpec {
+                id: 2u64,
+                method: "GET",
+                kind: .Reply,
+                path: "/error",
+                pattern: "/error",
+                handler: "error",
+                middleware: [],
+                limits: RouteLimits {},
+            },
+            RouteSpec {
+                id: 3u64,
+                method: "POST",
+                kind: .Reply,
+                path: "/custom",
+                pattern: "/custom",
+                handler: "custom",
+                middleware: [],
+                limits: RouteLimits {},
+            },
+            RouteSpec {
+                id: 4u64,
+                method: "GET",
+                kind: .Reply,
+                path: "/slow",
+                pattern: "/slow",
+                handler: "slow",
+                middleware: [],
+                limits: RouteLimits {},
+            },
+        ]
+    }
+
+    fn dispatch(route_id: u64, _req: Request, _body: BodyState) -> HttpOutcome {
+        match route_id {
+            1u64 => HttpOutcome.Reply(Response.text(200u16, "ok")),
+            2u64 => HttpOutcome.Reply(Response.problem(500u16, "internal_error", "Internal Server Error", "internal error")),
+            3u64 => tt_custom_handler(),
+            4u64 => tt_slow_handler(),
+            _ => HttpOutcome.Reply(Response.problem(404u16, "not_found", "Not Found", "route not found")),
+        }
+    }
+}
+
+priv fn tt_find_event(events: Vec<TelemetryEvent>, name: str) -> Option<TelemetryEvent> {
+    for event in events {
+        if event.name == name {
+            return .Some(event.clone())
+        }
+    }
+    .None
+}
+
+priv fn tt_field_value(event: TelemetryEvent, name: str) -> Option<str> {
+    for field in event.fields {
+        if field.name == name {
+            return .Some(field.value.clone())
+        }
+    }
+    .None
+}
+
+priv fn tt_has_span(spans: Vec<SpanRecord>, name: str) -> bool {
+    for span in spans {
+        if span.name == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn tt_has_counter(counters: Vec<CounterEvent>, name: str) -> bool {
+    for counter in counters {
+        if counter.name == name {
+            return true
+        }
+    }
+    false
+}
+
+test "http memory auto emits request start end with matching request id header trace and span" {
+    provide { TtRoutes, Crypto.Memory, Security.Default, Telemetry.Memory, std.sys.Clock.Test, Http.Memory } {
+        std.sys.Clock.Test.reset()
+        let res = Http.call("GET", "/ok", [], b"")
+        assert res.status == 200u16
+        let rid: str = TestResponse.header(res, "X-Request-ID") ?? ""
+        assert rid.len() == 32u64
+        let snap: TelemetrySnapshot = Telemetry.snapshot()
+        assert snap.events.len() == 2u64
+        let start_opt: Option<TelemetryEvent> = tt_find_event(Telemetry.events(), "request_start")
+        let end_opt: Option<TelemetryEvent> = tt_find_event(Telemetry.events(), "request_end")
+        let start: TelemetryEvent = match start_opt {
+            .Some(e) => e,
+            .None => assert false,
+        }
+        let end: TelemetryEvent = match end_opt {
+            .Some(e) => e,
+            .None => assert false,
+        }
+        assert start.kind == "request"
+        assert start.level == TelemetryLevel.Info
+        assert start.request_id == .Some(rid.clone())
+        assert start.trace_id is .Some(_)
+        assert start.span_id is .Some(_)
+        assert tt_field_value(start, "method") == .Some("GET")
+        assert tt_field_value(start, "path") == .Some("/ok")
+        assert tt_field_value(start, "route_id") == .Some("1")
+        assert end.request_id == .Some(rid.clone())
+        assert end.trace_id == start.trace_id
+        assert end.span_id == start.span_id
+        assert tt_field_value(end, "status") == .Some("200")
+        assert tt_field_value(end, "duration_ns") == .Some("0")
+        assert tt_field_value(end, "outcome") == .Some("completed")
+        assert end.timestamp_ns >= start.timestamp_ns
+        assert snap.spans.len() == 1u64
+        assert snap.spans[0].name == "http.request"
+        assert snap.spans[0].status == SpanStatus.Ok
+        assert snap.spans[0].trace_id == (start.trace_id ?? "").clone()
+        assert snap.spans[0].span_id == (start.span_id ?? "").clone()
+        assert snap.counters.len() == 1u64
+        assert snap.counters[0].name == "http.server.requests"
+        assert snap.counters[0].delta == 1u64
+
+        // 500 error route: warnings/errors and span Error, still X-Request-ID.
+        Telemetry.clear()
+        let err_res = Http.call("GET", "/error", [], b"")
+        assert err_res.status == 500u16
+        let err_rid: str = TestResponse.header(err_res, "X-Request-ID") ?? ""
+        assert err_rid.len() == 32u64
+        assert err_rid != rid
+        let err_end_opt: Option<TelemetryEvent> = tt_find_event(Telemetry.events(), "request_end")
+        let err_end: TelemetryEvent = match err_end_opt {
+            .Some(e) => e,
+            .None => assert false,
+        }
+        assert err_end.request_id == .Some(err_rid.clone())
+        assert tt_field_value(err_end, "status") == .Some("500")
+        assert err_end.level == TelemetryLevel.Error
+        assert Telemetry.spans()[0].status == SpanStatus.Error
+
+        // 404 unknown path: X-Request-ID still present and lifecycle emitted.
+        Telemetry.clear()
+        let missing = Http.call("GET", "/missing", [], b"")
+        assert missing.status == 404u16
+        let missing_rid: str = TestResponse.header(missing, "X-Request-ID") ?? ""
+        assert missing_rid.len() == 32u64
+        let missing_events: Vec<TelemetryEvent> = Telemetry.events()
+        assert missing_events.len() == 2u64
+        let missing_end_opt: Option<TelemetryEvent> = tt_find_event(Telemetry.events(), "request_end")
+        let missing_end: TelemetryEvent = match missing_end_opt {
+            .Some(e) => e,
+            .None => assert false,
+        }
+        assert missing_end.request_id == .Some(missing_rid.clone())
+        assert tt_field_value(missing_end, "status") == .Some("404")
+        let missing_start_opt: Option<TelemetryEvent> = tt_find_event(Telemetry.events(), "request_start")
+        let missing_start: TelemetryEvent = match missing_start_opt {
+            .Some(e) => e,
+            .None => assert false,
+        }
+        assert tt_field_value(missing_start, "route_id") is .None
+    }
+}
+
+test "http memory untrusted inbound request id and traceparent are ignored" {
+    provide { TtRoutes, Crypto.Memory, Security.Default, Telemetry.Memory, std.sys.Clock.Test, Http.Memory } {
+        std.sys.Clock.Test.reset()
+        let attacker_tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+        let headers: Vec<(str, str)> = [
+            ("X-Request-ID", "attacker-id-123"),
+            ("traceparent", attacker_tp),
+        ]
+        let res = Http.call("GET", "/ok", headers, b"")
+        let rid: str = TestResponse.header(res, "X-Request-ID") ?? ""
+        assert rid != "attacker-id-123"
+        assert rid.len() == 32u64
+        assert TestResponse.header(res, "traceparent") is .None
+        let events: Vec<TelemetryEvent> = Telemetry.events()
+        let start_opt: Option<TelemetryEvent> = tt_find_event(events, "request_start")
+        let start: TelemetryEvent = match start_opt {
+            .Some(e) => e,
+            .None => assert false,
+        }
+        assert start.request_id == .Some(rid)
+        assert start.trace_id is .Some(_)
+        match start.trace_id {
+            .Some(trace) => assert trace != "4bf92f3577b34da6a3ce929d0e0e4736",
+            .None => assert false,
+        }
+        match start.span_id {
+            .Some(span) => assert span != "00f067aa0ba902b7",
+            .None => assert false,
+        }
+    }
+}
+
+test "http memory trusted opt in accepts sanitized inbound ids and inherits trace context" {
+    let settings: SecuritySettings = SecuritySettings {
+        trust_inbound_ids: true,
+        trace_response_header: true,
+    }
+    let attacker_tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    provide { TtRoutes, Crypto.Memory, Security.Custom(settings), Telemetry.Memory, std.sys.Clock.Test, Http.Memory } {
+        std.sys.Clock.Test.reset()
+        let headers: Vec<(str, str)> = [
+            ("X-Request-ID", "client-req-123"),
+            ("traceparent", attacker_tp.clone()),
+        ]
+        let res = Http.call("GET", "/ok", headers, b"")
+        assert TestResponse.header(res, "X-Request-ID") == .Some("client-req-123")
+        let tp_resp: str = TestResponse.header(res, "traceparent") ?? ""
+        assert tp_resp.starts_with("00-4bf92f3577b34da6a3ce929d0e0e4736-")
+        assert tp_resp.ends_with("-01")
+        assert tp_resp != attacker_tp
+        let events: Vec<TelemetryEvent> = Telemetry.events()
+        let start_opt: Option<TelemetryEvent> = tt_find_event(events, "request_start")
+        let start: TelemetryEvent = match start_opt {
+            .Some(e) => e,
+            .None => assert false,
+        }
+        assert start.request_id == .Some("client-req-123")
+        assert start.trace_id == .Some("4bf92f3577b34da6a3ce929d0e0e4736")
+        let child_span: str = start.span_id ?? ""
+        assert child_span != "00f067aa0ba902b7"
+        assert child_span.len() == 16u64
+        assert tp_resp.contains(child_span)
+        let spans: Vec<SpanRecord> = Telemetry.spans()
+        assert spans.len() == 1u64
+        assert spans[0].parent_span_id == .Some("00f067aa0ba902b7")
+        assert spans[0].trace_id == "4bf92f3577b34da6a3ce929d0e0e4736"
+
+        // Invalid trusted request id is replaced; malformed traceparent is ignored.
+        Telemetry.clear()
+        let bad_headers: Vec<(str, str)> = [
+            ("X-Request-ID", "bad/id"),
+            ("traceparent", "malformed-traceparent"),
+        ]
+        let bad_res = Http.call("GET", "/ok", bad_headers, b"")
+        let bad_rid: str = TestResponse.header(bad_res, "X-Request-ID") ?? ""
+        assert bad_rid != "bad/id"
+        assert bad_rid.len() == 32u64
+        let bad_start_opt: Option<TelemetryEvent> = tt_find_event(Telemetry.events(), "request_start")
+        let bad_start: TelemetryEvent = match bad_start_opt {
+            .Some(e) => e,
+            .None => assert false,
+        }
+        assert bad_start.request_id == .Some(bad_rid)
+        match bad_start.trace_id {
+            .Some(trace) => assert trace != "4bf92f3577b34da6a3ce929d0e0e4736",
+            .None => assert false,
+        }
+    }
+}
+
+test "http memory lifecycle events never log headers cookies body or handler secrets" {
+    provide { TtRoutes, Crypto.Memory, Security.Default, Telemetry.Memory, std.sys.Clock.Test, Http.Memory } {
+        std.sys.Clock.Test.reset()
+        let headers: Vec<(str, str)> = [
+            ("Cookie", "session=COOKIE_SECRET_MARKER"),
+            ("Authorization", "Bearer AUTH_SECRET_MARKER"),
+            ("Content-Type", "application/json"),
+        ]
+        let raw = "{\"password\":\"BODY_SECRET_MARKER\"}"
+        let body: [u8] = raw
+        let res = Http.call("POST", "/custom", headers, body)
+        assert res.status == 200u16
+        let snap: TelemetrySnapshot = Telemetry.snapshot()
+        let encoded: str = std.json.encode(snap)
+        assert !encoded.contains("COOKIE_SECRET_MARKER")
+        assert !encoded.contains("AUTH_SECRET_MARKER")
+        assert !encoded.contains("BODY_SECRET_MARKER")
+        assert !encoded.contains("HANDLER_SECRET_MARKER")
+        assert !encoded.contains("SPAN_HANDLER_SECRET")
+        assert !encoded.contains("COUNTER_HANDLER_SECRET")
+
+        // Custom handler telemetry (explicit needs) is captured and redacted.
+        let custom_opt: Option<TelemetryEvent> = tt_find_event(Telemetry.events(), "custom_event")
+        let custom: TelemetryEvent = match custom_opt {
+            .Some(e) => e,
+            .None => assert false,
+        }
+        assert custom.kind == "custom"
+        assert tt_field_value(custom, "authorization") == .Some("[redacted]")
+        assert tt_field_value(custom, "note") == .Some("safe-handler-value")
+        assert tt_has_span(Telemetry.spans(), "custom.span")
+        assert tt_has_span(Telemetry.spans(), "http.request")
+        assert tt_has_counter(Telemetry.counters(), "custom.counter")
+        assert tt_has_counter(Telemetry.counters(), "http.server.requests")
+        let custom_spans: Vec<SpanRecord> = Telemetry.spans()
+        for span in custom_spans {
+            if span.name == "custom.span" {
+                assert span.fields[0].value == "[redacted]"
+            }
+        }
+        let counters: Vec<CounterEvent> = Telemetry.counters()
+        for counter in counters {
+            if counter.name == "custom.counter" {
+                assert counter.labels[0].value == "[redacted]"
+            }
+        }
+
+        // Auto lifecycle events only carry method/path/route/status/duration/outcome.
+        let start_opt: Option<TelemetryEvent> = tt_find_event(Telemetry.events(), "request_start")
+        let start: TelemetryEvent = match start_opt {
+            .Some(e) => e,
+            .None => assert false,
+        }
+        for field in start.fields {
+            assert field.name == "method" || field.name == "path" || field.name == "route_id"
+        }
+    }
+}
+
+test "http memory request end duration and timestamps use injected clock deterministically" {
+    provide { TtRoutes, Crypto.Memory, Security.Default, Telemetry.Memory, std.sys.Clock.Test, Http.Memory } {
+        std.sys.Clock.Test.reset()
+        let res = Http.call("GET", "/slow", [], b"")
+        assert res.status == 200u16
+        let start_opt: Option<TelemetryEvent> = tt_find_event(Telemetry.events(), "request_start")
+        let end_opt: Option<TelemetryEvent> = tt_find_event(Telemetry.events(), "request_end")
+        let start: TelemetryEvent = match start_opt {
+            .Some(e) => e,
+            .None => assert false,
+        }
+        let end: TelemetryEvent = match end_opt {
+            .Some(e) => e,
+            .None => assert false,
+        }
+        assert start.timestamp_ns == 0u64
+        assert end.timestamp_ns == 5_000_000u64
+        assert tt_field_value(end, "duration_ns") == .Some("5000000")
+        let spans: Vec<SpanRecord> = Telemetry.spans()
+        assert spans.len() == 1u64
+        assert spans[0].start_ns == 0u64
+        assert spans[0].end_ns == 5_000_000u64
+
+        Telemetry.clear()
+        std.sys.Clock.Test.reset()
+        let res2 = Http.call("GET", "/slow", [], b"")
+        assert res2.status == 200u16
+        let end2_opt: Option<TelemetryEvent> = tt_find_event(Telemetry.events(), "request_end")
+        let end2: TelemetryEvent = match end2_opt {
+            .Some(e) => e,
+            .None => assert false,
+        }
+        assert tt_field_value(end2, "duration_ns") == .Some("5000000")
+    }
+}
+
+test "exchange on_send and on_close emit lifecycle events and clean request context" {
+    provide {
+        TtRoutes,
+        Crypto.Memory,
+        Security.Default,
+        Telemetry.Memory,
+        std.sys.Clock.Test,
+        RequestScopes.Memory,
+        HttpExchange.Shard(7u64),
+    } {
+        std.sys.Clock.Test.reset()
+        let conn: http.ConnId = http.ConnId { slot: 1u32, gen: 1u32 }
+        let raw_ok: str = "GET /ok HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        let hreq: http.Request = tt_parse_request(raw_ok)
+        let meta: http.RequestMeta = http.RequestMeta.from_request(hreq, conn, 11u64, 0u64, http.BodyPlan.Buffer {})
+        let key: RequestTraceKey = request_trace_key(meta)
+        let _verdict: http.ExchangeHeadVerdict = http.Exchange.check_head(meta, hreq)
+        assert Telemetry.peek_context(key) is .Some(_)
+        let head: http.ResponseHead = http.ResponseHead.new(201u16)
+        http.Exchange.on_send(meta, mut head)
+        assert Telemetry.peek_context(key) is .None
+        let out_rid: str = head.header("X-Request-ID") ?? ""
+        assert out_rid.len() == 32u64
+        let end_opt: Option<TelemetryEvent> = tt_find_event(Telemetry.events(), "request_end")
+        let end: TelemetryEvent = match end_opt {
+            .Some(e) => e,
+            .None => assert false,
+        }
+        assert end.request_id == .Some(out_rid.clone())
+        assert tt_field_value(end, "status") == .Some("201")
+        assert tt_field_value(end, "outcome") == .Some("completed")
+        // Context is gone: a later on_close emits nothing extra.
+        http.Exchange.on_close(meta, http.StreamCloseReason.PeerClosed)
+        assert Telemetry.events().len() == 2u64
+
+        // Cancelled path.
+        Telemetry.clear()
+        let raw_cancel: str = "GET /ok HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        let hreq_c: http.Request = tt_parse_request(raw_cancel)
+        let meta_c: http.RequestMeta = http.RequestMeta.from_request(hreq_c, conn, 12u64, 0u64, http.BodyPlan.Buffer {})
+        let _v_c: http.ExchangeHeadVerdict = http.Exchange.check_head(meta_c, hreq_c)
+        http.Exchange.on_close(meta_c, http.StreamCloseReason.PeerClosed)
+        let cancel_opt: Option<TelemetryEvent> = tt_find_event(Telemetry.events(), "request_end")
+        let cancel: TelemetryEvent = match cancel_opt {
+            .Some(e) => e,
+            .None => assert false,
+        }
+        assert tt_field_value(cancel, "outcome") == .Some("cancelled")
+        assert tt_field_value(cancel, "status") == .Some("499")
+        assert tt_field_value(cancel, "reason") == .Some("peer_closed")
+        assert cancel.level == TelemetryLevel.Warn
+        let cancel_spans: Vec<SpanRecord> = Telemetry.spans()
+        assert cancel_spans.len() == 1u64
+        assert cancel_spans[0].status == SpanStatus.Error
+
+        // Drained path (server shutdown).
+        Telemetry.clear()
+        let raw_drain: str = "GET /ok HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        let hreq_d: http.Request = tt_parse_request(raw_drain)
+        let meta_d: http.RequestMeta = http.RequestMeta.from_request(hreq_d, conn, 13u64, 0u64, http.BodyPlan.Buffer {})
+        let _v_d: http.ExchangeHeadVerdict = http.Exchange.check_head(meta_d, hreq_d)
+        http.Exchange.on_close(meta_d, http.StreamCloseReason.Shutdown)
+        let drain_opt: Option<TelemetryEvent> = tt_find_event(Telemetry.events(), "request_end")
+        let drain: TelemetryEvent = match drain_opt {
+            .Some(e) => e,
+            .None => assert false,
+        }
+        assert tt_field_value(drain, "outcome") == .Some("drained")
+        assert tt_field_value(drain, "status") == .Some("503")
+        assert tt_field_value(drain, "reason") == .Some("shutdown")
+    }
+}
