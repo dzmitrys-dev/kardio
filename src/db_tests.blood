@@ -223,3 +223,121 @@ test "db postgres transaction outbox uses the same bridge semantics" {
         assert Db.user_count() == 1
     }
 }
+
+priv fn rename_user(_user: User) -> NewUser {
+    NewUser { email: "ada2@example.com", name: .Some("Ada Lovelace") }
+}
+
+priv fn invalid_user(_user: User) -> NewUser {
+    NewUser { email: "bad", name: .Some("") }
+}
+
+test "db sqlite lock_update applies the typed update in one call" {
+    provide { Db.Sqlite(DbConfig {}) } {
+        let user = Db.insert_user(NewUser { email: "ada@example.com", name: .Some("Ada") })?
+        let updated = DbBridge.lock_update_user(user.id, rename_user)?
+        assert updated.email == "ada2@example.com"
+        assert updated.name == .Some("Ada Lovelace")
+        assert Db.get_user(user.id)? == updated
+        let again = DbBridge.lock_update_user(user.id, rename_user)?
+        assert again.email == "ada2@example.com"
+        assert Db.user_count() == 1
+    }
+}
+
+test "db sqlite lock_update validation failure leaves no partial write" {
+    provide { Db.Sqlite(DbConfig {}) } {
+        let user = Db.insert_user(NewUser { email: "ada@example.com", name: .Some("Ada") })?
+        let bad = try {
+            DbBridge.lock_update_user(user.id, invalid_user)?
+            "ok"
+        } catch {
+            ValidationErrors { .. } => "errors",
+            DbError { .. } => "db",
+        }
+        assert bad == "errors"
+        assert Db.get_user(user.id)?.email == "ada@example.com"
+        assert Db.get_user(user.id)?.name == .Some("Ada")
+    }
+}
+
+test "db sqlite lock_update on a missing row fails not_found" {
+    provide { Db.Sqlite(DbConfig {}) } {
+        let missing = try {
+            DbBridge.lock_update_user(99, rename_user)?
+            "ok"
+        } catch {
+            DbError { kind } => kind,
+            ValidationErrors { .. } => "errors",
+        }
+        assert missing == "not_found"
+    }
+}
+
+test "db postgres lock_update applies the typed update in one call" {
+    provide { Db.Postgres(DbConfig {}) } {
+        let user = Db.insert_user(NewUser { email: "ada@example.com", name: .Some("Ada") })?
+        let updated = DbBridge.lock_update_user(user.id, rename_user)?
+        assert updated.email == "ada2@example.com"
+        assert Db.get_user(user.id)? == updated
+        let bad = try {
+            DbBridge.lock_update_user(user.id, invalid_user)?
+            "ok"
+        } catch {
+            ValidationErrors { .. } => "errors",
+            DbError { .. } => "db",
+        }
+        assert bad == "errors"
+        assert Db.get_user(user.id)?.email == "ada2@example.com"
+    }
+}
+
+test "db postgres lock_update on a missing row fails not_found" {
+    provide { Db.Postgres(DbConfig {}) } {
+        let missing = try {
+            DbBridge.lock_update_user(99, rename_user)?
+            "ok"
+        } catch {
+            DbError { kind } => kind,
+            ValidationErrors { .. } => "errors",
+        }
+        assert missing == "not_found"
+    }
+}
+
+test "db lock acquisition times out on a contended row" {
+    let state: std.sync.Mutex<BridgeState> = std.sync.Mutex.new(BridgeState {
+        dialect: .Sqlite,
+        config: default_db_config(),
+        users: [],
+        next_id: 1,
+        frames: [],
+        pending_outbox: [],
+        delivered: [],
+        locked: [],
+        next_outbox_id: 1,
+        forced_deadline_ms: .None,
+        write_lock_held: false,
+    })
+    state.with { mut s => bridge_insert_user(mut s, NewUser { email: "ada@example.com", name: .Some("Ada") }) }
+    state.with { mut s => bridge_lock_and_load(mut s, 1) }
+    let contended = try {
+        lock_update_with_state(state, 1, rename_user)?
+        "ok"
+    } catch {
+        DbError { kind } => kind,
+        ValidationErrors { .. } => "errors",
+    }
+    assert contended == "lock_timeout"
+    state.with { mut s => bridge_unlock_user(mut s, 1) }
+    let uncontended = try {
+        lock_update_with_state(state, 1, rename_user)?
+        "ok"
+    } catch {
+        DbError { kind } => kind,
+        ValidationErrors { .. } => "errors",
+    }
+    assert uncontended == "ok"
+    state.with { mut s => assert (bridge_get_user(s, 1) ?? User { id: 0, email: Email(""), name: .None }) == User { id: 1, email: Email("ada2@example.com"), name: .Some("Ada Lovelace") } }
+    let _final: BridgeState = std.sync.Mutex.into_inner<BridgeState>(move state)
+}
