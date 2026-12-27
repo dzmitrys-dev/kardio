@@ -1,7 +1,7 @@
 # Kardio agent notes
 
 Kardio is a Blood web framework. The compilable seed is in `src/`; the target design is
-`docs/SPEC.md`, the CLI contract is `docs/CLI.md`, and current Blood 0.0.24 limitations are in
+`docs/SPEC.md`, the CLI contract is `docs/CLI.md`, and current Blood 0.0.25 limitations are in
 `docs/IMPLEMENTATION-NOTES.md`.
 
 ## Keep docs in step
@@ -37,7 +37,7 @@ A user-visible change is done when every text about it is true again, in the sam
 ## Workflow
 
 - Before editing Blood code, read Blood's built-in skill:
-  `~/.blood/toolchains/v0.0.24/share/skill/SKILL.md` (or run `blood guide language`,
+  `~/.blood/toolchains/v0.0.25/share/skill/SKILL.md` (or run `blood guide language`,
   `blood guide effects`, `blood guide testing`).
 - Every UI task (UI spec, admin panel, views, CLI output, site, design review) uses the skills
   `ui-ux-pro-max` and `anti-slop-design`: run `scripts/search.py --design-system` of the first, then
@@ -49,7 +49,7 @@ A user-visible change is done when every text about it is true again, in the sam
 - Keep one canonical style: explicit `needs` / `fails`, validation through `where` refinements,
   services/layers instead of global state, tests through `provide { ... }`.
 - Do not put `@kardio.*` or `@derive(kardio.Table)` in `src/`; those are target-surface examples in
-  docs only. Blood 0.0.24 does support package-defined derives (`@deriver`), but derive versus
+  docs only. Blood 0.0.25 does support package-defined derives (`@deriver`), but derive versus
   codegen for `kardio.Table` is an open decision (`docs/SPEC.md` §9): do not switch without approval.
 - JSON schemas in `schemas/` are stable contracts; bump `schema_version` for breaking changes.
 

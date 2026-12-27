@@ -26,6 +26,7 @@ What changed for people who use Kardio. There is no release yet, and anything ca
 
 ### Changed
 
+- Kardio now needs Blood 0.0.25.
 - A route is one line, `get "/orders/:id" => get_order`, and the signature stays in the handler. `kardio check`
   reports the old form and offers a patch.
 - `kardio new` scaffolds now include `app/actions/create_user.blood` + `app/models/user.blood`, a

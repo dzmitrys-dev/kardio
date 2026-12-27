@@ -13,7 +13,7 @@
 [Website](https://dzmitrys-dev.github.io/kardio/) · [Quickstart](https://dzmitrys-dev.github.io/kardio/docs/quickstart/) · [Docs](https://dzmitrys-dev.github.io/kardio/docs/) · [What works today](https://dzmitrys-dev.github.io/kardio/docs/status/)
 
 [![CI](https://github.com/dzmitrys-dev/kardio/actions/workflows/ci.yml/badge.svg)](https://github.com/dzmitrys-dev/kardio/actions/workflows/ci.yml)
-[![Blood](https://img.shields.io/badge/Blood-0.0.24-b31b1b)](https://github.com/anomalyco/blood)
+[![Blood](https://img.shields.io/badge/Blood-0.0.25-b31b1b)](https://github.com/anomalyco/blood)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
 </div>
@@ -63,7 +63,7 @@ Both samples are from [the demo app](site/demo/shop), which CI checks.
 
 ## Try it
 
-You need Linux or macOS, Git, [Blood 0.0.24](https://github.com/anomalyco/blood), and Clang 16 or newer
+You need Linux or macOS, Git, [Blood 0.0.25](https://github.com/anomalyco/blood), and Clang 16 or newer
 with LLD.
 
 ```sh
