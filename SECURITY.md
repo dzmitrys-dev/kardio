@@ -1,6 +1,6 @@
 # Security
 
-Kardio is pre-alpha and has no HTTP server yet. Do not use it in production.
+Kardio is pre-alpha. Its HTTP server is new and nobody has audited it. Do not use it in production.
 
 ## Known limits
 

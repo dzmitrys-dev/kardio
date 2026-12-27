@@ -1,16 +1,17 @@
 // The single list of what works and what does not. Update it in the same commit as the code.
 export const summary =
-  'You can create, check, test and inspect an app, and the Phase 2 HTTP runtime with Http.Memory ships in the library. kardio dev, kardio build and the database are planned.';
+  'You can create, check and test an app, build it with blood build, and serve HTTP, SSE and WebSocket. The database, HTML pages, login, kardio dev and kardio build are planned.';
 
 export const works = [
+  '`blood build` turns an app into a server that answers over HTTP, SSE and WebSocket and finishes open requests on SIGTERM',
   '`kardio new` creates a fullstack or API app with a JSON create example and `Http.Memory` smoke tests',
   '`kardio gen` writes actions, models, jobs, channels and resources',
-  '`kardio check` verifies routes, layout, `needs`, `fails`, Phase 2 route/middleware/channel/security/limits rules and production TLS settings, and offers patches',
+  '`kardio check` verifies routes, layout, `needs`, `fails`, route/middleware/channel/security/limits rules and production TLS settings, and offers patches',
   '`kardio check --deploy` runs the production security preflight (secrets, crypto layer, cookies/CSP/CSRF, allowlists, proxy CIDRs and limits)',
   '`kardio map` and `kardio routes` print the app as text or JSON, including built-in health markers and handler-owned contracts',
   '`kardio test` runs tests, or only the affected ones with `--changed`',
   '`kardio sync` keeps `SKILLS.md` current for agents',
-  'The Phase 2 library runtime covers routing lowering, middleware, sessions/CSRF, security headers/CORS/Host/Origin, HTTP limits, problem+json, `kardio.Crypto`, health/telemetry, minimal Hub, SSE and WebSocket channel modules, upload/static primitives, and a generated server entry calling `kardio.Http.run`',
+  'The library covers routing lowering, middleware, sessions/CSRF, security headers/CORS/Host/Origin, HTTP limits, problem+json, `kardio.Crypto`, health/telemetry, minimal Hub, SSE and WebSocket channel modules, and upload/static primitives',
 ];
 
 export const planned = [

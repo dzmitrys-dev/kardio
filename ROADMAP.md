@@ -42,7 +42,7 @@ code as possible. See [Principles](README.md#principles).
 - [x] Sharded reactor + bounded worker pool runtime, structured request/connection scopes, cancellation.
 - [x] Contract docs reconciliation (`DOCS-01`): admin contract (`[admin]`, `app/admin/`, Phase 10), `kardio.Mail`/`kardio.MailError` (Phase 5), SPEC §4.3 `fails`, `kardio sync` browser client (`app/assets/kardio-client.js`, Phase 9), `base_url`, capability/profile keys, `--allow-direct-tls`, `--target wasm32`, scope-aware `check`, research links.
 
-Phase 2 is implemented and accepted on Blood 0.0.25: repo, verify fixture and generated-app workspace fixture pass check/test/lint with 0 lint findings. OS-level socket/SO_REUSEPORT + SIGTERM drain and production proxy/TLS preflight remain documented manual smoke steps; `kardio dev`/`build`/database commands stay planned.
+Phase 2 is implemented and accepted on Blood 0.0.25: repo, verify fixture and generated-app workspace fixture pass check/test/lint with 0 lint findings. CI builds a new app, sends it requests and stops it with SIGTERM. A check behind a real proxy is planned for Phase 7, and the open defects for Phase 2.1; `kardio dev`/`build`/database commands stay planned.
 
 ## Phase 2.1 — CLI output and questions
 

@@ -247,13 +247,10 @@ test "fullstack plan renders mode, db, routes, and metadata" {
     assert generated.content.contains("GeneratedLimits")
     let pkg = find_planned(planned, "package.blood")
     assert pkg.content.contains("entry: \"app.generated.main\"")
-    assert pkg.content.contains("source: .Git { url: \"https://github.com/dzmitrys-dev/kardio.git\", rev: \"f3c31f2394512011f41a493290fd0f3c2dedbeca\" }")
     assert pkg.content.contains("Grant { via: [\"kardio\", \"diff\"]")
     assert pkg.content.contains("Grant { via: [\"kardio\", \"http\"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }")
     let lock = find_planned(planned, "package.lock")
     assert lock.content.contains("name: \"kardio\"")
-    assert lock.content.contains("commit: \"f3c31f2394512011f41a493290fd0f3c2dedbeca\"")
-    assert lock.content.contains("blake3:32c3a0bf995edf912ee0168422312e71ba011d39e3d469dd28cf42ee18cd0f97")
     assert pkg.content.contains("Dep { name: \"kardio\"")
     assert pkg.content.contains("unloaded: [\"app/routes.blood\", \"app/models\", \"app/jobs\"]")
     assert find_planned(planned, "app/startup.blood").content.contains("pub layer Layers: kardio.Startup")
@@ -714,25 +711,28 @@ test "generated fullstack app passes blood check test and lint" {
     }
 }
 
-@timeout(ms: 120000)
-test "quickstart generated app pins local kardio source and passes blood check" {
-    provide { ToolRunner.Live, std.sys.Host } {
-        let t = std.r#test.TempDir.with_prefix("kardio-quickapp")?
-        defer std.r#test.TempDir.close_quiet(move t)
-        let root = std.path.join(t.path(), "quickapp")
-        let gen = run_new(root, "quickapp", .Fullstack, "sqlite", false)?
-        assert gen.files.len() == 26
-        assert pin_generated_kardio_source(root)
-        let pkg = std.sys.Fs.read_text(std.path.join(root, "package.blood"))?
-        assert pkg.contains("source: .Git { url: \"/")
-        assert pkg.contains("rev: \"")
-        assert !pkg.contains("../kardio")
-        let lock = std.sys.Fs.read_text(std.path.join(root, "package.lock"))?
-        assert lock.contains("name: \"kardio\"")
-        let check = run_tool(root, "blood", ["check", "--json"])?
-        assert check.code == 0
-        assert check.stdout.contains("\"ok\":true")
-        // temp dir cleaned by the deferred close above
+/// Text of `field: "..."` in the lock entry of the dependency `name`.
+priv fn nt_locked(lock: str, name: str, field: str) -> str {
+    let entry = lock.split("name: \"${name}\"").get(1) ?? ""
+    let own = entry.split("LockedDep").get(0) ?? ""
+    let rest = own.split("${field}: \"").get(1) ?? ""
+    (rest.split("\"").get(0) ?? "").clone()
+}
+
+test "a new app takes kardio from GitHub at one commit and locks the same Blood packages" {
+    provide { std.sys.Host } {
+        let source = "source: .Git { url: \"${KARDIO_GIT_URL}\", rev: \"${KARDIO_GIT_REV}\" }"
+        assert KARDIO_GIT_URL.starts_with("https://github.com/")
+        assert PKG_BLOOD.contains(source)
+        assert nt_locked(PKG_LOCK, "kardio", "url") == KARDIO_GIT_URL
+        assert nt_locked(PKG_LOCK, "kardio", "commit") == KARDIO_GIT_REV
+        // An upgrade of Blood changes both locks, or a new app gets another version than Kardio.
+        let own = std.sys.Fs.read_text("package.lock")?
+        for name in ["diff", "html", "http", "schedule", "tls", "tls.io", "toml"] {
+            assert !nt_locked(own, name, "hash").is_empty()
+            assert nt_locked(PKG_LOCK, name, "commit") == nt_locked(own, name, "commit")
+            assert nt_locked(PKG_LOCK, name, "hash") == nt_locked(own, name, "hash")
+        }
     }
 }
 

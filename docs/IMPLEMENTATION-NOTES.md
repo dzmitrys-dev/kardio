@@ -923,15 +923,15 @@ All three must pass before a commit.
     verified patch updating the return line to `kardio.STARTUP_CONTRACT_VERSION`). Generated
     `package.blood` uses `entry: "app.generated.main"` and
     `unloaded: ["app/routes.blood", "app/models", "app/jobs"]`; the `kardio` dependency is a
-    pinned `.Git` source (`KARDIO_GIT_URL`/`KARDIO_GIT_REV` in `src/cli/templates.blood`, exact
-    commit `f3c31f2394512011f41a493290fd0f3c2dedbeca`) with a matching generated `package.lock`;
+    pinned `.Git` source (`KARDIO_GIT_URL`/`KARDIO_GIT_REV` in `src/cli/templates.blood`, one
+    exact commit) with a matching generated `package.lock`;
     its caps are `.Clock .Fs .Net .Process .Random .Scheduler .Env .Stdio .Tty` and grants cover
     `kardio -> diff` (FFI plus the 10 callbacks), `kardio -> http` (`.Clock .Fs .Net .Process
     .Random .Scheduler`) and `http -> schedule` (`.Clock`), `http -> tls` (`.Fs`), `http ->
-    tls.io` (`.Fs, .Net`). Generating from a local Kardio checkout (`./kardio-bin new shop` in
-    the quickstart) rewrites the source to that checkout's absolute path at its exact HEAD commit
-    and refreshes `package.lock` via `blood pkg lock`, so the app checks and tests offline before
-    the commit is published; outside a checkout the published `.Git` URL and lock are used.
+    tls.io` (`.Fs, .Net`).
+    The URL is always the GitHub one, also when `kardio-bin` was built from a local checkout, so an
+    app can be committed and built on another machine. To move the pin, see the comment at
+    `KARDIO_GIT_REV`.
     No `toolchain` auto-download is added.
   - **`[server] runtime = "generated" | "custom"` (default `"generated"`).** Parsed by
     `ProjectConfig.runtime` (`load_config`) and the effective-config resolver. Generated mode
@@ -1144,8 +1144,8 @@ All three must pass before a commit.
       non-empty middleware needs require a continuation redesign and remain a disclosed gap.
     - `kardio dev`, `kardio build --release`, `kardio doctor`, `kardio ci` and the manager
       commands are planned (Phases 3.1/7/12); generated apps include the server entry that calls
-      `kardio.Http.run`, but OS-level socket/SO_REUSEPORT and SIGTERM drain smoke are manual
-      verification rows (see `02-VALIDATION.md` and the 02-20 summary).
+      `kardio.Http.run`. `scripts/smoke-new-app.sh` runs in CI: it builds a new app, sends requests to
+      its port and stops it with SIGTERM. Behavior behind a real proxy is not tested.
       A test now builds the generated server; before 2026-12-27 `blood build` refused the third
       `fork` site in `Http.run` that needed the same service, and `package.blood` named an entry
       that does not exist. All background tasks now start from one `fork` in `run_server_task`.

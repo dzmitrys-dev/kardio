@@ -7,6 +7,9 @@ What changed for people who use Kardio. There is no release yet, and anything ca
 
 ### Works
 
+- A new app serves requests: `blood build -o ./shop-server`, then `./shop-server`. It answers over HTTP, SSE
+  and WebSocket, and finishes open requests when it gets SIGTERM. On every push CI builds a new app, sends it
+  HTTP requests and stops it.
 - `kardio new` creates a fullstack or API app with a JSON create example (`POST /users`,
   `kardio.Json` → `kardio.Created`) and `Http.Memory` smoke tests.
 - `kardio gen` writes actions, models, jobs, channels and resources, and previews them with `--dry-run`.
@@ -35,7 +38,7 @@ What changed for people who use Kardio. There is no release yet, and anything ca
 
 ### Fixed
 
-- `kardio new` apps depend on Kardio through a pinned `.Git` commit and ship `package.lock`, so the
+- `kardio new` apps take Kardio from GitHub at one exact commit and ship `package.lock`, so the
   README quickstart's `./kardio-bin new shop && cd shop && ../kardio-bin check` works outside a
   workspace.
 - The generated `app/generated/server.blood` entry builds with `blood build`, and `package.blood`
@@ -62,6 +65,7 @@ What changed for people who use Kardio. There is no release yet, and anything ca
 ### Not yet
 
 - `kardio dev`, `kardio build`, the database commands, login/access rules, full production `kardio.Hub`
-  adapters and the admin panel are still planned. The HTTP runtime is pre-alpha; OS-level
-  socket/SIGTERM drain and production proxy/TLS preflight remain manual smoke steps, and `std.crypto`
-  is unaudited.
+  adapters and the admin panel are still planned. The HTTP server is pre-alpha, was not tested behind a
+  real proxy, and `std.crypto` is unaudited.
+- The start page of a new fullstack app is sent as `text/plain`, so a browser shows its HTML source. The
+  fix is planned for Phase 2.1.
