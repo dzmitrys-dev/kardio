@@ -212,6 +212,11 @@ pub shareable service SessionStore default SessionStore.Memory {
     fn open_cookie(cookie: Option<str>) -> Session
     /// Whether `handle` attached an existing valid session from its cookie.
     fn is_loaded(handle: Session) -> bool
+    /// Whether `handle`'s draft has a pending revocation (`revoke` was
+    /// called but `finish` has not applied it yet). The response boundary
+    /// uses this so a requested revocation is never silently discarded on
+    /// 5xx/`Abort` outcomes.
+    fn is_revoked(handle: Session) -> bool
     /// Commits the draft at the response boundary and returns the `Set-Cookie`
     /// header value to emit (`None` when untouched or unchanged); the draft is
     /// removed.
@@ -313,6 +318,12 @@ pub fn Session.revoke(s: Session) -> bool needs { SessionStore } {
     SessionStore.revoke(s)
 }
 
+/// Whether the session draft has a pending revocation that the response
+/// boundary has not applied yet.
+pub fn Session.is_revoked(s: Session) -> bool needs { SessionStore } {
+    SessionStore.is_revoked(s)
+}
+
 /// Binds the session to a subject key so `SessionStore.revoke_all(subject)`
 /// can end all sessions for that subject. Lazily creates the session.
 pub fn Session.bind_subject(s: Session, subject_key: str) -> bool needs { SessionStore } {
@@ -321,14 +332,24 @@ pub fn Session.bind_subject(s: Session, subject_key: str) -> bool needs { Sessio
 
 /// Applies the response-boundary session rule to `outcome`: commits changed
 /// state (attaching `Set-Cookie`) only for non-5xx reply outcomes (success,
-/// redirects and 4xx errors); 5xx replies and `Abort` discard the draft and
-/// never emit a cookie.
+/// redirects and 4xx errors); 5xx replies and `Abort` discard non-revoked
+/// drafts without emitting a cookie. A draft with a pending revocation is
+/// applied even on 5xx/`Abort` — revocation is never silently dropped: a
+/// 5xx reply carries the clear-cookie header `finish` returns, and an
+/// `Abort` outcome applies the revocation server-side with no carrier.
 pub fn session_apply_boundary(handle: Session, move outcome: HttpOutcome) -> HttpOutcome needs { SessionStore } {
     match move outcome {
         HttpOutcome.Reply(res) => {
             if res.status >= 500u16 {
-                SessionStore.close(handle)
-                HttpOutcome.Reply(move res)
+                if SessionStore.is_revoked(handle) {
+                    match SessionStore.finish(handle) {
+                        .Some(header) => HttpOutcome.Reply(res.with_header("Set-Cookie", header)),
+                        .None => HttpOutcome.Reply(move res),
+                    }
+                } else {
+                    SessionStore.close(handle)
+                    HttpOutcome.Reply(move res)
+                }
             } else {
                 match SessionStore.finish(handle) {
                     .Some(header) => HttpOutcome.Reply(res.with_header("Set-Cookie", header)),
@@ -363,7 +384,11 @@ pub fn session_apply_boundary(handle: Session, move outcome: HttpOutcome) -> Htt
             }
         },
         HttpOutcome.Abort => {
-            SessionStore.close(handle)
+            if SessionStore.is_revoked(handle) {
+                let _ = SessionStore.finish(handle)
+            } else {
+                SessionStore.close(handle)
+            }
             HttpOutcome.Abort
         },
     }
@@ -1283,6 +1308,15 @@ priv fn memory_close(state: std.sync.Mutex<SessionStoreState>, handle: Session) 
     }
 }
 
+priv fn memory_is_revoked(state: std.sync.Mutex<SessionStoreState>, handle: Session) -> bool {
+    state.with { s =>
+        match session_draft_index(s.drafts, handle) {
+            .Some(idx) => s.drafts[idx].revoked,
+            .None => false,
+        }
+    }
+}
+
 /// Deterministic in-memory server-side `SessionStore` layer. State lives in
 /// layer-local `Mutex` storage: sessions keyed by signed opaque CSPRNG IDs,
 /// expiry/idle timestamps from the injected `std.sys.Clock`, integrity via
@@ -1312,6 +1346,10 @@ pub layer SessionStore.Memory: SessionStore needs { std.sys.Clock, Crypto, Secur
                 .None => false,
             }
         }
+    }
+
+    fn is_revoked(handle: Session) -> bool {
+        memory_is_revoked(state, handle)
     }
 
     fn finish(handle: Session) -> Option<str> {
@@ -2125,6 +2163,15 @@ priv fn cookie_close(state: std.sync.Mutex<CookieStoreState>, handle: Session) {
     }
 }
 
+priv fn cookie_is_revoked(state: std.sync.Mutex<CookieStoreState>, handle: Session) -> bool {
+    state.with { s =>
+        match cookie_draft_index(s.drafts, handle) {
+            .Some(idx) => s.drafts[idx].revoked,
+            .None => false,
+        }
+    }
+}
+
 priv fn cookie_finish(
     state: std.sync.Mutex<CookieStoreState>,
     settings: SecuritySettings,
@@ -2302,6 +2349,10 @@ pub layer SessionStore.Cookie: SessionStore needs { std.sys.Clock, Crypto, Secur
                 .None => false,
             }
         }
+    }
+
+    fn is_revoked(handle: Session) -> bool {
+        cookie_is_revoked(state, handle)
     }
 
     fn finish(handle: Session) -> Option<str> {
