@@ -210,7 +210,24 @@ Plans:
   7. `kardio.Db.transaction` works in both data-access styles with enqueue-after-commit defaults and transactional outbox primitives; `Page<T>`/`PageParams` support limit/offset + cursor pagination with max limits and a typed view component.
   8. One call locks a row, applies a function and saves the result in one transaction; two processes changing the same row on PostgreSQL never lose an update.
   9. A slow query or a forgotten transaction ends at a default limit with a typed error.
-**Plans**: TBD
+**Plans:** 6 plans
+
+Plans:
+**Wave 1**
+- [ ] 03-01-PLAN.md — Multi-error ValidationError decision, wrapper types, constraint mapping, Phase 2 catch arms
+
+**Wave 2** *(blocked on Wave 1 completion)*
+- [ ] 03-02-PLAN.md — Codegen-only model lowering, generated Db ops, Db.Memory CRUD subset
+
+**Wave 3** *(blocked on Wave 2 completion)*
+- [ ] 03-03-PLAN.md — kardio.Db/sql.Db bridge, nested transactions, outbox, timeouts, lock-update
+- [ ] 03-04-PLAN.md — Dialect-aware migrations, kardio db commands, check drift exit 1
+
+**Wave 4** *(blocked on Wave 3 completion)*
+- [ ] 03-05-PLAN.md — Page<T>/PageParams and shared conformance suite
+
+**Wave 5** *(blocked on Wave 4 completion)*
+- [ ] 03-06-PLAN.md — gen model/resource, templates, map/sync/check integration, Phase Gate
 **UI hint**: no
 
 **After this phase**: prototype `Entity` (`ACT-01`), a record with behaviour that handles one request at a time. Go/no-go after Phase 7; see `docs/research/virtual-actors.md`.
