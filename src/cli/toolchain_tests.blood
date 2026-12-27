@@ -4,6 +4,10 @@ priv fn toolchain_missing_error(program: str) -> CliError needs { ToolRunner } {
     try { run_tool("/tmp", program, ["--version"])?; CliError { kind: .Internal, code: "", message: "", hint: "" } } catch { CliError { kind, code, message, hint } => CliError { kind, code, message, hint } }
 }
 
+priv fn toolchain_missing_error_of(args: Vec<str>) -> CliError needs { ToolRunner } {
+    try { run_tool("/tmp", "blood", args)?; CliError { kind: .Internal, code: "", message: "", hint: "" } } catch { CliError { kind, code, message, hint } => CliError { kind, code, message, hint } }
+}
+
 test "SUPPORTED_BLOOD_VERSION is 0.0.25" {
     assert SUPPORTED_BLOOD_VERSION == "0.0.25"
 }
@@ -19,6 +23,27 @@ test "Blood-missing hint is built from the supported version constant" {
         assert err.kind == .Env
         assert err.hint == expected
         assert err.hint.contains("Install Blood 0.0.25")
+    }
+}
+
+/// Answers of Blood 0.0.25 for an app whose packages are not on this machine, or not in its lock.
+test "missing packages name the command that gets them" {
+    let receipt = "package.lock: kardio (blake3:8ded): missing or invalid package provenance receipt for kardio; run blood pkg fetch"
+    let unlocked = "package.lock: external dependency 'kardio' in package 'shop' (package.blood) needs blood pkg lock"
+    let cases: Vec<(str, str, u8)> = [
+        ("{\"route\":\"query-v2\",\"ok\":false,\"error\":\"workspace_refused\",\"message\":\"${receipt}\"}", "blood pkg fetch", 1),
+        ("{\"picked\":0,\"refusals\":[{\"name\":\"request\",\"why\":\"${receipt}\"}],\"ok\":false,\"exit_code\":2}", "blood pkg fetch", 2),
+        ("{\"route\":\"query-v2\",\"ok\":false,\"error\":\"workspace_refused\",\"message\":\"${unlocked}\"}", "blood pkg lock", 1),
+        ("{\"picked\":0,\"refusals\":[{\"name\":\"request\",\"why\":\"${unlocked}\"}],\"ok\":false,\"exit_code\":2}", "blood pkg lock", 2),
+    ]
+    for (stdout, command, code) in cases {
+        provide { ToolRunner.Fake } {
+            ToolScript.queue("/tmp", "blood", ["check", "--json"], ToolOutput { code, stdout: stdout.clone(), stderr: "" })
+            let err = toolchain_missing_error_of(["check", "--json"])
+            assert err.code == CODE_ENV_PACKAGES_MISSING
+            assert exit_code(err.kind) == 2
+            assert err.hint.contains("`${command}`")
+        }
     }
 }
 

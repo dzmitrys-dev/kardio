@@ -97,6 +97,8 @@ Data-access style: `mapper` (`mapper` default or optional `active_record`).
 Mode: fullstack
 GET / -> index
 GET /health -> health
+GET /health/live -> health_live (builtin)
+GET /health/ready -> health_ready (builtin)
 POST /orders -> create_order
 GET /orders/:id -> get_order
 <!-- END GENERATED: routes -->

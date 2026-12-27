@@ -34,7 +34,8 @@ Defaults to `--mode fullstack`. Creates in `<app>/`:
 - `kardio.toml` with `mode = "fullstack" | "api"`;
 - `package.blood` (package name/entry; target declarations stay `unloaded`, see
   `docs/IMPLEMENTATION-NOTES.md`; the `kardio` dependency comes from GitHub at
-  one exact commit until the first release);
+  one exact commit until the first release, so run `blood pkg fetch` once in the new app; without it
+  `check` and `test` fail with `kardio::env::packages_missing`, exit `2`);
 - `package.lock` (matching locked Kardio and Blood 0.0.25 dependencies);
 - `.gitignore` (`.blood/`, `var/`, build artifacts, `.kardio/test-state.json`);
 - `SKILLS.md` tailored to the selected mode;

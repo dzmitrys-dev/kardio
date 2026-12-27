@@ -39,8 +39,8 @@ What changed for people who use Kardio. There is no release yet, and anything ca
 ### Fixed
 
 - `kardio new` apps take Kardio from GitHub at one exact commit and ship `package.lock`, so the
-  README quickstart's `./kardio-bin new shop && cd shop && ../kardio-bin check` works outside a
-  workspace.
+  README quickstart works outside a workspace. Run `blood pkg fetch` once in a new app: `kardio check` and
+  `kardio test` name this command when the packages are missing.
 - The generated `app/generated/server.blood` entry builds with `blood build`, and `package.blood`
   names its real entry `app.generated.main` instead of `app.generated.server.main`.
 - Session revocation is no longer dropped: rotate-then-revoke kills both the old and current

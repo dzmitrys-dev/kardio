@@ -10,6 +10,7 @@ cd "$work"
 "$bin" new shop > new.log
 cd shop
 [ -z "${KARDIO_URL:-}" ] || sed -i "s#https://github.com/dzmitrys-dev/kardio.git#$KARDIO_URL#" package.blood package.lock
+blood pkg fetch
 "$bin" check
 "$bin" test
 blood build -o ./shop-server

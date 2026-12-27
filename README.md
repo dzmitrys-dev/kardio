@@ -72,6 +72,7 @@ blood pkg fetch
 blood build kardio.cli.main -o ./kardio-bin
 ./kardio-bin new shop
 cd shop
+blood pkg fetch
 ../kardio-bin check
 ../kardio-bin test
 blood build -o ./shop-server
