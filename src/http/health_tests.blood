@@ -657,3 +657,83 @@ bind = "127.0.0.1:4000"
         assert TestResponse.body_text(missing)? == "{\"status\":\"ok\"}"
     }
 }
+
+test "app health layer in generated composition position overrides config token" {
+    // Blood binds a layer's needs where the layer is instantiated: the
+    // exchange stack reads the Health instance from its own provide site.
+    // The generated composition therefore selects Health.Custom in the same
+    // provide that instantiates Http.run (after Startup.configure, so an
+    // app startup settings override wins over the config token).
+    provide {
+        SessionStore.Memory,
+        HealthTestRoutes,
+        Crypto.Memory,
+        Security.Default,
+        Http.Memory,
+        Telemetry.None,
+        std.sys.Clock.Fixed,
+        Health.Custom(HealthSettings { details_token: Option.Some("app-token-0123456789") }),
+    } {
+        assert Health.register_check("db", 100u64, 0u64, true)
+        let app_headers: Vec<(str, str)> = [("X-Health-Token", "app-token-0123456789")]
+        let app_res: TestResponse = Http.call("GET", "/health/ready", app_headers, b"")
+        assert app_res.status == 200u16
+        let app_body: str = TestResponse.body_text(app_res)?
+        assert app_body.contains("\"name\":\"db\"")
+        assert app_body.contains("\"status\":\"pass\"")
+        let config_headers: Vec<(str, str)> = [("X-Health-Token", "config-token-0123456789")]
+        let config_res: TestResponse = Http.call("GET", "/health/ready", config_headers, b"")
+        assert config_res.status == 200u16
+        assert TestResponse.body_text(config_res)? == "{\"status\":\"ok\"}"
+    }
+    // Control: the config-derived layer in the same position wins instead.
+    provide {
+        SessionStore.Memory,
+        HealthTestRoutes,
+        Crypto.Memory,
+        Security.Default,
+        Http.Memory,
+        Telemetry.None,
+        std.sys.Clock.Fixed,
+        Health.Custom(HealthSettings { details_token: Option.Some("config-token-0123456789") }),
+    } {
+        assert Health.register_check("db", 100u64, 0u64, true)
+        let config_headers: Vec<(str, str)> = [("X-Health-Token", "config-token-0123456789")]
+        let config_res: TestResponse = Http.call("GET", "/health/ready", config_headers, b"")
+        assert config_res.status == 200u16
+        let config_body: str = TestResponse.body_text(config_res)?
+        assert config_body.contains("\"name\":\"db\"")
+        let app_headers: Vec<(str, str)> = [("X-Health-Token", "app-token-0123456789")]
+        let app_res: TestResponse = Http.call("GET", "/health/ready", app_headers, b"")
+        assert app_res.status == 200u16
+        assert TestResponse.body_text(app_res)? == "{\"status\":\"ok\"}"
+    }
+    // A nested inner layer does not rewire an already-instantiated exchange
+    // stack: the outer config-derived instance stays effective through
+    // Http.call, which is why selection lives in the generated provide.
+    provide {
+        SessionStore.Memory,
+        HealthTestRoutes,
+        Crypto.Memory,
+        Security.Default,
+        Http.Memory,
+        Telemetry.None,
+        std.sys.Clock.Fixed,
+        Health.Custom(HealthSettings { details_token: Option.Some("config-token-0123456789") }),
+    } {
+        assert Health.register_check("db", 100u64, 0u64, true)
+        provide {
+            Health.Custom(HealthSettings { details_token: Option.Some("app-token-0123456789") }),
+        } {
+            let app_headers: Vec<(str, str)> = [("X-Health-Token", "app-token-0123456789")]
+            let app_res: TestResponse = Http.call("GET", "/health/ready", app_headers, b"")
+            assert app_res.status == 200u16
+            assert TestResponse.body_text(app_res)? == "{\"status\":\"ok\"}"
+            let config_headers: Vec<(str, str)> = [("X-Health-Token", "config-token-0123456789")]
+            let config_res: TestResponse = Http.call("GET", "/health/ready", config_headers, b"")
+            assert config_res.status == 200u16
+            let config_body: str = TestResponse.body_text(config_res)?
+            assert config_body.contains("\"name\":\"db\"")
+        }
+    }
+}
