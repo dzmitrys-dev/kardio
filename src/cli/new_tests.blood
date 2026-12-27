@@ -157,6 +157,10 @@ priv fn nt_prepare_workspace(app_root: str, app_name: str) -> str needs { std.sy
     pkg.push(app_name)
     pkg.push("/app/jobs\"]\n    deps: [\n        Dep { name: \"kardio\", source: .Path { path: \"../kardio\" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env, .Stdio, .Tty] }\n    ]\n}\n")
     write_atomic_text(std.path.join(app_root, "package.blood"), pkg)?
+    let lock_path = std.path.join(app_root, "package.lock")
+    if std.sys.Fs.exists(lock_path)? {
+        std.sys.Fs.remove(lock_path)?
+    }
     ws
 }
 
@@ -171,7 +175,7 @@ test "fullstack dry-run returns schema-shaped plan and writes nothing" {
         assert result.generator == "new"
         assert result.target == "myapp"
         assert result.dry_run
-        assert result.files.len() == 25
+        assert result.files.len() == 26
         assert result.summary.created == result.files.len()
         assert result.summary.updated == 0
         assert result.summary.skipped == 0
@@ -243,6 +247,13 @@ test "fullstack plan renders mode, db, routes, and metadata" {
     assert generated.content.contains("GeneratedLimits")
     let pkg = find_planned(planned, "package.blood")
     assert pkg.content.contains("entry: \"app.generated.main\"")
+    assert pkg.content.contains("source: .Git { url: \"https://github.com/dzmitrys-dev/kardio.git\", rev: \"f3c31f2394512011f41a493290fd0f3c2dedbeca\" }")
+    assert pkg.content.contains("Grant { via: [\"kardio\", \"diff\"]")
+    assert pkg.content.contains("Grant { via: [\"kardio\", \"http\"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }")
+    let lock = find_planned(planned, "package.lock")
+    assert lock.content.contains("name: \"kardio\"")
+    assert lock.content.contains("commit: \"f3c31f2394512011f41a493290fd0f3c2dedbeca\"")
+    assert lock.content.contains("blake3:32c3a0bf995edf912ee0168422312e71ba011d39e3d469dd28cf42ee18cd0f97")
     assert pkg.content.contains("Dep { name: \"kardio\"")
     assert pkg.content.contains("unloaded: [\"app/routes.blood\", \"app/models\", \"app/jobs\"]")
     assert find_planned(planned, "app/startup.blood").content.contains("pub layer Layers: kardio.Startup")
@@ -484,9 +495,9 @@ test "real fullstack new writes files and generated manifest" {
         let target = std.path.join(t.path(), "realapp")
         let result = run_new(target, "realapp", .Fullstack, "sqlite", false)?
         assert !result.dry_run
-        assert result.files.len() == 25
-        assert result.summary.created == 25
-        for path in ["package.blood", "kardio.toml", "SKILLS.md", ".gitignore", "app/routes.blood", "app/actions/health.blood", "app/actions/index.blood", "app/actions/create_user.blood", "app/models/health.blood", "app/models/user.blood", "app/generated/models.blood", "app/generated/routes.blood", "app/generated/server.blood", "app/generated/http_helpers.blood", "app/generated/jobs.blood", "app/startup.blood", "app/jobs/placeholder.blood", "app/views/index.blood", "app/assets/kardio.css", "app/middleware/.gitkeep", "app/channels/.gitkeep", "tests/channels/.gitkeep", "migrations/0001_init.sql", "tests/prelude.blood", "tests/smoke_tests.blood"] {
+        assert result.files.len() == 26
+        assert result.summary.created == 26
+        for path in ["package.blood", "package.lock", "kardio.toml", "SKILLS.md", ".gitignore", "app/routes.blood", "app/actions/health.blood", "app/actions/index.blood", "app/actions/create_user.blood", "app/models/health.blood", "app/models/user.blood", "app/generated/models.blood", "app/generated/routes.blood", "app/generated/server.blood", "app/generated/http_helpers.blood", "app/generated/jobs.blood", "app/startup.blood", "app/jobs/placeholder.blood", "app/views/index.blood", "app/assets/kardio.css", "app/middleware/.gitkeep", "app/channels/.gitkeep", "tests/channels/.gitkeep", "migrations/0001_init.sql", "tests/prelude.blood", "tests/smoke_tests.blood"] {
             assert std.sys.Fs.exists(std.path.join(target, path))?
         }
         let manifest = std.sys.Fs.read_text(std.path.join(target, ".kardio/generated.json"))?
@@ -517,7 +528,7 @@ test "real api new writes json-only layout" {
         defer std.r#test.TempDir.close_quiet(move t)
         let target = std.path.join(t.path(), "apiapp")
         let result = run_new(target, "apiapp", .Api, "sqlite", false)?
-        assert result.files.len() == 22
+        assert result.files.len() == 23
         assert std.sys.Fs.exists(std.path.join(target, "app/jobs/placeholder.blood"))?
         assert std.sys.Fs.exists(std.path.join(target, "app/actions/health.blood"))?
         assert std.sys.Fs.exists(std.path.join(target, "app/actions/create_user.blood"))?
@@ -680,7 +691,7 @@ test "generated fullstack app passes blood check test and lint" {
         defer std.r#test.TempDir.close_quiet(move t)
         let root = std.path.join(t.path(), "fsapp")
         let gen = run_new(root, "fsapp", .Fullstack, "sqlite", false)?
-        assert gen.files.len() == 25
+        assert gen.files.len() == 26
         assert std.sys.Fs.exists(std.path.join(root, "app/jobs/placeholder.blood"))?
         assert std.sys.Fs.exists(std.path.join(root, "app/routes.blood"))?
         assert std.sys.Fs.exists(std.path.join(root, "app/models/health.blood"))?
@@ -704,13 +715,35 @@ test "generated fullstack app passes blood check test and lint" {
 }
 
 @timeout(ms: 120000)
+test "quickstart generated app pins local kardio source and passes blood check" {
+    provide { ToolRunner.Live, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-quickapp")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = std.path.join(t.path(), "quickapp")
+        let gen = run_new(root, "quickapp", .Fullstack, "sqlite", false)?
+        assert gen.files.len() == 26
+        assert pin_generated_kardio_source(root)
+        let pkg = std.sys.Fs.read_text(std.path.join(root, "package.blood"))?
+        assert pkg.contains("source: .Git { url: \"/")
+        assert pkg.contains("rev: \"")
+        assert !pkg.contains("../kardio")
+        let lock = std.sys.Fs.read_text(std.path.join(root, "package.lock"))?
+        assert lock.contains("name: \"kardio\"")
+        let check = run_tool(root, "blood", ["check", "--json"])?
+        assert check.code == 0
+        assert check.stdout.contains("\"ok\":true")
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+@timeout(ms: 120000)
 test "generated api app passes blood check test and lint" {
     provide { ToolRunner.Live, std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("kardio-new")?
         defer std.r#test.TempDir.close_quiet(move t)
         let root = std.path.join(t.path(), "apiapp")
         let gen = run_new(root, "apiapp", .Api, "sqlite", false)?
-        assert gen.files.len() == 22
+        assert gen.files.len() == 23
         assert std.sys.Fs.exists(std.path.join(root, "app/jobs/placeholder.blood"))?
         assert std.sys.Fs.exists(std.path.join(root, "app/routes.blood"))?
         assert std.sys.Fs.exists(std.path.join(root, "app/models/health.blood"))?

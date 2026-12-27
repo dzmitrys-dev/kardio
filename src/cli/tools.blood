@@ -254,3 +254,109 @@ pub fn init_git_if_outside_repo(target_root: str) -> bool needs { ToolRunner, st
     }
     true
 }
+
+priv fn tools_kardio_checkout_walk(start: str) -> Option<str> needs { std.sys.Fs } {
+    if start.is_empty() {
+        return .None
+    }
+    loop (cur: str = start.clone()) {
+        let tpl = std.path.join(cur, "src/cli/templates.blood")
+        let tpl_res = try std.sys.Fs.exists(tpl)
+        let has_tpl = match tpl_res {
+            .Ok(b) => b,
+            .Err(std.sys.IoError { .. }) => false,
+        }
+        let rt = std.path.join(cur, "src/http/runtime.blood")
+        let rt_res = try std.sys.Fs.exists(rt)
+        let has_rt = match rt_res {
+            .Ok(b) => b,
+            .Err(std.sys.IoError { .. }) => false,
+        }
+        if has_tpl && has_rt {
+            break .Some(cur.clone())
+        }
+        let parent_res = try std.path.parent(cur)
+        let parent = match parent_res {
+            .Ok(p) => p,
+            .Err(std.NotFound { .. }) => "",
+        }
+        if parent.is_empty() || parent == cur {
+            break .None
+        }
+        continue(parent)
+    }
+}
+
+/// Best-effort discovery of the local Kardio source checkout, checking the
+/// cwd then the directory holding this executable (`kardio-bin` in the
+/// quickstart). Used only to pin `kardio new` apps to an exact local commit
+/// so the quickstart works before that commit is published.
+pub fn local_kardio_checkout() -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let cwd_res = try std.sys.Fs.resolve(".")
+    let cwd = match cwd_res {
+        .Ok(p) => p,
+        .Err(std.sys.IoError { .. }) => "",
+    }
+    let from_cwd = tools_kardio_checkout_walk(cwd)
+    if from_cwd.is_some() {
+        return from_cwd
+    }
+    let self_res = try std.sys.Process.self_path()
+    let self_path = match self_res {
+        .Ok(p) => p,
+        .Err(std.sys.IoError { .. }) => "",
+    }
+    if self_path.is_empty() {
+        return .None
+    }
+    let parent_res = try std.path.parent(self_path)
+    let parent = match parent_res {
+        .Ok(p) => p,
+        .Err(std.NotFound { .. }) => "",
+    }
+    tools_kardio_checkout_walk(parent)
+}
+
+/// Rewrite a freshly generated app's `package.blood` from the published Git
+/// URL to the local checkout's absolute path at its exact HEAD commit, then
+/// refresh `package.lock` with `blood pkg lock` so the generated app resolves
+/// and builds offline in the quickstart. Returns whether it was pinned.
+pub fn pin_generated_kardio_source(target_root: str) -> bool needs { ToolRunner, std.sys.Fs, std.sys.Process } {
+    let checkout = match local_kardio_checkout() {
+        .Some(c) => c,
+        .None => return false,
+    }
+    let rev_res = try ToolRunner.run(checkout, "git", ["rev-parse", "HEAD"])
+    let rev_out = match rev_res {
+        .Ok(o) => o,
+        .Err(std.sys.IoError { .. }) => return false,
+    }
+    if rev_out.code != 0 {
+        return false
+    }
+    let rev = rev_out.stdout.trim().clone()
+    if rev.len() != 40 {
+        return false
+    }
+    let pkg_path = std.path.join(target_root, "package.blood")
+    let pkg_text = std.sys.Fs.read_text(pkg_path) ?? ""
+    if pkg_text.is_empty() {
+        return false
+    }
+    let with_url = pkg_text.replace(KARDIO_GIT_URL, checkout)
+    let with_rev = with_url.replace(KARDIO_GIT_REV, rev)
+    if with_rev == pkg_text {
+        return false
+    }
+    let write_res = try write_atomic_text(pkg_path, with_rev)
+    match write_res {
+        .Ok(_) => {},
+        .Err(std.sys.IoError { .. }) => return false,
+    }
+    let lock_res = try ToolRunner.run(target_root, "blood", ["pkg", "lock", "--json"])
+    let lock_out = match lock_res {
+        .Ok(o) => o,
+        .Err(std.sys.IoError { .. }) => return false,
+    }
+    lock_out.code == 0
+}
