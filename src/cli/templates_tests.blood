@@ -132,11 +132,13 @@ test "route templates are arrow-only with handler-owned signatures" {
     assert !ROUTES_BLOOD_API.contains("fn ")
     assert ROUTES_BLOOD.contains("get \"/health\" => health")
     assert ROUTES_BLOOD.contains("get \"/\" => index")
+    assert ROUTES_BLOOD.contains("post \"/users\" => create_user")
     assert !ROUTES_BLOOD.contains("fn ")
     assert !ROUTES_BLOOD.contains("@kardio.")
     assert !ROUTES_BLOOD.contains("needs")
     assert !ROUTES_BLOOD.contains("fails")
     assert ROUTES_BLOOD_API.contains("get \"/health\" => health")
+    assert ROUTES_BLOOD_API.contains("post \"/users\" => create_user")
     assert !ROUTES_BLOOD_API.contains("get \"/\" => index")
     assert !ROUTES_BLOOD_API.contains("fn ")
     assert !ROUTES_BLOOD_API.contains("@kardio.")
@@ -144,17 +146,29 @@ test "route templates are arrow-only with handler-owned signatures" {
     assert HEALTH_ACTION.split("pub fn ").len() == 2
     assert INDEX_ACTION.contains("pub fn index() -> str")
     assert INDEX_ACTION.split("pub fn ").len() == 2
+    assert CREATE_USER_ACTION.contains("pub fn create_user(body: kardio.Json<app.User>) -> kardio.Created<app.User>")
+    assert CREATE_USER_ACTION.contains("fails { kardio.ValidationError }")
+    assert CREATE_USER_ACTION.split("pub fn ").len() == 2
+    assert USER_MODEL.contains("kardio.Table(name: \"users\")")
+    assert USER_MODEL.contains("pub email: str")
+    assert GENERATED_MODELS.contains("pub struct Health")
+    assert GENERATED_MODELS.contains("pub struct User")
     assert GENERATED_ROUTES.contains("pub fn route_table() -> Vec<GeneratedRoute>")
     assert GENERATED_ROUTES.contains("GeneratedLimits")
     assert GENERATED_ROUTES.contains("handler: \"index\"")
     assert GENERATED_ROUTES.contains("handler: \"health\"")
+    assert GENERATED_ROUTES.contains("handler: \"create_user\"")
     assert GENERATED_ROUTES_API.contains("GeneratedLimits")
     assert GENERATED_ROUTES_API.contains("handler: \"health\"")
+    assert GENERATED_ROUTES_API.contains("handler: \"create_user\"")
     assert !GENERATED_ROUTES_API.contains("handler: \"index\"")
     assert GENERATED_ROUTES.contains("pub layer Routes: kardio.Routes {")
     assert GENERATED_ROUTES.contains("fn route_specs() -> Vec<kardio.RouteSpec> {")
     assert GENERATED_ROUTES.contains("app.actions.index()")
     assert GENERATED_ROUTES.contains("app.actions.health()")
+    assert GENERATED_ROUTES.contains("app.actions.create_user(p0)?")
+    assert GENERATED_HTTP_HELPERS.contains("pub fn post_create_user(")
+    assert GENERATED_HTTP_HELPERS_API.contains("pub fn post_create_user(")
     assert GENERATED_ROUTES_API.contains("pub layer Routes: kardio.Routes {")
     assert GENERATED_ROUTES_API.contains("kardio.RouteKind.Reply")
 }
@@ -179,8 +193,17 @@ test "generated route templates match lower_routes output for fresh apps" {
         fails: [],
         params: [],
     }
-    assert lower_routes(fs.routes, fs.channels, fs.streams, fs.blocks, fs.error_maps, [health_sig.clone(), index_sig.clone()], []) == GENERATED_ROUTES
-    assert lower_http_helpers(fs.routes, fs.channels, fs.streams, [health_sig.clone(), index_sig.clone()]) == GENERATED_HTTP_HELPERS
+    let create_sig = HandlerSig {
+        name: "create_user",
+        file: "app/actions/create_user.blood",
+        input_type: .Some("kardio.Json<app.User>"),
+        output_type: "kardio.Created<app.User>",
+        needs: [],
+        fails: ["kardio.ValidationError"],
+        params: [HandlerParam { name: "body", type_name: "kardio.Json<app.User>" }],
+    }
+    assert lower_routes(fs.routes, fs.channels, fs.streams, fs.blocks, fs.error_maps, [health_sig.clone(), index_sig.clone(), create_sig.clone()], []) == GENERATED_ROUTES
+    assert lower_http_helpers(fs.routes, fs.channels, fs.streams, [health_sig.clone(), index_sig.clone(), create_sig.clone()]) == GENERATED_HTTP_HELPERS
     let api = parse_route_file("app/routes.blood", ROUTES_BLOOD_API)?
     let health_sig2 = HandlerSig {
         name: "health",
@@ -191,8 +214,17 @@ test "generated route templates match lower_routes output for fresh apps" {
         fails: [],
         params: [],
     }
-    assert lower_routes(api.routes, api.channels, api.streams, api.blocks, api.error_maps, [health_sig2.clone()], []) == GENERATED_ROUTES_API
-    assert lower_http_helpers(api.routes, api.channels, api.streams, [health_sig2]) == GENERATED_HTTP_HELPERS_API
+    let create_sig2 = HandlerSig {
+        name: "create_user",
+        file: "app/actions/create_user.blood",
+        input_type: .Some("kardio.Json<app.User>"),
+        output_type: "kardio.Created<app.User>",
+        needs: [],
+        fails: ["kardio.ValidationError"],
+        params: [HandlerParam { name: "body", type_name: "kardio.Json<app.User>" }],
+    }
+    assert lower_routes(api.routes, api.channels, api.streams, api.blocks, api.error_maps, [health_sig2.clone(), create_sig2.clone()], []) == GENERATED_ROUTES_API
+    assert lower_http_helpers(api.routes, api.channels, api.streams, [health_sig2, create_sig2]) == GENERATED_HTTP_HELPERS_API
     assert lower_server() == GENERATED_SERVER
 }
 
@@ -265,27 +297,37 @@ test "fullstack scaffold metadata css and routes fidelity" {
     let routes = find_planned_tpl(planned, "app/routes.blood")
     assert routes.content.contains("get \"/\" => index")
     assert routes.content.contains("get \"/health\" => health")
+    assert routes.content.contains("post \"/users\" => create_user")
     assert !routes.content.contains("fn ")
     assert !routes.content.contains("needs {")
     assert !routes.content.contains("fails {")
     let generated = find_planned_tpl(planned, "app/generated/routes.blood")
     assert generated.content.contains("path: \"/\"")
     assert generated.content.contains("handler: \"index\"")
+    assert generated.content.contains("handler: \"create_user\"")
     assert generated.content.contains("route_table")
     assert find_planned_tpl(planned, "app/actions/index.blood").path == "app/actions/index.blood"
     assert find_planned_tpl(planned, "app/actions/index.blood").content.split("pub fn ").len() == 2
     assert find_planned_tpl(planned, "app/actions/health.blood").content.split("pub fn ").len() == 2
+    assert find_planned_tpl(planned, "app/actions/create_user.blood").path == "app/actions/create_user.blood"
+    assert find_planned_tpl(planned, "app/actions/create_user.blood").content.contains("kardio.Json<app.User>")
+    assert find_planned_tpl(planned, "app/models/user.blood").path == "app/models/user.blood"
+    assert find_planned_tpl(planned, "app/generated/models.blood").content.contains("pub struct User")
     assert find_planned_tpl(planned, "app/startup.blood").content.contains("pub layer Layers: kardio.Startup")
     assert find_planned_tpl(planned, "app/generated/server.blood").content.contains("kardio.Crypto.Live")
     assert !find_planned_tpl(planned, "app/generated/server.blood").content.contains("Crypto.Memory")
     assert find_planned_tpl(planned, "app/generated/http_helpers.blood").content.contains("kardio.Http.call_client")
+    assert find_planned_tpl(planned, "app/generated/http_helpers.blood").content.contains("pub fn post_create_user")
     assert find_planned_tpl(planned, "app/middleware/.gitkeep").path == "app/middleware/.gitkeep"
     assert find_planned_tpl(planned, "app/channels/.gitkeep").path == "app/channels/.gitkeep"
     assert find_planned_tpl(planned, "tests/channels/.gitkeep").path == "tests/channels/.gitkeep"
     assert find_planned_tpl(planned, "tests/prelude.blood").content.contains("kardio.Http.Memory")
     assert find_planned_tpl(planned, "tests/smoke_tests.blood").content.contains("kardio.Http.call(\"GET\", \"/health\"")
     assert find_planned_tpl(planned, "tests/smoke_tests.blood").content.contains("kardio.Http.call(\"GET\", \"/\"")
-    assert planned.len() == 23u64
+    assert find_planned_tpl(planned, "tests/smoke_tests.blood").content.contains("kardio.Http.call(\"POST\", \"/users\"")
+    assert find_planned_tpl(planned, "tests/smoke_tests.blood").content.contains("assert created.status == 201u16")
+    assert find_planned_tpl(planned, "tests/smoke_tests.blood").content.contains("assert rejected.status == 422u16")
+    assert planned.len() == 25u64
 }
 
 test "api scaffold omits fullstack fidelity artifacts" {
@@ -300,18 +342,27 @@ test "api scaffold omits fullstack fidelity artifacts" {
     assert find_planned_tpl(planned, "package.blood").content.contains("Dep { name: \"kardio\"")
     let routes = find_planned_tpl(planned, "app/routes.blood")
     assert routes.content.contains("get \"/health\" => health")
+    assert routes.content.contains("post \"/users\" => create_user")
     assert !routes.content.contains("get \"/\" => index")
     assert !routes.content.contains("fn ")
     assert !routes.content.contains("needs {")
     assert !routes.content.contains("fails {")
     let generated = find_planned_tpl(planned, "app/generated/routes.blood")
     assert !generated.content.contains("path: \"/\"")
+    assert generated.content.contains("handler: \"create_user\"")
     assert find_planned_tpl(planned, "app/actions/health.blood").content.split("pub fn ").len() == 2
+    assert find_planned_tpl(planned, "app/actions/create_user.blood").path == "app/actions/create_user.blood"
+    assert find_planned_tpl(planned, "app/models/user.blood").path == "app/models/user.blood"
+    assert find_planned_tpl(planned, "app/generated/models.blood").content.contains("pub struct User")
+    assert find_planned_tpl(planned, "app/generated/http_helpers.blood").content.contains("pub fn post_create_user")
     let smoke = find_planned_tpl(planned, "tests/smoke_tests.blood")
     assert smoke.content.contains("health route returns ok through Http.Memory")
     assert smoke.content.contains("kardio.Http.call(\"GET\", \"/health\"")
+    assert smoke.content.contains("kardio.Http.call(\"POST\", \"/users\"")
+    assert smoke.content.contains("assert created.status == 201u16")
+    assert smoke.content.contains("assert rejected.status == 422u16")
     assert !smoke.content.contains("Fullstack scaffold ready")
-    assert planned.len() == 20u64
+    assert planned.len() == 22u64
     let toml_file = find_planned_tpl(planned, "kardio.toml")
     assert toml_file.content.contains("mode = \"api\"")
     assert toml_file.content.contains("views = false")

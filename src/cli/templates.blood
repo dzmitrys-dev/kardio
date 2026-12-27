@@ -395,11 +395,16 @@ dist/
 pub const ROUTES_BLOOD: str = r##"get "/health" => health
 
 get "/" => index
+
+post "/users" => create_user
 "##
 
-/// Api arrow route declarations (unloaded target surface, DX-01): health only,
-/// no HTML smoke route. Handler signatures stay in `app/actions/health.blood`.
+/// Api arrow route declarations (unloaded target surface, DX-01): health and
+/// one JSON create route, no HTML smoke route. Handler signatures stay in
+/// `app/actions/health.blood` and `app/actions/create_user.blood`.
 pub const ROUTES_BLOOD_API: str = r##"get "/health" => health
+
+post "/users" => create_user
 "##
 
 /// Plain-Blood health action (loaded).
@@ -426,6 +431,31 @@ struct Health {
 }
 "##
 
+/// User model declaration (unloaded target surface) used by the JSON create
+/// scaffold smoke route.
+pub const USER_MODEL: str = r##"@derive(std.Json, kardio.Table(name: "users"))
+struct User {
+    pub id: u64,
+    pub email: str,
+    pub name: str,
+}
+"##
+
+/// JSON create handler (loaded): `kardio.Json<T>` request body returning
+/// `kardio.Created<T>` (HTTP 201); an empty name fails `kardio.ValidationError`
+/// (HTTP 422) instead of trapping.
+pub const CREATE_USER_ACTION: str = r##"namespace app.actions
+
+pub fn create_user(body: kardio.Json<app.User>) -> kardio.Created<app.User>
+    fails { kardio.ValidationError }
+{
+    if body.value.name.len() == 0u64 {
+        fail kardio.ValidationError { field: "name", message: "required" }
+    }
+    kardio.Created { value: app.User { id: 1u64, email: body.value.email.clone(), name: body.value.name.clone() } }
+}
+"##
+
 /// Lowered plain-Blood health model (loaded).
 pub const GENERATED_MODELS: str = r##"namespace app
 
@@ -436,6 +466,13 @@ pub const GENERATED_MODELS: str = r##"namespace app
 pub struct Health {
     pub id: u64,
     pub status: str,
+}
+
+@derive(Show, Eq, std.Json)
+pub struct User {
+    pub id: u64,
+    pub email: str,
+    pub name: str,
 }
 "##
 
@@ -471,6 +508,7 @@ pub fn route_table() -> Vec<GeneratedRoute> {
     [
         GeneratedRoute { method: "GET", path: "/", handler: "index", middleware: [], limits: GeneratedLimits { max_body: .None, max_chunked_wire: .None, body_buffer_bytes: .None, body_spool_bytes: .None, body_plan: .None, read_progress_ms: .None, write_ms: .None } },
         GeneratedRoute { method: "GET", path: "/health", handler: "health", middleware: [], limits: GeneratedLimits { max_body: .None, max_chunked_wire: .None, body_buffer_bytes: .None, body_spool_bytes: .None, body_plan: .None, read_progress_ms: .None, write_ms: .None } },
+        GeneratedRoute { method: "POST", path: "/users", handler: "create_user", middleware: [], limits: GeneratedLimits { max_body: .None, max_chunked_wire: .None, body_buffer_bytes: .None, body_spool_bytes: .None, body_plan: .None, read_progress_ms: .None, write_ms: .None } },
     ]
 }
 
@@ -497,11 +535,30 @@ priv fn route_2_dispatch_advance(req: view kardio.Request, mut slot: kardio.Http
     slot = route_2_dispatch(req)
 }
 
+priv fn route_3_dispatch(req: kardio.Request) -> kardio.HttpOutcome {
+                let p0: kardio.Json<app.User> = match try kardio.extract_json<app.User>(req) {
+                    .Ok(v) => v,
+                    .Err(err) => return kardio.HttpOutcome.Reply(kardio.validation_problem(err)),
+                }
+                let outcome: kardio.HttpOutcome = try {
+                    let result = app.actions.create_user(p0)?
+                    kardio.HttpOutcome.Reply(kardio.response_from_created(result))
+                } catch {
+                kardio.ValidationError { field, message } => kardio.HttpOutcome.Reply(kardio.problem_response_for_mapping(kardio.default_problem_profile(), "kardio.ValidationError", 422u16, "validation_error", message, .Some(field), .None, .None, .Some("app/actions/create_user.blood"), .None)),
+                }
+                outcome
+}
+
+priv fn route_3_dispatch_advance(req: view kardio.Request, mut slot: kardio.HttpOutcome) {
+    slot = route_3_dispatch(req)
+}
+
 pub layer Routes: kardio.Routes {
     fn route_specs() -> Vec<kardio.RouteSpec> {
         [
             kardio.RouteSpec { id: 1u64, method: "GET", kind: kardio.RouteKind.Reply, path: "/", pattern: "/", handler: "index", middleware: [], limits: kardio.RouteLimits { max_body: .None, max_chunked_wire: .None, body_buffer_bytes: .None, body_spool_bytes: .None, body_plan: .None, read_progress_ms: .None, write_ms: .None } },
             kardio.RouteSpec { id: 2u64, method: "GET", kind: kardio.RouteKind.Reply, path: "/health", pattern: "/health", handler: "health", middleware: [], limits: kardio.RouteLimits { max_body: .None, max_chunked_wire: .None, body_buffer_bytes: .None, body_spool_bytes: .None, body_plan: .None, read_progress_ms: .None, write_ms: .None } },
+            kardio.RouteSpec { id: 3u64, method: "POST", kind: kardio.RouteKind.Reply, path: "/users", pattern: "/users", handler: "create_user", middleware: [], limits: kardio.RouteLimits { max_body: .None, max_chunked_wire: .None, body_buffer_bytes: .None, body_spool_bytes: .None, body_plan: .None, read_progress_ms: .None, write_ms: .None } },
         ]
     }
 
@@ -513,6 +570,7 @@ pub layer Routes: kardio.Routes {
         match route_id {
             1u64 => route_1_dispatch(req),
             2u64 => route_2_dispatch(req),
+            3u64 => route_3_dispatch(req),
             _ => kardio.HttpOutcome.Reply(kardio.Response.problem(404u16, "not_found", "Not Found", "route not found")),
         }
     }
@@ -549,6 +607,7 @@ pub struct GeneratedLimits {
 pub fn route_table() -> Vec<GeneratedRoute> {
     [
         GeneratedRoute { method: "GET", path: "/health", handler: "health", middleware: [], limits: GeneratedLimits { max_body: .None, max_chunked_wire: .None, body_buffer_bytes: .None, body_spool_bytes: .None, body_plan: .None, read_progress_ms: .None, write_ms: .None } },
+        GeneratedRoute { method: "POST", path: "/users", handler: "create_user", middleware: [], limits: GeneratedLimits { max_body: .None, max_chunked_wire: .None, body_buffer_bytes: .None, body_spool_bytes: .None, body_plan: .None, read_progress_ms: .None, write_ms: .None } },
     ]
 }
 
@@ -566,10 +625,29 @@ priv fn route_1_dispatch_advance(req: view kardio.Request, mut slot: kardio.Http
     slot = route_1_dispatch(req)
 }
 
+priv fn route_2_dispatch(req: kardio.Request) -> kardio.HttpOutcome {
+                let p0: kardio.Json<app.User> = match try kardio.extract_json<app.User>(req) {
+                    .Ok(v) => v,
+                    .Err(err) => return kardio.HttpOutcome.Reply(kardio.validation_problem(err)),
+                }
+                let outcome: kardio.HttpOutcome = try {
+                    let result = app.actions.create_user(p0)?
+                    kardio.HttpOutcome.Reply(kardio.response_from_created(result))
+                } catch {
+                kardio.ValidationError { field, message } => kardio.HttpOutcome.Reply(kardio.problem_response_for_mapping(kardio.default_problem_profile(), "kardio.ValidationError", 422u16, "validation_error", message, .Some(field), .None, .None, .Some("app/actions/create_user.blood"), .None)),
+                }
+                outcome
+}
+
+priv fn route_2_dispatch_advance(req: view kardio.Request, mut slot: kardio.HttpOutcome) {
+    slot = route_2_dispatch(req)
+}
+
 pub layer Routes: kardio.Routes {
     fn route_specs() -> Vec<kardio.RouteSpec> {
         [
             kardio.RouteSpec { id: 1u64, method: "GET", kind: kardio.RouteKind.Reply, path: "/health", pattern: "/health", handler: "health", middleware: [], limits: kardio.RouteLimits { max_body: .None, max_chunked_wire: .None, body_buffer_bytes: .None, body_spool_bytes: .None, body_plan: .None, read_progress_ms: .None, write_ms: .None } },
+            kardio.RouteSpec { id: 2u64, method: "POST", kind: kardio.RouteKind.Reply, path: "/users", pattern: "/users", handler: "create_user", middleware: [], limits: kardio.RouteLimits { max_body: .None, max_chunked_wire: .None, body_buffer_bytes: .None, body_spool_bytes: .None, body_plan: .None, read_progress_ms: .None, write_ms: .None } },
         ]
     }
 
@@ -580,6 +658,7 @@ pub layer Routes: kardio.Routes {
     fn dispatch(route_id: u64, req: kardio.Request, _body: kardio.BodyState) -> kardio.HttpOutcome {
         match route_id {
             1u64 => route_1_dispatch(req),
+            2u64 => route_2_dispatch(req),
             _ => kardio.HttpOutcome.Reply(kardio.Response.problem(404u16, "not_found", "Not Found", "route not found")),
         }
     }
@@ -653,9 +732,27 @@ test "fullstack scaffold renders ready page through Http.Memory" {
         assert html.contains(app.views.PAGE_DESCRIPTION)
     }
 }
+
+test "create user returns 201 and invalid body 422 through Http.Memory" {
+    provide { TestEnv } {
+        let headers: Vec<(str, str)> = [("Content-Type", "application/json")]
+        let valid: [u8] = "{\"id\":0,\"email\":\"ada@example.com\",\"name\":\"Ada\"}"
+        let created = kardio.Http.call("POST", "/users", headers, valid)
+        assert created.status == 201u16
+        let created_body = created.body_text() ?? ""
+        assert created_body.contains("\"name\":\"Ada\"")
+        assert created_body.contains("\"email\":\"ada@example.com\"")
+        let invalid: [u8] = "{\"id\":0,\"email\":\"ada@example.com\",\"name\":\"\"}"
+        let rejected = kardio.Http.call("POST", "/users", headers, invalid)
+        assert rejected.status == 422u16
+        let rejected_body = rejected.body_text() ?? ""
+        assert rejected_body.contains("\"field\":\"name\"")
+    }
+}
 "##
 
-/// Api smoke tests (loaded): health route through `kardio.Http.Memory`.
+/// Api smoke tests (loaded): health route and JSON create flow through
+/// `kardio.Http.Memory`.
 pub const TESTS_SMOKE_API: str = r##"namespace app.tests
 
 test "health route returns ok through Http.Memory" {
@@ -664,6 +761,23 @@ test "health route returns ok through Http.Memory" {
         assert res.status == 200u16
         let body = res.body_text() ?? ""
         assert body.contains("\"status\":\"ok\"")
+    }
+}
+
+test "create user returns 201 and invalid body 422 through Http.Memory" {
+    provide { TestEnv } {
+        let headers: Vec<(str, str)> = [("Content-Type", "application/json")]
+        let valid: [u8] = "{\"id\":0,\"email\":\"ada@example.com\",\"name\":\"Ada\"}"
+        let created = kardio.Http.call("POST", "/users", headers, valid)
+        assert created.status == 201u16
+        let created_body = created.body_text() ?? ""
+        assert created_body.contains("\"name\":\"Ada\"")
+        assert created_body.contains("\"email\":\"ada@example.com\"")
+        let invalid: [u8] = "{\"id\":0,\"email\":\"ada@example.com\",\"name\":\"\"}"
+        let rejected = kardio.Http.call("POST", "/users", headers, invalid)
+        assert rejected.status == 422u16
+        let rejected_body = rejected.body_text() ?? ""
+        assert rejected_body.contains("\"field\":\"name\"")
     }
 }
 "##
@@ -809,6 +923,15 @@ pub fn get_health(client: kardio.TestClient) -> kardio.HelperResponse<app.Health
     let res: kardio.TestResponse = kardio.Http.call_client(client, "GET", call_path, call_headers, [])
     kardio.helper_decode<app.Health>(res)
 }
+
+// POST /users -> create_user
+pub fn post_create_user(client: kardio.TestClient, body: app.User) -> kardio.HelperResponse<app.User> needs { kardio.Http } {
+    let call_path = "/users"
+    let call_headers: Vec<(str, str)> = []
+    call_headers.push(("Content-Type", "application/json"))
+    let res: kardio.TestResponse = kardio.Http.call_client(client, "POST", call_path, call_headers, std.bytes.of_str(std.json.encode(body)))
+    kardio.helper_decode<app.User>(res)
+}
 "##
 
 /// Generated `app/generated/http_helpers.blood` template for API apps.
@@ -834,6 +957,15 @@ pub fn get_health(client: kardio.TestClient) -> kardio.HelperResponse<app.Health
     let call_headers: Vec<(str, str)> = []
     let res: kardio.TestResponse = kardio.Http.call_client(client, "GET", call_path, call_headers, [])
     kardio.helper_decode<app.Health>(res)
+}
+
+// POST /users -> create_user
+pub fn post_create_user(client: kardio.TestClient, body: app.User) -> kardio.HelperResponse<app.User> needs { kardio.Http } {
+    let call_path = "/users"
+    let call_headers: Vec<(str, str)> = []
+    call_headers.push(("Content-Type", "application/json"))
+    let res: kardio.TestResponse = kardio.Http.call_client(client, "POST", call_path, call_headers, std.bytes.of_str(std.json.encode(body)))
+    kardio.helper_decode<app.User>(res)
 }
 "##
 
