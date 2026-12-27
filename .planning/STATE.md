@@ -3,16 +3,16 @@ gsd_state_version: "1.0"
 current_phase: 02
 current_phase_name: HTTP, Routing, and Channels
 status: executing
-stopped_at: Completed 02-06-PLAN.md
-last_updated: "2026-12-27T06:31:35.935Z"
+stopped_at: Completed 02-04-PLAN.md
+last_updated: "2026-12-27T06:43:08.852Z"
 last_activity: 2026-12-27
 last_activity_desc: Phase 02 execution started
-state_head: cff0a8e34655da617379394cd8ce615114cc35a1
+state_head: 6b0314dfe9cab8b9f37fd40207923d470df95cf7
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 27
-  completed_plans: 11
+  completed_plans: 12
   percent: 6
 ---
 
@@ -28,7 +28,7 @@ See: .planning/PROJECT.md (updated 2026-12-26)
 ## Current Position
 
 Phase: 02 (HTTP, Routing, and Channels) — EXECUTING
-Plan: 5 of 20
+Plan: 6 of 20
 Status: Ready to execute
 Last activity: 2026-12-27 — Phase 02 execution started
 
@@ -61,6 +61,7 @@ Progress: [█░░░░░░░░░] 6%
 | Phase 02 P02 | 9min | 3 tasks | 14 files |
 | Phase 02 P03 | 18min | 3 tasks | 19 files |
 | Phase 02 P06 | 13 min | 3 tasks | 8 files |
+| Phase 02 P04 | 4 min | 3 tasks | 8 files |
 
 ## Accumulated Context
 
@@ -90,6 +91,8 @@ Recent decisions affecting current work:
 - [Phase 02]: Legacy inline declarations produce kardio::route::legacy_signature verified patches applied by line span; lowering skips legacy/invalid-limit routes until fixed
 - [Phase 02]: CRYPTO-01: kardio.Crypto is a shareable service over std.crypto with bounded Argon2id (19 MiB,t=2,p=1), CSPRNG tokens, HMAC/HKDF, AES-GCM/ChaCha20-Poly1305 envelopes, ct_equal, SHA-2 hex, wipe and raw helpers; Crypto.Live takes startup CryptoKeyMaterial and test-only Crypto.Memory uses keys test/test-old
 - [Phase 02]: CRYPTO-01: [security] secret_refs accepts only env:VAR/file:path (literal/invalid rejected with redacted kardio::config::invalid_secret_ref); resolve_secret_ref_with/resolve_secret_sources pure startup seam preserves reference order (index 0 active) and fails typed kardio::security::secret_missing
+- [Phase 02]: DX-01 templates: GENERATED_ROUTES/GENERATED_ROUTES_API mirror lower_routes (GeneratedLimits, route_table) so fresh apps are check-clean; gen resource arrow markers use get_<name>(id: u64) handlers and gen channel writes app/channels/<name>.blood modules.
+- [Phase 02]: Gen channel establishes app/channels/<name>.blood with State/ClientEvent/ServerEvent and connect/handle_event/disconnect needs/fails plus arrow channel marker; Plan 02-15 wires kardio.ChannelOutcome and companion verify model spec.
 
 ### Roadmap Evolution
 
@@ -121,8 +124,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-27T06:31:35.847Z
-Stopped at: Completed 02-06-PLAN.md
+Last session: 2026-12-27T06:43:08.754Z
+Stopped at: Completed 02-04-PLAN.md
 Resume file: None
 
 ## Rebuild Log
