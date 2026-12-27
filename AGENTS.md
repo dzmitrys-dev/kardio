@@ -25,6 +25,15 @@ A user-visible change is done when every text about it is true again, in the sam
 - Do not edit generated files: `site/src/recorded/`, `llms.txt`, `GENERATED` blocks in `SKILLS.md`.
 - If a file in the table needs no change, say so in your summary.
 
+## Breaking changes and releases
+
+- Before you change or remove anything public, and before a release, follow
+  `.agents/skills/release-and-break/SKILL.md`. `STABILITY.md` says what is public and what is allowed now.
+- A break needs an entry in `docs/upgrade/` and a `**Breaking:**` line in `CHANGELOG.md` in the same push.
+- Code that compiles and then behaves differently is a break. Mark it as silent.
+- There is no API baseline and no rules file yet: they come with the first release (Phase 2.2).
+- Never move or delete a published tag. The owner approves each version, tag and release.
+
 ## Workflow
 
 - Before editing Blood code, read Blood's built-in skill:

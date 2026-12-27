@@ -56,6 +56,7 @@ export default defineConfig({
         { label: 'Start', items: ['docs', 'docs/quickstart', 'docs/project-structure'] },
         { label: 'Use', items: ['docs/contracts', 'docs/testing', 'docs/commands', 'docs/agents'] },
         { label: 'Know the limits', items: ['docs/security', 'docs/status'] },
+        { label: 'Versions', items: ['docs/stability', 'docs/upgrade', 'docs/changelog'] },
       ],
     }),
   ],

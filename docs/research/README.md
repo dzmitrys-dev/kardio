@@ -6,7 +6,7 @@ propose options. They are not decisions and do not describe what Kardio does tod
 
 The notes use the phase numbers of the time. On 2026-12-27 login and access rules moved from Phase 5
 to Phase 6, and old Phases 6, 7, 8 and 9 became 7, 9, 10 and 12. Later that day Phase 5 was split into 5, 5.1 and 5.2,
-and Phase 2.1 was added.
+and Phases 2.1 and 2.2 were added.
 
 Code samples are sketches and have not been compiled, unless a note marks them as compiled.
 
@@ -21,6 +21,8 @@ Code samples are sketches and have not been compiled, unless a note marks them a
 | [Local development and deployment](local-development.md) | Whether Kardio needs an analogue of .NET Aspire, and what must never run in production |
 | [Cloud patterns](cloud-patterns.md) | What to borrow from Spring Cloud, Consul and similar systems, and which batteries are missing |
 | [Presenting Kardio and linq](presentation.md) | How to write a README, a site and release notes that people trust and find |
+| [Stability policy](stability-policy.md) | What may change, how long a warning lasts, and when 1.0 comes |
+| [Upgrades and releases](upgrades-and-releases.md) | Upgrade guides for people and agents, `kardio upgrade`, changelog, releases and CI checks |
 | [Agent playbooks](agent-playbooks.md) | How to write rules and skills that coding agents really follow |
 | [Microservices](microservices.md) | Moving a module out of the monolith by configuration |
 | [Virtual actors](virtual-actors.md) | Whether Kardio needs an analogue of Microsoft Orleans |

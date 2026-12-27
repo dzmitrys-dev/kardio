@@ -120,6 +120,7 @@ convenience that costs speed is off until you turn it on. Most of this is still 
 ## Contribute
 
 [`CONTRIBUTING.md`](CONTRIBUTING.md) has the rules and the checks. Coding agents read
-[`AGENTS.md`](AGENTS.md). Changes are listed in [`CHANGELOG.md`](CHANGELOG.md).
+[`AGENTS.md`](AGENTS.md). Changes are listed in [`CHANGELOG.md`](CHANGELOG.md), and
+[`STABILITY.md`](STABILITY.md) says what can break and from when you get a warning.
 
 [MIT license](LICENSE)

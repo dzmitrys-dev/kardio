@@ -1,0 +1,62 @@
+# Upgrade guides
+
+One file for each version that breaks something: `0.2.md` leads from 0.1 to 0.2. If you skip versions, read the
+guides in order. There is no release yet, so there is no guide. [STABILITY.md](../../STABILITY.md) says what can break
+and when.
+
+People and coding agents read the same text. `kardio upgrade` is planned (Phase 2.2). Until then a guide names each step by hand.
+
+## Guides
+
+None yet.
+
+## Write a guide
+
+- An entry comes in the same push as the change.
+- A new file gets a link under "Guides" above.
+- An id is `kardio-<version>-<what>` with hyphens only, because it is also the link. It never changes.
+- Inside a group of the same impact, silent changes come first. Silent: it compiles and then behaves differently.
+- State a time only if you measured it, with the name of the app.
+
+## Template
+
+````markdown
+# Upgrade Kardio from <old> to <new>
+
+Needs Blood <version>. <n> breaks, <n> of them silent. Tested on <app and commit>.
+
+| Entry | Affects you if you use | Impact | Silent | Fix |
+|---|---|---|---|---|
+| [<id>](#<id>) | <exact name> | high, medium or low | yes or no | automatic, partly or manual |
+
+## Order of work
+
+1. Commit your work. Run your tests and keep the result.
+2. Install the new version. Run `kardio check` and apply its patches.
+3. Search for each entry of the table and change your code. Look at wrappers and tests too. Then run
+   `kardio check` and `kardio test`.
+4. Do the "Verify" step of each silent change.
+5. To go back: <command>. <What cannot be undone.>
+
+## <id>
+
+**Changed:** <one sentence with the exact name>
+
+**Search:** `<rg pattern>`. It does not find <aliases, wrappers>.
+
+**Before:** <sample and its result>
+
+**After:** <sample and its result>
+
+**Keep the old behavior:** <code, or "not possible">
+
+**Verify:** <command or test, and what you see>
+
+**Why:** <one sentence and a link>
+
+**Decision:** <the four answers from STABILITY.md>
+
+## Changed without a break
+
+- `<name>`: <what changed, and why it breaks nobody>
+````

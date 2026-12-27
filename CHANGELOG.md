@@ -1,6 +1,7 @@
 # Changelog
 
 What changed for people who use Kardio. There is no release yet, and anything can change before 1.0.
+[STABILITY.md](STABILITY.md) says what you can rely on, and from when.
 
 ## Unreleased
 
@@ -13,6 +14,16 @@ What changed for people who use Kardio. There is no release yet, and anything ca
 - `kardio map` and `kardio routes` print the app as text or JSON.
 - `kardio test` runs all tests, or only the affected ones with `--changed`.
 - `kardio sync` keeps `SKILLS.md` current.
+
+### Changed
+
+- A route is one line, `get "/orders/:id" => get_order`, and the signature stays in the handler. `kardio check`
+  reports the old form and offers a patch.
+
+### Known defect
+
+- `kardio gen resource` still writes routes in the old form and `get_<name>` without its `id` parameter, so
+  `kardio check` fails after it. Apply the offered patches and add `id: u64` to the handler.
 
 ### Not yet
 

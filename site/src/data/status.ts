@@ -13,6 +13,7 @@ export const works = [
 export const planned = [
   { name: 'HTTP server (Phase 2)', what: 'Routing, middleware, sessions/CSRF, security and HTTP hardening, health/telemetry, crypto and SSE/WebSocket channels. Until then an app can be checked and tested, but not served.' },
   { name: 'CLI output and questions (Phase 2.1)', what: 'Readable terminal output and a short dialog in kardio new. Pipes, CI and --json stay plain.' },
+  { name: 'Upgrades (Phase 2.2)', what: 'kardio upgrade changes an app to the next version and keeps your edits. New defaults wait until you accept them.' },
   { name: 'Database (Phase 3)', what: 'Models, migrations, generated SQL and transactions for SQLite and PostgreSQL.' },
   { name: 'Local development (Phase 3.1)', what: 'One command checks on save, rebuilds, and starts the databases an app needs. Refused in production.' },
   { name: 'Pages and forms (Phase 5)', what: 'HTML views written in Blood, generated list, show and form pages, components, assets, translations and SEO checks.' },

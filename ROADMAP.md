@@ -46,6 +46,14 @@ code as possible. See [Principles](README.md#principles).
 
 - [ ] Printed blocks and questions over `pkg/tui`; plain text for pipes and CI, `--json` for agents, never a question without a terminal.
 
+## Phase 2.2 — Releases and upgrades
+
+- [ ] Each app records the Kardio version that made it.
+- [ ] `kardio upgrade`: plan, apply one version step, verify; user edits are merged.
+- [ ] `[app] defaults` keeps the behavior of a version until you raise it.
+- [ ] Deprecation warnings with a removal version and date; warnings for unknown keys in `kardio.toml`.
+- [ ] CI upgrades an app of the previous release. What can break: [STABILITY.md](STABILITY.md).
+
 ## Phase 3 — Models, migrations, database, transactions
 
 - [ ] `kardio.Table` codegen: SQL mapping, relations/FK/indexes/enums/JSON/composite keys, typed ops.
