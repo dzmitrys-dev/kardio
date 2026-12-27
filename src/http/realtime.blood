@@ -1247,6 +1247,7 @@ priv struct RealtimeConn {
     connect_done: bool,
     queued_event_jsons: Vec<str>,
     outbound: Vec<u8>,
+    outbound_offset: u64,
     topic_key: str,
     subscription: Option<HubSubscription>,
     last_activity_ms: u64,
@@ -1356,6 +1357,7 @@ priv fn rt_inner_release(move inner: std.sync.Shared<RealtimeInner>) needs { Req
                 connect_done: _,
                 queued_event_jsons: _,
                 outbound: _,
+                outbound_offset: _,
                 topic_key: _,
                 subscription: _,
                 last_activity_ms: _,
@@ -1388,7 +1390,8 @@ priv fn rt_find_conn(st: RealtimeState, shard_id: u64, conn_raw: u64) -> Option<
 }
 
 priv fn rt_append_outbound(mut conn: RealtimeConn, bytes: Vec<u8>, max_queue_bytes: u64) -> bool {
-    if max_queue_bytes > 0u64 && conn.outbound.len() + bytes.len() > max_queue_bytes {
+    let already_sent: u64 = if conn.outbound_offset > conn.outbound.len() { conn.outbound.len() } else { conn.outbound_offset }
+    if max_queue_bytes > 0u64 && (conn.outbound.len() - already_sent) + bytes.len() > max_queue_bytes {
         return false
     }
     for i in 0..bytes.len() {
@@ -1397,7 +1400,10 @@ priv fn rt_append_outbound(mut conn: RealtimeConn, bytes: Vec<u8>, max_queue_byt
     true
 }
 
-// ---- Live flush seams (CR-01; signatures first — see 02-22-SUMMARY) -------
+// ---- Live flush seams (CR-01, plan 02-22 Task 1; D-13/D-14/D-23) --------
+// `rt_io_flush` loops `Net.send_from` from a per-connection sent offset:
+// partial writes keep the unsent suffix, WouldBlock waits for writable, and
+// only genuine I/O errors close the connection.
 
 /// One send attempt outcome while flushing an outbound queue.
 @derive(Copy, Show, Eq)
@@ -1415,31 +1421,54 @@ priv struct RtFlushAdvance {
     failed: bool,
 }
 
-/// Unsent suffix of `bytes` after `sent` bytes were accepted by the socket.
+/// Unsent suffix of `bytes` after `sent` bytes were accepted by the socket
+/// (`sent` at/past the end clamps to empty; order preserved, never duplicated).
 priv fn rt_outbound_after_send(bytes: Vec<u8>, sent: u64) -> Vec<u8> {
-    let _ = bytes
-    let _ = sent
-    []
+    let out: Vec<u8> = []
+    if sent >= bytes.len() {
+        return out
+    }
+    for i in sent..bytes.len() {
+        out.push(bytes[i])
+    }
+    out
 }
 
-/// Whether `err` is transient socket backpressure (EAGAIN/EWOULDBLOCK).
+/// Whether `err` is transient socket backpressure: Blood 0.0.24 maps
+/// EAGAIN/EWOULDBLOCK (and Winsock WSAEWOULDBLOCK) to
+/// `std.sys.IoKind.WouldBlock` (`std.sys.IoKind` docs in the 0.0.24 sig).
 priv fn rt_io_error_is_would_block(err: std.sys.IoError) -> bool {
-    let _ = err
-    false
+    match err.kind {
+        .WouldBlock => true,
+        _ => false,
+    }
 }
 
-/// Classifies a send `IoError` into a flush attempt.
+/// Classifies a send `IoError`: WouldBlock (and EINTR, per the 0.0.24
+/// kqueue_server example) retry when writable; anything else is fatal.
 priv fn rt_send_attempt_of(err: std.sys.IoError) -> RtSendAttempt {
-    let _ = err
-    RtSendAttempt.Failed
+    match err.kind {
+        .WouldBlock => RtSendAttempt.Blocked,
+        .Other(code) => if code == std.os.EINTR { RtSendAttempt.Blocked } else { RtSendAttempt.Failed },
+        _ => RtSendAttempt.Failed,
+    }
 }
 
 /// Advances `offset` (in `bytes`, `remaining` bytes from `offset` to the end)
-/// by one send attempt.
+/// by one send attempt. A zero-byte send stops like backpressure (no spin);
+/// only a genuine failure advances nothing and reports `failed`.
 priv fn rt_flush_advance(offset: u64, remaining: u64, attempt: RtSendAttempt) -> RtFlushAdvance {
-    let _ = remaining
-    let _ = attempt
-    RtFlushAdvance { offset, stop: true, failed: false }
+    match attempt {
+        RtSendAttempt.Sent(n) => {
+            if n == 0u64 {
+                return RtFlushAdvance { offset, stop: true, failed: false }
+            }
+            let adv: u64 = if n > remaining { remaining } else { n }
+            RtFlushAdvance { offset: offset + adv, stop: adv >= remaining, failed: false }
+        },
+        RtSendAttempt.Blocked => RtFlushAdvance { offset, stop: true, failed: false },
+        RtSendAttempt.Failed => RtFlushAdvance { offset, stop: true, failed: true },
+    }
 }
 
 // ---- close / cleanup transitions -----------------------------------------
@@ -1513,6 +1542,7 @@ priv fn rt_finalize_cleanup(
         connect_done: _,
         queued_event_jsons: _,
         outbound,
+        outbound_offset,
         topic_key: _,
         subscription: _,
         last_activity_ms: _,
@@ -1531,7 +1561,8 @@ priv fn rt_finalize_cleanup(
     }
     rt_close_opt_source(move active_job_source)
     source.close()
-    if outbound.len() > 0u64 {
+    let unsent_bytes: Vec<u8> = rt_outbound_after_send(outbound, outbound_offset)
+    if unsent_bytes.len() > 0u64 {
         if st.archived_outbound.len() >= 128u64 {
             let keep: Vec<RealtimeArchive> = []
             for j in 1..st.archived_outbound.len() {
@@ -1546,7 +1577,7 @@ priv fn rt_finalize_cleanup(
         st.archived_outbound.push(RealtimeArchive {
             shard_id: c_shard,
             conn_raw: c_raw,
-            bytes: outbound,
+            bytes: unsent_bytes,
         })
     }
     let info: RealtimeCloseInfo = RealtimeCloseInfo {
@@ -2540,6 +2571,7 @@ priv fn rt_adopt_with_inner(
                 connect_done: false,
                 queued_event_jsons: [],
                 outbound: [],
+                outbound_offset: 0u64,
                 topic_key: "",
                 subscription: Option.None,
                 last_activity_ms: 0u64,
@@ -2678,7 +2710,12 @@ priv fn rt_take_outbound_inner(inner: std.sync.Shared<RealtimeInner>, shard_id: 
     std.sync.Shared.with<RealtimeInner, Vec<u8>>(inner, |inn: RealtimeInner| -> Vec<u8> {
         std.sync.Mutex.with<RealtimeState, Vec<u8>>(inn.state, |mut st: RealtimeState| -> Vec<u8> {
             match rt_find_conn(st, shard_id, conn_raw) {
-                .Some(idx) => std.mem.replace<Vec<u8>>(mut st.conns[idx].outbound, []),
+                .Some(idx) => {
+                    let bytes: Vec<u8> = rt_outbound_after_send(st.conns[idx].outbound.clone(), st.conns[idx].outbound_offset)
+                    st.conns[idx].outbound = []
+                    st.conns[idx].outbound_offset = 0u64
+                    bytes
+                },
                 .None => {
                     for i in 0..st.archived_outbound.len() {
                         if st.archived_outbound[i].shard_id == shard_id && st.archived_outbound[i].conn_raw == conn_raw {
@@ -2699,6 +2736,41 @@ priv fn rt_take_outbound_inner(inner: std.sync.Shared<RealtimeInner>, shard_id: 
                     }
                     []
                 },
+            }
+        })
+    })
+}
+
+/// Unsent outbound suffix for one connection, without consuming the queue
+/// (offset stays put until `rt_advance_outbound_inner` records real sends).
+priv fn rt_peek_outbound_inner(inner: std.sync.Shared<RealtimeInner>, shard_id: u64, conn_raw: u64) -> Vec<u8> {
+    std.sync.Shared.with<RealtimeInner, Vec<u8>>(inner, |inn: RealtimeInner| -> Vec<u8> {
+        std.sync.Mutex.with<RealtimeState, Vec<u8>>(inn.state, |mut st: RealtimeState| -> Vec<u8> {
+            match rt_find_conn(st, shard_id, conn_raw) {
+                .Some(idx) => rt_outbound_after_send(st.conns[idx].outbound.clone(), st.conns[idx].outbound_offset),
+                .None => [],
+            }
+        })
+    })
+}
+
+/// Records `sent` more accepted bytes: advances the connection offset, or
+/// drains the queue (resetting both) when the sent prefix reaches the end.
+/// Bytes appended while a flush was in flight stay queued after the offset.
+priv fn rt_advance_outbound_inner(inner: std.sync.Shared<RealtimeInner>, shard_id: u64, conn_raw: u64, sent: u64) {
+    std.sync.Shared.with<RealtimeInner, ()>(inner, |inn: RealtimeInner| -> () {
+        std.sync.Mutex.with<RealtimeState, ()>(inn.state, |mut st: RealtimeState| -> () {
+            match rt_find_conn(st, shard_id, conn_raw) {
+                .Some(idx) => {
+                    let next: u64 = st.conns[idx].outbound_offset + sent
+                    if next >= st.conns[idx].outbound.len() {
+                        st.conns[idx].outbound = []
+                        st.conns[idx].outbound_offset = 0u64
+                    } else if sent > 0u64 {
+                        st.conns[idx].outbound_offset = next
+                    }
+                },
+                .None => (),
             }
         })
     })
@@ -2982,11 +3054,12 @@ priv fn rt_poll_snapshot(inner: std.sync.Shared<RealtimeInner>) -> Vec<RtPollTar
                 let c_fd: i32 = st.conns[i].fd
                 let closed: bool = st.conns[i].scope.phase is RealtimePhase.Closed
                 if c_fd >= 0i32 && !closed {
+                    let unsent: u64 = if st.conns[i].outbound_offset >= st.conns[i].outbound.len() { 0u64 } else { st.conns[i].outbound.len() - st.conns[i].outbound_offset }
                     out.push(RtPollTarget {
                         fd: c_fd,
                         shard_id: st.conns[i].shard_id,
                         conn_raw: st.conns[i].conn_raw,
-                        want_write: st.conns[i].outbound.len() > 0u64,
+                        want_write: unsent > 0u64,
                     })
                 }
             }
@@ -3029,23 +3102,39 @@ priv fn rt_io_read(inner: std.sync.Shared<RealtimeInner>, t: RtPollTarget, now_m
 }
 
 priv fn rt_io_flush(inner: std.sync.Shared<RealtimeInner>, t: RtPollTarget, now_ms: u64) needs { std.sys.Net, RequestScopes } {
-    let out: Vec<u8> = rt_take_outbound_inner(inner, t.shard_id, t.conn_raw)
+    // Peek (do not take) the unsent suffix, then loop send_from from the
+    // running offset, advancing by each RETURNED byte count (CR-01). The
+    // queue is only trimmed once, by the accepted total, after the loop.
+    let out: Vec<u8> = rt_peek_outbound_inner(inner, t.shard_id, t.conn_raw)
     if out.len() == 0u64 {
         return
     }
     let f: std.os.Fd = std.os.from_raw(t.fd)
     defer { let _ = std.os.into_raw(move f) }
     let tx: std.bytes.Bytes = std.bytes.Bytes.from_vec(move out)
-    let sent: Option<u64> = try {
-        Option.Some(std.sys.Net.send_from(f, tx, 0u64)?)
-    } catch {
-        std.sys.IoError { .. } => Option.None,
+    let total: u64 = tx.len()
+    let offset: u64 = 0u64
+    let failed: bool = false
+    while offset < total {
+        let attempt: RtSendAttempt = try {
+            RtSendAttempt.Sent(std.sys.Net.send_from(f, tx, offset)?)
+        } catch {
+            e => rt_send_attempt_of(e),
+        }
+        let adv: RtFlushAdvance = rt_flush_advance(offset, total - offset, attempt)
+        offset = adv.offset
+        if adv.failed {
+            failed = true
+        }
+        if adv.stop {
+            break
+        }
     }
-    match sent {
-        .Some(_) => (),
-        .None => {
-            let _ = rt_begin_close_inner(inner, t.shard_id, t.conn_raw, RealtimeCloseReason.IoError, Option.None, "io error", false, now_ms)
-        },
+    if offset > 0u64 {
+        rt_advance_outbound_inner(inner, t.shard_id, t.conn_raw, offset)
+    }
+    if failed {
+        let _ = rt_begin_close_inner(inner, t.shard_id, t.conn_raw, RealtimeCloseReason.IoError, Option.None, "io error", false, now_ms)
     }
 }
 
