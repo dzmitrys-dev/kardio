@@ -1,6 +1,6 @@
 namespace kardio.cli
 
-/// The seven Phase 1 commands plus the synthetic help command.
+/// The seven Phase 1 commands, the Phase 3 `db` command, plus help.
 @derive(Copy, Show, Eq)
 pub enum Command {
     New,
@@ -10,6 +10,7 @@ pub enum Command {
     Routes,
     Sync,
     Test,
+    Db,
     Help,
 }
 
@@ -33,6 +34,8 @@ pub struct ParsedCommand {
     pub mode: Option<str>,
     pub db: Option<str>,
     pub targets: Vec<str>,
+    pub db_action: Option<str>,
+    pub db_to: Option<str>,
 }
 
 /// Stable command name used in envelopes, hints, and help.
@@ -45,6 +48,7 @@ pub fn command_name(cmd: Command) -> str {
         .Routes => "routes",
         .Sync => "sync",
         .Test => "test",
+        .Db => "db",
         .Help => "help",
     }
 }
@@ -58,6 +62,7 @@ priv fn command_from_name(name: str) -> Option<Command> {
         "routes" => .Some(.Routes),
         "sync" => .Some(.Sync),
         "test" => .Some(.Test),
+        "db" => .Some(.Db),
         "help" => .Some(.Help),
         _ => .None,
     }
@@ -82,6 +87,8 @@ priv fn blank_parsed(command: Command, json: bool, help: bool, help_topic: Optio
         mode: .None,
         db: .None,
         targets: [],
+        db_action: .None,
+        db_to: .None,
     }
 }
 
@@ -247,6 +254,8 @@ pub fn parse_args(args: Vec<str>) -> ParsedCommand fails { CliError } {
     let mode: Option<str> = .None
     let db: Option<str> = .None
     let targets: Vec<str> = []
+    let db_action: Option<str> = .None
+    let db_to: Option<str> = .None
     while idx < args.len() {
         let tok = args.get_cloned(idx) ?? ""
         idx += 1
@@ -280,10 +289,18 @@ pub fn parse_args(args: Vec<str>) -> ParsedCommand fails { CliError } {
                     dry_run = true
                 },
                 "--force" => {
-                    if has_eq || cmd != .Gen {
+                    if has_eq || (cmd != .Gen && cmd != .Db) {
                         fail unknown_flag_error(tok, usage_hint(cmd))
                     }
                     force = true
+                },
+                "--to" => {
+                    if cmd != .Db {
+                        fail unknown_flag_error(tok, usage_hint(cmd))
+                    }
+                    let pair = take_value(args, idx, "--to", "pass --to VERSION, for example --to 0001", has_eq, eq_val)?
+                    db_to = .Some(pair.0)
+                    idx = pair.1
                 },
                 "--check" => {
                     if has_eq || cmd != .Sync {
@@ -324,7 +341,7 @@ pub fn parse_args(args: Vec<str>) -> ParsedCommand fails { CliError } {
                     mode = .Some(val)
                 },
                 "--db" => {
-                    if cmd != .New {
+                    if cmd != .New && cmd != .Db {
                         fail unknown_flag_error(tok, usage_hint(cmd))
                     }
                     let pair = take_value(args, idx, "--db", "pass --db sqlite or --db postgres", has_eq, eq_val)?
@@ -393,6 +410,13 @@ pub fn parse_args(args: Vec<str>) -> ParsedCommand fails { CliError } {
                     }
                 },
                 .Test => targets.push(tok),
+                .Db => {
+                    if db_action.is_none() {
+                        db_action = .Some(tok)
+                    } else {
+                        fail extra_argument_error(cmd, tok)
+                    }
+                },
                 .Map => fail extra_argument_error(cmd, tok),
                 .Routes => fail extra_argument_error(cmd, tok),
                 .Sync => fail extra_argument_error(cmd, tok),
@@ -457,6 +481,36 @@ pub fn parse_args(args: Vec<str>) -> ParsedCommand fails { CliError } {
                     }
                 }
             },
+            .Db => {
+                if db_action.is_none() {
+                    fail CliError {
+                        kind: .Usage,
+                        code: CODE_USAGE_MISSING_ARGUMENT.clone(),
+                        message: "command \"db\" requires a subcommand",
+                        hint: "pass one of migrate, rollback, status, validate, diff, squash",
+                    }
+                }
+                let a = match db_action {
+                    .Some(s) => s.clone(),
+                    .None => "",
+                }
+                if a != "migrate" && a != "rollback" && a != "status" && a != "validate" && a != "diff" && a != "squash" {
+                    fail CliError {
+                        kind: .Usage,
+                        code: CODE_USAGE_INVALID_VALUE.clone(),
+                        message: quoted_message("invalid db subcommand", a),
+                        hint: "use one of migrate, rollback, status, validate, diff, squash",
+                    }
+                }
+                if db_to.is_some() && a != "rollback" {
+                    fail CliError {
+                        kind: .Usage,
+                        code: CODE_USAGE_INVALID_VALUE.clone(),
+                        message: "--to is only valid for db rollback",
+                        hint: "use kardio db rollback --to VERSION",
+                    }
+                }
+            },
             _ => {},
         }
     }
@@ -479,6 +533,8 @@ pub fn parse_args(args: Vec<str>) -> ParsedCommand fails { CliError } {
         mode,
         db,
         targets,
+        db_action,
+        db_to,
     }
 }
 
@@ -519,6 +575,7 @@ priv fn global_commands() -> Vec<HelpEntry> {
         HelpEntry { label: "routes", desc: "List compiled routes, channels, and streams" },
         HelpEntry { label: "sync", desc: "Regenerate the managed sections of SKILLS.md" },
         HelpEntry { label: "test [TARGET...]", desc: "Run reachable tests and invariant specs" },
+        HelpEntry { label: "db <subcommand>", desc: "Apply, roll back, inspect and validate ordered SQL migrations" },
     ]
 }
 
@@ -533,6 +590,7 @@ priv fn global_options() -> Vec<HelpEntry> {
         HelpEntry { label: "--changed", desc: "Run tests affected since the last green run" },
         HelpEntry { label: "--deploy", desc: "Evaluate the production profile for check" },
         HelpEntry { label: "--force", desc: "Overwrite user-edited generated files" },
+        HelpEntry { label: "--to VERSION", desc: "Roll back down to VERSION (db rollback only)" },
         HelpEntry { label: "--help", desc: "Show help for a command" },
     ]
 }
@@ -549,6 +607,9 @@ priv fn global_examples() -> Vec<str> {
         "kardio sync --check",
         "kardio gen resource Invoice --fields \"title:str,total:u64\" --dry-run --json",
         "kardio test --changed --json",
+        "kardio db migrate --json",
+        "kardio db rollback --to 0001 --json",
+        "kardio db status --json",
     ]
 }
 
@@ -565,6 +626,7 @@ priv fn command_examples(cmd: Command) -> Vec<str> {
         .Routes => ["kardio routes --json"],
         .Sync => ["kardio sync --check"],
         .Test => ["kardio test --changed --json"],
+        .Db => ["kardio db migrate --json", "kardio db rollback --to 0001 --json", "kardio db status --json"],
         .Help => [],
     }
 }
@@ -578,6 +640,7 @@ priv fn command_description(cmd: Command) -> str {
         .Routes => "List compiled routes, channels, and streams.",
         .Sync => "Regenerate the managed sections of SKILLS.md.",
         .Test => "Run reachable tests and invariant specs.",
+        .Db => "Apply, roll back, inspect and validate ordered SQL migrations.",
         .Help => "Show help for a command.",
     }
 }
@@ -591,6 +654,7 @@ priv fn command_signature(cmd: Command) -> str {
         .Routes => "",
         .Sync => "",
         .Test => " [TARGET...]",
+        .Db => " <subcommand> [--to VERSION]",
         .Help => "",
     }
 }
@@ -604,6 +668,7 @@ priv fn allowed_option_labels(cmd: Command) -> Vec<str> {
         .Routes => ["--json", "--help"],
         .Sync => ["--json", "--check", "--help"],
         .Test => ["--json", "--changed", "--help"],
+        .Db => ["--json", "--db sqlite|postgres", "--force", "--to VERSION", "--help"],
         .Help => ["--json", "--help"],
     }
 }

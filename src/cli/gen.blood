@@ -186,35 +186,270 @@ priv fn gen_format_number(num: u64) -> str {
     out
 }
 
-priv fn gen_sql_type(base: str) -> str {
-    match base {
-        "str" => "TEXT",
-        "f64" => "REAL",
-        "bool" => "INTEGER",
-        _ => "INTEGER",
+/// Dialect-aware SQL type for a Blood field type. SQLite uses
+/// TEXT/INTEGER/REAL; PostgreSQL uses TEXT/BIGINT/DOUBLE PRECISION/
+/// BOOLEAN/UUID/TIMESTAMPTZ/NUMERIC/JSONB/TEXT[] (D-14/D-05).
+pub fn gen_sql_type_for(dialect: str, base: str) -> str {
+    if base.starts_with("Vec<") && base.ends_with(">") && base.len() > 5 {
+        if dialect == "postgres" {
+            return "TEXT[]"
+        }
+        return "TEXT"
+    }
+    if dialect == "postgres" {
+        match base {
+            "str" => "TEXT",
+            "u64" => "BIGINT",
+            "i64" => "BIGINT",
+            "f64" => "DOUBLE PRECISION",
+            "bool" => "BOOLEAN",
+            "Email" => "TEXT",
+            "Uuid" => "UUID",
+            "Timestamp" => "TIMESTAMPTZ",
+            "Decimal" => "NUMERIC",
+            "JsonValue" => "JSONB",
+            _ => "TEXT",
+        }
+    } else {
+        match base {
+            "str" => "TEXT",
+            "u64" => "INTEGER",
+            "i64" => "INTEGER",
+            "f64" => "REAL",
+            "bool" => "INTEGER",
+            "Email" => "TEXT",
+            "Uuid" => "TEXT",
+            "Timestamp" => "TEXT",
+            "Decimal" => "REAL",
+            "JsonValue" => "TEXT",
+            _ => "INTEGER",
+        }
     }
 }
 
-priv fn gen_migration_content(table: str, fields: Vec<ModelField>) -> str {
+/// SQL spelling of an `on_delete` rule.
+priv fn gen_on_delete_sql(on_delete: str) -> str {
+    match on_delete {
+        "cascade" => "CASCADE",
+        "set_null" => "SET NULL",
+        _ => "RESTRICT",
+    }
+}
+
+/// One column definition for `gen_migration_content_for`: dialect type,
+/// NOT NULL for non-nullable fields, defaults, foreign keys, enum CHECKs.
+/// A single primary key is emitted inline; composite keys use a table
+/// constraint emitted by the caller.
+priv fn gen_column_def(f: ModelField, single_pk: bool, dialect: str) -> str {
+    let out = f.name.clone()
+    out.push(" ")
+    out.push(gen_sql_type_for(dialect, f.type_name))
+    if single_pk && f.primary_key {
+        out.push(" PRIMARY KEY")
+    } else if !f.nullable {
+        out.push(" NOT NULL")
+    }
+    match f.default.clone() {
+        .Some(d) => {
+            out.push(" DEFAULT ")
+            out.push(d)
+        },
+        .None => {},
+    }
+    match f.foreign_key.clone() {
+        .Some(fk) => {
+            out.push(" REFERENCES ")
+            out.push(table_name(fk.model))
+            out.push(" (")
+            out.push(fk.field)
+            out.push(") ON DELETE ")
+            out.push(gen_on_delete_sql(fk.on_delete))
+        },
+        .None => {},
+    }
+    match f.enum_values.clone() {
+        .Some(vals) => {
+            if !vals.is_empty() {
+                out.push(" CHECK (")
+                out.push(f.name)
+                out.push(" IN (")
+                let first = true
+                for v in vals {
+                    if !first {
+                        out.push(", ")
+                    }
+                    first = false
+                    out.push("'")
+                    out.push(v)
+                    out.push("'")
+                }
+                out.push("))")
+            }
+        },
+        .None => {},
+    }
+    out
+}
+
+/// The effective field list for a declaration: the declared fields plus
+/// `created_at`/`updated_at` when `timestamps` is set and not declared.
+pub fn gen_effective_fields(decl: ModelDecl) -> Vec<ModelField> {
+    let out: Vec<ModelField> = []
+    for f in decl.fields.clone() {
+        out.push(f.clone())
+    }
+    if decl.timestamps {
+        let has_created = false
+        let has_updated = false
+        for f in decl.fields.clone() {
+            if f.name == "created_at" {
+                has_created = true
+            }
+            if f.name == "updated_at" {
+                has_updated = true
+            }
+        }
+        if !has_created {
+            out.push(ModelField { name: "created_at", type_name: "Timestamp", nullable: false, primary_key: false })
+        }
+        if !has_updated {
+            out.push(ModelField { name: "updated_at", type_name: "Timestamp", nullable: false, primary_key: false })
+        }
+    }
+    out
+}
+
+/// Dialect-aware `CREATE TABLE` plus index statements generated from a
+/// model declaration only (D-09/D-10). Composite primary keys become a
+/// table constraint; indexes (named, field and unique) become
+/// `CREATE [UNIQUE] INDEX` statements after the table.
+pub fn gen_migration_content_for(decl: ModelDecl, dialect: str) -> str {
+    let fields = gen_effective_fields(decl)
+    let pk_count: u64 = 0
+    for f in fields.clone() {
+        if f.primary_key {
+            pk_count += 1
+        }
+    }
+    let single_pk = pk_count == 1
     let cols = ""
     let first = true
-    for f in fields {
+    for f in fields.clone() {
         if !first {
             cols.push(", ")
         }
         first = false
-        cols.push(f.name)
-        cols.push(" ")
-        cols.push(gen_sql_type(f.type_name))
-        if f.primary_key {
-            cols.push(" PRIMARY KEY")
+        cols.push(gen_column_def(f, single_pk, dialect))
+    }
+    if pk_count > 1 {
+        if !first {
+            cols.push(", ")
         }
+        let pk_list = "PRIMARY KEY ("
+        let pk_first = true
+        for f in fields.clone() {
+            if !f.primary_key {
+                continue
+            }
+            if !pk_first {
+                pk_list.push(", ")
+            }
+            pk_first = false
+            pk_list.push(f.name)
+        }
+        pk_list.push(")")
+        let mut_cols = cols.clone()
+        mut_cols.push(pk_list)
+        cols = mut_cols
     }
     let out = "CREATE TABLE "
-    out.push(table)
+    out.push(decl.table)
     out.push(" (")
     out.push(cols)
     out.push(");\n")
+    let seen_indexes: Vec<str> = []
+    for idx in decl.indexes.clone() {
+        if seen_indexes.contains(idx.name.clone()) {
+            continue
+        }
+        seen_indexes.push(idx.name.clone())
+        let stmt = if idx.unique { "CREATE UNIQUE INDEX " } else { "CREATE INDEX " }
+        stmt.push(idx.name)
+        stmt.push(" ON ")
+        stmt.push(decl.table)
+        stmt.push(" (")
+        let first_idx = true
+        for c in idx.columns.clone() {
+            if !first_idx {
+                stmt.push(", ")
+            }
+            first_idx = false
+            stmt.push(c)
+        }
+        stmt.push(");\n")
+        out.push(stmt)
+    }
+    for f in fields.clone() {
+        for idx_name in f.indexes.clone() {
+            if seen_indexes.contains(idx_name.clone()) {
+                continue
+            }
+            seen_indexes.push(idx_name.clone())
+            let stmt = if idx_name.starts_with("unique_") { "CREATE UNIQUE INDEX " } else { "CREATE INDEX " }
+            stmt.push(idx_name)
+            stmt.push(" ON ")
+            stmt.push(decl.table)
+            stmt.push(" (")
+            stmt.push(f.name)
+            stmt.push(");\n")
+            out.push(stmt)
+        }
+    }
+    out
+}
+
+/// The paired `down` SQL for a declaration: drop indexes in reverse
+/// declaration order, then drop the table. Generated in the same step
+/// as the up SQL and persisted as a sibling `NNNN_...down.sql` file.
+pub fn gen_down_migration_content_for(decl: ModelDecl, dialect: str) -> str {
+    let _ = dialect
+    let out = ""
+    let j: u64 = decl.indexes.len()
+    while j > 0 {
+        j -= 1
+        let idx = decl.indexes.get_cloned(j) ?? IndexDecl { name: "", columns: [], unique: false }
+        let stmt = "DROP INDEX IF EXISTS "
+        stmt.push(idx.name)
+        stmt.push(";\n")
+        out.push(stmt)
+    }
+    let fields = gen_effective_fields(decl)
+    for f in fields.clone() {
+        for idx_name in f.indexes.clone() {
+            let stmt = "DROP INDEX IF EXISTS "
+            stmt.push(idx_name)
+            stmt.push(";\n")
+            out.push(stmt)
+        }
+    }
+    let drop = "DROP TABLE IF EXISTS "
+    drop.push(decl.table)
+    drop.push(";\n")
+    out.push(drop)
+    out
+}
+
+/// Sibling `.down.sql` path for an up migration path
+/// (`migrations/0001_create_users.sql` -> `..._create_users.down.sql`).
+pub fn gen_down_migration_path(up_rel: str) -> str {
+    if up_rel.ends_with(".sql") && up_rel.len() > 4 {
+        let stem = up_rel[0..up_rel.len() - 4].clone()
+        let out = stem.clone()
+        out.push(".down.sql")
+        return out
+    }
+    let out = up_rel.clone()
+    out.push(".down.sql")
     out
 }
 
@@ -923,7 +1158,7 @@ priv fn gen_plan_action(name: str) -> Vec<GenPlanned> fails { CliError } {
     [gen_entry(path, content, true)?]
 }
 
-priv fn gen_plan_model(root: str, name: str, spec: str) -> Vec<GenPlanned> needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+priv fn gen_plan_model(root: str, config: ProjectConfig, name: str, spec: str) -> Vec<GenPlanned> needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
     let parsed_fields = parse_fields(spec)?
     let snake = to_snake_case(name)
     let table = table_name(name)
@@ -937,10 +1172,12 @@ priv fn gen_plan_model(root: str, name: str, spec: str) -> Vec<GenPlanned> needs
         file: model_path.clone(),
         line: 1,
     }
+    let dialect = if config.db_driver == "postgres" { "postgres" } else { "sqlite" }
     let migration_rel = gen_migration_path(root, table)?
     let planned: Vec<GenPlanned> = []
     planned.push(gen_entry(model_path, model_declaration_text(new_model), true)?)
-    planned.push(gen_entry(migration_rel, gen_migration_content(table, parsed_fields), true)?)
+    planned.push(gen_entry(migration_rel, gen_migration_content_for(new_model, dialect), true)?)
+    planned.push(gen_entry(gen_down_migration_path(migration_rel), gen_down_migration_content_for(new_model, dialect), true)?)
     let test_path = "tests/"
     test_path.push(snake)
     test_path.push("_tests.blood")
@@ -1011,7 +1248,7 @@ priv fn gen_plan_channel(root: str, name: str) -> Vec<GenPlanned> needs { std.sy
     planned
 }
 
-priv fn gen_plan_resource(root: str, mode: AppMode, name: str, spec: str) -> Vec<GenPlanned> needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+priv fn gen_plan_resource(root: str, config: ProjectConfig, name: str, spec: str) -> Vec<GenPlanned> needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
     let parsed_fields = parse_fields(spec)?
     let snake = to_snake_case(name)
     let table = table_name(name)
@@ -1025,10 +1262,12 @@ priv fn gen_plan_resource(root: str, mode: AppMode, name: str, spec: str) -> Vec
         file: model_path.clone(),
         line: 1,
     }
+    let dialect = if config.db_driver == "postgres" { "postgres" } else { "sqlite" }
     let migration_rel = gen_migration_path(root, table)?
     let planned: Vec<GenPlanned> = []
     planned.push(gen_entry(model_path, model_declaration_text(new_model), true)?)
-    planned.push(gen_entry(migration_rel, gen_migration_content(table, parsed_fields), true)?)
+    planned.push(gen_entry(migration_rel, gen_migration_content_for(new_model, dialect), true)?)
+    planned.push(gen_entry(gen_down_migration_path(migration_rel), gen_down_migration_content_for(new_model, dialect), true)?)
     let get_path = "app/actions/get_"
     get_path.push(snake)
     get_path.push(".blood")
@@ -1069,7 +1308,7 @@ priv fn gen_plan_resource(root: str, mode: AppMode, name: str, spec: str) -> Vec
     test_path.push(snake)
     test_path.push("_tests.blood")
     planned.push(gen_entry(test_path, gen_resource_test_content(name, snake, parsed_fields), true)?)
-    if mode == .Fullstack {
+    if config.mode == .Fullstack {
         let view_path = "app/views/"
         view_path.push(snake)
         view_path.push(".blood")
@@ -1116,13 +1355,13 @@ pub fn run_gen(root: str, config: ProjectConfig, kind: GenKind, name: str, field
         .Action => gen_plan_action(name)?,
         .Model => {
             let spec = gen_require_fields(fields, kind)?
-            gen_plan_model(root, name, spec)?
+            gen_plan_model(root, config, name, spec)?
         },
         .Job => gen_plan_job(root, name)?,
         .Channel => gen_plan_channel(root, name)?,
         .Resource => {
             let spec = gen_require_fields(fields, kind)?
-            gen_plan_resource(root, config.mode, name, spec)?
+            gen_plan_resource(root, config, name, spec)?
         },
     }
     gen_execute(root, gen_kind_str(kind), name, dry_run, force, planned)?

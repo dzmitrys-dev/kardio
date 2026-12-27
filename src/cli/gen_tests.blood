@@ -162,7 +162,7 @@ test "gen model dry-run returns schema-shaped write-free plan" {
         assert result.target == "Invoice"
         assert result.dry_run
         assert result.next_commands == ["kardio check --json", "kardio test --changed --json"]
-        assert result.summary.created == 4
+        assert result.summary.created == 5
         assert result.summary.updated == 0
         assert result.summary.skipped == 0
         assert gt_conforms(result)
@@ -187,7 +187,10 @@ test "gen model dry-run returns schema-shaped write-free plan" {
         let migration = gt_find(result.files, "migrations/0001_create_invoices.sql")
         assert migration.path == "migrations/0001_create_invoices.sql"
         assert migration.language == "sql"
-        assert migration.diff.contains("CREATE TABLE invoices (id INTEGER PRIMARY KEY, title TEXT, total INTEGER);")
+        assert migration.diff.contains("CREATE TABLE invoices (id INTEGER PRIMARY KEY, title TEXT NOT NULL, total INTEGER NOT NULL);")
+        let down = gt_find(result.files, "migrations/0001_create_invoices.down.sql")
+        assert down.path == "migrations/0001_create_invoices.down.sql"
+        assert down.diff.contains("DROP TABLE IF EXISTS invoices;")
         let model_test = gt_find(result.files, "tests/invoice_tests.blood")
         assert model_test.path == "tests/invoice_tests.blood"
         assert model_test.diff.contains("invoice model round trip")
@@ -234,7 +237,7 @@ test "parse_fields prepends implicit id and maps sql types" {
         let cfg = gt_config(root, .Fullstack)
         let result = run_gen(root, cfg, .Model, "Widget", .Some("note:Option<str>,ratio:f64,active:bool,delta:i64"), true, false)?
         let migration = gt_find(result.files, "migrations/0001_create_widgets.sql")
-        assert migration.diff.contains("CREATE TABLE widgets (id INTEGER PRIMARY KEY, note TEXT, ratio REAL, active INTEGER, delta INTEGER);")
+        assert migration.diff.contains("CREATE TABLE widgets (id INTEGER PRIMARY KEY, note TEXT, ratio REAL NOT NULL, active INTEGER NOT NULL, delta INTEGER NOT NULL);")
         // temp dir cleaned by the deferred close above
     }
 }
@@ -947,4 +950,39 @@ test "job declaration bodies lower verbatim so blood check sees contract use" {
         assert check.stdout.contains("std.sys.Clock")
         // temp dir cleaned by the deferred close above
     }
+}
+
+test "dialect-aware DDL emits postgres types, composite keys, FKs, enums and indexes" {
+    let decl = ModelDecl {
+        name: "OrderLine",
+        table: "order_lines",
+        fields: [
+            ModelField { name: "order_id", type_name: "u64", nullable: false, primary_key: true, foreign_key: .Some(ForeignKey { model: "Order", field: "id", on_delete: "cascade" }) },
+            ModelField { name: "line_no", type_name: "u64", nullable: false, primary_key: true },
+            ModelField { name: "amount", type_name: "Decimal", nullable: false, primary_key: false, default: .Some("0") },
+            ModelField { name: "status", type_name: "OrderStatus", nullable: false, primary_key: false, enum_values: .Some(["open", "closed"]) },
+            ModelField { name: "created_at", type_name: "Timestamp", nullable: false, primary_key: false },
+            ModelField { name: "updated_at", type_name: "Timestamp", nullable: false, primary_key: false },
+            ModelField { name: "tags", type_name: "Vec<str>", nullable: true, primary_key: false },
+        ],
+        file: "app/models/order_line.blood",
+        line: 1,
+        timestamps: true,
+        indexes: [IndexDecl { name: "idx_order_lines_amount", columns: ["amount"], unique: true }],
+    }
+    let pg = gen_migration_content_for(decl, "postgres")
+    assert pg.contains("amount NUMERIC NOT NULL DEFAULT 0")
+    assert pg.contains("status TEXT NOT NULL CHECK (status IN ('open', 'closed'))")
+    assert pg.contains("order_id BIGINT NOT NULL REFERENCES orders (id) ON DELETE CASCADE")
+    assert pg.contains("PRIMARY KEY (order_id, line_no)")
+    assert pg.contains("tags TEXT[]")
+    assert pg.contains("CREATE UNIQUE INDEX idx_order_lines_amount ON order_lines (amount);")
+    let sqlite = gen_migration_content_for(decl, "sqlite")
+    assert sqlite.contains("amount REAL NOT NULL DEFAULT 0")
+    assert sqlite.contains("tags TEXT")
+    assert !sqlite.contains("BIGINT")
+    let down = gen_down_migration_content_for(decl, "postgres")
+    assert down.contains("DROP INDEX IF EXISTS idx_order_lines_amount;")
+    assert down.contains("DROP TABLE IF EXISTS order_lines;")
+    assert gen_down_migration_path("migrations/0001_create_order_lines.sql") == "migrations/0001_create_order_lines.down.sql"
 }

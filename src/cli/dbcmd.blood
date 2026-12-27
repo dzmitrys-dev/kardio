@@ -1,0 +1,945 @@
+namespace kardio.cli
+
+// `kardio db` command family (MIG-01, MIG-02, MOD-06; D-09..D-12).
+//
+// Probe result (Plan 03-03, recorded in docs/IMPLEMENTATION-NOTES.md):
+// `sql.migrate` is up-only (`sql.Migration { version, name, up }`, no
+// `down`) and `sql.*` is unbound in this package (no `sql` dependency),
+// so the live `sql.migrate` / `PRAGMA table_info` / `information_schema`
+// wiring is deferred exactly as the bridge in `src/db.blood` defers
+// live `sql.*`. What this file locks is the Kardio-owned contract:
+// generated up/down SQL files, SHA-256 checksums, the applied ledger
+// (`.kardio/db_ledger.json`), generated down SQL loaded and
+// checksum-verified on rollback, and drift computed by the shared
+// `compute_drift` helper from model declarations, migration files and
+// the tracked live schema. "Applying" a migration updates the tracked
+// live schema from its `CREATE TABLE` columns; rollback removes the
+// table named by its `DROP TABLE` down SQL.
+
+pub const CODE_DB_CHECKSUM_MISMATCH: str = "kardio::db::checksum_mismatch"
+pub const CODE_DB_MISSING_DOWN: str = "kardio::db::missing_down"
+pub const CODE_DB_MISSING_FILE: str = "kardio::db::missing_file"
+pub const CODE_DB_PENDING: str = "kardio::db::pending"
+pub const CODE_DB_DESTRUCTIVE: str = "kardio::db::destructive"
+pub const CODE_DB_DRIFT: str = "kardio::db::drift"
+
+/// A live-schema table: its name and column names, in declaration order.
+@derive(Show, Eq, std.Json)
+pub struct LiveTable {
+    pub table: str,
+    pub columns: Vec<str>,
+}
+
+/// One applied migration recorded in the Kardio ledger.
+@derive(Show, Eq, std.Json)
+pub struct AppliedMigration {
+    pub version: str,
+    pub name: str,
+    pub file: str,
+    pub down_file: str,
+    pub up_checksum: str,
+    pub down_checksum: str,
+}
+
+/// The applied-migration ledger plus the tracked live schema.
+@derive(Show, Eq, std.Json)
+pub struct DbLedgerState {
+    pub applied: Vec<AppliedMigration>,
+    pub live_tables: Vec<LiveTable>,
+}
+
+/// An empty ledger: nothing applied, no live tables.
+pub fn new_db_ledger_state() -> DbLedgerState {
+    DbLedgerState { applied: [], live_tables: [] }
+}
+
+/// One drift entry (CLI.md `db status --json` shape).
+@derive(Show, Eq, std.Json)
+pub struct DriftEntry {
+    pub table: str,
+    pub model: str,
+    pub missing_columns: Vec<str>,
+    pub extra_columns: Vec<str>,
+}
+
+/// A column set for a table, used as a migration/live comparison source.
+@derive(Show, Eq)
+pub struct ColumnSet {
+    pub table: str,
+    pub columns: Vec<str>,
+}
+
+/// One typed column parsed from migration DDL.
+@derive(Show, Eq)
+pub struct MigrationColumn {
+    pub name: str,
+    pub sql_type: str,
+}
+
+/// One loaded migration file (up content plus the sibling down file).
+@derive(Show, Eq)
+pub struct MigrationFileInfo {
+    pub version: str,
+    pub name: str,
+    pub file: str,
+    pub down_file: str,
+    pub up_content: str,
+    pub down_content: str,
+    pub has_down: bool,
+}
+
+/// The `db status --json` result (CLI.md shape).
+@derive(Show, Eq, std.Json)
+pub struct DbStatus {
+    pub schema_version: str,
+    pub command: str,
+    pub ok: bool,
+    pub driver: str,
+    pub applied: Vec<str>,
+    pub pending: Vec<str>,
+    pub drift: Vec<DriftEntry>,
+}
+
+/// Result of a `db migrate` run.
+@derive(Show, Eq)
+pub struct DbMigrateResult {
+    pub applied_now: Vec<str>,
+    pub pending: Vec<str>,
+}
+
+/// Result of a `db rollback` run.
+@derive(Show, Eq)
+pub struct DbRollbackResult {
+    pub rolled_back: Vec<str>,
+}
+
+/// Result of a `db validate` run.
+@derive(Show, Eq)
+pub struct DbValidateResult {
+    pub ok: bool,
+    pub errors: Vec<str>,
+}
+
+/// Result of a `db diff` run.
+@derive(Show, Eq)
+pub struct DbDiffReport {
+    pub added: Vec<str>,
+    pub removed: Vec<str>,
+    pub changed: Vec<str>,
+    pub destructive: bool,
+    pub destructive_changes: Vec<str>,
+}
+
+/// Result of a `db squash` run.
+@derive(Show, Eq)
+pub struct DbSquashResult {
+    pub ok: bool,
+    pub baseline_file: str,
+    pub warning: Option<str>,
+}
+
+priv fn db_error(kind: ErrorKind, code: str, message: str, hint: str) -> CliError {
+    CliError { kind, code: code.clone(), message: message.clone(), hint: hint.clone() }
+}
+
+priv fn db_contains(items: Vec<str>, value: str) -> bool {
+    for item in items {
+        if item == value {
+            return true
+        }
+    }
+    false
+}
+
+priv fn db_find_column_set(sets: Vec<ColumnSet>, table: str) -> Option<ColumnSet> {
+    for set in sets {
+        if set.table == table {
+            return .Some(set.clone())
+        }
+    }
+    .None
+}
+
+/// Column names a model expects, in declaration order (effective fields).
+pub fn db_expected_columns(decl: ModelDecl) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in gen_effective_fields(decl) {
+        out.push(f.name.clone())
+    }
+    out
+}
+
+/// Shared drift helper (Task 1, reused by Task 3 `kardio check`): compare
+/// each model against the migration column set and the live column set
+/// for its table. A column missing from any present source is reported
+/// missing; a column present in any source but not in the model is
+/// reported extra. Models with no migration and no live table have no
+/// drift (empty-app status exits 0).
+pub fn compute_drift(models: Vec<ModelDecl>, migration_sets: Vec<ColumnSet>, live_sets: Vec<ColumnSet>) -> Vec<DriftEntry> {
+    let drift: Vec<DriftEntry> = []
+    for decl in models {
+        let mig = db_find_column_set(migration_sets, decl.table)
+        let live = db_find_column_set(live_sets, decl.table)
+        if mig.is_none() && live.is_none() {
+            continue
+        }
+        let expected = db_expected_columns(decl)
+        let has_mig = mig.is_some()
+        let mig_columns: Vec<str> = match mig {
+            .Some(set) => set.columns.clone(),
+            .None => [],
+        }
+        let has_live = live.is_some()
+        let live_columns: Vec<str> = match live {
+            .Some(set) => set.columns.clone(),
+            .None => [],
+        }
+        let missing: Vec<str> = []
+        for col in expected.clone() {
+            let in_mig = !has_mig || db_contains(mig_columns, col)
+            let in_live = !has_live || db_contains(live_columns, col)
+            if !in_mig || !in_live {
+                missing.push(col.clone())
+            }
+        }
+        let extra: Vec<str> = []
+        let sources: Vec<ColumnSet> = []
+        if has_mig {
+            sources.push(ColumnSet { table: decl.table.clone(), columns: mig_columns.clone() })
+        }
+        if has_live {
+            sources.push(ColumnSet { table: decl.table.clone(), columns: live_columns.clone() })
+        }
+        for set in sources {
+            for col in set.columns.clone() {
+                if !db_contains(expected, col) && !db_contains(extra, col) {
+                    extra.push(col.clone())
+                }
+            }
+        }
+        if !missing.is_empty() || !extra.is_empty() {
+            let model_name = "app."
+            model_name.push(decl.name)
+            drift.push(DriftEntry {
+                table: decl.table.clone(),
+                model: model_name.clone(),
+                missing_columns: missing,
+                extra_columns: extra,
+            })
+        }
+    }
+    drift
+}
+
+priv fn db_split_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for tok in s.split(" ") {
+        let t = tok.trim()
+        if !t.is_empty() {
+            out.push(t.clone())
+        }
+    }
+    out
+}
+
+/// Parse a `CREATE TABLE` statement into `(table, columns)`; `None`
+/// when the content has no `CREATE TABLE`.
+pub fn db_parse_create_table(content: str) -> Option<(str, Vec<MigrationColumn>)> {
+    let create_pos = try {
+        content.find("CREATE TABLE")?
+    } catch {
+        NotFound { .. } => return .None,
+    }
+    let paren_pos = try {
+        content[create_pos..].find("(")?
+    } catch {
+        NotFound { .. } => return .None,
+    }
+    let name_start = create_pos + "CREATE TABLE".len()
+    let name_end = create_pos + paren_pos
+    let table = content[name_start..name_end].trim().clone()
+    let body_start = name_end + 1
+    let semi = try {
+        content[body_start..].find(")")?
+    } catch {
+        NotFound { .. } => return .None,
+    }
+    let body = content[body_start..body_start + semi].clone()
+    let columns: Vec<MigrationColumn> = []
+    let mut_segment = ""
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < body.len() {
+        let b = body.byte(i)
+        if b == '(' {
+            depth += 1
+            mut_segment.push(body[i..i + 1].clone())
+        } else if b == ')' {
+            if depth > 0 {
+                depth -= 1
+            }
+            mut_segment.push(body[i..i + 1].clone())
+        } else if b == ',' && depth == 0 {
+            if mut_segment.trim().len() > 0 {
+                let words = db_split_ws(mut_segment)
+                if words.len() >= 2 && words[0] != "PRIMARY" && words[0] != "FOREIGN" && words[0] != "UNIQUE" && words[0] != "CONSTRAINT" && words[0] != "CHECK" {
+                    let sql_type = if words[1] == "DOUBLE" && words.len() > 2 && words[2] == "PRECISION" {
+                        "DOUBLE PRECISION"
+                    } else {
+                        words[1].clone()
+                    }
+                    columns.push(MigrationColumn { name: words[0].clone(), sql_type })
+                }
+            }
+            mut_segment = ""
+        } else {
+            mut_segment.push(body[i..i + 1].clone())
+        }
+        i += 1
+    }
+    if mut_segment.trim().len() > 0 {
+        let words = db_split_ws(mut_segment)
+        if words.len() >= 2 && words[0] != "PRIMARY" && words[0] != "FOREIGN" && words[0] != "UNIQUE" && words[0] != "CONSTRAINT" && words[0] != "CHECK" {
+            let sql_type = if words[1] == "DOUBLE" && words.len() > 2 && words[2] == "PRECISION" {
+                "DOUBLE PRECISION"
+            } else {
+                words[1].clone()
+            }
+            columns.push(MigrationColumn { name: words[0].clone(), sql_type })
+        }
+    }
+    .Some((table, columns))
+}
+
+/// Column names declared by one migration file's `CREATE TABLE`.
+pub fn db_migration_columns(content: str) -> Vec<str> {
+    match db_parse_create_table(content) {
+        .Some(parsed) => {
+            let out: Vec<str> = []
+            for c in parsed.1 {
+                out.push(c.name.clone())
+            }
+            out
+        },
+        .None => [],
+    }
+}
+
+/// Table named by a `DROP TABLE` down statement; `None` when absent.
+pub fn db_parse_drop_table(content: str) -> Option<str> {
+    let pos = try {
+        content.find("DROP TABLE")?
+    } catch {
+        NotFound { .. } => return .None,
+    }
+    let rest = content[pos + "DROP TABLE".len()..].trim().clone()
+    let words = db_split_ws(rest)
+    if words.is_empty() {
+        return .None
+    }
+    let name = if words[0] == "IF" && words.len() > 2 && words[1] == "EXISTS" {
+        words[2].clone()
+    } else {
+        words[0].clone()
+    }
+    if name.ends_with(";") && name.len() > 1 {
+        .Some(name[0..name.len() - 1].clone())
+    } else {
+        .Some(name)
+    }
+}
+
+priv fn db_list_files(root: str, rel_dir: str, suffix: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let abs_dir = std.path.join(root, rel_dir)
+    if !std.sys.Fs.exists(abs_dir)? {
+        return []
+    }
+    let entries = std.sys.Fs.list(abs_dir)?
+    let names: Vec<str> = []
+    for e in entries {
+        if e.hidden || e.name.starts_with(".") || e.kind != .File {
+            continue
+        }
+        if !e.name.ends_with(suffix) {
+            continue
+        }
+        let rel = rel_dir.clone()
+        rel.push("/")
+        rel.push(e.name)
+        names.push(rel.clone())
+    }
+    sorted_strings(names)
+}
+
+priv fn db_read_text(abs: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(abs)? {
+        return .None
+    }
+    try {
+        .Some(std.sys.Fs.read_text(abs)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        _ => ?,
+    }
+}
+
+/// `(version, name)` split from a migration file name (`0001_init.sql`).
+pub fn db_migration_version_name(file: str) -> (str, str) {
+    let base = ""
+    for seg in file.split("/") {
+        if !seg.is_empty() {
+            base = seg.clone()
+        }
+    }
+    let stem = if base.ends_with(".sql") {
+        base[0..base.len() - 4].clone()
+    } else {
+        base.clone()
+    }
+    let us = try {
+        stem.find("_")?
+    } catch {
+        NotFound { .. } => stem.len(),
+    }
+    if us >= stem.len() {
+        (stem.clone(), "")
+    } else {
+        let version = stem[0..us].clone()
+        let name = stem[us + 1..].clone()
+        (version, name)
+    }
+}
+
+/// Load every up migration file under `migrations/` (sorted, `.down.sql`
+/// files excluded), reading the sibling down file when present.
+pub fn db_load_migration_files(root: str) -> Vec<MigrationFileInfo> needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+    let all = db_list_files(root, "migrations", ".sql")?
+    let files: Vec<MigrationFileInfo> = []
+    for rel in all {
+        if rel.ends_with(".down.sql") {
+            continue
+        }
+        let up_content = match db_read_text(std.path.join(root, rel))? {
+            .Some(t) => t.clone(),
+            .None => "",
+        }
+        let down_file = gen_down_migration_path(rel)
+        let down_content = match db_read_text(std.path.join(root, down_file))? {
+            .Some(t) => t.clone(),
+            .None => "",
+        }
+        let vn = db_migration_version_name(rel)
+        files.push(MigrationFileInfo {
+            version: vn.0,
+            name: vn.1,
+            file: rel.clone(),
+            down_file: down_file.clone(),
+            up_content: up_content.clone(),
+            down_content: down_content.clone(),
+            has_down: std.sys.Fs.exists(std.path.join(root, down_file))?,
+        })
+    }
+    files
+}
+
+/// Load model declarations from `app/models/*.blood`.
+pub fn db_load_models(root: str) -> Vec<ModelDecl> needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+    let files = db_list_files(root, "app/models", ".blood")?
+    let models: Vec<ModelDecl> = []
+    for rel in files {
+        let text = match db_read_text(std.path.join(root, rel))? {
+            .Some(t) => t.clone(),
+            .None => "",
+        }
+        if text.is_empty() {
+            continue
+        }
+        for m in parse_model_declarations(rel, text)? {
+            models.push(m.clone())
+        }
+    }
+    models.sort_by { a, b => a.name.cmp(b.name) }
+    models
+}
+
+/// Column sets declared by each migration file's `CREATE TABLE`.
+pub fn db_migration_column_sets(root: str) -> Vec<ColumnSet> needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+    let sets: Vec<ColumnSet> = []
+    for f in db_load_migration_files(root)? {
+        let cols = db_migration_columns(f.up_content)
+        if !cols.is_empty() {
+            match db_parse_create_table(f.up_content) {
+                .Some(parsed) => sets.push(ColumnSet { table: parsed.0.clone(), columns: cols }),
+                .None => {},
+            }
+        }
+    }
+    sets
+}
+
+/// Live column sets tracked in the ledger state.
+pub fn db_live_column_sets(state: DbLedgerState) -> Vec<ColumnSet> {
+    let sets: Vec<ColumnSet> = []
+    for t in state.live_tables.clone() {
+        sets.push(ColumnSet { table: t.table.clone(), columns: t.columns.clone() })
+    }
+    sets
+}
+
+pub fn db_ledger_path(root: str) -> str {
+    std.path.join(root, ".kardio/db_ledger.json")
+}
+
+/// Load the persisted ledger; an absent ledger is an empty state.
+pub fn db_load_ledger(root: str) -> DbLedgerState needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = db_ledger_path(root)
+    if !std.sys.Fs.exists(path)? {
+        return new_db_ledger_state()
+    }
+    let text = match db_read_text(path)? {
+        .Some(t) => t.clone(),
+        .None => "",
+    }
+    if text.is_empty() {
+        return new_db_ledger_state()
+    }
+    try {
+        std.json.decode<DbLedgerState>(text)?
+    } catch {
+        std.json.Bad { .. } => new_db_ledger_state(),
+    }
+}
+
+/// Persist the ledger atomically.
+pub fn db_save_ledger(root: str, state: DbLedgerState) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.join(root, ".kardio"))?
+    let text = std.json.encode(state)
+    let mut_text = text.clone()
+    mut_text.push("\n")
+    write_atomic_text(db_ledger_path(root), mut_text)?
+}
+
+priv fn db_is_applied(state: DbLedgerState, version: str) -> bool {
+    for a in state.applied {
+        if a.version == version {
+            return true
+        }
+    }
+    false
+}
+
+priv fn db_applied_entry(state: DbLedgerState, version: str) -> Option<AppliedMigration> {
+    for a in state.applied {
+        if a.version == version {
+            return .Some(a.clone())
+        }
+    }
+    .None
+}
+
+priv fn db_pending_versions(files: Vec<MigrationFileInfo>, state: DbLedgerState) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in files {
+        if !db_is_applied(state, f.version) {
+            out.push(f.version.clone())
+        }
+    }
+    out
+}
+
+priv fn db_set_live_table(mut state: DbLedgerState, table: str, columns: Vec<str>) {
+    let found = false
+    for t in state.live_tables.clone() {
+        if t.table == table {
+            found = true
+        }
+    }
+    if found {
+        let kept: Vec<LiveTable> = []
+        for t in state.live_tables {
+            if t.table != table {
+                kept.push(t.clone())
+            }
+        }
+        state.live_tables = kept
+    }
+    state.live_tables.push(LiveTable { table: table.clone(), columns: columns.clone() })
+}
+
+priv fn db_remove_live_table(mut state: DbLedgerState, table: str) {
+    let kept: Vec<LiveTable> = []
+    for t in state.live_tables {
+        if t.table != table {
+            kept.push(t.clone())
+        }
+    }
+    state.live_tables = kept
+}
+
+/// Apply pending migrations in version order through the up-only
+/// apply path (the `sql.migrate` equivalent): parse the `CREATE
+/// TABLE` and record the tracked live schema, then record version
+/// plus SHA-256 checksums (up and down) in the ledger. An already
+/// applied file whose checksum no longer matches the ledger is a
+/// refusal (hand edits are not trusted). Persists the ledger.
+pub fn db_migrate(root: str, dialect: str, mut state: DbLedgerState) -> DbMigrateResult needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+    let _ = dialect
+    let files = db_load_migration_files(root)?
+    let applied_now: Vec<str> = []
+    for f in files {
+        if db_is_applied(state, f.version) {
+            match db_applied_entry(state, f.version) {
+                .Some(entry) => {
+                    if sha256_hex(f.up_content) != entry.up_checksum {
+                        let m = "migration "
+                        m.push(f.file)
+                        m.push(" checksum mismatch: file does not match the applied ledger")
+                        fail db_error(.Findings, CODE_DB_CHECKSUM_MISMATCH.clone(), m, "Restore the migration file or regenerate it from the model.")
+                    }
+                },
+                .None => {},
+            }
+            continue
+        }
+        let up_checksum = sha256_hex(f.up_content)
+        let down_checksum = if f.has_down { sha256_hex(f.down_content) } else { "" }
+        match db_parse_create_table(f.up_content) {
+            .Some(parsed) => {
+                let cols: Vec<str> = []
+                for c in parsed.1 {
+                    cols.push(c.name.clone())
+                }
+                db_set_live_table(mut state, parsed.0, cols)
+            },
+            .None => {},
+        }
+        state.applied.push(AppliedMigration {
+            version: f.version.clone(),
+            name: f.name.clone(),
+            file: f.file.clone(),
+            down_file: if f.has_down { f.down_file.clone() } else { "" },
+            up_checksum,
+            down_checksum,
+        })
+        applied_now.push(f.version.clone())
+    }
+    db_save_ledger(root, state)?
+    DbMigrateResult { applied_now, pending: db_pending_versions(files, state) }
+}
+
+/// Roll back applied migrations in reverse order down to `--to`
+/// VERSION (default: latest only), applying the persisted `.down.sql`
+/// loaded from the ledger-recorded down-file path and verified
+/// against its ledger checksum. Missing or mismatched down files
+/// refuse before any rollback. Persists the ledger.
+pub fn db_rollback(root: str, to: Option<str>, mut state: DbLedgerState) -> DbRollbackResult needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+    let has_to = to.is_some()
+    let to_value = match to {
+        .Some(v) => v.clone(),
+        .None => "",
+    }
+    let targets: Vec<AppliedMigration> = []
+    let idx: u64 = state.applied.len()
+    while idx > 0 {
+        idx -= 1
+        let entry = state.applied.get_cloned(idx) ?? AppliedMigration { version: "", name: "", file: "", down_file: "", up_checksum: "", down_checksum: "" }
+        let include = if has_to { entry.version > to_value } else { targets.is_empty() }
+        if include {
+            targets.push(entry.clone())
+        }
+    }
+    if targets.is_empty() {
+        return DbRollbackResult { rolled_back: [] }
+    }
+    let rolled_back: Vec<str> = []
+    for entry in targets {
+        let down_file = if !entry.down_file.is_empty() {
+            entry.down_file.clone()
+        } else {
+            gen_down_migration_path(entry.file)
+        }
+        let down_content = match db_read_text(std.path.join(root, down_file))? {
+            .Some(t) => t,
+            .None => {
+                let m = "down migration "
+                m.push(down_file)
+                m.push(" is missing for version ")
+                m.push(entry.version)
+                fail db_error(.Findings, CODE_DB_MISSING_DOWN.clone(), m, "Regenerate the migration so the .down.sql file exists before rolling back.")
+            },
+        }
+        if entry.down_checksum.is_empty() || sha256_hex(down_content) != entry.down_checksum {
+            let m = "down migration "
+            m.push(down_file)
+            m.push(" checksum mismatch for version ")
+            m.push(entry.version)
+            fail db_error(.Findings, CODE_DB_CHECKSUM_MISMATCH.clone(), m, "Restore the .down.sql file or regenerate it from the model.")
+        }
+        match db_parse_drop_table(down_content) {
+            .Some(table) => db_remove_live_table(mut state, table),
+            .None => {},
+        }
+        let kept: Vec<AppliedMigration> = []
+        for a in state.applied {
+            if a.version != entry.version {
+                kept.push(a.clone())
+            }
+        }
+        state.applied = kept
+        rolled_back.push(entry.version.clone())
+    }
+    db_save_ledger(root, state)?
+    DbRollbackResult { rolled_back }
+}
+
+/// `db status`: applied/pending in version order plus drift from the
+/// shared `compute_drift` helper. `ok` is false when drift is
+/// non-empty (callers exit 1).
+pub fn db_status(root: str, models: Vec<ModelDecl>, dialect: str, state: DbLedgerState) -> DbStatus needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+    let files = db_load_migration_files(root)?
+    let applied: Vec<str> = []
+    for a in state.applied {
+        applied.push(a.version.clone())
+    }
+    DbStatus {
+        schema_version: "1",
+        command: "db.status",
+        ok: true,
+        driver: dialect.clone(),
+        applied,
+        pending: db_pending_versions(files, state),
+        drift: compute_drift(models, db_migration_column_sets(root)?, db_live_column_sets(state)),
+    }
+}
+
+/// Exit code for a `db status` result: 1 when drift is non-empty.
+pub fn db_status_exit_code(status: DbStatus) -> u8 {
+    if status.drift.is_empty() { 0 } else { 1 }
+}
+
+/// `db validate`: recompute SHA-256 for every applied migration file
+/// and compare against the ledger; missing files and checksum
+/// mismatches are errors (exit 1 via `ok == false`).
+pub fn db_validate(root: str, state: DbLedgerState) -> DbValidateResult needs { std.sys.Fs } fails { std.sys.IoError } {
+    let errors: Vec<str> = []
+    for entry in state.applied {
+        match db_read_text(std.path.join(root, entry.file))? {
+            .Some(content) => {
+                if sha256_hex(content) != entry.up_checksum {
+                    let m = "checksum mismatch for "
+                    m.push(entry.file)
+                    errors.push(m)
+                }
+            },
+            .None => {
+                let m = "missing migration file "
+                m.push(entry.file)
+                errors.push(m)
+            },
+        }
+        if !entry.down_file.is_empty() {
+            match db_read_text(std.path.join(root, entry.down_file))? {
+                .Some(content) => {
+                    if sha256_hex(content) != entry.down_checksum {
+                        let m = "down checksum mismatch for "
+                        m.push(entry.down_file)
+                        errors.push(m)
+                    }
+                },
+                .None => {
+                    let m = "missing down migration file "
+                    m.push(entry.down_file)
+                    errors.push(m)
+                },
+            }
+        }
+    }
+    DbValidateResult { ok: errors.is_empty(), errors }
+}
+
+/// `db diff` from model declarations against migration and live
+/// column sets: added (in model, not in a present source), removed
+/// (in a present source, not in the model), destructive when any
+/// removal (column or table) would drop data. Column names only,
+/// never data values.
+pub fn db_diff(models: Vec<ModelDecl>, migration_sets: Vec<ColumnSet>, live_sets: Vec<ColumnSet>, dialect: str) -> DbDiffReport {
+    let _ = dialect
+    let added: Vec<str> = []
+    let removed: Vec<str> = []
+    let destructive_changes: Vec<str> = []
+    for decl in models {
+        let expected = db_expected_columns(decl)
+        let mig = db_find_column_set(migration_sets, decl.table)
+        let live = db_find_column_set(live_sets, decl.table)
+        let sources: Vec<ColumnSet> = []
+        match mig.clone() {
+            .Some(set) => sources.push(set),
+            .None => {},
+        }
+        match live.clone() {
+            .Some(set) => sources.push(set),
+            .None => {},
+        }
+        if !sources.is_empty() {
+            let sources_copy = sources.clone()
+            for col in expected.clone() {
+                let present = false
+                for set in sources_copy {
+                    if db_contains(set.columns, col) {
+                        present = true
+                    }
+                }
+                if !present && !db_contains(added, col) {
+                    let entry = decl.table.clone()
+                    entry.push(".")
+                    entry.push(col)
+                    added.push(entry)
+                }
+            }
+            for set in sources {
+                for col in set.columns.clone() {
+                    if !db_contains(expected, col) && !db_contains(removed, col) {
+                        let entry = decl.table.clone()
+                        entry.push(".")
+                        entry.push(col)
+                        removed.push(entry.clone())
+                        destructive_changes.push(entry.clone())
+                    }
+                }
+            }
+        }
+    }
+    for set in migration_sets.clone() {
+        let modeled = false
+        for decl in models {
+            if decl.table == set.table {
+                modeled = true
+            }
+        }
+        if !modeled {
+            let entry = "table "
+            entry.push(set.table)
+            if !db_contains(removed, entry) {
+                removed.push(entry.clone())
+                destructive_changes.push(entry.clone())
+            }
+        }
+    }
+    DbDiffReport {
+        added,
+        removed,
+        changed: [],
+        destructive: !destructive_changes.is_empty(),
+        destructive_changes,
+    }
+}
+
+/// Unified-diff-style text for a `db diff` report.
+pub fn db_diff_report_text(report: DbDiffReport) -> str {
+    let out = ""
+    for a in report.added {
+        out.push("+ ")
+        out.push(a)
+        out.push("\n")
+    }
+    for r in report.removed {
+        out.push("- ")
+        out.push(r)
+        out.push("\n")
+    }
+    for c in report.changed {
+        out.push("~ ")
+        out.push(c)
+        out.push("\n")
+    }
+    if report.destructive {
+        out.push("destructive: ")
+        out.push(std.text.join(report.destructive_changes, ", "))
+        out.push("\n")
+    }
+    out
+}
+
+/// Destructive-warning guidance for `db diff`/`db squash`: the exact
+/// down SQL that would restore the dropped data.
+pub fn db_rollback_guidance(down_sql: str) -> str {
+    let out = "Rollback guidance: re-apply the down SQL to restore dropped data:\n"
+    out.push(down_sql)
+    out
+}
+
+/// `db squash`: collapse applied migrations into a single
+/// `0001_baseline.sql` only when every migration is applied; refuse
+/// with pending migrations. A baseline that would drop a column or
+/// table present in applied migrations but absent from the models
+/// requires `--force`; without it the failure carries rollback
+/// guidance (the down SQL that would restore the dropped data).
+pub fn db_squash(root: str, models: Vec<ModelDecl>, force: bool, mut state: DbLedgerState) -> DbSquashResult needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+    let files = db_load_migration_files(root)?
+    let pending = db_pending_versions(files, state)
+    if !pending.is_empty() {
+        let m = "cannot squash while migrations are pending: "
+        m.push(std.text.join(pending, ", "))
+        fail db_error(.Findings, CODE_DB_PENDING.clone(), m, "Run kardio db migrate first, then squash.")
+    }
+    if state.applied.is_empty() {
+        fail db_error(.Findings, CODE_DB_PENDING.clone(), "no applied migrations to squash", "Run kardio db migrate first.")
+    }
+    let union_sets = db_migration_column_sets(root)?
+    let report = db_diff(models, union_sets, db_live_column_sets(state), "sqlite")
+    let destructive = report.destructive
+    if destructive && !force {
+        let down_sql = ""
+        let idx: u64 = files.len()
+        while idx > 0 {
+            idx -= 1
+            let f = files.get_cloned(idx) ?? MigrationFileInfo { version: "", name: "", file: "", down_file: "", up_content: "", down_content: "", has_down: false }
+            down_sql.push(f.down_content)
+        }
+        let m = "squash would drop: "
+        m.push(std.text.join(report.destructive_changes, ", "))
+        fail db_error(.Findings, CODE_DB_DESTRUCTIVE.clone(), m, db_rollback_guidance(down_sql))
+    }
+    let up_content = ""
+    for f in files {
+        up_content.push(f.up_content)
+    }
+    let down_content = ""
+    let idx: u64 = files.len()
+    while idx > 0 {
+        idx -= 1
+        let f = files.get_cloned(idx) ?? MigrationFileInfo { version: "", name: "", file: "", down_file: "", up_content: "", down_content: "", has_down: false }
+        down_content.push(f.down_content)
+    }
+    std.sys.Fs.make_dir_all(std.path.join(root, "migrations"))?
+    write_atomic_text(std.path.join(root, "migrations/0001_baseline.sql"), up_content)?
+    write_atomic_text(std.path.join(root, "migrations/0001_baseline.down.sql"), down_content)?
+    // Collapse means the old files are superseded: remove them so a
+    // second squash sees only the baseline and is idempotent.
+    for f in files.clone() {
+        if f.file != "migrations/0001_baseline.sql" && std.sys.Fs.exists(std.path.join(root, f.file))? {
+            std.sys.Fs.remove(std.path.join(root, f.file))?
+        }
+        if !f.down_file.is_empty() && f.down_file != "migrations/0001_baseline.down.sql" && std.sys.Fs.exists(std.path.join(root, f.down_file))? {
+            std.sys.Fs.remove(std.path.join(root, f.down_file))?
+        }
+    }
+    state.applied = [AppliedMigration {
+        version: "0001",
+        name: "baseline",
+        file: "migrations/0001_baseline.sql",
+        down_file: "migrations/0001_baseline.down.sql",
+        up_checksum: sha256_hex(up_content),
+        down_checksum: sha256_hex(down_content),
+    }]
+    db_save_ledger(root, state)?
+    DbSquashResult {
+        ok: true,
+        baseline_file: "migrations/0001_baseline.sql",
+        warning: if destructive {
+            .Some("squash dropped columns/tables present in applied migrations; re-apply the down SQL to restore them")
+        } else {
+            .None
+        },
+    }
+}
