@@ -606,6 +606,31 @@ test "map exposes group prefixes middleware order and handler-sourced contracts"
     }
 }
 
+test "map channel contract reads lifecycle module once without route edits" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-map")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = mt_make_fixture(t.path())?
+        let cfg = load_config(root)?
+        let routes_before = mt_read_routes(root)?
+        let first = build_map_result(analyze_project(root, cfg)?)
+        assert mt_conforms(first)
+        assert first.channels.len() == 1u64
+        assert first.channels[0].needs == ["kardio.Hub"]
+        assert first.channels[0].fails == ["kardio.HubError"]
+        mt_write(root, "app/channels/chat.blood", "namespace app.channels.chat\n\n@derive(Eq, Hash)\npub struct State {\n    pub connection_id: str,\n}\n\n@derive(std.Json)\npub enum ClientEvent {\n    Ping,\n}\n\n@derive(std.Json)\npub enum ServerEvent {\n    Pong,\n}\n\npub fn connect(params: kardio.ChannelParams, ctx: kardio.ChannelCtx) -> State\n    needs { kardio.Cache }\n    fails { kardio.CacheError }\n{\n    let _ = ctx\n    State { connection_id: params.connection_id.clone() }\n}\n\npub fn handle_event(move state: State, event: ClientEvent, ctx: kardio.ChannelCtx) -> kardio.ChannelOutcome<State, ServerEvent>\n    needs { kardio.Cache }\n    fails { kardio.CacheError }\n{\n    let _ = ctx\n    match event {\n        .Ping => kardio.ChannelOutcome { state: state, replies: [ServerEvent.Pong], close: .None },\n    }\n}\n\npub fn disconnect(move state: State, ctx: kardio.ChannelCtx) -> ()\n    needs { kardio.Cache }\n    fails { kardio.CacheError }\n{\n    let _ = state\n    let _ = ctx\n}\n")?
+        let second = build_map_result(analyze_project(root, cfg)?)
+        assert mt_conforms(second)
+        assert second.channels[0].event_type == .Some("app.channels.chat.ServerEvent")
+        assert second.channels[0].needs == ["kardio.Cache"]
+        assert second.channels[0].fails == ["kardio.CacheError"]
+        assert mt_has_edge(second.graph.edges, "channel:/chat", "service:kardio.Cache", "needs")
+        assert mt_has_edge(second.graph.edges, "channel:/chat", "error:kardio.CacheError", "fails")
+        assert mt_read_routes(root)? == routes_before
+        // temp dir cleaned by the deferred close above
+    }
+}
+
 priv fn mt_read_routes(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     std.sys.Fs.read_text(std.path.join(root, "app/routes.blood"))?
 }

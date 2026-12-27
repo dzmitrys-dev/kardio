@@ -289,6 +289,15 @@ test "channel analysis resolves module contract once from app channels" {
         assert c.needs == ["kardio.Cache", "kardio.Hub"]
         assert c.fails == ["kardio.CacheError", "kardio.HubError"]
         assert c.middleware == ["auth"]
+        let before_routes = build_routes_result(graph)
+        assert before_routes.channels.len() == 1u64
+        assert before_routes.channels[0].needs == ["kardio.Cache", "kardio.Hub"]
+        assert before_routes.channels[0].fails == ["kardio.CacheError", "kardio.HubError"]
+        assert before_routes.channels[0].event_type == .Some("app.channels.room.ServerEvent")
+        let before_map = build_map_result(graph)
+        assert before_map.channels.len() == 1u64
+        assert before_map.channels[0].needs == ["kardio.Cache", "kardio.Hub"]
+        assert before_map.channels[0].fails == ["kardio.CacheError", "kardio.HubError"]
         ch_write(root, "app/channels/room.blood", ch_module_text("room", "std.sys.Clock", "kardio.ChannelError"))?
         let cfg2 = load_config(root)?
         let after = analyze_project(root, cfg2)?
@@ -296,6 +305,12 @@ test "channel analysis resolves module contract once from app channels" {
         let c2 = after.channels[0].clone()
         assert c2.needs == ["kardio.Hub", "std.sys.Clock"]
         assert c2.fails == ["kardio.ChannelError", "kardio.HubError"]
+        let after_routes = build_routes_result(after)
+        assert after_routes.channels[0].needs == ["kardio.Hub", "std.sys.Clock"]
+        assert after_routes.channels[0].event_type == .Some("app.channels.room.ServerEvent")
+        let after_map = build_map_result(after)
+        assert after_map.channels[0].needs == ["kardio.Hub", "std.sys.Clock"]
+        assert after_map.channels[0].fails == ["kardio.ChannelError", "kardio.HubError"]
         // temp dir cleaned by the deferred close above
     }
 }
@@ -408,6 +423,27 @@ test "generated app template explicitly selects realtime channels mode" {
         ch_write(absent, "kardio.toml", "[app]\nname = \"absentapp\"\nmode = \"fullstack\"\nprofile = \"dev\"\n")?
         let absent_cfg = load_config(absent)?
         assert absent_cfg.channels_mode == "basic"
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "generated channel module and companion spec pass realtime check" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-channel")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = std.path.join(t.path(), "genapp")
+        let _ = run_new(root, "genapp", .Fullstack, "sqlite", false)?
+        let cfg = load_config(root)?
+        assert cfg.channels_mode == "realtime"
+        let result = run_gen(root, cfg, .Channel, "ChatRoom", .None, false, false)?
+        assert result.generator == "channel"
+        assert ch_read(root, "app/channels/chat_room.blood")?.contains("pub fn handle_event(move state: State, event: ClientEvent, ctx: kardio.ChannelCtx) -> kardio.ChannelOutcome<State, ServerEvent>")
+        assert ch_read(root, "tests/channels/chat_room_model_tests.blood")?.contains("verify.Model<app.channels.chat_room.State, app.channels.chat_room.ClientEvent>")
+        let after_cfg = load_config(root)?
+        let diags = own_checks(root, after_cfg)?
+        assert ch_count(diags, CODE_CHANNEL_INVALID_CONTRACT) == 0u64
+        assert ch_count(diags, CODE_CHANNEL_MISSING_MODEL_SPEC) == 0u64
+        assert diags.is_empty()
         // temp dir cleaned by the deferred close above
     }
 }

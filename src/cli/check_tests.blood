@@ -952,3 +952,34 @@ test "invalid error mappings and limits emit diagnostics" {
         // temp dir cleaned by the deferred close above
     }
 }
+
+test "realtime channel check requires bound model spec and passes when present" {
+    provide { ToolRunner.Fake, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-check")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = ct_new_app(t.path(), .Fullstack)?
+        ct_write(root, "app/channels/room.blood", "namespace app.channels.room\n\n@derive(Eq, Hash)\npub struct State {\n    pub connection_id: str,\n    pub handled_events: u64,\n}\n\n@derive(std.Json)\npub enum ClientEvent {\n    Ping,\n}\n\n@derive(std.Json)\npub enum ServerEvent {\n    Pong,\n    Error { code: str },\n}\n\npub fn connect(params: kardio.ChannelParams, ctx: kardio.ChannelCtx) -> State\n    needs { std.sys.Clock }\n    fails { kardio.ChannelError }\n{\n    let _ = ctx\n    State { connection_id: params.connection_id.clone(), handled_events: 0 }\n}\n\npub fn handle_event(move state: State, event: ClientEvent, ctx: kardio.ChannelCtx) -> kardio.ChannelOutcome<State, ServerEvent>\n    needs { std.sys.Clock }\n    fails { kardio.ChannelError }\n{\n    let _ = ctx\n    match event {\n        .Ping => kardio.ChannelOutcome { state: state, replies: [ServerEvent.Pong], close: .None },\n    }\n}\n\npub fn disconnect(move state: State, ctx: kardio.ChannelCtx) -> ()\n    needs { std.sys.Clock }\n    fails { kardio.ChannelError }\n{\n    let _ = state\n    let _ = ctx\n}\n")?
+        ct_append(root, "app/routes.blood", "\nchannel \"/room/:id\" => room\n")?
+        let cfg = load_config(root)?
+        assert cfg.channels_mode == "realtime"
+        ct_queue_blood_ok(root)
+        let first = run_check(root, cfg, .None)?
+        assert !first.ok
+        let diag = ct_find(first.diagnostics, CODE_CHANNEL_MISSING_MODEL_SPEC)
+        assert diag.code == CODE_CHANNEL_MISSING_MODEL_SPEC
+        assert diag.file == "tests/channels/room_model_tests.blood"
+        assert diag.severity == .Error
+        assert diag.hint.is_some()
+        assert diag.patch.is_some()
+        let contract = ct_contract(diag)
+        assert contract.kind == .Hub
+        assert contract.missing == ["tests/channels/room_model_tests.blood"]
+        ct_write(root, "tests/channels/room_model_tests.blood", gen_channel_model_spec_content("room"))?
+        ct_queue_blood_ok(root)
+        let second = run_check(root, cfg, .None)?
+        assert second.ok
+        assert ct_count(second.diagnostics, CODE_CHANNEL_MISSING_MODEL_SPEC) == 0u64
+        assert ct_count(second.diagnostics, CODE_CHANNEL_INVALID_CONTRACT) == 0u64
+        // temp dir cleaned by the deferred close above
+    }
+}

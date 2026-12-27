@@ -161,7 +161,10 @@ when there is no drift. `sync` builds its data from Kardio's static analysis and
   recorded green commit, or not inside a git repository) runs the full suite ignoring explicit
   targets. Zero-change `--changed` returns `ok: true` with `selected: 0` without invoking
   `blood test`. The baseline is written atomically only after a fully green, full-coverage run
-  (see "Local state files" below).
+  (see "Local state files" below). Conservative widening runs the full suite for config, manifest,
+  migration, model, generated, job, channel (`app/channels/`), middleware (`app/middleware/`),
+  `app/startup.blood`, shared-type, deleted, or unmappable changes; channel model specs under
+  `tests/channels/` are discovered like other `tests/**` files.
 
 `kardio test --json` output shape (versioned; there is no `schemas/test.schema.json` — this
 documented shape is the contract and is pinned by a strict mirror test in
@@ -211,7 +214,10 @@ Kinds:
 - `model <Name> --fields "title:str,total:u64"` — model in `app/models/` + migration + test; in
   `active_record` style also generates the model's typed query/save operations;
 - `job <Name>` — job in `app/jobs/`;
-- `channel <Name>` — channel declaration, stream/subscription metadata, and handler;
+- `channel <Name>` — `channel "/<name>" => <name>` route marker plus manifest-tracked
+  `app/channels/<name>.blood` module (`State`/`ClientEvent`/`ServerEvent`, explicit lifecycle
+  `connect`/`handle_event`/`disconnect`) and companion `tests/channels/<name>_model_tests.blood`
+  `pkg/verify` model spec; no handler signature in `routes.blood` and no `app/actions/` placeholder;
 - `resource <Name> --fields "title:str,total:u64"` — model, migration, action(s), route entry,
   smoke test and a property test scaffold; in fullstack mode also a typed view and page metadata,
   while API mode stays JSON-only.

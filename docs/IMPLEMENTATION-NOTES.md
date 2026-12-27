@@ -582,7 +582,11 @@ environment error envelope with exit `2`.
   `templates/SKILLS.md` and its embedded mirror document the channel contract,
   close-code mapping and `[channels] mode` gate; `sync` routes output includes the
   channel module path (`CHANNEL /chat -> chat (app/channels/chat.blood)`). The
-  `gen.schema.json` shape is unchanged.
+  `gen.schema.json` shape is unchanged. `tests/channels/<name>_model_tests.blood` is
+  discovered as a test file; `kardio test --changed` widens conservatively to a full run for
+  `app/channels/`, `app/middleware/` and `app/startup.blood` edits (like model/job/generated
+  edits), so channel model specs and middleware/startup coverage execute. The local
+  `test-state.json` shape and dirty fingerprint format are unchanged.
 
 ## Verification
 

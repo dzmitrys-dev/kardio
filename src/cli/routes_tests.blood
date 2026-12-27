@@ -102,6 +102,10 @@ priv fn rt_write(root: str, rel: str, text: str) needs { std.sys.Fs } fails { st
     write_atomic_text(std.path.join(root, rel), text)?
 }
 
+priv fn rt_read(root: str, rel: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(std.path.join(root, rel))?
+}
+
 priv fn rt_make_fixture(tpath: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let root = std.path.join(tpath, "proj")
     std.sys.Fs.make_dir_all(root)?
@@ -302,6 +306,36 @@ test "changing a handler signature changes route contracts without editing route
 
 priv fn result_channels(graph: ProjectGraph) -> Vec<ChannelInfo> {
     graph.channels.clone()
+}
+
+test "changing a channel lifecycle module updates routes without editing routes" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-routes")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = rt_make_fixture(t.path())?
+        let cfg = load_config(root)?
+        let routes_before = rt_read(root, "app/routes.blood")?
+        let graph_before = analyze_project(root, cfg)?
+        let chat_before = rt_channel(graph_before.channels, "/chat")
+        assert chat_before.needs == ["kardio.Hub"]
+        assert chat_before.fails == ["kardio.HubError"]
+        let routes_before_result = build_routes_result(graph_before)
+        assert routes_before_result.channels[1].path == "/chat"
+        assert routes_before_result.channels[1].needs == ["kardio.Hub"]
+        rt_write(root, "app/channels/chat.blood", "namespace app.channels.chat\n\n@derive(Eq, Hash)\npub struct State {\n    pub connection_id: str,\n}\n\n@derive(std.Json)\npub enum ClientEvent {\n    Ping,\n}\n\n@derive(std.Json)\npub enum ServerEvent {\n    Pong,\n}\n\npub fn connect(params: kardio.ChannelParams, ctx: kardio.ChannelCtx) -> State\n    needs { kardio.Cache }\n    fails { kardio.CacheError }\n{\n    let _ = ctx\n    State { connection_id: params.connection_id.clone() }\n}\n\npub fn handle_event(move state: State, event: ClientEvent, ctx: kardio.ChannelCtx) -> kardio.ChannelOutcome<State, ServerEvent>\n    needs { kardio.Cache }\n    fails { kardio.CacheError }\n{\n    let _ = ctx\n    match event {\n        .Ping => kardio.ChannelOutcome { state: state, replies: [ServerEvent.Pong], close: .None },\n    }\n}\n\npub fn disconnect(move state: State, ctx: kardio.ChannelCtx) -> ()\n    needs { kardio.Cache }\n    fails { kardio.CacheError }\n{\n    let _ = state\n    let _ = ctx\n}\n")?
+        let graph_after = analyze_project(root, cfg)?
+        let chat_after = rt_channel(graph_after.channels, "/chat")
+        assert chat_after.needs == ["kardio.Cache"]
+        assert chat_after.fails == ["kardio.CacheError"]
+        assert chat_after.event_type == .Some("app.channels.chat.ServerEvent")
+        let routes_after_result = build_routes_result(graph_after)
+        assert routes_after_result.channels[1].path == "/chat"
+        assert routes_after_result.channels[1].needs == ["kardio.Cache"]
+        assert routes_after_result.channels[1].fails == ["kardio.CacheError"]
+        assert routes_after_result.channels[1].event_type == .Some("app.channels.chat.ServerEvent")
+        assert rt_read(root, "app/routes.blood")? == routes_before
+        // temp dir cleaned by the deferred close above
+    }
 }
 
 test "routes supplement fills empty channel needs from compiler outline" {

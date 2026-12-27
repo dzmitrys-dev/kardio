@@ -243,6 +243,9 @@ test "map changed targets widens config model shared deleted unknown unmapped" {
         assert map_changed_to_targets(root, cfg, ["app/models/health.blood"]) == .None
         assert map_changed_to_targets(root, cfg, ["app/generated/models.blood"]) == .None
         assert map_changed_to_targets(root, cfg, ["app/jobs/send_mail.blood"]) == .None
+        assert map_changed_to_targets(root, cfg, ["app/channels/room.blood"]) == .None
+        assert map_changed_to_targets(root, cfg, ["app/middleware/auth.blood"]) == .None
+        assert map_changed_to_targets(root, cfg, ["app/startup.blood"]) == .None
         assert map_changed_to_targets(root, cfg, ["migrations/0002_x.sql"]) == .None
         assert map_changed_to_targets(root, cfg, ["src/types.blood"]) == .None
         assert map_changed_to_targets(root, cfg, ["notes/thing.blood"]) == .None
@@ -512,6 +515,53 @@ test "nested parent repo paths normalize for dirty committed and mapping" {
             assert changed_files(app, state2)? == .Some(["app/actions/x.blood"])
             ()
         }
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "channel middleware and startup dirty fingerprints are deterministic and widen" {
+    provide { ToolRunner.Live, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-state")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = ts_new_repo(t.path())?
+        ts_write(root, "app/channels/room.blood", "namespace app.channels.room\n\npub fn connect() -> str {\n    \"v1\"\n}\n")?
+        ts_write(root, "app/middleware/auth.blood", "namespace app.middleware.auth\n\npub fn run() -> str {\n    \"v1\"\n}\n")?
+        ts_write(root, "app/startup.blood", "namespace app\n\npub const VERSION: str = \"v1\"\n")?
+        let dirty = match dirty_files(root)? {
+            .Some(d) => d,
+            .None => [],
+        }
+        assert dirty.len() == 3u64
+        assert dirty[0].path == "app/channels/room.blood"
+        assert dirty[1].path == "app/middleware/auth.blood"
+        assert dirty[2].path == "app/startup.blood"
+        assert dirty[0].sha256 == sha256_hex(ts_read(root, "app/channels/room.blood")?)
+        let fp = fingerprint_of(dirty)
+        assert ts_is_hex64(fp)
+        assert fp == fingerprint_of(dirty)
+        let head = ts_head(root)?
+        let state = TestState {
+            schema_version: "1",
+            green_commit: head.clone(),
+            dirty: dirty.clone(),
+            fingerprint: fp.clone(),
+        }
+        save_test_state(root, state)?
+        let loaded = match load_test_state(root)? {
+            .Some(s) => s,
+            .None => ts_dummy_state(),
+        }
+        assert loaded.dirty.len() == 3u64
+        assert loaded.fingerprint == fp
+        assert loaded.green_commit == head
+        assert ts_read(root, "app/channels/room.blood")?.contains("\"v1\"")
+        ts_write(root, "app/channels/room.blood", "namespace app.channels.room\n\npub fn connect() -> str {\n    \"v2\"\n}\n")?
+        let changed = changed_files(root, loaded)?
+        assert changed == .Some(["app/channels/room.blood"])
+        let cfg = load_config(root)?
+        assert map_changed_to_targets(root, cfg, ["app/channels/room.blood"]) == .None
+        assert map_changed_to_targets(root, cfg, ["app/middleware/auth.blood"]) == .None
+        assert map_changed_to_targets(root, cfg, ["app/startup.blood"]) == .None
         // temp dir cleaned by the deferred close above
     }
 }
