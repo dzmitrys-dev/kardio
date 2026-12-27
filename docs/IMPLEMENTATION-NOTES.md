@@ -651,3 +651,76 @@ blood lint
 ```
 
 All three must pass before a commit.
+
+- **Phase 2 WebSocket realtime runtime (Plan 02-16, RT-02/RT-03; D-13..D-15, D-22).**
+  `src/http/realtime.blood` implements the WebSocket upgrade handshake validation
+  (`realtime_check_handshake`): `GET` only, HTTP/1.1, `Upgrade: websocket` token,
+  `Connection: Upgrade` token (rejecting `close`), exactly one
+  `Sec-WebSocket-Version: 13` header, and a canonical 24-char base64 16-byte
+  `Sec-WebSocket-Key` verified through `http.websocket_accept_key`; Host and Origin
+  (when present) must match the `Security` allowlists (Origin checked on GET too,
+  closing CSWSH), and duplicate security headers reject. Rejections are normal
+  HTTP problem responses (400/403/405/426/501/503) with no 101: wrong method 405 +
+  `Allow: GET`, missing/invalid headers/key 400, version mismatch 426 +
+  `Sec-WebSocket-Version: 13`, Origin 403, `tls = "direct-dev"` 501 (see TLS note
+  below), drain 503 + `Retry-After: 5`. `HttpOutcome.Upgrade(UpgradePending)` carries
+  the validated accept key; `outcome_to_http` builds the 101 head
+  (`Connection: Upgrade`, `Upgrade: websocket`, `Sec-WebSocket-Accept`, session
+  `Set-Cookie` plus security/CORS headers from `on_send`), and unvalidated
+  intents still fail closed with a `501` response on non-realtime exchanges.
+  Generated lowering emits `channel` route dispatch extracting typed string path
+  params into `kardio.ChannelParam` and returning `realtime_upgrade_request`;
+  `Routes` gained typed `realtime_connect`/`realtime_handle_event`/`realtime_disconnect`
+  adapters emitted by `lower_routes_with_channel_modules` (typed `std.json`
+  decode/encode, per-connection state storage mutex helpers, catch arms mapping
+  declared `fails` types, channel needs union on the generated `Routes` layer).
+  `RealtimeRuntime` is a shareable connection registry: `Memory` for deterministic
+  tests and `Live` for the runtime (the Poll-driven multiplexer task runs outside
+  the request worker pool and never holds a worker while idle). `Exchange.on_upgrade`
+  (`HttpExchange.ShardSpoolingAssetsSse`) consumes `DetachedConn` (`fd` plus
+  `buffered_view()` trailing bytes), sets up the connection and stages the connect
+  lifecycle; a stage/adopt key is `(shard_id, request/connection identity)` in
+  `RequestScopes` under a dedicated `RequestKey.for_connection` sentinel.
+  Frame codecs enforce RFC 6455 client masking, fragment order (continuations
+  without start, interleaved data, control interleaving allowed), control frame
+  rules, UTF-8 text (fragmented invalid UTF-8 -> 1007), valid close codes/reasons,
+  and frame/message byte caps counted in payload bytes (at cap accepted, +1
+  rejected -> 1009; frame cap -> `WsDecoded.TooLarge`; unfragmented invalid UTF-8
+  is `ws_decode_frame` `Malformed` -> 1002). Server frames are encoded unmasked
+  via `http.ws_encode_frame`; client pings get pongs; close frames are sanitized
+  (<=123-byte reason, no control bytes). Channel lifecycle results map failures to
+  deterministic close codes (auth/policy 1008, validation 4400, protocol 1002,
+  internal 1011); connect/disconnect failures emit a typed
+  `kardio.channel_error` JSON event (`{event,code,message,fatal}`, sanitized) then
+  close, `handle_event` failures keep the connection unless fatal and reinitialize
+  state through `connect` after a recoverable validation failure; unknown event
+  JSON fails typed decoding (error event + 4400). Direct replies are framed on the
+  caller socket only; Hub fan-out happens only through explicit `needs { kardio.Hub }`
+  subscriptions on the route-derived topic (`realtime_topic_key_for`), drained into
+  the bounded outbound queue. Every connection registers a `CancelSource` scope in
+  `RequestScopes` (key includes shard + connection identity); peer close/protocol
+  error/overflow/drain cancels connection scope work (active per-job cancel
+  source + queued job removal), skips queued events, runs `disconnect(state, ...)`
+  exactly once (bounded cleanup outside the cancelled token) and idempotently
+  removes registry/scope/Hub/buffer state. Bounded limits come from
+  `[server.limits]` (`ws_max_frame_bytes`/`ws_max_message_bytes`/`ws_max_queue_bytes`,
+  heartbeat from `sse_heartbeat_ms`; `0` disables the corresponding limit/heartbeat
+  literally): outbound queue overflow/backpressure closes with 1013, pending job/
+  connection caps backpressure-close or reject staging. `RealtimeRuntime.Live` is
+  wired in `Http.run` with a dedicated Poll loop and worker task;
+  `RuntimeDrainHooks` replaces `SseDrainHooks` in `Http.run`: on drain both
+  `SseRuntime` and `RealtimeRuntime` queue the typed `kardio.server_draining`
+  close/reconnect event (realtime text frame `{"event":"kardio.server_draining",
+  "reason":"server_draining","reconnect":true}`), stop new Hub subscriptions and
+  reject new upgrades/handshakes; `RuntimeDrain.Live` waits for realtime cleanup up
+  to `drain_ms` and force-closes remaining connections (close code 1012, cancels
+  in-flight work, flushes disconnect cleanup) before exit. `on_close`/telemetry for
+  the 101 exchange path come from the normal `Exchange.on_send` request events and
+  security headers.
+- **TLS / direct-dev WebSocket boundary.** `pkg/http` 0.0.24 `Outcome.Upgrade`
+  detaches a raw fd via `DetachedConn` without TLS session keys; TLS-session
+  upgrades are rejected by `pkg/http` itself. Kardio's supported boundary is a
+  reverse proxy terminating TLS and forwarding plaintext HTTP/1.1 to the app, so
+  the handshake stays on the reactor Exchange. `tls = "direct-dev"` handshakes are
+  explicitly rejected with 501 `websocket_tls_unsupported` (no silent upgrade);
+  direct-dev TLS WebSockets are documented unsupported in 0.0.24.
