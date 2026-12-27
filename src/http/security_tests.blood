@@ -1,0 +1,370 @@
+namespace kardio
+
+// Security baseline tests: Host/Origin allowlists, CSP nonce/security
+// headers, fail-closed CORS via pkg/http helpers, trusted-proxy derivation.
+
+priv fn se_empty_request() -> http.Request {
+    let empty: std.bytes.Bytes = std.bytes.Bytes.new()
+    let sp: std.bytes.Span = std.bytes.Span { off: 0u32, len: 0u32 }
+    let head: http.RequestHead = http.RequestHead {
+        method: http.Method.Get,
+        target: sp,
+        path_len: 0u32,
+        minor: 1u8,
+        headers: sp,
+        header_count: 0u32,
+        content_length: 0u64,
+        chunked: false,
+        keep_alive: false,
+    }
+    http.Request.from_wire(http.WireRequest { head, body: sp, trailers: sp }, move empty)
+}
+
+priv fn se_parse_request(raw: str) -> http.Request {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    rx.push_str(raw)
+    let scan: u64 = 0u64
+    match http.next_request(rx.view_of(), mut scan, rx.len()) {
+        http.Parsed.Whole { req } => http.Request.from_wire(req, move rx),
+        _ => {
+            assert false
+            se_empty_request()
+        },
+    }
+}
+
+priv fn se_body(res: TestResponse) -> str {
+    TestResponse.body_text(res) ?? ""
+}
+
+priv layer SecRoutes: Routes {
+    fn route_specs() -> Vec<RouteSpec> {
+        [
+            RouteSpec {
+                id: 1u64,
+                method: "GET",
+                kind: .Reply,
+                path: "/item",
+                pattern: "/item",
+                handler: "item",
+                middleware: [],
+                limits: RouteLimits {},
+            },
+            RouteSpec {
+                id: 2u64,
+                method: "POST",
+                kind: .Reply,
+                path: "/submit",
+                pattern: "/submit",
+                handler: "submit",
+                middleware: [],
+                limits: RouteLimits {},
+            },
+        ]
+    }
+
+    fn dispatch(route_id: u64, req: Request, _body: BodyState) -> HttpOutcome {
+        let _ = req
+        match route_id {
+            1u64 => HttpOutcome.Reply(Response.text(200u16, "ok")),
+            2u64 => HttpOutcome.Reply(Response.text(200u16, "handler-ran")),
+            _ => HttpOutcome.Reply(Response.problem(404u16, "not_found", "Not Found", "route not found")),
+        }
+    }
+}
+
+test "host allowlists derive per profile and reject spoofed hosts" {
+    let dev = default_security_settings()
+    assert host_header_allowed(dev, "localhost")
+    assert host_header_allowed(dev, "localhost:4000")
+    assert host_header_allowed(dev, "127.0.0.1:4000")
+    assert host_header_allowed(dev, "[::1]:8080")
+    assert host_header_allowed(dev, "LOCALHOST")
+    assert !host_header_allowed(dev, "evil.example")
+    assert !host_header_allowed(dev, "localhost.evil.com")
+    assert !host_header_allowed(dev, "")
+    assert !host_header_allowed(dev, "localhost:notaport")
+    assert !host_header_allowed(dev, "127.0.0.1@evil.example")
+    assert !host_header_allowed(dev, "localhost/path")
+
+    let prod = SecuritySettings {
+        profile: SecurityProfile.Prod,
+        base_url: "https://app.example.com",
+        bind: "127.0.0.1:4000",
+        memory_host: "localhost",
+        allowed_hosts: ["internal.example:8443"],
+    }
+    assert host_header_allowed(prod, "app.example.com")
+    assert host_header_allowed(prod, "APP.example.com:443")
+    assert host_header_allowed(prod, "internal.example:8443")
+    assert !host_header_allowed(prod, "internal.example:9999")
+    assert !host_header_allowed(prod, "localhost")
+    assert !host_header_allowed(prod, "127.0.0.1")
+    assert !host_header_allowed(prod, "evil.example")
+}
+
+test "origin allowlists validate unsafe methods and exempt safe methods" {
+    let dev = default_security_settings()
+    assert origin_header_allowed(dev, "http://127.0.0.1:4000", "POST")
+    assert origin_header_allowed(dev, "http://localhost:4000", "POST")
+    assert origin_header_allowed(dev, "http://localhost", "POST")
+    assert !origin_header_allowed(dev, "https://evil.example", "POST")
+    assert !origin_header_allowed(dev, "http://127.0.0.1:4000.evil.com", "POST")
+    assert !origin_header_allowed(dev, "null", "POST")
+    assert !origin_header_allowed(dev, "garbage", "POST")
+    assert origin_header_allowed(dev, "https://evil.example", "GET")
+    assert origin_header_allowed(dev, "https://evil.example", "HEAD")
+
+    let prod = SecuritySettings {
+        profile: SecurityProfile.Prod,
+        base_url: "https://app.example.com",
+        allowed_origins: ["https://admin.example.com"],
+    }
+    assert origin_header_allowed(prod, "https://app.example.com", "POST")
+    assert origin_header_allowed(prod, "https://app.example.com:443", "POST")
+    assert origin_header_allowed(prod, "https://admin.example.com", "DELETE")
+    assert !origin_header_allowed(prod, "http://app.example.com", "POST")
+    assert !origin_header_allowed(prod, "https://app.example.com:444", "POST")
+    assert !origin_header_allowed(prod, "https://evil.example", "POST")
+    assert origin_header_allowed(prod, "https://evil.example", "GET")
+}
+
+test "validate request headers rejects mismatched host and origin" {
+    let prod = SecuritySettings {
+        profile: SecurityProfile.Prod,
+        base_url: "https://app.example.com",
+        allowed_origins: ["https://app.example.com"],
+    }
+    let hreq_bad_host: http.Request = se_parse_request("POST /submit HTTP/1.1\r\nHost: evil.example\r\nOrigin: https://app.example.com\r\n\r\n")
+    let kreq_bad_host: Request = request_from_http(hreq_bad_host)
+    assert validate_request_headers(prod, kreq_bad_host) == RequestGate.RejectHost
+
+    let hreq_bad_origin: http.Request = se_parse_request("POST /submit HTTP/1.1\r\nHost: app.example.com\r\nOrigin: https://evil.example\r\n\r\n")
+    let kreq_bad_origin: Request = request_from_http(hreq_bad_origin)
+    assert validate_request_headers(prod, kreq_bad_origin) == RequestGate.RejectOrigin
+
+    let hreq_ok: http.Request = se_parse_request("POST /submit HTTP/1.1\r\nHost: app.example.com\r\nOrigin: https://app.example.com\r\n\r\n")
+    let kreq_ok: Request = request_from_http(hreq_ok)
+    assert validate_request_headers(prod, kreq_ok) == RequestGate.Allow
+
+    let hreq_safe: http.Request = se_parse_request("GET /item HTTP/1.1\r\nHost: app.example.com\r\nOrigin: https://evil.example\r\n\r\n")
+    let kreq_safe: Request = request_from_http(hreq_safe)
+    assert validate_request_headers(prod, kreq_safe) == RequestGate.Allow
+}
+
+test "csp nonce and security headers are deterministic per response" {
+    provide { Crypto.Memory, Security.Default } {
+        let h1: Vec<(str, str)> = Security.response_headers()
+        let h2: Vec<(str, str)> = Security.response_headers()
+        assert h1.len() == 5u64
+        assert h1[0].0 == CSP_HEADER
+        assert h1[1].0 == "X-Content-Type-Options"
+        assert h1[1].1 == "nosniff"
+        assert h1[2].0 == "X-Frame-Options"
+        assert h1[2].1 == "DENY"
+        assert h1[3].0 == "Referrer-Policy"
+        assert h1[3].1 == "strict-origin-when-cross-origin"
+        assert h1[4].0 == "Permissions-Policy"
+        let csp1: str = h1[0].1.clone()
+        let csp2: str = h2[0].1.clone()
+        assert csp1 != csp2
+        let n1: str = csp_nonce_from_header(csp1) ?? ""
+        let n2: str = csp_nonce_from_header(csp2) ?? ""
+        assert n1.len() >= 16u64
+        assert n2.len() >= 16u64
+        assert n1 != n2
+        assert csp1.contains("default-src 'self'")
+        assert csp1.contains("script-src 'self' 'nonce-")
+        assert csp1.contains("style-src 'self' 'nonce-")
+        assert csp1.contains("object-src 'none'")
+        assert csp1.contains("base-uri 'self'")
+        assert csp1.contains("frame-ancestors 'none'")
+        let script_nonce: str = "script-src 'self' 'nonce-"
+        script_nonce.push(n1)
+        script_nonce.push("'")
+        assert csp1.contains(script_nonce)
+        let style_nonce: str = "style-src 'self' 'nonce-"
+        style_nonce.push(n1)
+        style_nonce.push("'")
+        assert csp1.contains(style_nonce)
+        for pair in h1 {
+            assert pair.0 != "Strict-Transport-Security"
+        }
+
+        let off = SecuritySettings { csp: CspMode.Off }
+        let hoff: Vec<(str, str)> = build_security_headers(off, .Some("abcdefghijklmnop"))
+        assert hoff.len() == 4u64
+        assert hoff[0].0 == "X-Content-Type-Options"
+        for pair in hoff {
+            assert pair.0 != CSP_HEADER
+        }
+
+        let https = SecuritySettings { base_url: "https://app.example.com" }
+        let hhttps: Vec<(str, str)> = build_security_headers(https, .Some("abcdefghijklmnop"))
+        assert hhttps.len() == 6u64
+        assert hhttps[5].0 == "Strict-Transport-Security"
+        assert hhttps[5].1.contains("max-age=31536000")
+
+        assert csp_policy(.None) == "default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+        assert !csp_nonce_valid("short")
+        assert csp_nonce_valid("abcdefghijklmnop")
+    }
+}
+
+test "security headers apply to success and error responses" {
+    let prod = SecuritySettings {
+        profile: SecurityProfile.Prod,
+        base_url: "https://app.example.com",
+        allowed_origins: ["https://app.example.com"],
+    }
+    provide { SecRoutes, Crypto.Memory, Security.Custom(prod), Http.Memory } {
+        let ok: TestResponse = Http.call("POST", "/submit", [("Host", "app.example.com"), ("Origin", "https://app.example.com")], b"")
+        assert ok.status == 200u16
+        assert se_body(ok) == "handler-ran"
+        assert TestResponse.header(ok, "X-Content-Type-Options") == .Some("nosniff")
+        assert TestResponse.header(ok, "X-Frame-Options") == .Some("DENY")
+        assert TestResponse.header(ok, "Content-Security-Policy") is .Some(_)
+
+        let bad_host: TestResponse = Http.call("POST", "/submit", [("Host", "evil.example"), ("Origin", "https://app.example.com")], b"")
+        assert bad_host.status == 400u16
+        assert se_body(bad_host).contains("invalid_host")
+        assert !se_body(bad_host).contains("handler-ran")
+        assert TestResponse.header(bad_host, "X-Content-Type-Options") == .Some("nosniff")
+        assert TestResponse.header(bad_host, "Content-Security-Policy") is .Some(_)
+
+        let bad_origin: TestResponse = Http.call("POST", "/submit", [("Host", "app.example.com"), ("Origin", "https://evil.example")], b"")
+        assert bad_origin.status == 403u16
+        assert se_body(bad_origin).contains("invalid_origin")
+        assert !se_body(bad_origin).contains("handler-ran")
+        assert TestResponse.header(bad_origin, "Content-Security-Policy") is .Some(_)
+
+        let no_origin: TestResponse = Http.call("POST", "/submit", [("Host", "app.example.com")], b"")
+        assert no_origin.status == 200u16
+        assert se_body(no_origin) == "handler-ran"
+
+        let unknown: TestResponse = Http.call("GET", "/missing", [("Host", "app.example.com")], b"")
+        assert unknown.status == 404u16
+        assert TestResponse.header(unknown, "X-Content-Type-Options") == .Some("nosniff")
+        assert TestResponse.header(unknown, "Content-Security-Policy") is .Some(_)
+    }
+    provide { SecRoutes, Crypto.Memory, Security.Default, Http.Memory } {
+        let dev_ok: TestResponse = Http.call("GET", "/item", [], b"")
+        assert dev_ok.status == 200u16
+        assert TestResponse.header(dev_ok, "X-Content-Type-Options") == .Some("nosniff")
+        let dev_bad: TestResponse = Http.call("GET", "/item", [("Host", "evil.example")], b"")
+        assert dev_bad.status == 400u16
+        assert se_body(dev_bad).contains("invalid_host")
+    }
+}
+
+test "cors denies by default allows explicit origins and never emits wildcard" {
+    let default_cfg = cors_config_for(default_security_settings())
+    assert default_cfg.allow_origins.is_empty()
+    let wild_cfg = cors_config_for(SecuritySettings { allowed_origins: ["*"] })
+    assert wild_cfg.allow_origins.is_empty()
+    let mixed = cors_config_for(SecuritySettings {
+        allowed_origins: ["*", "https://app.example.com", "https://app.example.com", "not-an-origin"],
+    })
+    assert mixed.allow_origins == ["https://app.example.com"]
+    assert normalize_origin("*") is Option.None
+
+    provide { SecRoutes, Crypto.Memory, Security.Default, Http.Memory } {
+        let no_origin: TestResponse = Http.call("GET", "/item", [], b"")
+        assert no_origin.status == 200u16
+        assert TestResponse.header(no_origin, "Access-Control-Allow-Origin") is .None
+        let disallowed: TestResponse = Http.call("GET", "/item", [("Origin", "https://evil.example")], b"")
+        assert disallowed.status == 200u16
+        assert TestResponse.header(disallowed, "Access-Control-Allow-Origin") is .None
+        let pre: TestResponse = Http.call("OPTIONS", "/item", [("Origin", "https://evil.example"), ("Access-Control-Request-Method", "POST")], b"")
+        assert pre.status == 204u16
+        assert TestResponse.header(pre, "Access-Control-Allow-Origin") is .None
+    }
+
+    let settings = SecuritySettings { allowed_origins: ["https://app.example.com"] }
+    provide { SecRoutes, Crypto.Memory, Security.Custom(settings), Http.Memory } {
+        let actual: TestResponse = Http.call("GET", "/item", [("Origin", "https://app.example.com")], b"")
+        assert actual.status == 200u16
+        assert TestResponse.header(actual, "Access-Control-Allow-Origin") == .Some("https://app.example.com")
+        assert TestResponse.header(actual, "Access-Control-Allow-Credentials") == .Some("true")
+        let vary: str = TestResponse.header(actual, "Vary") ?? ""
+        assert vary.contains("Origin")
+        for pair in actual.headers {
+            if pair.0.eq_ignore_ascii_case("Access-Control-Allow-Origin") {
+                assert pair.1 != "*"
+            }
+        }
+
+        let pre: TestResponse = Http.call("OPTIONS", "/item", [("Origin", "https://app.example.com"), ("Access-Control-Request-Method", "POST"), ("Access-Control-Request-Headers", "Authorization")], b"")
+        assert pre.status == 204u16
+        assert TestResponse.header(pre, "Access-Control-Allow-Origin") == .Some("https://app.example.com")
+        let methods: str = TestResponse.header(pre, "Access-Control-Allow-Methods") ?? ""
+        assert methods.contains("POST")
+        let headers: str = TestResponse.header(pre, "Access-Control-Allow-Headers") ?? ""
+        assert headers.contains("Authorization")
+        let pre_vary: str = TestResponse.header(pre, "Vary") ?? ""
+        assert pre_vary.contains("Origin")
+
+        let evil: TestResponse = Http.call("GET", "/item", [("Origin", "https://evil.example")], b"")
+        assert TestResponse.header(evil, "Access-Control-Allow-Origin") is .None
+        let evil_vary: str = TestResponse.header(evil, "Vary") ?? ""
+        assert evil_vary.contains("Origin")
+        let evil_pre: TestResponse = Http.call("OPTIONS", "/item", [("Origin", "https://evil.example"), ("Access-Control-Request-Method", "POST")], b"")
+        assert evil_pre.status == 204u16
+        assert TestResponse.header(evil_pre, "Access-Control-Allow-Origin") is .None
+        assert TestResponse.header(evil_pre, "Access-Control-Allow-Methods") is .None
+
+        let missing: TestResponse = Http.call("GET", "/missing", [("Origin", "https://app.example.com")], b"")
+        assert missing.status == 404u16
+        assert TestResponse.header(missing, "Access-Control-Allow-Origin") == .Some("https://app.example.com")
+    }
+}
+
+test "trusted proxies gate forwarded headers and derive rightmost untrusted hop" {
+    let empty = default_security_settings()
+    assert !peer_is_trusted_proxy(empty, "10.0.0.5")
+    let cfg = SecuritySettings {
+        trusted_proxy_cidrs: ["10.0.0.0/8", "192.168.1.0/24", "fd00::/8", "bogus", "10.0.0.0/99"],
+        base_url: "http://127.0.0.1:4000",
+    }
+    assert peer_is_trusted_proxy(cfg, "10.0.0.5")
+    assert peer_is_trusted_proxy(cfg, "10.255.255.255")
+    assert !peer_is_trusted_proxy(cfg, "11.0.0.1")
+    assert peer_is_trusted_proxy(cfg, "192.168.1.7")
+    assert !peer_is_trusted_proxy(cfg, "192.168.2.7")
+    assert peer_is_trusted_proxy(cfg, "fd00::1")
+    assert !peer_is_trusted_proxy(cfg, "fe80::1")
+    assert !peer_is_trusted_proxy(cfg, "not-an-ip")
+    assert !peer_is_trusted_proxy(cfg, "")
+
+    let untrusted = derive_client_info(cfg, .Some("203.0.113.5"), .Some("198.51.100.1"), .Some("https"))
+    assert untrusted.ip == .Some("203.0.113.5")
+    assert untrusted.scheme == "http"
+    assert !untrusted.forwarded_trusted
+
+    let trusted = derive_client_info(cfg, .Some("10.0.0.5"), .Some("203.0.113.9, 10.0.0.5"), .Some("https"))
+    assert trusted.ip == .Some("203.0.113.9")
+    assert trusted.scheme == "https"
+    assert trusted.forwarded_trusted
+
+    let multi = derive_client_info(cfg, .Some("10.0.0.5"), .Some("198.51.100.7, 203.0.113.9, 10.0.0.5"), .None)
+    assert multi.ip == .Some("203.0.113.9")
+    let all_trusted = derive_client_info(cfg, .Some("10.0.0.5"), .Some("10.0.0.7, 10.0.0.5"), .None)
+    assert all_trusted.ip == .Some("10.0.0.7")
+    let bad_for = derive_client_info(cfg, .Some("10.0.0.5"), .Some("garbage, 10.0.0.5"), .None)
+    assert bad_for.ip == .Some("10.0.0.5")
+    assert !bad_for.forwarded_trusted
+    let bad_proto = derive_client_info(cfg, .Some("10.0.0.5"), .None, .Some("ftp"))
+    assert bad_proto.scheme == "http"
+    assert !bad_proto.forwarded_trusted
+
+    let hreq: http.Request = se_parse_request("GET /item HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 203.0.113.9\r\nX-Forwarded-Proto: https\r\n\r\n")
+    let kreq: Request = request_from_http(hreq)
+    let info = client_info_for_request(cfg, kreq, .Some("10.0.0.5"))
+    assert info.ip == .Some("203.0.113.9")
+    assert info.scheme == "https"
+    assert info.forwarded_trusted
+    let ignored = client_info_for_request(cfg, kreq, .None)
+    assert ignored.ip is .None
+    assert ignored.scheme == "http"
+    assert !ignored.forwarded_trusted
+}

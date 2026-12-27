@@ -262,6 +262,22 @@ pub fn Request.method(req: Request) -> str {
     http.method_name(req.inner.method())
 }
 
+/// `pkg/http` header/framing projection for helpers that take
+/// `(http.WireRequest, [u8])` (CORS, header parsing helpers).
+pub fn Request.wire(req: Request) -> http.WireRequest {
+    http.WireRequest {
+        head: req.inner.head,
+        body: req.inner.body_span,
+        trailers: req.inner.trailers,
+    }
+}
+
+/// Borrowed receive-buffer view for `pkg/http` helpers; valid only for the
+/// current exchange call.
+pub fn Request.rx_view(req: Request) -> [u8] from { req } {
+    req.inner.rx.view_of()
+}
+
 /// Raw request path bytes borrowed from the request buffer (no copy).
 pub fn Request.path_bytes(req: Request) -> [u8] from { req } {
     req.inner.path()
@@ -463,6 +479,60 @@ pub fn outcome_to_http(move outcome: HttpOutcome) -> http.Outcome {
     match move outcome {
         HttpOutcome.Reply(res) => http.Outcome.Reply(response_to_http(move res)),
         HttpOutcome.Abort => http.Outcome.Abort,
+    }
+}
+
+priv fn response_header_line(line: str) -> Option<(str, str)> {
+    let trimmed: str = line.trim().clone()
+    if trimmed.len() == 0u64 {
+        return .None
+    }
+    let colon = try {
+        (trimmed.find(":")?, true)
+    } catch {
+        std.NotFound { .. } => (0u64, false),
+    }
+    if !colon.1 || colon.0 == 0u64 || colon.0 + 1u64 > trimmed.len() {
+        return .None
+    }
+    let at: u64 = colon.0
+    let name: str = trimmed[0..at].trim().clone()
+    let value: str = trimmed[at + 1u64..].trim().clone()
+    if name.len() == 0u64 {
+        return .None
+    }
+    .Some((name, value))
+}
+
+/// Translates a `pkg/http` response back into a Kardio response (inverse of
+/// `response_to_http`, used after pkg/http header helpers such as CORS).
+pub fn response_from_http(move r: http.Response) -> Response {
+    let http.Response { status, content_type, headers, body } = move r
+    let current_ct: str = content_type
+    let pairs: Vec<(str, str)> = []
+    for line in headers.lines() {
+        match response_header_line(line) {
+            .Some(pair) => {
+                if pair.0.eq_ignore_ascii_case("content-type") {
+                    current_ct = pair.1
+                } else {
+                    pairs.push(pair)
+                }
+            },
+            .None => (),
+        }
+    }
+    let kbody: ResponseBody = match move body {
+        http.Body.Empty => ResponseBody.Empty,
+        http.Body.SizedEmpty(_) => ResponseBody.Empty,
+        http.Body.Text(text) => ResponseBody.Text(move text),
+        http.Body.Bytes(bytes) => ResponseBody.Bytes(move bytes),
+    }
+    Response {
+        status,
+        content_type: current_ct,
+        headers: move pairs,
+        body: move kbody,
     }
 }
 

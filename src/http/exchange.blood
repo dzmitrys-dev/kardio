@@ -68,19 +68,67 @@ priv fn exchange_register_routes(mut b: http.RouterBuilder) needs { Routes } fai
     }
 }
 
+/// Early `check_head` gate: Host/unsafe-Origin allowlist validation and
+/// fail-closed CORS preflight before body buffering or worker dispatch.
+/// Rejections become canonical problem responses (security headers are added
+/// by `on_send`).
+priv fn exchange_check_head(
+    meta: http.RequestMeta,
+    req: http.Request,
+) -> http.ExchangeHeadVerdict needs { Security } {
+    let _ = meta
+    let settings: SecuritySettings = Security.settings()
+    let kreq: Request = request_from_http(req)
+    match validate_request_headers(settings, kreq) {
+        RequestGate.RejectHost => {
+            return http.ExchangeHeadVerdict.Reply(response_to_http(host_rejected_response(
+                settings.profile.problem_profile(),
+            )))
+        },
+        RequestGate.RejectOrigin => {
+            return http.ExchangeHeadVerdict.Reply(response_to_http(origin_rejected_response(
+                settings.profile.problem_profile(),
+            )))
+        },
+        RequestGate.Allow => (),
+    }
+    match cors_preflight_response(kreq, Security.cors_config()) {
+        .Some(kres) => http.ExchangeHeadVerdict.Reply(response_to_http(move kres)),
+        .None => http.ExchangeHeadVerdict.Proceed,
+    }
+}
+
+/// Pre-send hook shared by every response path: deterministic security
+/// headers with a fresh per-response CSP nonce (never overwriting existing
+/// handler headers) and the `X-Request-ID` hook field.
+priv fn exchange_on_send(meta: http.RequestMeta, mut head: http.ResponseHead) needs { Security } {
+    apply_security_headers_to_head(mut head, Security.response_headers())
+    if !head.headers.contains("X-Request-ID") && meta.request_id > 0u64 {
+        let value: str = "req-"
+        std.text.push_u64(mut value, meta.request_id)
+        head.headers.set("X-Request-ID", value) ?? ()
+    }
+}
+
 /// Dispatches one matched request inline on the reactor thread through
 /// `kardio.Routes` and translates the outcome back to `pkg/http`.
 priv fn exchange_handle_inline(
     meta: http.RequestMeta,
     mut req: http.Request,
     body: http.CompletedBody,
-) -> http.Outcome needs { Routes } {
+) -> http.Outcome needs { Routes, Security } {
     if meta.match_status == 405u16 {
         let allow: str = req.allow.clone()
-        return http.Outcome.Reply(http.Response.wrong_method(allow))
+        let kreq_early: Request = request_from_http(req)
+        let res: http.Response = http.Response.wrong_method(allow)
+        http.apply_cors(Request.wire(kreq_early), Request.rx_view(kreq_early), mut res, Security.cors_config())
+        return http.Outcome.Reply(res)
     }
     if meta.match_status == 404u16 || meta.route_id == http.NO_ROUTE {
-        return http.Outcome.Reply(http.Response.status(404u16))
+        let kreq_early: Request = request_from_http(req)
+        let res: http.Response = http.Response.status(404u16)
+        http.apply_cors(Request.wire(kreq_early), Request.rx_view(kreq_early), mut res, Security.cors_config())
+        return http.Outcome.Reply(res)
     }
     // Move the request's owning buffers into a local `http.Request` for the
     // dispatch call (kardio.Request borrows it read-only) and restore them
@@ -100,10 +148,16 @@ priv fn exchange_handle_inline(
         pattern: move held_pattern,
         rx: move held_rx,
     }
-    let outcome: HttpOutcome = {
+    let secured: HttpOutcome = {
         let kreq: Request = request_from_http(local)
         let kbody: BodyState = body_state_from_completed(body)
-        Routes.dispatch(meta.route_id.to_u64(), kreq, kbody)
+        let route_id: u64 = meta.route_id.to_u64()
+        let dispatched: HttpOutcome = run_builtin_pipeline(
+            kreq,
+            default_pipeline_hooks(),
+            { r => Routes.dispatch(route_id, r, kbody.clone()) },
+        )
+        apply_cors_to_outcome(kreq, move dispatched, Security.cors_config())
     }
     let http.Request {
         head: _,
@@ -120,23 +174,29 @@ priv fn exchange_handle_inline(
     req.allow = move allow
     req.pattern = move pattern
     req.rx = move rx
-    outcome_to_http(move outcome)
+    outcome_to_http(move secured)
 }
 
 /// Per-reactor `pkg/http.Exchange` layer translating compiled
 /// `kardio.Routes` route specs and Kardio request/response wrappers to
 /// `pkg/http`. Non-shareable: one instance is provided per reactor/worker
 /// scope, never stored in shared state.
-pub layer HttpExchange: http.Exchange needs { Routes } {
+pub layer HttpExchange: http.Exchange needs { Routes, Security } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         exchange_register_routes(mut b)?
+    }
+
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        exchange_check_head(meta, req)
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
         exchange_handle_inline(meta, mut req, body)
     }
 
-    fn on_send(_meta: http.RequestMeta, mut _head: http.ResponseHead) {}
+    fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
+        exchange_on_send(meta, mut head)
+    }
 
     fn on_close(_meta: http.RequestMeta, _reason: http.StreamCloseReason) {}
 }
@@ -144,10 +204,15 @@ pub layer HttpExchange: http.Exchange needs { Routes } {
 /// Per-shard exchange layer carrying the logical shard id used by request
 /// scope keys (and per-shard runtime wiring). Still one non-shareable
 /// instance per reactor; never stored in shared state.
-pub layer HttpExchange.Shard(shard_id: u64): http.Exchange needs { Routes, RequestScopes } {
+pub layer HttpExchange.Shard(shard_id: u64): http.Exchange needs { Routes, RequestScopes, Security } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let _ = shard_id
         exchange_register_routes(mut b)?
+    }
+
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        let _ = shard_id
+        exchange_check_head(meta, req)
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
@@ -155,7 +220,8 @@ pub layer HttpExchange.Shard(shard_id: u64): http.Exchange needs { Routes, Reque
         exchange_handle_inline(meta, mut req, body)
     }
 
-    fn on_send(meta: http.RequestMeta, mut _head: http.ResponseHead) {
+    fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
+        exchange_on_send(meta, mut head)
         let key: RequestKey = RequestKey.for_request(shard_id, meta.conn_id, meta)
         let _ = RequestScopes.remove(key)
     }
@@ -168,11 +234,12 @@ pub layer HttpExchange.Shard(shard_id: u64): http.Exchange needs { Routes, Reque
 
 /// Shareable worker handler invoked on broker workers: runs the same
 /// `kardio.Routes.dispatch` pipeline through the `HttpExchange` wrappers.
-pub layer HttpWorkerHandler: http.WorkerHandler needs { Routes } {
+pub layer HttpWorkerHandler: http.WorkerHandler needs { Routes, Security } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
         let kreq: Request = request_from_http(req)
         let kbody: BodyState = body_state_from_completed(body)
         let outcome: HttpOutcome = Routes.dispatch(meta.route_id.to_u64(), kreq, kbody)
-        outcome_to_http(move outcome)
+        let secured: HttpOutcome = apply_cors_to_outcome(kreq, move outcome, Security.cors_config())
+        outcome_to_http(move secured)
     }
 }

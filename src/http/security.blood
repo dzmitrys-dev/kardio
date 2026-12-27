@@ -1,0 +1,1099 @@
+namespace kardio
+
+/// Content-Security-Policy mode (`[security] csp` in `kardio.toml`).
+@derive(Copy, Show, Eq)
+pub enum CspMode {
+    Nonce,
+    Off,
+}
+
+/// Effective security profile controlling allowlist derivation and fail-closed
+/// defaults. Unknown names resolve to production.
+@derive(Copy, Show, Eq)
+pub enum SecurityProfile {
+    Dev,
+    Test,
+    Prod,
+}
+
+/// Resolve a profile name (`dev`/`test`/`prod`); unknown names fail closed to
+/// production.
+pub fn security_profile_from_name(name: str) -> SecurityProfile {
+    let text: str = std.text.ascii_lower_str(name.trim())
+    if text == "dev" || text == "development" {
+        SecurityProfile.Dev
+    } else if text == "test" {
+        SecurityProfile.Test
+    } else {
+        SecurityProfile.Prod
+    }
+}
+
+/// Maps a security profile onto the shared problem-response sanitization
+/// profile (`Test` behaves production-like).
+pub fn SecurityProfile.problem_profile(profile: SecurityProfile) -> ProblemProfile {
+    match profile {
+        SecurityProfile.Dev => ProblemProfile.Dev,
+        SecurityProfile.Test => ProblemProfile.Test,
+        SecurityProfile.Prod => ProblemProfile.Prod,
+    }
+}
+
+/// Security settings supplied by the configuration resolver (Plan 02-13)
+/// through the `Security` service; defaults are safe and fail closed.
+@derive(Show, Eq)
+pub struct SecuritySettings {
+    pub csp: CspMode = CspMode.Nonce,
+    pub cookie_secure: bool = true,
+    pub csrf: str = "token_origin",
+    pub allowed_hosts: Vec<str> = [],
+    pub allowed_origins: Vec<str> = [],
+    pub trusted_proxy_cidrs: Vec<str> = [],
+    pub base_url: str = "http://127.0.0.1:4000",
+    pub bind: str = "127.0.0.1:4000",
+    pub memory_host: str = "localhost",
+    pub tls: str = "proxy",
+    pub profile: SecurityProfile = SecurityProfile.Test,
+}
+
+/// Safe default security settings (production-like profile, nonce CSP,
+/// secure cookies, deny-by-default allowlists and empty trusted proxies).
+pub fn default_security_settings() -> SecuritySettings {
+    SecuritySettings {}
+}
+
+pub const CSP_HEADER: str = "Content-Security-Policy"
+pub const CSP_NONCE_BYTES: u64 = 16u64
+pub const PERMISSIONS_POLICY_VALUE: str = "camera=(), microphone=(), geolocation=(), payment=()"
+pub const HSTS_VALUE: str = "max-age=31536000; includeSubDomains"
+
+/// `Security` shareable service consumed by the Exchange/security middleware.
+/// Layer implementations supply settings and per-response values; the default
+/// layer is safe for tests and standalone memory pipelines.
+pub shareable service Security default Security.Default {
+    fn settings() -> SecuritySettings
+    /// Fresh per-response CSPRNG nonce (128 bits, URL-safe base64), or `None`
+    /// when `csp = "off"` or the random source is unavailable.
+    fn csp_nonce() -> Option<str>
+    /// Deterministic security response headers for one response (CSP with a
+    /// fresh nonce, nosniff, frame, referrer, permissions, and HSTS only on
+    /// HTTPS transports).
+    fn response_headers() -> Vec<(str, str)>
+    /// Fail-closed CORS configuration built from the explicit allowlist.
+    fn cors_config() -> http.CorsConfig
+}
+
+priv fn security_find(text: str, needle: str) -> Option<u64> {
+    let found = try {
+        (text.find(needle)?, true)
+    } catch {
+        std.NotFound { .. } => (0u64, false),
+    }
+    if found.1 { .Some(found.0) } else { .None }
+}
+
+priv fn security_parse_u64(text: str) -> Option<u64> {
+    let parsed = try {
+        (std.num.parse_u64(text)?, true)
+    } catch {
+        std.Malformed { .. } => (0u64, false),
+        std.Overflow { .. } => (0u64, false),
+    }
+    if parsed.1 { .Some(parsed.0) } else { .None }
+}
+
+priv fn security_lower(text: str) -> str {
+    std.text.ascii_lower_str(text)
+}
+
+/// Remote endpoint part of a Host header or allowlist entry.
+@derive(Show, Eq)
+pub struct HostPort {
+    pub host: str,
+    pub port: Option<u16>,
+}
+
+priv fn security_port_valid(text: str) -> Option<u16> {
+    if text.len() == 0u64 || text.len() > 5u64 {
+        return .None
+    }
+    match security_parse_u64(text) {
+        .Some(n) => {
+            if n == 0u64 || n > 65535u64 {
+                .None
+            } else {
+                .Some(n.to_u16())
+            }
+        },
+        .None => .None,
+    }
+}
+
+/// Parses a `host[:port]` authority (bracketed IPv6 supported) into a
+/// normalized lowercase host and optional port. Rejects whitespace, control
+/// bytes, path/query/userinfo delimiters, and invalid ports.
+pub fn parse_host_authority(raw: str) -> Option<HostPort> {
+    let text: str = raw.trim().clone()
+    if text.len() == 0u64 || text.len() > 255u64 {
+        return .None
+    }
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        if b <= 32u8 || b >= 127u8 || b == '/' || b == '\\' || b == '@' || b == '?' || b == '#'
+            || b == ',' || b == ';' {
+            return .None
+        }
+    }
+    if text.starts_with("[") {
+        let close_opt: Option<u64> = security_find(text, "]")
+        let close: u64 = match close_opt {
+            .Some(i) => i,
+            .None => return .None,
+        }
+        let inner: str = text[1..close].clone()
+        if inner.len() == 0u64 {
+            return .None
+        }
+        for i in 0..inner.len() {
+            let b: u8 = inner.byte(i)
+            if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+                || b == ':' || b == '.') {
+                return .None
+            }
+        }
+        let rest: str = text[close + 1u64..].clone()
+        let port: Option<u16> = .None
+        if rest.len() > 0u64 {
+            if !rest.starts_with(":") {
+                return .None
+            }
+            match security_port_valid(rest[1..].clone()) {
+                .Some(p) => port = .Some(p),
+                .None => return .None,
+            }
+        }
+        let normalized: str = "["
+        normalized.push(security_lower(inner))
+        normalized.push("]")
+        return .Some(HostPort { host: normalized, port })
+    }
+    let colons: u64 = 0u64
+    for i in 0..text.len() {
+        if text.byte(i) == ':' {
+            colons += 1u64
+        }
+    }
+    if colons > 1u64 {
+        return .None
+    }
+    let host_part: str = text.clone()
+    let port: Option<u16> = .None
+    if colons == 1u64 {
+        let at: u64 = match security_find(text, ":") {
+            .Some(i) => i,
+            .None => text.len(),
+        }
+        host_part = text[0..at].clone()
+        match security_port_valid(text[at + 1u64..].clone()) {
+            .Some(p) => port = .Some(p),
+            .None => return .None,
+        }
+    }
+    if host_part.len() == 0u64 || host_part.len() > 253u64 {
+        return .None
+    }
+    let lower: str = security_lower(host_part)
+    for i in 0..lower.len() {
+        let b: u8 = lower.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '.' || b == '-' || b == '_') {
+            return .None
+        }
+    }
+    .Some(HostPort { host: lower, port })
+}
+
+/// Normalizes a serialized web origin (`scheme://host[:port]`) to lowercase
+/// with default ports removed; rejects paths, userinfo, wildcard and `null`.
+pub fn normalize_origin(raw: str) -> Option<str> {
+    let text: str = security_lower(raw.trim())
+    if text.len() == 0u64 || text == "null" {
+        return .None
+    }
+    let sep: u64 = match security_find(text, "://") {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    let scheme: str = text[0..sep].clone()
+    if scheme != "http" && scheme != "https" {
+        return .None
+    }
+    let rest: str = text[sep + 3u64..].clone()
+    if rest.len() == 0u64 || rest.contains("/") || rest.contains("?") || rest.contains("#") {
+        return .None
+    }
+    let parsed: HostPort = match parse_host_authority(rest) {
+        .Some(hp) => hp,
+        .None => return .None,
+    }
+    let port: Option<u16> = match parsed.port {
+        .Some(p) => {
+            if (scheme == "http" && p == 80u16) || (scheme == "https" && p == 443u16) {
+                .None
+            } else {
+                .Some(p)
+            }
+        },
+        .None => .None,
+    }
+    let out: str = scheme
+    out.push("://")
+    out.push(parsed.host)
+    match port {
+        .Some(p) => {
+            out.push(":")
+            std.text.push_u64(mut out, p.to_u64())
+        },
+        .None => (),
+    }
+    .Some(out)
+}
+
+/// Origins from an absolute URL (`scheme://authority[/...]`).
+pub fn origin_of_url(url: str) -> Option<str> {
+    let text: str = url.trim().clone()
+    let sep: u64 = match security_find(text, "://") {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    let scheme: str = security_lower(text[0..sep].clone())
+    if scheme != "http" && scheme != "https" {
+        return .None
+    }
+    let rest: str = text[sep + 3u64..].clone()
+    let end: u64 = rest.len()
+    for i in 0..rest.len() {
+        let b: u8 = rest.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            end = i
+            break
+        }
+    }
+    if end == 0u64 {
+        return .None
+    }
+    let candidate: str = scheme
+    candidate.push("://")
+    candidate.push(rest[0..end].clone())
+    normalize_origin(candidate)
+}
+
+priv fn security_origin_authority(origin: str) -> Option<HostPort> {
+    let sep: u64 = match security_find(origin, "://") {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    parse_host_authority(origin[sep + 3u64..].clone())
+}
+
+priv fn security_origin_scheme(origin: str) -> str {
+    match security_find(origin, "://") {
+        .Some(i) => security_lower(origin[0..i].clone()),
+        .None => "http",
+    }
+}
+
+/// One host allowlist entry; a port, when present, must match the request
+/// Host port exactly.
+@derive(Show, Eq)
+priv struct HostRule {
+    host: str,
+    port: Option<u16>,
+}
+
+priv fn security_add_host_rule(mut rules: Vec<HostRule>, raw: str, keep_port: bool) {
+    match parse_host_authority(raw) {
+        .Some(hp) => {
+            let rule: HostRule = HostRule {
+                host: hp.host.clone(),
+                port: if keep_port { hp.port } else { .None },
+            }
+            for r in rules {
+                if r.host == rule.host && r.port == rule.port {
+                    return
+                }
+            }
+            rules.push(rule)
+        },
+        .None => (),
+    }
+}
+
+priv fn security_host_is_loopback(host: str) -> bool {
+    host == "localhost" || host == "127.0.0.1" || host == "[::1]" || host == "::1"
+}
+
+/// Derived + explicit Host allowlist. Dev/test derive from `base_url`, `bind`
+/// and the in-memory test host (plus loopback aliases); production uses
+/// `base_url` plus the explicit `allowed_hosts` list only.
+pub fn host_allowlist(settings: SecuritySettings) -> Vec<HostRule> {
+    let rules: Vec<HostRule> = []
+    for raw in settings.allowed_hosts {
+        security_add_host_rule(mut rules, raw, true)
+    }
+    match origin_of_url(settings.base_url) {
+        .Some(origin) => match security_origin_authority(origin) {
+            .Some(hp) => security_add_host_rule(mut rules, hp.host, false),
+            .None => (),
+        },
+        .None => (),
+    }
+    if settings.profile != SecurityProfile.Prod {
+        match parse_host_authority(settings.bind) {
+            .Some(hp) => {
+                if hp.host != "0.0.0.0" && hp.host != "[::]" {
+                    security_add_host_rule(mut rules, hp.host, false)
+                }
+            },
+            .None => (),
+        }
+        security_add_host_rule(mut rules, settings.memory_host, false)
+        let loopback: bool = security_host_is_loopback(settings.memory_host)
+            || security_host_is_loopback(settings.base_url)
+        if loopback {
+            security_add_host_rule(mut rules, "localhost", false)
+            security_add_host_rule(mut rules, "127.0.0.1", false)
+            security_add_host_rule(mut rules, "[::1]", false)
+        }
+    }
+    rules
+}
+
+/// Whether a `Host` header value matches the effective allowlist
+/// (case-insensitive, normalized port handling).
+pub fn host_header_allowed(settings: SecuritySettings, host_header: str) -> bool {
+    let candidate: HostPort = match parse_host_authority(host_header) {
+        .Some(hp) => hp,
+        .None => return false,
+    }
+    let rules: Vec<HostRule> = host_allowlist(settings)
+    for r in rules {
+        if r.host != candidate.host {
+            continue
+        }
+        match r.port {
+            .Some(p) => match candidate.port {
+                .Some(cp) => if cp == p { return true },
+                .None => (),
+            },
+            .None => return true,
+        }
+    }
+    false
+}
+
+priv fn security_add_origin(mut out: Vec<str>, candidate: str) {
+    match normalize_origin(candidate) {
+        .Some(norm) => {
+            if !out.contains(norm.clone()) {
+                out.push(norm)
+            }
+        },
+        .None => (),
+    }
+}
+
+priv fn security_add_origin_for_host(
+    mut out: Vec<str>,
+    scheme: str,
+    host: str,
+    port: Option<u16>,
+) {
+    let base: str = scheme.clone()
+    base.push("://")
+    base.push(host)
+    security_add_origin(mut out, base)
+    match port {
+        .Some(p) => {
+            let with_port: str = base.clone()
+            with_port.push(":")
+            std.text.push_u64(mut with_port, p.to_u64())
+            security_add_origin(mut out, with_port)
+        },
+        .None => (),
+    }
+}
+
+/// Effective Origin allowlist: explicit `allowed_origins`, the `base_url`
+/// origin, and in dev/test origins derived from `bind` and the in-memory test
+/// host. Wildcards and malformed entries are dropped.
+pub fn origin_allowlist(settings: SecuritySettings) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in settings.allowed_origins {
+        security_add_origin(mut out, raw)
+    }
+    match origin_of_url(settings.base_url) {
+        .Some(origin) => security_add_origin(mut out, origin),
+        .None => (),
+    }
+    if settings.profile != SecurityProfile.Prod {
+        let bind: Option<HostPort> = parse_host_authority(settings.bind)
+        let bind_port: Option<u16> = match bind {
+            .Some(hp) => hp.port,
+            .None => .None,
+        }
+        match bind {
+            .Some(hp) => {
+                if hp.host != "0.0.0.0" && hp.host != "[::]" {
+                    security_add_origin_for_host(mut out, "http", hp.host, bind_port)
+                }
+            },
+            .None => (),
+        }
+        security_add_origin_for_host(mut out, "http", settings.memory_host, bind_port)
+        if security_host_is_loopback(settings.memory_host)
+            || security_host_is_loopback(settings.base_url)
+        {
+            security_add_origin_for_host(mut out, "http", "localhost", bind_port)
+            security_add_origin_for_host(mut out, "http", "127.0.0.1", bind_port)
+            security_add_origin_for_host(mut out, "http", "[::1]", bind_port)
+        }
+    }
+    out
+}
+
+/// Whether `method` is unsafe (state-changing) and therefore subject to
+/// Origin validation (safe methods are exempt; CSRF token rules arrive in
+/// Plan 02-11).
+pub fn method_requires_origin(method: str) -> bool {
+    method.eq_ignore_ascii_case("POST")
+        || method.eq_ignore_ascii_case("PUT")
+        || method.eq_ignore_ascii_case("PATCH")
+        || method.eq_ignore_ascii_case("DELETE")
+}
+
+/// Validates the `Origin` header baseline: absent or safe methods pass;
+/// present unsafe-method origins must exactly match the allowlist (including
+/// same-origin `base_url`); `null` and malformed origins are rejected.
+pub fn origin_header_allowed(settings: SecuritySettings, origin_header: str, method: str) -> bool {
+    if !method_requires_origin(method) {
+        return true
+    }
+    let normalized: str = match normalize_origin(origin_header) {
+        .Some(n) => n,
+        .None => return false,
+    }
+    let allowed: Vec<str> = origin_allowlist(settings)
+    allowed.contains(normalized)
+}
+
+/// Result of the early request-header gate in `Exchange.check_head`.
+@derive(Copy, Show, Eq)
+pub enum RequestGate {
+    Allow,
+    RejectHost,
+    RejectOrigin,
+}
+
+/// Early Host + unsafe-method Origin validation (`check_head`); runs before
+/// body buffering/worker dispatch.
+pub fn validate_request_headers(settings: SecuritySettings, req: Request) -> RequestGate {
+    match Request.header(req, "Host") {
+        .Some(host) => {
+            if !host_header_allowed(settings, host) {
+                return RequestGate.RejectHost
+            }
+        },
+        .None => return RequestGate.RejectHost,
+    }
+    match Request.header(req, "Origin") {
+        .Some(origin) => {
+            if !origin_header_allowed(settings, origin, Request.method(req)) {
+                return RequestGate.RejectOrigin
+            }
+        },
+        .None => (),
+    }
+    RequestGate.Allow
+}
+
+/// Deterministic 400 problem response for a missing/disallowed Host header.
+pub fn host_rejected_response(profile: ProblemProfile) -> Response {
+    problem_response_for_mapping(
+        profile,
+        "kardio.HostRejected",
+        400u16,
+        "invalid_host",
+        "host header is not allowed",
+        .None,
+        .None,
+        .None,
+        .None,
+        .Some("configure [app] base_url or [server] allowed_hosts"),
+    )
+}
+
+/// Deterministic 403 problem response for a cross-origin unsafe request.
+pub fn origin_rejected_response(profile: ProblemProfile) -> Response {
+    problem_response_for_mapping(
+        profile,
+        "kardio.OriginRejected",
+        403u16,
+        "invalid_origin",
+        "origin is not allowed",
+        .None,
+        .None,
+        .None,
+        .None,
+        .Some("add the origin to [server] allowed_origins or use [app] base_url"),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Trusted proxy / client IP and scheme derivation.
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Show, Eq)
+priv enum IpFamily {
+    V4,
+    V6,
+}
+
+@derive(Copy, Show, Eq)
+priv struct CidrRule {
+    family: IpFamily,
+    prefix: u8,
+    v4: u32,
+    hi: u64,
+    lo: u64,
+}
+
+priv fn security_mask_v4(addr: u32, prefix: u8) -> u32 {
+    if prefix == 0u8 {
+        return 0u32
+    }
+    if prefix >= 32u8 {
+        return addr
+    }
+    let shift: u32 = 32u32 - prefix.to_u32()
+    let mask: u32 = ~((1u32 << shift) - 1u32)
+    addr & mask
+}
+
+priv fn security_mask_v6_hi(hi: u64, prefix: u8) -> u64 {
+    if prefix == 0u8 {
+        0u64
+    } else if prefix >= 64u8 {
+        hi
+    } else {
+        let shift: u32 = 64u32 - prefix.to_u32()
+        hi & (~0u64 << shift)
+    }
+}
+
+priv fn security_mask_v6_lo(lo: u64, prefix: u8) -> u64 {
+    if prefix <= 64u8 {
+        0u64
+    } else if prefix >= 128u8 {
+        lo
+    } else {
+        let shift: u32 = 128u32 - prefix.to_u32()
+        lo & (~0u64 << shift)
+    }
+}
+
+priv fn security_parse_cidr(raw: str) -> Option<CidrRule> {
+    let text: str = raw.trim().clone()
+    if text.len() == 0u64 || text.len() > 64u64 {
+        return .None
+    }
+    let addr_text: str = text.clone()
+    let prefix_opt: Option<u64> = .None
+    match security_find(text, "/") {
+        .Some(at) => {
+            addr_text = text[0..at].clone()
+            match security_parse_u64(text[at + 1u64..].clone()) {
+                .Some(n) => prefix_opt = .Some(n),
+                .None => return .None,
+            }
+        },
+        .None => (),
+    }
+    match http.parse_ip(addr_text) {
+        .Some(http.Ip.V4 { addr }) => {
+            let prefix: u8 = match prefix_opt {
+                .Some(n) => {
+                    if n > 32u64 {
+                        return .None
+                    }
+                    n.to_u8()
+                },
+                .None => 32u8,
+            }
+            .Some(CidrRule {
+                family: IpFamily.V4,
+                prefix,
+                v4: security_mask_v4(addr, prefix),
+                hi: 0u64,
+                lo: 0u64,
+            })
+        },
+        .Some(http.Ip.V6 { hi, lo }) => {
+            let prefix: u8 = match prefix_opt {
+                .Some(n) => {
+                    if n > 128u64 {
+                        return .None
+                    }
+                    n.to_u8()
+                },
+                .None => 128u8,
+            }
+            .Some(CidrRule {
+                family: IpFamily.V6,
+                prefix,
+                v4: 0u32,
+                hi: security_mask_v6_hi(hi, prefix),
+                lo: security_mask_v6_lo(lo, prefix),
+            })
+        },
+        .None => .None,
+    }
+}
+
+priv fn security_cidr_matches(rule: CidrRule, ip: http.Ip) -> bool {
+    match ip {
+        http.Ip.V4 { addr } => {
+            rule.family is IpFamily.V4 && security_mask_v4(addr, rule.prefix) == rule.v4
+        },
+        http.Ip.V6 { hi, lo } => {
+            rule.family is IpFamily.V6
+                && security_mask_v6_hi(hi, rule.prefix) == rule.hi
+                && security_mask_v6_lo(lo, rule.prefix) == rule.lo
+        },
+    }
+}
+
+/// Whether `peer_ip` lies inside one of the configured `trusted_proxy_cidrs`.
+/// Empty list means no proxy is trusted; malformed CIDRs and peer texts are
+/// ignored safely.
+pub fn peer_is_trusted_proxy(settings: SecuritySettings, peer_ip: str) -> bool {
+    if peer_ip.len() == 0u64 || settings.trusted_proxy_cidrs.len() == 0u64 {
+        return false
+    }
+    let parsed: http.Ip = match http.parse_ip(peer_ip.trim()) {
+        .Some(ip) => ip,
+        .None => return false,
+    }
+    for raw in settings.trusted_proxy_cidrs {
+        match security_parse_cidr(raw) {
+            .Some(rule) => {
+                if security_cidr_matches(rule, parsed) {
+                    return true
+                }
+            },
+            .None => (),
+        }
+    }
+    false
+}
+
+/// Derived client perspective for handlers/logging. Forwarded headers are
+/// only honored when the immediate peer is a configured trusted proxy.
+@derive(Show, Eq)
+pub struct ClientInfo {
+    pub ip: Option<str>,
+    pub scheme: str,
+    pub forwarded_trusted: bool,
+}
+
+/// Default request scheme derived from `[app] base_url`.
+pub fn default_request_scheme(settings: SecuritySettings) -> str {
+    match origin_of_url(settings.base_url) {
+        .Some(origin) => security_origin_scheme(origin),
+        .None => "http",
+    }
+}
+
+priv fn security_parse_forwarded_proto(raw: str) -> Option<str> {
+    let parts: Vec<str> = raw.split(",")
+    if parts.len() == 0u64 || parts.len() > 32u64 {
+        return .None
+    }
+    let chosen: str = ""
+    let first: bool = true
+    for part in parts {
+        let proto: str = security_lower(part.trim().clone())
+        if proto != "http" && proto != "https" {
+            return .None
+        }
+        if first {
+            chosen = proto
+            first = false
+        }
+    }
+    if first { .None } else { .Some(chosen) }
+}
+
+priv fn security_ip_trusted_proxy(settings: SecuritySettings, ip: http.Ip) -> bool {
+    for raw in settings.trusted_proxy_cidrs {
+        match security_parse_cidr(raw) {
+            .Some(rule) => {
+                if security_cidr_matches(rule, ip) {
+                    return true
+                }
+            },
+            .None => (),
+        }
+    }
+    false
+}
+
+/// Parses `X-Forwarded-For` and returns the right-most untrusted hop (the
+/// client), or the left-most entry when every hop is a trusted proxy. Any
+/// malformed entry invalidates the whole header (returns `None`).
+priv fn security_parse_forwarded_for(settings: SecuritySettings, raw: str) -> Option<str> {
+    let parts: Vec<str> = raw.split(",")
+    if parts.len() == 0u64 || parts.len() > 64u64 {
+        return .None
+    }
+    let ips: Vec<http.Ip> = []
+    let texts: Vec<str> = []
+    for part in parts {
+        let text: str = part.trim().clone()
+        if text.len() == 0u64 {
+            return .None
+        }
+        match http.parse_ip(text) {
+            .Some(ip) => {
+                ips.push(ip)
+                texts.push(text)
+            },
+            .None => return .None,
+        }
+    }
+    let i: u64 = texts.len()
+    while i > 0u64 {
+        i -= 1u64
+        let ip: http.Ip = ips[i]
+        if !security_ip_trusted_proxy(settings, ip) {
+            return .Some(texts[i].clone())
+        }
+    }
+    texts.get_cloned(0)
+}
+
+/// Derives client IP/scheme from forwarded headers only when `peer_ip` is a
+/// configured trusted proxy. Untrusted peers have forwarded headers ignored;
+/// malformed forwarded values fall back safely.
+pub fn derive_client_info(
+    settings: SecuritySettings,
+    peer_ip: Option<str>,
+    forwarded_for: Option<str>,
+    forwarded_proto: Option<str>,
+) -> ClientInfo {
+    let scheme: str = default_request_scheme(settings)
+    let out: ClientInfo = ClientInfo {
+        ip: peer_ip.clone(),
+        scheme: scheme.clone(),
+        forwarded_trusted: false,
+    }
+    let trusted: bool = match peer_ip {
+        .Some(peer) => peer_is_trusted_proxy(settings, peer),
+        .None => false,
+    }
+    if !trusted {
+        return out
+    }
+    let chosen_scheme: str = scheme.clone()
+    let proto_trusted: bool = false
+    match forwarded_proto {
+        .Some(raw) => match security_parse_forwarded_proto(raw) {
+            .Some(proto) => {
+                chosen_scheme = proto.clone()
+                proto_trusted = true
+            },
+            .None => (),
+        },
+        .None => (),
+    }
+    let chosen_ip: Option<str> = peer_ip.clone()
+    let for_trusted: bool = false
+    match forwarded_for {
+        .Some(raw) => match security_parse_forwarded_for(settings, raw) {
+            .Some(client) => {
+                chosen_ip = .Some(client.clone())
+                for_trusted = true
+            },
+            .None => (),
+        },
+        .None => (),
+    }
+    ClientInfo {
+        ip: chosen_ip,
+        scheme: chosen_scheme,
+        forwarded_trusted: proto_trusted || for_trusted,
+    }
+}
+
+/// Convenience wrapper reading `X-Forwarded-For`/`X-Forwarded-Proto` from the
+/// request. `pkg/http` 0.0.24 `Exchange.check_head` does not surface the
+/// socket peer address, so Exchange callers pass `peer_ip = None` (all peers
+/// untrusted, fail closed) until runtime wiring can supply it.
+pub fn client_info_for_request(settings: SecuritySettings, req: Request, peer_ip: Option<str>) -> ClientInfo {
+    derive_client_info(
+        settings,
+        peer_ip,
+        Request.header(req, "X-Forwarded-For"),
+        Request.header(req, "X-Forwarded-Proto"),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Security headers, CSP nonces and fail-closed CORS.
+// ---------------------------------------------------------------------------
+
+/// Whether the configured transport is HTTPS (HSTS is emitted only then;
+/// plaintext loopback never gets HSTS).
+pub fn transport_is_secure(settings: SecuritySettings) -> bool {
+    match origin_of_url(settings.base_url) {
+        .Some(origin) => security_origin_scheme(origin) == "https",
+        .None => false,
+    }
+}
+
+/// CSPRNG nonce shape: URL-safe base64 characters, bounded length.
+pub fn csp_nonce_valid(nonce: str) -> bool {
+    if nonce.len() < 8u64 || nonce.len() > 128u64 {
+        return false
+    }
+    for i in 0..nonce.len() {
+        let b: u8 = nonce.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == '-' || b == '_' || b == '=') {
+            return false
+        }
+    }
+    true
+}
+
+/// Default strict CSP policy, with nonces on script/style when available and
+/// nonce-less self-only policy when nonce generation failed (fail closed).
+pub fn csp_policy(nonce: Option<str>) -> str {
+    let out: str = "default-src 'self'; script-src 'self'"
+    match nonce {
+        .Some(raw) => {
+            if csp_nonce_valid(raw) {
+                out.push(" 'nonce-")
+                out.push(raw)
+                out.push("'")
+            }
+        },
+        .None => (),
+    }
+    out.push("; style-src 'self'")
+    match nonce {
+        .Some(raw) => {
+            if csp_nonce_valid(raw) {
+                out.push(" 'nonce-")
+                out.push(raw)
+                out.push("'")
+            }
+        },
+        .None => (),
+    }
+    out.push("; object-src 'none'; base-uri 'self'; frame-ancestors 'none'")
+    out
+}
+
+/// Extracts the first CSP nonce (`'nonce-...'`) from a CSP header value.
+pub fn csp_nonce_from_header(value: str) -> Option<str> {
+    let prefix: str = "'nonce-"
+    let pos: u64 = match security_find(value, prefix) {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    let start: u64 = pos + prefix.len()
+    let rest: str = value[start..].clone()
+    let end: u64 = match security_find(rest, "'") {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    let nonce: str = rest[0..end].clone()
+    if csp_nonce_valid(nonce) {
+        .Some(nonce)
+    } else {
+        .None
+    }
+}
+
+/// Builds security response headers in deterministic order. Existing handler
+/// headers are never overwritten: callers add only absent header names.
+pub fn build_security_headers(settings: SecuritySettings, nonce: Option<str>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    match settings.csp {
+        CspMode.Nonce => {
+            let valid_nonce: Option<str> = match nonce {
+                .Some(n) => {
+                    if csp_nonce_valid(n) {
+                        .Some(n.clone())
+                    } else {
+                        .None
+                    }
+                },
+                .None => .None,
+            }
+            out.push((CSP_HEADER.clone(), csp_policy(valid_nonce)))
+        },
+        CspMode.Off => (),
+    }
+    out.push(("X-Content-Type-Options", "nosniff"))
+    out.push(("X-Frame-Options", "DENY"))
+    out.push(("Referrer-Policy", "strict-origin-when-cross-origin"))
+    out.push(("Permissions-Policy", PERMISSIONS_POLICY_VALUE.clone()))
+    if transport_is_secure(settings) {
+        out.push(("Strict-Transport-Security", HSTS_VALUE.clone()))
+    }
+    out
+}
+
+/// Adds security headers to an in-memory response without overwriting
+/// headers the handler already set (case-insensitive).
+pub fn apply_security_headers_to_response(
+    move res: Response,
+    headers: Vec<(str, str)>,
+) -> Response {
+    let out: Response = move res
+    for pair in headers {
+        let name: str = pair.0.clone()
+        let value: str = pair.1.clone()
+        if out.header(name) is .None {
+            out = out.with_header(name, value)
+        }
+    }
+    out
+}
+
+/// Adds security headers to a `pkg/http` response head without overwriting
+/// existing headers.
+pub fn apply_security_headers_to_head(mut head: http.ResponseHead, headers: Vec<(str, str)>) {
+    for pair in headers {
+        let name: str = pair.0.clone()
+        let value: str = pair.1.clone()
+        if !head.headers.contains(name) {
+            head.headers.set(name, value) ?? ()
+        }
+    }
+}
+
+/// Generates a CSPRNG nonce through `kardio.Crypto` when CSP is enabled.
+pub fn security_csp_nonce(settings: SecuritySettings) -> Option<str> needs { Crypto } {
+    match settings.csp {
+        CspMode.Off => .None,
+        CspMode.Nonce => {
+            let drawn = try {
+                (Crypto.random_token(CSP_NONCE_BYTES)?, true)
+            } catch {
+                CryptoError { .. } => ("", false),
+            }
+            if drawn.1 && csp_nonce_valid(drawn.0) {
+                .Some(drawn.0)
+            } else {
+                .None
+            }
+        },
+    }
+}
+
+/// Security response headers with a fresh per-response nonce.
+pub fn security_response_headers(settings: SecuritySettings) -> Vec<(str, str)> needs { Crypto } {
+    let nonce: Option<str> = security_csp_nonce(settings)
+    build_security_headers(settings, nonce)
+}
+
+/// Fail-closed CORS configuration: only explicit, valid, non-wildcard
+/// `allowed_origins` entries are emitted (never `*`), with credentials.
+pub fn cors_config_for(settings: SecuritySettings) -> http.CorsConfig {
+    let origins: Vec<str> = []
+    for raw in settings.allowed_origins {
+        match normalize_origin(raw) {
+            .Some(norm) => {
+                if !origins.contains(norm.clone()) {
+                    origins.push(norm)
+                }
+            },
+            .None => (),
+        }
+    }
+    http.CorsConfig {
+        allow_origins: origins,
+        allow_methods: "GET, POST, PUT, PATCH, DELETE, OPTIONS",
+        allow_headers: "Authorization, Content-Type, X-CSRF-Token",
+        allow_credentials: true,
+        max_age_secs: .Some(600u64),
+    }
+}
+
+/// Applies pkg/http CORS policy (`apply_cors`) to a Kardio response.
+pub fn apply_cors_response(req: Request, move res: Response, config: http.CorsConfig) -> Response {
+    let hres: http.Response = response_to_http(move res)
+    http.apply_cors(Request.wire(req), Request.rx_view(req), mut hres, config)
+    response_from_http(move hres)
+}
+
+/// Runs pkg/http `cors_preflight` for an OPTIONS request carrying `Origin`.
+/// Returns `None` for other requests.
+pub fn cors_preflight_response(req: Request, config: http.CorsConfig) -> Option<Response> {
+    match http.cors_preflight(Request.wire(req), Request.rx_view(req), config) {
+        .Some(hres) => .Some(response_from_http(move hres)),
+        .None => .None,
+    }
+}
+
+/// Applies CORS headers to a reply outcome (Abort is unchanged).
+pub fn apply_cors_to_outcome(
+    req: Request,
+    move outcome: HttpOutcome,
+    config: http.CorsConfig,
+) -> HttpOutcome {
+    match move outcome {
+        HttpOutcome.Reply(res) => HttpOutcome.Reply(apply_cors_response(req, move res, config)),
+        HttpOutcome.Abort => HttpOutcome.Abort,
+    }
+}
+
+/// Default `Security` layer: safe defaults with CSPRNG nonces from `Crypto`.
+pub layer Security.Default: Security needs { Crypto } {
+    fn settings() -> SecuritySettings {
+        default_security_settings()
+    }
+
+    fn csp_nonce() -> Option<str> {
+        security_csp_nonce(default_security_settings())
+    }
+
+    fn response_headers() -> Vec<(str, str)> {
+        security_response_headers(default_security_settings())
+    }
+
+    fn cors_config() -> http.CorsConfig {
+        cors_config_for(default_security_settings())
+    }
+}
+
+/// `Security` layer carrying resolved settings from config (Plan 02-13).
+pub layer Security.Custom(settings: SecuritySettings): Security needs { Crypto } {
+    fn settings() -> SecuritySettings {
+        settings.clone()
+    }
+
+    fn csp_nonce() -> Option<str> {
+        security_csp_nonce(settings)
+    }
+
+    fn response_headers() -> Vec<(str, str)> {
+        security_response_headers(settings)
+    }
+
+    fn cors_config() -> http.CorsConfig {
+        cors_config_for(settings)
+    }
+}
