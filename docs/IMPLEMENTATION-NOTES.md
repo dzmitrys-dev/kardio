@@ -981,3 +981,48 @@ All three must pass before a commit.
     literal/missing fail-closed errors, dev ephemeral warning, test profile selection and
     `Crypto.Live` HMAC/AEAD round-trips; `new_tests.blood` compiles generated fullstack/API app
     templates in a real temporary `kardio` workspace (check/test/lint green).
+
+- **Phase 2 deprecation registry and generated-marker enforcement (Plan 02-19 Task 2, D-32).**
+  - **`src/cli/deprecation.blood`.** `DeprecationEntry { surface, slug, token,
+    deprecated_since, deprecated_on, remove_not_before, removed_in: Option<str>, replacement,
+    message, patch_hint }` with `deprecated_on`/`remove_not_before` dates per `STABILITY.md`/
+    STATE.md policy (deprecated forms emit `severity: "warning"` exit 0; removed or past
+    `removed_in` forms emit `severity: "error"` exit 1 with migration hint and verified patch
+    when mechanical). `default_deprecation_registry()` ships an initial config-key table
+    (`webhook_secret` deprecated in favour of `secret_refs`; `legacy_router_v0` removed in
+    `0.1.0` in favour of `runtime`); `sample_deprecation_registry()` provides the synthetic
+    deprecated/removed entries used by tests. `deprecation_entry_valid`/
+    `find_deprecation_entry` reject malformed/unknown entries without trapping
+    (`deprecation_code(slug)` -> `kardio::deprecation::<slug>`, schema regex compliant);
+    `version_at_least`/`deprecation_entry_removed` decide warning-vs-error from `removed_in`
+    and `KARDIO_VERSION = "0.1.0"`.
+  - **Scanner.** `deprecation_diagnostics(root, config)` /
+    `deprecation_diagnostics_with_registry(...)` scan: user `.blood` files under `app/`
+    (`symbol`/`template`/`generated_file` surfaces; `app/generated/` skipped for symbols),
+    `kardio.toml` config key lines (`config_key` surface; exact key/table token match; literal
+    spaces/`=` accepted), and `app/generated/*.blood` headers. Diagnostics carry the stable
+    deprecation code, message with replacement/removal metadata, hint with replacement +
+    `remove_not_before`/`removed_in` + `patch_hint`, and a `make_verified_patch` patch replacing
+    the token on the matching line when `replacement` is a simple identifier/path token (never
+    echoed with secret values). `config_key_status(section, key)` reports `current`/`deprecated`/
+    `removed`/`unknown`; unknown `kardio.toml` keys stay accepted by config loading for
+    compatibility (only registry-listed keys warn/error), literal secret refs still fail
+    `kardio::config::invalid_secret_ref`.
+  - **Generated/template markers.** `app/generated/*.blood` headers carry
+    `// kardio:generated generated_by=kardio kardio_version=0.1.0 template_version=1`
+    (`GENERATED_MARKER`/`KARDIO_TEMPLATE_VERSION`). Missing marker or stale/older
+    `kardio_version`/`template_version` emits warning `kardio::generated::stale` with a
+    `kardio gen`/`kardio sync` hint and no patch (never overwrites the file); removed
+    `template_version=0` emits error `kardio::generated::stale` with a verified patch updating
+    the marker line to `template_version=1` (rechecks clean). `kardio::generated::user_edited`
+    keeps protecting hand-edited generated files.
+  - **Check integration.** `run_check` (normal and `--deploy`) merges deprecation diagnostics
+    after normal checks/own_checks/deploy using the same deterministic
+    `(file, line, column, code)` sort; warnings alone keep `ok: true` / exit 0, errors set
+    `ok: false` / exit 1; JSON stays schema_version `"1"` with `severity: "warning"`/`"error"`.
+    `errors.blood` exports `CODE_GENERATED_STALE`, `deprecation_code` and
+    `CODE_STARTUP_INVALID_CONTRACT`/`CODE_STARTUP_INVALID_ENTRY`. `deprecation_tests.blood`
+    covers deprecated warning + patch cache/recheck, removed error exit 1 + patch clearing,
+    registry edge cases, stale marker non-overwrite, removed template version patch, deterministic
+    merge and custom registry; `check_tests`/`diagnostics_tests`/`contract_tests` verify
+    warning/error JSON severity, sorting and no regression.

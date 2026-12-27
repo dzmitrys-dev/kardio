@@ -406,6 +406,38 @@ priv fn dt_find_message(diags: Vec<Diagnostic>, code: str, needle: str) -> Diagn
     dt_sample_diag()
 }
 
+test "deprecation warnings merge with check diagnostics and sort deterministically" {
+    provide { ToolRunner.Fake, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-diag")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = std.path.join(t.path(), "proj")
+        dt_write(root, "kardio.toml", "[app]\nname = \"depdiag\"\nmode = \"api\"\nprofile = \"dev\"\n\n[server]\nlegacy_router_v0 = \"generated\"\n\n[security]\nwebhook_secret = \"old\"\n")?
+        dt_write(root, "app/routes.blood", "// no routes\n")?
+        dt_queue_blood_ok(root)
+        let cfg = load_config(root)?
+        let result = run_check(root, cfg, .None, false)?
+        assert !result.ok
+        assert result.schema_version == "1"
+        assert result.summary.errors >= 1u64
+        assert result.summary.warnings >= 1u64
+        let warn = dt_find_code(result.diagnostics, "kardio::deprecation::webhook_secret_key")
+        assert warn.severity == .Warning
+        let err = dt_find_code(result.diagnostics, "kardio::deprecation::legacy_router_v0")
+        assert err.severity == .Error
+        let i: u64 = 1u64
+        while i < result.diagnostics.len() {
+            let prev = result.diagnostics.get_cloned(i - 1u64) ?? dt_sample_diag()
+            let cur = result.diagnostics.get_cloned(i) ?? dt_sample_diag()
+            assert dt_diag_before(prev, cur)
+            i += 1u64
+        }
+        let encoded = std.json.encode(result)
+        assert encoded.contains("\"severity\":\"warning\"")
+        assert encoded.contains("\"severity\":\"error\"")
+        // temp dir cleaned by the deferred close above
+    }
+}
+
 test "phase 2 diagnostics sort deterministically and needs patch rechecks clean" {
     provide { ToolRunner.Fake, std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("kardio-diag")?

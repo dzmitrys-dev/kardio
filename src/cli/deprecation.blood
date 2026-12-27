@@ -1,0 +1,635 @@
+namespace kardio.cli
+
+/// Kardio package version used for deprecation lifecycle decisions and
+/// generated-marker staleness (`kardio_version` in every `app/generated/*.blood`
+/// header).
+pub const KARDIO_VERSION: str = "0.1.0"
+
+/// One versioned deprecation registry entry (D-32). `surface` is `"symbol"`,
+/// `"config_key"`, `"template"` or `"generated_file"`; `token` is the text
+/// matched in project files/config; `deprecated_on`/`remove_not_before` carry
+/// dates (STATE.md policy) and `deprecated_since` the version; `removed_in`
+/// marks the version where the surface is removed (usage becomes an error).
+@derive(Show, Eq)
+pub struct DeprecationEntry {
+    pub surface: str,
+    pub slug: str,
+    pub token: str,
+    pub deprecated_since: str,
+    pub deprecated_on: str,
+    pub remove_not_before: str,
+    pub removed_in: Option<str>,
+    pub replacement: str,
+    pub message: str,
+    pub patch_hint: Option<str>,
+}
+
+/// Small initial registry table: surfaces that are deprecated/removed today or
+/// planned for upcoming phases. Further phases append entries here; entries are
+/// data-only and extensible without changing the scanner. Tests also exercise
+/// synthetic entries through `deprecation_diagnostics_with_registry`.
+pub fn default_deprecation_registry() -> Vec<DeprecationEntry> {
+    [
+        DeprecationEntry {
+            surface: "config_key",
+            slug: "webhook_secret_key",
+            token: "webhook_secret",
+            deprecated_since: "0.1.0",
+            deprecated_on: "2026-12-27",
+            remove_not_before: "2027-06-27",
+            removed_in: .None,
+            replacement: "secret_refs",
+            message: "[security] webhook_secret is deprecated; use [security] secret_refs",
+            patch_hint: .Some("replace webhook_secret with a [security] secret_refs reference"),
+        },
+        DeprecationEntry {
+            surface: "config_key",
+            slug: "legacy_router_v0",
+            token: "legacy_router_v0",
+            deprecated_since: "0.0.1",
+            deprecated_on: "2026-06-01",
+            remove_not_before: "2026-12-27",
+            removed_in: .Some("0.1.0"),
+            replacement: "runtime",
+            message: "[server] legacy_router_v0 was removed; use [server] runtime = \"generated\" | \"custom\"",
+            patch_hint: .Some("replace legacy_router_v0 with runtime"),
+        },
+    ]
+}
+
+/// Synthetic deprecated/removed entries for deterministic tests (shared public
+/// constants so fixtures never duplicate registry strings).
+pub fn sample_deprecation_registry() -> Vec<DeprecationEntry> {
+    [
+        DeprecationEntry {
+            surface: "symbol",
+            slug: "sample_old_api",
+            token: "legacy_api_call",
+            deprecated_since: "0.1.0",
+            deprecated_on: "2026-12-27",
+            remove_not_before: "2027-06-27",
+            removed_in: .None,
+            replacement: "new_api_call",
+            message: "legacy_api_call is deprecated; use new_api_call",
+            patch_hint: .Some("replace legacy_api_call with new_api_call"),
+        },
+        DeprecationEntry {
+            surface: "config_key",
+            slug: "sample_removed_flag",
+            token: "legacy_flag",
+            deprecated_since: "0.0.1",
+            deprecated_on: "2026-06-01",
+            remove_not_before: "2026-12-27",
+            removed_in: .Some("0.1.0"),
+            replacement: "modern_flag",
+            message: "legacy_flag was removed; use modern_flag",
+            patch_hint: .Some("replace legacy_flag with modern_flag"),
+        },
+    ]
+}
+
+priv fn dep_slug_ok(slug: str) -> bool {
+    if slug.len() == 0u64 || slug.len() > 64u64 {
+        return false
+    }
+    for i in 0..slug.len() {
+        let b = slug.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn dep_surface_ok(surface: str) -> bool {
+    surface == "symbol" || surface == "config_key" || surface == "template" || surface == "generated_file"
+}
+
+/// Whether a registry entry is structurally usable (safe slug for the stable
+/// `kardio::deprecation::<slug>` code, known surface, non-empty token/message).
+/// Malformed entries are skipped by the scanner without trapping.
+pub fn deprecation_entry_valid(entry: DeprecationEntry) -> bool {
+    dep_slug_ok(entry.slug) && dep_surface_ok(entry.surface) && entry.token.len() > 0u64 && entry.message.len() > 0u64
+}
+
+/// Lookup a registry entry by slug; returns `None` for unknown or malformed
+/// entries (never traps).
+pub fn find_deprecation_entry(registry: Vec<DeprecationEntry>, slug: str) -> Option<DeprecationEntry> {
+    for e in registry {
+        if deprecation_entry_valid(e) && e.slug == slug {
+            return .Some(e.clone())
+        }
+    }
+    .None
+}
+
+priv fn dep_parse_version(text: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let trimmed = text.trim()
+    for seg in trimmed.split(".") {
+        let n: u64 = try {
+            std.num.parse_u64(seg)?
+        } catch {
+            std.Malformed { .. } => 999_999_999u64,
+            std.Overflow { .. } => 999_999_999u64,
+        }
+        out.push(n)
+    }
+    out
+}
+
+/// Whether semantic version `current` is at least `bound` (missing segments are
+/// treated as 0). Used to move a registry entry past `removed_in`.
+pub fn version_at_least(current: str, bound: str) -> bool {
+    let a = dep_parse_version(current)
+    let b = dep_parse_version(bound)
+    let n: u64 = if a.len() > b.len() { a.len() } else { b.len() }
+    let i: u64 = 0
+    while i < n {
+        let x: u64 = if i < a.len() { a.get_cloned(i) ?? 0u64 } else { 0u64 }
+        let y: u64 = if i < b.len() { b.get_cloned(i) ?? 0u64 } else { 0u64 }
+        if x > y {
+            return true
+        }
+        if x < y {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Whether `entry` is past its `removed_in` version at the current package
+/// version; removed usage is an error (exit 1), deprecated usage is a warning
+/// (exit 0).
+pub fn deprecation_entry_removed(entry: DeprecationEntry) -> bool {
+    match entry.removed_in {
+        .Some(v) => v.trim().len() > 0u64 && version_at_least(KARDIO_VERSION, v),
+        .None => false,
+    }
+}
+
+/// Key status for `kardio.toml` keys: `"deprecated"` / `"removed"` when the
+/// registry has a matching `config_key` entry, `"current"` for documented
+/// current keys, `"unknown"` otherwise. Unknown keys stay accepted by config
+/// loading for compatibility (warn/error only when a registry entry matches).
+pub fn config_key_status(section: str, key: str) -> str {
+    let full_key = section.clone()
+    if full_key.len() > 0u64 && key.len() > 0u64 {
+        full_key.push(".")
+        full_key.push(key)
+    } else if full_key.len() == 0u64 {
+        full_key = key.clone()
+    }
+    for e in default_deprecation_registry() {
+        if e.surface == "config_key" && (e.token == key || e.token == full_key) {
+            if deprecation_entry_removed(e) {
+                return "removed"
+            }
+            return "deprecated"
+        }
+    }
+    let known = dep_known_key(section, key)
+    if known { "current" } else { "unknown" }
+}
+
+priv fn dep_known_key(section: str, key: str) -> bool {
+    if section == "app" {
+        return key == "name" || key == "mode" || key == "profile" || key == "base_url"
+    }
+    if section == "server" {
+        return key == "bind" || key == "tls" || key == "runtime" || key == "workers" || key == "max_conns" || key == "max_in_flight" || key == "drain_ms" || key == "allowed_hosts" || key == "allowed_origins" || key == "trusted_proxy_cidrs" || key == "health_details_token"
+    }
+    if section == "server.limits" {
+        return key == "max_head" || key == "max_headers" || key == "max_body" || key == "max_chunked_wire" || key == "idle_ms" || key == "read_progress_ms" || key == "write_ms" || key == "linger_ms" || key == "body_buffer_bytes" || key == "body_spool_bytes" || key == "compress_max_ratio" || key == "ws_max_frame_bytes" || key == "ws_max_message_bytes" || key == "ws_max_queue_bytes" || key == "sse_max_queue_bytes" || key == "sse_heartbeat_ms" || key == "h2_max_streams" || key == "h2_max_body" || key == "h2_max_buffered"
+    }
+    if section == "channels" {
+        return key == "adapter" || key == "mode"
+    }
+    if section == "security" {
+        return key == "cookie_secure" || key == "cookie_same_site" || key == "csp" || key == "csrf" || key == "csrf_allow_same_site" || key == "crypto" || key == "secret_refs" || key == "trust_inbound_ids" || key == "trace_response_header"
+    }
+    if section == "db" {
+        return key == "driver" || key == "style" || key == "url"
+    }
+    if section == "queue" {
+        return key == "driver"
+    }
+    if section == "mail" {
+        return key == "driver" || key == "from"
+    }
+    if section == "storage" {
+        return key == "driver" || key == "root"
+    }
+    if section == "cache" {
+        return key == "driver"
+    }
+    if section == "rate_limit" {
+        return key == "driver"
+    }
+    if section == "admin" {
+        return key == "enabled" || key == "path" || key == "alpine" || key == "audit"
+    }
+    if section == "capabilities" {
+        return key == "http" || key == "channels" || key == "jobs" || key == "views" || key == "assets" || key == "seo" || key == "forms" || key == "sessions" || key == "auth" || key == "authz" || key == "mail" || key == "storage" || key == "cache" || key == "rate_limit" || key == "observability" || key == "health" || key == "admin" || key == "ai"
+    }
+    false
+}
+
+priv fn dep_first_index(s: str, needle: str) -> Option<u64> {
+    if needle.len() == 0u64 || needle.len() > s.len() {
+        return .None
+    }
+    let pos = try {
+        (s.find(needle)?, true)
+    } catch {
+        NotFound { .. } => (0u64, false),
+    }
+    if pos.1 { .Some(pos.0) } else { .None }
+}
+
+priv fn dep_replace_span(original: str, line_no: u64, new_line: str) -> Option<str> {
+    let lines = original.split("\n")
+    if line_no == 0u64 || line_no > lines.len() {
+        return .None
+    }
+    let out: Vec<str> = []
+    let idx: u64 = 0
+    for raw in lines {
+        idx += 1u64
+        if idx == line_no {
+            out.push(new_line.clone())
+        } else {
+            out.push(raw.clone())
+        }
+    }
+    .Some(std.text.join(out, "\n"))
+}
+
+priv fn dep_simple_replacement(text: str) -> bool {
+    if text.len() == 0u64 || text.len() > 128u64 {
+        return false
+    }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '.' || b == '-' || b == ':' || b == '/'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn dep_diag(
+    entry: DeprecationEntry,
+    removed: bool,
+    file: str,
+    line: u64,
+    column: u64,
+    patch: Option<Patch>,
+) -> Diagnostic {
+    let severity: Severity = if removed { .Error } else { .Warning }
+    let message = entry.message.clone()
+    message.push(" (deprecated since ")
+    message.push(entry.deprecated_since)
+    message.push(" on ")
+    message.push(entry.deprecated_on)
+    message.push("; remove not before ")
+    message.push(entry.remove_not_before)
+    match entry.removed_in.clone() {
+        .Some(v) => {
+            message.push("; removed in ")
+            message.push(v)
+        },
+        .None => {},
+    }
+    message.push("; replacement: ")
+    message.push(entry.replacement)
+    message.push(")")
+    let hint = "Replace `"
+    hint.push(entry.token)
+    hint.push("` with `")
+    hint.push(entry.replacement)
+    hint.push("`")
+    if entry.remove_not_before.len() > 0u64 {
+        hint.push(" (deprecated on ")
+        hint.push(entry.deprecated_on)
+        hint.push("; remove not before ")
+        hint.push(entry.remove_not_before)
+        hint.push(")")
+    }
+    match entry.patch_hint.clone() {
+        .Some(ph) => {
+            hint.push("; ")
+            hint.push(ph)
+        },
+        .None => {},
+    }
+    Diagnostic {
+        code: deprecation_code(entry.slug),
+        severity,
+        message,
+        file: file.clone(),
+        line: if line == 0u64 { 1u64 } else { line },
+        column: if column == 0u64 { 1u64 } else { column },
+        symbol: .Some(entry.slug.clone()),
+        contract: .None,
+        hint: .Some(hint.clone()),
+        patch: patch.clone(),
+    }
+}
+
+priv fn dep_scan_lines(
+    entry: DeprecationEntry,
+    removed: bool,
+    rel: str,
+    text: str,
+    skip_comments: bool,
+) -> Vec<Diagnostic> {
+    let out: Vec<Diagnostic> = []
+    let line_no: u64 = 0
+    let lines = text.split("\n")
+    for raw in lines {
+        line_no += 1u64
+        let trimmed = raw.trim()
+        if skip_comments && (trimmed.len() == 0u64 || trimmed.starts_with("//")) {
+            continue
+        }
+        match dep_first_index(raw, entry.token) {
+            .Some(at) => {
+                let patch: Option<Patch> = .None
+                if dep_simple_replacement(entry.replacement) {
+                    let new_line = raw[0..at].clone()
+                    new_line.push(entry.replacement)
+                    new_line.push(raw[at + entry.token.len()..].clone())
+                    match dep_replace_span(text, line_no, new_line) {
+                        .Some(edited) => patch = make_verified_patch(text, edited, rel),
+                        .None => {},
+                    }
+                }
+                out.push(dep_diag(entry, removed, rel, line_no, at + 1u64, patch))
+            },
+            .None => {},
+        }
+    }
+    out
+}
+
+priv fn dep_config_line_matches(trimmed: str, token: str) -> bool {
+    if !trimmed.starts_with(token) {
+        return false
+    }
+    if trimmed.len() == token.len() {
+        return true
+    }
+    let b = trimmed.byte(token.len())
+    b == ' ' || b == '\t' || b == '='
+}
+
+priv fn dep_scan_config(
+    entry: DeprecationEntry,
+    removed: bool,
+    text: str,
+) -> Vec<Diagnostic> {
+    let out: Vec<Diagnostic> = []
+    let line_no: u64 = 0
+    for raw in text.split("\n") {
+        line_no += 1u64
+        let trimmed = raw.trim()
+        if trimmed.len() == 0u64 || trimmed.starts_with("#") {
+            continue
+        }
+        if !dep_config_line_matches(trimmed, entry.token) {
+            continue
+        }
+        let patch: Option<Patch> = .None
+        if dep_simple_replacement(entry.replacement) {
+            match dep_first_index(raw, entry.token) {
+                .Some(at) => {
+                    let new_line = raw[0..at].clone()
+                    new_line.push(entry.replacement)
+                    new_line.push(raw[at + entry.token.len()..].clone())
+                    match dep_replace_span(text, line_no, new_line) {
+                        .Some(edited) => patch = make_verified_patch(text, edited, "kardio.toml"),
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+        }
+        out.push(dep_diag(entry, removed, "kardio.toml", line_no, 1u64, patch))
+    }
+    out
+}
+
+/// Parses `<key>=<value>` from a generated marker line.
+priv fn dep_marker_value(line: str, key: str) -> Option<str> {
+    let marker = key.clone()
+    marker.push("=")
+    match dep_first_index(line, marker) {
+        .None => .None,
+        .Some(at) => {
+            let rest = line[at + marker.len()..].clone()
+            let out = ""
+            for i in 0..rest.len() {
+                let b = rest.byte(i)
+                if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+                    break
+                }
+                out.push(rest[i..i + 1u64].clone())
+            }
+            if out.len() == 0u64 { .None } else { .Some(out.clone()) }
+        },
+    }
+}
+
+priv fn dep_marker_line(text: str) -> Option<(str, u64, str)> {
+    let line_no: u64 = 0
+    for raw in text.lines() {
+        line_no += 1u64
+        if raw.contains("generated_by=") {
+            return .Some((raw.clone(), line_no, raw.trim().clone()))
+        }
+    }
+    .None
+}
+
+/// Generated/template version marker scan for `app/generated/*.blood`:
+/// - missing marker or stale/older template/kardio version → warning
+///   `kardio::generated::stale` with regenerate hint (never overwrites);
+/// - removed template version (`template_version=0`) → error with a verified
+///   patch updating the marker line;
+/// - current markers produce no diagnostic.
+priv fn dep_generated_marker_diags(root: str, rel: str) -> Vec<Diagnostic> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<Diagnostic> = []
+    let path = std.path.join(root, rel)
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.Malformed { .. } => return out,
+        _ => ?,
+    }
+    let stale_hint = "Run `kardio gen` or `kardio sync` to refresh generated files; never hand-edit app/generated/ (kardio check never overwrites silently)."
+    match dep_marker_line(text) {
+        .None => {
+            let message = "generated file "
+            message.push(rel)
+            message.push(" is stale or missing its kardio generated marker")
+            out.push(Diagnostic {
+                code: CODE_GENERATED_STALE.clone(),
+                severity: .Warning,
+                message,
+                file: rel.clone(),
+                line: 1u64,
+                column: 1u64,
+                symbol: .None,
+                contract: .None,
+                hint: .Some(stale_hint.clone()),
+                patch: .None,
+            })
+        },
+        .Some(info) => {
+            let raw_line = info.0
+            let line_no = info.1
+            let template_version = match dep_marker_value(raw_line, "template_version") {
+                .Some(v) => v,
+                .None => "",
+            }
+            let kardio_version = match dep_marker_value(raw_line, "kardio_version") {
+                .Some(v) => v,
+                .None => "",
+            }
+            if template_version == "0" {
+                let message = "generated file "
+                message.push(rel)
+                message.push(" uses removed template version 0")
+                let patch: Option<Patch> = match dep_first_index(raw_line, "template_version=0") {
+                    .Some(at) => {
+                        let new_line = raw_line[0..at].clone()
+                        new_line.push("template_version=")
+                        new_line.push(KARDIO_TEMPLATE_VERSION.clone())
+                        new_line.push(raw_line[at + "template_version=0".len()..].clone())
+                        match dep_replace_span(text, line_no, new_line) {
+                            .Some(edited) => make_verified_patch(text, edited, rel),
+                            .None => .None,
+                        }
+                    },
+                    .None => .None,
+                }
+                out.push(Diagnostic {
+                    code: CODE_GENERATED_STALE.clone(),
+                    severity: .Error,
+                    message,
+                    file: rel.clone(),
+                    line: line_no,
+                    column: 1u64,
+                    symbol: .None,
+                    contract: .None,
+                    hint: .Some("Update to the current generated template (template_version=1) by regenerating, or apply the patch to the marker line."),
+                    patch: patch.clone(),
+                })
+            } else if template_version.len() == 0u64 || template_version != KARDIO_TEMPLATE_VERSION || kardio_version.len() == 0u64 || kardio_version != KARDIO_VERSION {
+                let message = "generated file "
+                message.push(rel)
+                message.push(" has a stale generated marker (kardio_version=")
+                message.push(kardio_version)
+                message.push(", template_version=")
+                message.push(template_version)
+                message.push("; current ")
+                message.push(KARDIO_VERSION.clone())
+                message.push("/")
+                message.push(KARDIO_TEMPLATE_VERSION.clone())
+                message.push(")")
+                out.push(Diagnostic {
+                    code: CODE_GENERATED_STALE.clone(),
+                    severity: .Warning,
+                    message,
+                    file: rel.clone(),
+                    line: line_no,
+                    column: 1u64,
+                    symbol: .None,
+                    contract: .None,
+                    hint: .Some(stale_hint.clone()),
+                    patch: .None,
+                })
+            }
+        },
+    }
+    out
+}
+
+/// Deprecation diagnostics for `root` using the default registry: scans
+/// user source (`app/**/*.blood`), `kardio.toml` config keys and
+/// `app/generated/*.blood` version markers. Deprecated usage is a warning
+/// (exit 0); removed/past-removal usage is an error (exit 1) with a migration
+/// hint and verified patch when mechanical. Output is deterministic (sorted by
+/// file/line/column/code by the caller; per-file line order here).
+pub fn deprecation_diagnostics(root: str, config: ProjectConfig) -> Vec<Diagnostic> needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+    deprecation_diagnostics_with_registry(root, config, default_deprecation_registry())?
+}
+
+/// Same as `deprecation_diagnostics` with an explicit registry (tests and
+/// future phases). Malformed/unknown entries are skipped safely.
+pub fn deprecation_diagnostics_with_registry(
+    root: str,
+    config: ProjectConfig,
+    registry: Vec<DeprecationEntry>,
+) -> Vec<Diagnostic> needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+    let _ = config
+    let out: Vec<Diagnostic> = []
+    let files = walk_project_files(root)?
+    let config_text = try {
+        (std.sys.Fs.read_text(std.path.join(root, "kardio.toml"))?, true)
+    } catch {
+        std.sys.IoError { .. } => ("", false),
+        std.Malformed { .. } => ("", false),
+    }
+    let config_ok: bool = config_text.1
+    for entry in registry.clone() {
+        if !deprecation_entry_valid(entry) {
+            continue
+        }
+        let removed: bool = deprecation_entry_removed(entry)
+        if entry.surface == "config_key" {
+            if config_ok {
+                for d in dep_scan_config(entry, removed, config_text.0) {
+                    out.push(d.clone())
+                }
+            }
+            continue
+        }
+        let fi: u64 = 0
+        while fi < files.len() {
+            let rel: str = files.get_cloned(fi) ?? ""
+            fi += 1u64
+            if !rel.starts_with("app/") || !rel.ends_with(".blood") {
+                continue
+            }
+            if entry.surface == "symbol" && rel.starts_with("app/generated/") {
+                continue
+            }
+            let text = try {
+                (std.sys.Fs.read_text(std.path.join(root, rel))?, true)
+            } catch {
+                std.sys.IoError { .. } => ("", false),
+                std.Malformed { .. } => ("", false),
+            }
+            if !text.1 {
+                continue
+            }
+            for d in dep_scan_lines(entry, removed, rel, text.0, true) {
+                out.push(d.clone())
+            }
+        }
+    }
+    for rel in files.clone() {
+        if !rel.starts_with("app/generated/") || !rel.ends_with(".blood") {
+            continue
+        }
+        for d in dep_generated_marker_diags(root, rel)? {
+            out.push(d.clone())
+        }
+    }
+    out
+}

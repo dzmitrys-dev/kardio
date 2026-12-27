@@ -1,0 +1,368 @@
+namespace kardio.cli
+
+priv fn dp_write(root: str, rel: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_atomic_text(std.path.join(root, rel), text)?
+}
+
+priv fn dp_read(root: str, rel: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(std.path.join(root, rel))?
+}
+
+priv fn dp_queue_blood_ok(root: str) needs { ToolScript } {
+    ToolScript.queue(root, "blood", ["check", "--json"], ToolOutput {
+        code: 0,
+        stdout: "{\"ok\":true,\"diagnostics\":[]}",
+        stderr: "",
+    })
+}
+
+priv fn dp_apply(original: str, patch_diff: str) -> str {
+    let applied = try {
+        (diff.apply_unified(std.bytes.of_str(original), std.bytes.of_str(patch_diff))?, true)
+    } catch {
+        diff.PatchError.NotAPatch => (std.bytes.Bytes.new(), false),
+        diff.PatchError.BadHunk { .. } => (std.bytes.Bytes.new(), false),
+        diff.PatchError.Mismatch { .. } => (std.bytes.Bytes.new(), false),
+        diff.PatchError.MultiFile { .. } => (std.bytes.Bytes.new(), false),
+    }
+    if !applied.1 {
+        return ""
+    }
+    let text = try {
+        (applied.0.to_str()?, true)
+    } catch {
+        std.Malformed { .. } => ("", false),
+    }
+    text.0
+}
+
+priv fn dp_find(diags: Vec<Diagnostic>, code: str) -> Diagnostic {
+    for d in diags.clone() {
+        if d.code == code {
+            return d.clone()
+        }
+    }
+    Diagnostic {
+        code: "",
+        severity: .Note,
+        message: "",
+        file: "",
+        line: 1u64,
+        column: 1u64,
+        symbol: .None,
+        contract: .None,
+        hint: .None,
+        patch: .None,
+    }
+}
+
+priv fn dp_count(diags: Vec<Diagnostic>, code: str) -> u64 {
+    let n: u64 = 0
+    for d in diags {
+        if d.code == code {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn dp_patch_diff(diag: Diagnostic) -> str {
+    match diag.patch.clone() {
+        .Some(p) => p.diff.clone(),
+        .None => "",
+    }
+}
+
+priv fn dp_project(root: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    dp_write(root, "kardio.toml", "[app]\nname = \"depapp\"\nmode = \"api\"\nprofile = \"dev\"\n\n[server]\nruntime = \"generated\"\n")?
+    dp_write(root, "app/routes.blood", "// no routes\n")?
+}
+
+priv fn dp_entry(
+    surface: str,
+    slug: str,
+    token: str,
+    removed_in: Option<str>,
+    replacement: str,
+) -> DeprecationEntry {
+    DeprecationEntry {
+        surface: surface.clone(),
+        slug: slug.clone(),
+        token: token.clone(),
+        deprecated_since: "0.1.0",
+        deprecated_on: "2026-12-27",
+        remove_not_before: "2027-06-27",
+        removed_in: removed_in.clone(),
+        replacement: replacement.clone(),
+        message: "deprecated surface",
+        patch_hint: .Some("migrate it"),
+    }
+}
+
+test "deprecated symbol warns with replacement hint and verified patch" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-dep")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = std.path.join(t.path(), "proj")
+        std.sys.Fs.make_dir_all(root)?
+        dp_project(root)?
+        let source = "namespace app.models\n\npub const API: str = \"legacy_api_call\"\n"
+        dp_write(root, "app/models/probe.blood", source)?
+        let cfg = load_config(root)?
+        let diags = deprecation_diagnostics_with_registry(root, cfg, sample_deprecation_registry())?
+        assert diags.len() == 1u64
+        let d = diags[0].clone()
+        assert d.code == "kardio::deprecation::sample_old_api"
+        assert d.severity == .Warning
+        assert d.file == "app/models/probe.blood"
+        assert d.line == 3u64
+        assert d.column >= 1u64
+        assert d.message.contains("new_api_call")
+        assert d.message.contains("2027-06-27")
+        let hint = match d.hint.clone() {
+            .Some(h) => h.clone(),
+            .None => "",
+        }
+        assert hint.contains("new_api_call")
+        assert hint.contains("remove not before 2027-06-27")
+        let patch_diff = dp_patch_diff(d)
+        assert patch_diff.contains("a/app/models/probe.blood")
+        let applied = dp_apply(source, patch_diff)
+        assert applied.contains("new_api_call")
+        assert !applied.contains("legacy_api_call")
+        dp_write(root, "app/models/probe.blood", applied)?
+        let rechecked = deprecation_diagnostics_with_registry(root, cfg, sample_deprecation_registry())?
+        assert rechecked.is_empty()
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "removed and deprecated config keys drive exit semantics and patch clears" {
+    provide { ToolRunner.Fake, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-dep")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = std.path.join(t.path(), "proj")
+        std.sys.Fs.make_dir_all(root)?
+        dp_project(root)?
+        // Deprecated key → warning, ok true (exit 0), verified patch clears.
+        let toml_warn = "[app]\nname = \"depapp\"\nmode = \"api\"\nprofile = \"dev\"\n\n[server]\nruntime = \"generated\"\n\n[security]\nwebhook_secret = \"old\"\n"
+        dp_write(root, "kardio.toml", toml_warn)?
+        let cfg = load_config(root)?
+        dp_queue_blood_ok(root)
+        let warned = run_check(root, cfg, .None, false)?
+        assert warned.ok
+        assert warned.summary.warnings >= 1u64
+        assert warned.summary.errors == 0u64
+        let warn_diag = dp_find(warned.diagnostics, "kardio::deprecation::webhook_secret_key")
+        assert warn_diag.severity == .Warning
+        let warn_hint = match warn_diag.hint.clone() {
+            .Some(h) => h.clone(),
+            .None => "",
+        }
+        assert warn_hint.contains("secret_refs")
+        let warn_patch = dp_patch_diff(warn_diag)
+        assert warn_patch.contains("a/kardio.toml")
+        let warn_fixed = dp_apply(toml_warn, warn_patch)
+        assert warn_fixed.contains("secret_refs = \"old\"")
+        assert !warn_fixed.contains("webhook_secret")
+        dp_write(root, "kardio.toml", warn_fixed)?
+        dp_queue_blood_ok(root)
+        let warn_rechecked = run_check(root, cfg, .None, false)?
+        assert warn_rechecked.ok
+        assert dp_count(warn_rechecked.diagnostics, "kardio::deprecation::webhook_secret_key") == 0u64
+        // Removed/past-removal key → error, ok false (exit 1), verified patch clears.
+        let toml_err = "[app]\nname = \"depapp\"\nmode = \"api\"\nprofile = \"dev\"\n\n[server]\nlegacy_router_v0 = \"generated\"\n"
+        dp_write(root, "kardio.toml", toml_err)?
+        let cfg2 = load_config(root)?
+        dp_queue_blood_ok(root)
+        let errored = run_check(root, cfg2, .None, false)?
+        assert !errored.ok
+        assert errored.summary.errors >= 1u64
+        let err_diag = dp_find(errored.diagnostics, "kardio::deprecation::legacy_router_v0")
+        assert err_diag.severity == .Error
+        assert err_diag.file == "kardio.toml"
+        assert err_diag.message.contains("runtime")
+        let err_hint = match err_diag.hint.clone() {
+            .Some(h) => h.clone(),
+            .None => "",
+        }
+        assert err_hint.contains("runtime")
+        let err_patch = dp_patch_diff(err_diag)
+        assert err_patch.contains("a/kardio.toml")
+        let err_fixed = dp_apply(toml_err, err_patch)
+        assert err_fixed.contains("runtime = \"generated\"")
+        assert !err_fixed.contains("legacy_router_v0")
+        dp_write(root, "kardio.toml", err_fixed)?
+        dp_queue_blood_ok(root)
+        let err_rechecked = run_check(root, cfg2, .None, false)?
+        assert err_rechecked.ok
+        assert dp_count(err_rechecked.diagnostics, "kardio::deprecation::legacy_router_v0") == 0u64
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "deprecation generation merged deterministically keeps schema v1 severity semantics" {
+    provide { ToolRunner.Fake, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-dep")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = std.path.join(t.path(), "proj")
+        std.sys.Fs.make_dir_all(root)?
+        dp_write(root, "kardio.toml", "[app]\nname = \"depapp\"\nmode = \"api\"\nprofile = \"dev\"\n\n[server]\nlegacy_router_v0 = \"generated\"\n\n[security]\nwebhook_secret = \"old\"\n")?
+        dp_write(root, "app/routes.blood", "// no routes\n")?
+        dp_queue_blood_ok(root)
+        let cfg = load_config(root)?
+        let result = run_check(root, cfg, .None, false)?
+        assert !result.ok
+        assert result.schema_version == "1"
+        assert result.summary.errors >= 1u64
+        assert result.summary.warnings >= 1u64
+        assert dp_count(result.diagnostics, "kardio::deprecation::legacy_router_v0") == 1u64
+        assert dp_count(result.diagnostics, "kardio::deprecation::webhook_secret_key") == 1u64
+        let i: u64 = 0
+        while i < result.diagnostics.len() {
+            let d = result.diagnostics.get_cloned(i) ?? Diagnostic {
+                code: "", severity: .Note, message: "", file: "", line: 1u64, column: 1u64,
+                symbol: .None, contract: .None, hint: .None, patch: .None,
+            }
+            assert d.code.starts_with("kardio::deprecation::")
+            assert d.code.split("::").len() == 3u64
+            assert d.line >= 1u64 && d.column >= 1u64
+            if i > 0u64 {
+                let prev = result.diagnostics.get_cloned(i - 1u64) ?? d.clone()
+                assert prev.file <= d.file
+            }
+            i += 1u64
+        }
+        let encoded = std.json.encode(result.clone())
+        assert encoded.contains("\"severity\":\"warning\"")
+        assert encoded.contains("\"severity\":\"error\"")
+        assert encoded.contains("\"schema_version\":\"1\"")
+        let decoded = try {
+            (std.json.decode<CheckResult>(encoded)?, true)
+        } catch {
+            std.json.Bad { .. } => (result.clone(), false),
+        }
+        assert decoded.1
+        assert decoded.0.diagnostics.len() == result.diagnostics.len()
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "stale generated markers warn without overwrite and removed template errors with patch" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-dep")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = std.path.join(t.path(), "proj")
+        std.sys.Fs.make_dir_all(root)?
+        dp_project(root)?
+        let cfg = load_config(root)?
+        // Missing marker → stale warning, file never overwritten.
+        let old_content = "namespace app\n\n// old generated file without marker\n"
+        dp_write(root, "app/generated/routes.blood", old_content)?
+        let stale = deprecation_diagnostics(root, cfg)?
+        let stale_diag = dp_find(stale, CODE_GENERATED_STALE)
+        assert stale_diag.severity == .Warning
+        assert stale_diag.file == "app/generated/routes.blood"
+        assert stale_diag.patch.is_none()
+        let stale_hint = match stale_diag.hint.clone() {
+            .Some(h) => h.clone(),
+            .None => "",
+        }
+        assert stale_hint.contains("kardio gen")
+        assert dp_read(root, "app/generated/routes.blood")? == old_content
+        // Removed template version 0 → error with verified patch.
+        let removed_content = "// kardio:generated generated_by=kardio kardio_version=0.1.0 template_version=0\nnamespace app\n\n// old\n"
+        dp_write(root, "app/generated/routes.blood", removed_content)?
+        let removed = deprecation_diagnostics(root, cfg)?
+        let removed_diag = dp_find(removed, CODE_GENERATED_STALE)
+        assert removed_diag.severity == .Error
+        assert removed_diag.file == "app/generated/routes.blood"
+        assert removed_diag.line == 1u64
+        let patch_diff = dp_patch_diff(removed_diag)
+        assert patch_diff.contains("template_version=1")
+        let applied = dp_apply(removed_content, patch_diff)
+        assert applied.contains("template_version=1")
+        dp_write(root, "app/generated/routes.blood", applied)?
+        let fixed = deprecation_diagnostics(root, cfg)?
+        assert dp_count(fixed, CODE_GENERATED_STALE) == 0u64
+        // Current marker produces no diagnostic.
+        let current = "// kardio:generated generated_by=kardio kardio_version=0.1.0 template_version=1\nnamespace app\n\n// fresh\n"
+        dp_write(root, "app/generated/routes.blood", current)?
+        let clean = deprecation_diagnostics(root, cfg)?
+        assert clean.is_empty()
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "deprecation registry lookup and status helpers handle edge cases" {
+    assert deprecation_code("sample_old_api") == "kardio::deprecation::sample_old_api"
+    let registry = sample_deprecation_registry()
+    assert find_deprecation_entry(registry, "sample_old_api").is_some()
+    assert find_deprecation_entry(registry, "missing_slug").is_none()
+    assert find_deprecation_entry(registry, "").is_none()
+    let dep_entry = dp_entry("symbol", "sample_old_api", "legacy_api_call", .None, "new_api_call")
+    assert deprecation_entry_valid(dep_entry)
+    assert !deprecation_entry_removed(dep_entry)
+    let rem_entry = dp_entry("config_key", "sample_removed_flag", "legacy_flag", .Some("0.1.0"), "modern_flag")
+    assert deprecation_entry_valid(rem_entry)
+    assert deprecation_entry_removed(rem_entry)
+    let future_entry = dp_entry("config_key", "future_flag", "future_flag", .Some("9.0.0"), "next_flag")
+    assert !deprecation_entry_removed(future_entry)
+    assert version_at_least("0.1.0", "0.1.0")
+    assert version_at_least("0.2.0", "0.1.9")
+    assert !version_at_least("0.1.0", "0.2.0")
+    let malformed: Vec<DeprecationEntry> = [
+        dp_entry("symbol", "", "token", .None, "new"),
+        dp_entry("symbol", "Bad-Slug", "token", .None, "new"),
+        dp_entry("symbol", "bad_slug", "", .None, "new"),
+        dp_entry("unknown_surface", "bad_surface", "token", .None, "new"),
+    ]
+    for m in malformed {
+        assert !deprecation_entry_valid(m)
+    }
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-dep")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = std.path.join(t.path(), "proj")
+        std.sys.Fs.make_dir_all(root)?
+        dp_project(root)?
+        let cfg = load_config(root)?
+        let none = deprecation_diagnostics_with_registry(root, cfg, malformed)?
+        assert none.is_empty()
+        // temp dir cleaned by the deferred close above
+    }
+    assert config_key_status("app", "name") == "current"
+    assert config_key_status("server.limits", "max_body") == "current"
+    assert config_key_status("security", "webhook_secret") == "deprecated"
+    assert config_key_status("server", "legacy_router_v0") == "removed"
+    assert config_key_status("app", "not_a_key") == "unknown"
+}
+
+test "custom registry removed usage errors and patches clear without affecting warnings" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-dep")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = std.path.join(t.path(), "proj")
+        std.sys.Fs.make_dir_all(root)?
+        dp_project(root)?
+        let toml_text = "[app]\nname = \"depapp\"\nmode = \"api\"\nprofile = \"dev\"\n\n[security]\nlegacy_flag = \"x\"\n"
+        dp_write(root, "kardio.toml", toml_text)?
+        let source = "namespace app.models\n\npub const API: str = \"legacy_api_call\"\n"
+        dp_write(root, "app/models/probe.blood", source)?
+        let cfg = load_config(root)?
+        let diags = deprecation_diagnostics_with_registry(root, cfg, sample_deprecation_registry())?
+        assert dp_count(diags, "kardio::deprecation::sample_old_api") == 1u64
+        assert dp_count(diags, "kardio::deprecation::sample_removed_flag") == 1u64
+        let warning = dp_find(diags, "kardio::deprecation::sample_old_api")
+        let error = dp_find(diags, "kardio::deprecation::sample_removed_flag")
+        assert warning.severity == .Warning
+        assert error.severity == .Error
+        let symbol_fixed = dp_apply(source, dp_patch_diff(warning))
+        let toml_fixed = dp_apply(toml_text, dp_patch_diff(error))
+        dp_write(root, "app/models/probe.blood", symbol_fixed)?
+        dp_write(root, "kardio.toml", toml_fixed)?
+        let rechecked = deprecation_diagnostics_with_registry(root, cfg, sample_deprecation_registry())?
+        assert rechecked.is_empty()
+        // temp dir cleaned by the deferred close above
+    }
+}
