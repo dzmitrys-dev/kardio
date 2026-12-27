@@ -7,6 +7,36 @@ priv struct CkFnDef {
     line: u64,
 }
 
+/// One app-declared `service`/`shareable service` from `app/**/*.blood`.
+priv struct CkServiceDecl {
+    qualified: str,
+    leaf: str,
+    file: str,
+    line: u64,
+    is_shareable: bool,
+}
+
+/// One app-declared `layer` with its direct state field type safety.
+priv struct CkLayerDecl {
+    service_qualified: str,
+    file: str,
+    line: u64,
+    state_safe: bool,
+}
+
+/// One string literal topic reference found in app source.
+priv struct CkTopicRef {
+    value: str,
+    file: str,
+    line: u64,
+}
+
+/// One `middleware "<name>"` declaration/usage site in the route table.
+priv struct CkMiddlewareRef {
+    name: str,
+    line: u64,
+}
+
 priv fn ck_diag(code: str, message: str, file: str, line: u64, contract: Option<Contract>, hint: Option<str>) -> Diagnostic {
     Diagnostic {
         code: code.clone(),
@@ -1176,6 +1206,826 @@ priv fn ck_channel_model_spec_diags(
     out
 }
 
+priv fn ck_count_byte(line: str, ch: u8) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < line.len() {
+        if line.byte(i) == ch {
+            n += 1
+        }
+        i += 1
+    }
+    n
+}
+
+priv fn ck_strip_pub(trimmed: str) -> str {
+    if trimmed.starts_with("pub ") {
+        trimmed[4..].trim().clone()
+    } else {
+        trimmed.clone()
+    }
+}
+
+priv fn ck_ident_run(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if !ck_ident_char(b) && b != '.' {
+            break
+        }
+        out.push(s[i..i + 1].clone())
+        i += 1
+    }
+    out
+}
+
+priv fn ck_qualify(ns: str, name: str) -> str {
+    if name.contains(".") || ns.is_empty() {
+        return name.clone()
+    }
+    let q = ns.clone()
+    q.push(".")
+    q.push(name)
+    q
+}
+
+priv fn ck_fn_line(text: str, name: str) -> u64 {
+    let line_no: u64 = 0
+    for raw in text.lines() {
+        line_no += 1
+        let trimmed = raw.trim()
+        match ck_pub_fn_name(trimmed) {
+            .Some(found) => {
+                if found == name {
+                    return line_no
+                }
+            },
+            .None => {},
+        }
+    }
+    1
+}
+
+priv fn ck_needs_row_line(text: str, fn_line: u64) -> u64 {
+    let line_no: u64 = 0
+    for raw in text.lines() {
+        line_no += 1
+        if line_no < fn_line {
+            continue
+        }
+        if line_no > fn_line + 8u64 {
+            break
+        }
+        let trimmed = raw.trim()
+        if trimmed.starts_with("needs") {
+            return line_no
+        }
+        if line_no > fn_line && trimmed == "{" {
+            break
+        }
+    }
+    fn_line
+}
+
+priv fn ck_replace_on_line(original: str, line: u64, find: str, repl: str) -> Option<str> {
+    let lines = original.split("\n")
+    if line == 0 || line > lines.len() {
+        return .None
+    }
+    let raw = lines.get_cloned(line - 1) ?? ""
+    if !raw.contains(find) {
+        return .None
+    }
+    let new_line = raw.replace(find, repl)
+    ck_replace_span(original, line, line, new_line.trim())
+}
+
+priv fn ck_starts_keyword(trimmed: str, keyword: str) -> bool {
+    if !trimmed.starts_with(keyword) {
+        return false
+    }
+    if trimmed.len() == keyword.len() {
+        return true
+    }
+    let b = trimmed.byte(keyword.len())
+    b == ' ' || b == '\t'
+}
+
+priv fn ck_health_reserved_diag(routes_text: str, label: str, method: str, path: str, line: u64) -> Diagnostic {
+    let token = method.clone()
+    token.push(" ")
+    token.push(path)
+    let message = label.clone()
+    message.push(" declaration of reserved health route ")
+    message.push(token)
+    let hint = "Remove the user declaration; kardio.Http registers GET /health/live and GET /health/ready automatically."
+    let patch = ck_remove_line_patch(routes_text, line, "app/routes.blood")
+    let expected: Vec<str> = ["no user declaration for /health/live or /health/ready"]
+    let found: Vec<str> = [token.clone()]
+    let unexpected: Vec<str> = [token.clone()]
+    ck_diag_patch(
+        CODE_ROUTE_HEALTH_RESERVED.clone(),
+        message,
+        "app/routes.blood",
+        line,
+        .Some(ck_contract(.Route, expected, found, [], unexpected)),
+        .Some(hint),
+        patch,
+    )
+}
+
+priv fn ck_mw_ref_push(mut refs: Vec<CkMiddlewareRef>, name: str, line: u64) {
+    for r in refs.clone() {
+        if r.name == name {
+            return
+        }
+    }
+    refs.push(CkMiddlewareRef { name: name.clone(), line })
+}
+
+priv fn ck_collect_middleware_refs(
+    routes_text: str,
+    routes: Vec<RouteDecl>,
+    channels: Vec<ChannelDecl>,
+    streams: Vec<StreamDecl>,
+) -> Vec<CkMiddlewareRef> {
+    let out: Vec<CkMiddlewareRef> = []
+    let line_no: u64 = 0
+    for raw in routes_text.lines() {
+        line_no += 1
+        let trimmed = raw.trim()
+        if !ck_starts_keyword(trimmed, "middleware") {
+            continue
+        }
+        match ck_first_quoted(trimmed) {
+            .Some(name) => ck_mw_ref_push(mut out, name, line_no),
+            .None => {},
+        }
+    }
+    for r in routes {
+        for name in r.middleware {
+            ck_mw_ref_push(mut out, name, r.line)
+        }
+    }
+    for c in channels {
+        for name in c.middleware {
+            ck_mw_ref_push(mut out, name, c.line)
+        }
+    }
+    for s in streams {
+        for name in s.middleware {
+            ck_mw_ref_push(mut out, name, s.line)
+        }
+    }
+    out
+}
+
+priv fn ck_mw_type_is(type_name: str, leaf: str) -> bool {
+    let text = type_name.trim().clone()
+    if text.starts_with("view ") {
+        text = text[5..].trim().clone()
+    }
+    ck_channel_leaf(text) == leaf
+}
+
+priv fn ck_middleware_diags(root: str, files: Vec<str>, mw: CkMiddlewareRef) -> Vec<Diagnostic> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<Diagnostic> = []
+    let rel = "app/middleware/"
+    rel.push(mw.name)
+    rel.push(".blood")
+    if !files.contains(rel.clone()) {
+        let message = "middleware \""
+        message.push(mw.name)
+        message.push("\" has no module at ")
+        message.push(rel)
+        let hint = "Create app/middleware/<name>.blood with `pub fn run(req: kardio.Request, next: kardio.Next) -> kardio.HttpOutcome needs { .. } fails { .. }`, or remove the middleware block from app/routes.blood."
+        let expected: Vec<str> = [rel.clone()]
+        let missing: Vec<str> = [rel.clone()]
+        out.push(ck_diag(
+            CODE_MIDDLEWARE_MISSING.clone(),
+            message,
+            "app/routes.blood",
+            mw.line,
+            .Some(ck_contract(.Route, expected, [], missing, [])),
+            .Some(hint),
+        ))
+        return out
+    }
+    let text = match ck_read(root, rel)? {
+        .Some(t) => t,
+        .None => "",
+    }
+    let expected_ns = "app.middleware."
+    expected_ns.push(mw.name)
+    match parse_namespace_name(text) {
+        .Some(ns) => {
+            if ns != expected_ns {
+                let message = "middleware module "
+                message.push(rel)
+                message.push(" must declare namespace ")
+                message.push(expected_ns)
+                out.push(ck_diag(
+                    CODE_MIDDLEWARE_INVALID_CONTRACT.clone(),
+                    message,
+                    rel,
+                    1,
+                    .Some(ck_contract(.Route, [expected_ns.clone()], [ns.clone()], [], [])),
+                    .Some("Declare the middleware module namespace as app.middleware.<name>."),
+                ))
+            }
+        },
+        .None => {
+            let message = "middleware module "
+            message.push(rel)
+            message.push(" is missing namespace ")
+            message.push(expected_ns)
+            let missing: Vec<str> = [expected_ns.clone()]
+            out.push(ck_diag(
+                CODE_MIDDLEWARE_INVALID_CONTRACT.clone(),
+                message,
+                rel,
+                1,
+                .Some(ck_contract(.Route, [expected_ns.clone()], [], missing, [])),
+                .Some("Start the middleware module with `namespace app.middleware.<name>`."),
+            ))
+        },
+    }
+    match parse_handler_signature(rel, text, "run") {
+        .None => {
+            let message = "middleware module "
+            message.push(rel)
+            message.push(" is missing pub fn run(req: kardio.Request, next: kardio.Next) -> kardio.HttpOutcome")
+            let expected_fn = "pub fn run(req: kardio.Request, next: kardio.Next) -> kardio.HttpOutcome"
+            let expected: Vec<str> = [expected_fn]
+            let missing: Vec<str> = ["run"]
+            let hint = "Declare pub fn run(req: kardio.Request, next: kardio.Next) -> kardio.HttpOutcome needs { .. } fails { .. } in the middleware module."
+            out.push(ck_diag(
+                CODE_MIDDLEWARE_INVALID_CONTRACT.clone(),
+                message,
+                rel,
+                1,
+                .Some(ck_contract(.Route, expected, [], missing, [])),
+                .Some(hint),
+            ))
+        },
+        .Some(sig) => {
+            let run_line = ck_fn_line(text, "run")
+            let expected_sig: Vec<str> = ["req: kardio.Request", "next: kardio.Next", "-> kardio.HttpOutcome"]
+            let found_sig: Vec<str> = []
+            let missing_sig: Vec<str> = []
+            let unexpected_sig: Vec<str> = []
+            let dummy_param = HandlerParam { name: "", type_name: "" }
+            let p0 = sig.params.get_cloned(0) ?? dummy_param.clone()
+            let p1 = sig.params.get_cloned(1) ?? dummy_param.clone()
+            let p0_ok = sig.params.len() >= 1u64 && ck_mw_type_is(p0.type_name, "Request")
+            let p1_ok = sig.params.len() >= 2u64 && ck_mw_type_is(p1.type_name, "Next")
+            let ret_ok = ck_mw_type_is(sig.output_type, "HttpOutcome")
+            if sig.params.len() > 0u64 {
+                found_sig.push(p0.type_name.clone())
+            }
+            if sig.params.len() > 1u64 {
+                found_sig.push(p1.type_name.clone())
+            }
+            if !sig.output_type.is_empty() {
+                let ret_text = "-> "
+                ret_text.push(sig.output_type)
+                found_sig.push(ret_text.clone())
+            }
+            if p0_ok {
+                found_sig.push("req: kardio.Request")
+            } else {
+                missing_sig.push("req: kardio.Request")
+                if sig.params.len() > 0u64 {
+                    unexpected_sig.push((sig.params.get_cloned(0) ?? HandlerParam { name: "", type_name: "" }).type_name.clone())
+                }
+            }
+            if p1_ok {
+                found_sig.push("next: kardio.Next")
+            } else {
+                missing_sig.push("next: kardio.Next")
+                if sig.params.len() > 1u64 {
+                    unexpected_sig.push((sig.params.get_cloned(1) ?? HandlerParam { name: "", type_name: "" }).type_name.clone())
+                }
+            }
+            if ret_ok {
+                found_sig.push("-> kardio.HttpOutcome")
+            } else {
+                missing_sig.push("-> kardio.HttpOutcome")
+                if !sig.output_type.is_empty() {
+                    unexpected_sig.push(sig.output_type.clone())
+                }
+            }
+            if !p0_ok || !p1_ok || !ret_ok {
+                let message = "middleware module "
+                message.push(rel)
+                message.push(" must declare pub fn run(req: kardio.Request, next: kardio.Next) -> kardio.HttpOutcome")
+                let hint = "Use the kardio.Next continuation signature: pub fn run(req: kardio.Request, next: kardio.Next) -> kardio.HttpOutcome needs { .. } fails { .. }."
+                out.push(ck_diag(
+                    CODE_MIDDLEWARE_INVALID_CONTRACT.clone(),
+                    message,
+                    rel,
+                    run_line,
+                    .Some(ck_contract(.Route, expected_sig, found_sig, missing_sig, unexpected_sig)),
+                    .Some(hint),
+                ))
+            }
+            if !sig.has_needs_row {
+                let message = "middleware run in "
+                message.push(rel)
+                message.push(" must declare needs { ... }")
+                let hint = "Add a needs { ... } row to run in "
+                hint.push(rel)
+                hint.push(".")
+                let expected: Vec<str> = ["needs { ... }"]
+                let missing: Vec<str> = ["needs"]
+                out.push(ck_diag(
+                    CODE_MIDDLEWARE_INVALID_CONTRACT.clone(),
+                    message,
+                    rel,
+                    run_line,
+                    .Some(ck_contract(.Route, expected, [], missing, [])),
+                    .Some(hint),
+                ))
+            }
+            if !sig.has_fails_row {
+                let message = "middleware run in "
+                message.push(rel)
+                message.push(" must declare fails { ... }")
+                let hint = "Add a fails { ... } row to run in "
+                hint.push(rel)
+                hint.push(".")
+                let expected: Vec<str> = ["fails { ... }"]
+                let missing: Vec<str> = ["fails"]
+                out.push(ck_diag(
+                    CODE_MIDDLEWARE_INVALID_CONTRACT.clone(),
+                    message,
+                    rel,
+                    run_line,
+                    .Some(ck_contract(.Route, expected, [], missing, [])),
+                    .Some(hint),
+                ))
+            }
+        },
+    }
+    out
+}
+
+priv fn ck_misplaced_middleware_diags(root: str, files: Vec<str>) -> Vec<Diagnostic> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<Diagnostic> = []
+    for rel in files.clone() {
+        if rel == "app/routes.blood" || !rel.ends_with(".blood") {
+            continue
+        }
+        let text = match ck_read(root, rel)? {
+            .Some(t) => t,
+            .None => continue,
+        }
+        let line_no: u64 = 0
+        for raw in text.lines() {
+            line_no += 1
+            let trimmed = raw.trim()
+            if !ck_starts_keyword(trimmed, "middleware") {
+                continue
+            }
+            let message = "middleware declaration in "
+            message.push(rel)
+            message.push(" must live in app/routes.blood")
+            let hint = "Move `middleware \"<name>\" { ... }` blocks to app/routes.blood and keep the module in app/middleware/<name>.blood."
+            let expected: Vec<str> = ["app/routes.blood"]
+            let found: Vec<str> = [rel.clone()]
+            let unexpected: Vec<str> = [rel.clone()]
+            out.push(ck_diag(
+                CODE_MIDDLEWARE_INVALID_CONTRACT.clone(),
+                message,
+                rel,
+                line_no,
+                .Some(ck_contract(.Route, expected, found, [], unexpected)),
+                .Some(hint),
+            ))
+        }
+    }
+    out
+}
+
+priv fn ck_topic_ref_push(mut refs: Vec<CkTopicRef>, rel: str, line: u64, value: str) {
+    for r in refs.clone() {
+        if r.file == rel && r.line == line && r.value == value {
+            return
+        }
+    }
+    refs.push(CkTopicRef { value: value.clone(), file: rel.clone(), line })
+}
+
+priv fn ck_scan_call_literals(raw: str, marker: str, mut vals: Vec<str>) {
+    let from: u64 = 0
+    let n = raw.len()
+    while from < n {
+        let pos = try {
+            raw.find_from(marker, from)?
+        } catch {
+            std.NotFound { .. } => 999999999u64,
+        }
+        if pos >= n {
+            break
+        }
+        let prev_ident = pos > 0u64 && ck_ident_char(raw.byte(pos - 1u64))
+        let before = raw[0..pos].clone()
+        if before.contains("//") {
+            break
+        }
+        if !prev_ident {
+            let k = pos + marker.len()
+            while k < n && (raw.byte(k) == ' ' || raw.byte(k) == '\t') {
+                k += 1
+            }
+            if k < n && raw.byte(k) == '(' {
+                let m = k + 1u64
+                while m < n && (raw.byte(m) == ' ' || raw.byte(m) == '\t') {
+                    m += 1
+                }
+                if m < n && raw.byte(m) == '"' {
+                    let q = m + 1u64
+                    let val = ""
+                    while q < n && raw.byte(q) != '"' {
+                        val.push(raw[q..q + 1u64].clone())
+                        q += 1
+                    }
+                    if q < n {
+                        vals.push(val.clone())
+                    }
+                }
+            }
+        }
+        from = pos + 1u64
+    }
+}
+
+priv fn ck_collect_topic_refs(rel: str, text: str) -> Vec<CkTopicRef> {
+    let out: Vec<CkTopicRef> = []
+    let line_no: u64 = 0
+    for raw in text.lines() {
+        line_no += 1
+        let trimmed = raw.trim()
+        if trimmed.starts_with("//") {
+            continue
+        }
+        let vals: Vec<str> = []
+        ck_scan_call_literals(raw, "topic_from_key", mut vals)
+        ck_scan_call_literals(raw, "Hub.subscribe", mut vals)
+        ck_scan_call_literals(raw, "Hub.broadcast", mut vals)
+        for v in vals.clone() {
+            ck_topic_ref_push(mut out, rel, line_no, v)
+        }
+    }
+    out
+}
+
+priv fn ck_topic_key_matches(key: str, route_path: str) -> bool {
+    let body: str = if route_path.starts_with("/") { route_path[1..].clone() } else { route_path.clone() }
+    let lit: str = if key.len() == 0u64 { "root" } else { key.clone() }
+    if lit.contains("*") {
+        return false
+    }
+    if body.len() == 0u64 {
+        return lit == "root"
+    }
+    let route_segs = body.split("/")
+    let lit_segs = lit.split("/")
+    if route_segs.len() != lit_segs.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < route_segs.len() {
+        let rs = route_segs.get_cloned(i) ?? ""
+        let ls = lit_segs.get_cloned(i) ?? ""
+        if rs.starts_with(":") || rs.starts_with("*") {
+            if ls.len() == 0u64 {
+                return false
+            }
+        } else if rs != ls {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn ck_topic_known(key: str, paths: Vec<str>) -> bool {
+    for p in paths {
+        if ck_topic_key_matches(key, p) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ck_topic_diags(
+    root: str,
+    files: Vec<str>,
+    channels: Vec<ChannelDecl>,
+    streams: Vec<StreamDecl>,
+) -> Vec<Diagnostic> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<Diagnostic> = []
+    let paths: Vec<str> = []
+    for c in channels {
+        if !paths.contains(c.path.clone()) {
+            paths.push(c.path.clone())
+        }
+    }
+    for s in streams {
+        if !paths.contains(s.path.clone()) {
+            paths.push(s.path.clone())
+        }
+    }
+    paths.sort()
+    let expected: Vec<str> = if paths.is_empty() {
+        ["declared channel or stream route"]
+    } else {
+        paths.clone()
+    }
+    for rel in files.clone() {
+        if !rel.starts_with("app/") || !rel.ends_with(".blood") {
+            continue
+        }
+        let text = match ck_read(root, rel)? {
+            .Some(t) => t,
+            .None => continue,
+        }
+        for r in ck_collect_topic_refs(rel, text) {
+            if ck_topic_known(r.value, paths) {
+                continue
+            }
+            let shown: str = if r.value.is_empty() { "(empty)" } else { r.value.clone() }
+            let message = "unknown Hub topic key \""
+            message.push(shown)
+            message.push("\"; no declared channel or stream route derives this topic")
+            let hint = "Use a generated route topic constructor (for example orders_id_events_topic(id)) or a literal key matching a declared channel/stream route path."
+            let found: Vec<str> = [r.value.clone()]
+            let unexpected: Vec<str> = [r.value.clone()]
+            out.push(ck_diag(
+                CODE_HUB_UNKNOWN_TOPIC.clone(),
+                message,
+                r.file,
+                r.line,
+                .Some(ck_contract(.Hub, expected, found, [], unexpected)),
+                .Some(hint),
+            ))
+        }
+    }
+    out
+}
+
+priv fn ck_known_shareable(need: str) -> bool {
+    let known: Vec<str> = [
+        "kardio.Crypto",
+        "kardio.Db",
+        "kardio.Health",
+        "kardio.Hub",
+        "kardio.Queue",
+        "kardio.SessionStore",
+        "kardio.Telemetry",
+        "std.sys.Clock",
+        "std.sys.Fs",
+        "std.sys.Net",
+        "std.sys.Random",
+        "std.tasks.Tasks",
+    ]
+    known.contains(need.clone())
+}
+
+priv fn ck_state_type_safe(ty: str) -> bool {
+    let text = ty.trim().clone()
+    if text.is_empty() {
+        return false
+    }
+    let root = try {
+        text.find("<")?
+    } catch {
+        std.NotFound { .. } => text.len(),
+    }
+    let base = text[0..root].trim().clone()
+    if base.is_empty() {
+        return false
+    }
+    let leaf = ck_channel_leaf(base)
+    leaf == "Mutex" || leaf == "Shared" || leaf == "Atomic" || leaf == "Channel" || leaf == "Semaphore"
+}
+
+priv fn ck_collect_services(file: str, text: str, ns: str, mut out: Vec<CkServiceDecl>) {
+    let line_no: u64 = 0
+    for raw in text.lines() {
+        line_no += 1
+        let trimmed = raw.trim()
+        if trimmed.is_empty() || trimmed.starts_with("//") {
+            continue
+        }
+        let work = ck_strip_pub(trimmed)
+        let is_sh = work.starts_with("shareable ")
+        let rest = if is_sh { work[10..].trim().clone() } else { work.clone() }
+        if !rest.starts_with("service ") {
+            continue
+        }
+        let after = rest[8..].trim().clone()
+        let name = ck_ident_run(after)
+        if name.is_empty() {
+            continue
+        }
+        let qualified = ck_qualify(ns, name)
+        let leaf = ck_channel_leaf(name)
+        out.push(CkServiceDecl {
+            qualified,
+            leaf,
+            file: file.clone(),
+            line: line_no,
+            is_shareable: is_sh,
+        })
+    }
+}
+
+priv fn ck_collect_layers(file: str, text: str, ns: str) -> Vec<CkLayerDecl> {
+    let out: Vec<CkLayerDecl> = []
+    let lines = text.lines()
+    let idx: u64 = 0
+    while idx < lines.len() {
+        let raw = lines.get_cloned(idx) ?? ""
+        let trimmed = raw.trim().clone()
+        idx += 1
+        if trimmed.is_empty() || trimmed.starts_with("//") {
+            continue
+        }
+        let work = ck_strip_pub(trimmed)
+        if !work.starts_with("layer ") {
+            continue
+        }
+        let after = work[6..].trim().clone()
+        let colon = try {
+            after.find(":")?
+        } catch {
+            std.NotFound { .. } => 999999999u64,
+        }
+        if colon >= after.len() {
+            continue
+        }
+        let target_raw = after[colon + 1u64..].trim().clone()
+        let target = ck_ident_run(target_raw)
+        if target.is_empty() {
+            continue
+        }
+        let service_qualified = ck_qualify(ns, target)
+        let line_no = idx
+        let open = ck_count_byte(raw, '{')
+        let close = ck_count_byte(raw, '}')
+        let depth0 = if open > close { open - close } else { 0u64 }
+        let depth = depth0
+        let state_safe = true
+        while idx < lines.len() && depth > 0u64 {
+            let body_raw = lines.get_cloned(idx) ?? ""
+            let body_trim = body_raw.trim().clone()
+            if depth == 1u64 && body_trim.starts_with("let ") {
+                let after_let = body_trim[4..].trim().clone()
+                let c = try {
+                    after_let.find(":")?
+                } catch {
+                    std.NotFound { .. } => 999999999u64,
+                }
+                let eq = try {
+                    after_let.find("=")?
+                } catch {
+                    std.NotFound { .. } => 999999999u64,
+                }
+                if c >= after_let.len() || eq >= after_let.len() || c >= eq {
+                    state_safe = false
+                } else {
+                    let ty = after_let[c + 1u64..eq].trim().clone()
+                    if !ck_state_type_safe(ty) {
+                        state_safe = false
+                    }
+                }
+            }
+            let bo = ck_count_byte(body_raw, '{')
+            let bc = ck_count_byte(body_raw, '}')
+            if bc > depth + bo {
+                depth = 0
+            } else {
+                depth = depth + bo - bc
+            }
+            idx += 1
+        }
+        out.push(CkLayerDecl {
+            service_qualified,
+            file: file.clone(),
+            line: line_no,
+            state_safe,
+        })
+    }
+    out
+}
+
+priv fn ck_app_service_shareable(need: str, services: Vec<CkServiceDecl>, layers: Vec<CkLayerDecl>) -> bool {
+    for s in services {
+        if s.qualified == need || s.leaf == need {
+            if s.is_shareable {
+                return true
+            }
+            let layer_count: u64 = 0
+            let all_safe = true
+            for l in layers.clone() {
+                if l.service_qualified == s.qualified {
+                    layer_count += 1
+                    if !l.state_safe {
+                        all_safe = false
+                    }
+                }
+            }
+            return layer_count > 0u64 && all_safe
+        }
+    }
+    false
+}
+
+priv fn ck_service_shareable(need: str, services: Vec<CkServiceDecl>, layers: Vec<CkLayerDecl>) -> bool {
+    if ck_known_shareable(need) {
+        return true
+    }
+    ck_app_service_shareable(need, services, layers)
+}
+
+priv fn ck_shareable_expected(services: Vec<CkServiceDecl>, layers: Vec<CkLayerDecl>) -> Vec<str> {
+    let out: Vec<str> = [
+        "kardio.Crypto",
+        "kardio.Db",
+        "kardio.Health",
+        "kardio.Hub",
+        "kardio.Queue",
+        "kardio.SessionStore",
+        "kardio.Telemetry",
+        "std.sys.Clock",
+        "std.sys.Fs",
+        "std.sys.Net",
+        "std.sys.Random",
+        "std.tasks.Tasks",
+    ]
+    for s in services {
+        if ck_app_service_shareable(s.qualified, services, layers) {
+            if !out.contains(s.qualified.clone()) {
+                out.push(s.qualified.clone())
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn ck_check_needs_rows(
+    rel: str,
+    text: str,
+    fn_name: str,
+    fn_line: u64,
+    needs: Vec<str>,
+    services: Vec<CkServiceDecl>,
+    layers: Vec<CkLayerDecl>,
+    expected: Vec<str>,
+    mut diags: Vec<Diagnostic>,
+) {
+    let seen: Vec<str> = []
+    for svc in needs {
+        if seen.contains(svc.clone()) {
+            continue
+        }
+        seen.push(svc.clone())
+        if ck_service_shareable(svc, services, layers) {
+            continue
+        }
+        let row_line = ck_needs_row_line(text, fn_line)
+        let message = "worker-reachable function "
+        message.push(fn_name)
+        message.push(" needs ")
+        message.push(svc)
+        message.push(" which is not a shareable service")
+        let hint = "Use a shareable service (kardio.Db, kardio.Queue, kardio.Hub, kardio.Crypto, kardio.SessionStore, kardio.Telemetry, kardio.Health, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, std.tasks.Tasks), declare the app service as `shareable service`, or keep only std.sync.Mutex/Shared/Atomic/Channel/Semaphore state in its layers; never expose std.sys.Env, std.sys.Process or sql.Db to handlers."
+        let found: Vec<str> = [svc.clone()]
+        let unexpected: Vec<str> = [svc.clone()]
+        let patch: Option<Patch> = if svc == "sql.Db" {
+            match ck_replace_on_line(text, row_line, "sql.Db", "kardio.Db") {
+                .Some(edited) => make_verified_patch(text, edited, rel),
+                .None => .None,
+            }
+        } else {
+            .None
+        }
+        diags.push(ck_diag_patch(
+            CODE_NEEDS_NOT_SHAREABLE.clone(),
+            message,
+            rel,
+            row_line,
+            .Some(ck_contract(.Needs, expected, found, [], unexpected)),
+            .Some(hint),
+            patch,
+        ))
+    }
+}
+
 /// Kardio's own check rules over the project tree: route table validity,
 /// layout conventions, and app-mode artifact rejection. Returns error
 /// diagnostics (warnings come from `tls_warnings`).
@@ -1220,6 +2070,16 @@ pub fn own_checks(root: str, config: ProjectConfig) -> Vec<Diagnostic> needs { s
 
     let defs = ck_collect_defs(root, files)?
 
+    let mw_refs = ck_collect_middleware_refs(routes_text, routes, channels, streams)
+    for d in ck_misplaced_middleware_diags(root, files)? {
+        diags.push(d.clone())
+    }
+    for mw in mw_refs.clone() {
+        for d in ck_middleware_diags(root, files, mw)? {
+            diags.push(d.clone())
+        }
+    }
+
     let seen_keys: Vec<str> = []
     let handler_names: Vec<str> = []
     let channel_handlers: Vec<str> = []
@@ -1241,6 +2101,9 @@ pub fn own_checks(root: str, config: ProjectConfig) -> Vec<Diagnostic> needs { s
             ))
         } else {
             seen_keys.push(token.clone())
+        }
+        if kardio.health_route_reserved(r.method, r.path) {
+            diags.push(ck_health_reserved_diag(routes_text, "route", r.method, r.path, r.line))
         }
         if !handler_names.contains(r.handler.clone()) {
             handler_names.push(r.handler.clone())
@@ -1315,6 +2178,9 @@ pub fn own_checks(root: str, config: ProjectConfig) -> Vec<Diagnostic> needs { s
             ))
         } else {
             seen_keys.push(token.clone())
+        }
+        if kardio.health_route_reserved("GET", c.path) {
+            diags.push(ck_health_reserved_diag(routes_text, "channel", "GET", c.path, c.line))
         }
         if !channel_handlers.contains(c.handler.clone()) {
             channel_handlers.push(c.handler.clone())
@@ -1414,6 +2280,9 @@ pub fn own_checks(root: str, config: ProjectConfig) -> Vec<Diagnostic> needs { s
         } else {
             seen_keys.push(token.clone())
         }
+        if kardio.health_route_reserved("GET", st.path) {
+            diags.push(ck_health_reserved_diag(routes_text, "stream", "GET", st.path, st.line))
+        }
         if !handler_names.contains(st.handler.clone()) {
             handler_names.push(st.handler.clone())
         }
@@ -1469,6 +2338,127 @@ pub fn own_checks(root: str, config: ProjectConfig) -> Vec<Diagnostic> needs { s
                 diags.push(d.clone())
             }
         }
+    }
+
+    for d in ck_topic_diags(root, files, channels, streams)? {
+        diags.push(d.clone())
+    }
+
+    let services: Vec<CkServiceDecl> = []
+    let layers: Vec<CkLayerDecl> = []
+    for rel in files.clone() {
+        if !rel.starts_with("app/") || !rel.ends_with(".blood") {
+            continue
+        }
+        if rel.starts_with("app/generated/") {
+            continue
+        }
+        let text = match ck_read(root, rel)? {
+            .Some(t) => t,
+            .None => continue,
+        }
+        let ns = match parse_namespace_name(text) {
+            .Some(n) => n,
+            .None => "",
+        }
+        ck_collect_services(rel, text, ns, mut services)
+        for l in ck_collect_layers(rel, text, ns) {
+            layers.push(l.clone())
+        }
+    }
+    let expected_shareable = ck_shareable_expected(services, layers)
+    for handler in handler_names.clone() {
+        let actions_rel = "app/actions/"
+        actions_rel.push(handler)
+        actions_rel.push(".blood")
+        if !files.contains(actions_rel.clone()) {
+            continue
+        }
+        let text = match ck_read(root, actions_rel)? {
+            .Some(t) => t,
+            .None => continue,
+        }
+        match parse_handler_signature(actions_rel, text, handler) {
+            .Some(sig) => {
+                let fn_line = ck_fn_line(text, handler)
+                ck_check_needs_rows(
+                    actions_rel,
+                    text,
+                    handler,
+                    fn_line,
+                    sig.needs,
+                    services,
+                    layers,
+                    expected_shareable,
+                    mut diags,
+                )
+            },
+            .None => {},
+        }
+    }
+    let seen_channel_files: Vec<str> = []
+    for c in channels.clone() {
+        let channel_rel = "app/channels/"
+        channel_rel.push(c.handler)
+        channel_rel.push(".blood")
+        if seen_channel_files.contains(channel_rel.clone()) || !files.contains(channel_rel.clone()) {
+            continue
+        }
+        seen_channel_files.push(channel_rel.clone())
+        let ctext = match ck_read(root, channel_rel)? {
+            .Some(t) => t,
+            .None => continue,
+        }
+        let info = parse_channel_module(channel_rel, ctext)
+        let lifecycles: Vec<ChannelLifecycleInfo> = [info.connect.clone(), info.handle_event.clone(), info.disconnect.clone()]
+        for lc in lifecycles {
+            if !lc.found {
+                continue
+            }
+            ck_check_needs_rows(
+                channel_rel,
+                ctext,
+                lc.name,
+                lc.line,
+                lc.needs,
+                services,
+                layers,
+                expected_shareable,
+                mut diags,
+            )
+        }
+    }
+    for mw in mw_refs.clone() {
+        let rel = "app/middleware/"
+        rel.push(mw.name)
+        rel.push(".blood")
+        if !files.contains(rel.clone()) {
+            continue
+        }
+        let text = match ck_read(root, rel)? {
+            .Some(t) => t,
+            .None => continue,
+        }
+        match parse_middleware_signature(rel, text, mw.name) {
+            .Some(sig) => {
+                let fn_line = ck_fn_line(text, "run")
+                ck_check_needs_rows(
+                    rel,
+                    text,
+                    "run",
+                    fn_line,
+                    sig.needs,
+                    services,
+                    layers,
+                    expected_shareable,
+                    mut diags,
+                )
+            },
+            .None => {},
+        }
+    }
+    for d in validate_secret_refs(root)? {
+        diags.push(d.clone())
     }
 
     for em in error_maps.clone() {

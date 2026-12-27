@@ -983,3 +983,48 @@ test "realtime channel check requires bound model spec and passes when present" 
         // temp dir cleaned by the deferred close above
     }
 }
+
+test "phase 2 diagnostics keep strict schema v1 sorting and contracts" {
+    provide { ToolRunner.Fake, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-check")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = ct_new_app(t.path(), .Api)?
+        ct_write(root, "kardio.toml", "[app]\nname = \"p2check\"\nmode = \"api\"\nprofile = \"dev\"\n\n[security]\nsecret_refs = [\"LITERAL-SENTINEL-5591\"]\n")?
+        ct_write(root, "app/actions/bad.blood", "namespace app.actions\n\npub fn bad() -> str\n    needs { sql.Db }\n    fails { kardio.NotFound }\n{\n    let _ = kardio.topic_from_key(\"nope/topic\")\n    \"bad\"\n}\n")?
+        ct_append(root, "app/routes.blood", "\nget \"/bad\" => bad\nget \"/health/live\" => bad\nmiddleware \"ghost\" {\n    get \"/ghost\" => bad\n}\n")?
+        ct_queue_blood_ok(root)
+        let cfg = load_config(root)?
+        let result = run_check(root, cfg, .None)?
+        assert result.schema_version == "1"
+        assert ct_conforms(result)
+        assert !result.ok
+        assert ct_count(result.diagnostics, CODE_NEEDS_NOT_SHAREABLE) >= 1u64
+        assert ct_count(result.diagnostics, CODE_ROUTE_HEALTH_RESERVED) >= 1u64
+        assert ct_count(result.diagnostics, CODE_HUB_UNKNOWN_TOPIC) >= 1u64
+        assert ct_count(result.diagnostics, CODE_CONFIG_INVALID_SECRET_REF) >= 1u64
+        assert ct_count(result.diagnostics, CODE_MIDDLEWARE_MISSING) >= 1u64
+        let encoded = std.json.encode(result.clone())
+        assert !encoded.contains("LITERAL-SENTINEL-5591")
+        let needs_diag = ct_find(result.diagnostics, CODE_NEEDS_NOT_SHAREABLE)
+        assert ct_contract(needs_diag).kind == .Needs
+        assert ct_contract(ct_find(result.diagnostics, CODE_ROUTE_HEALTH_RESERVED)).kind == .Route
+        assert ct_contract(ct_find(result.diagnostics, CODE_HUB_UNKNOWN_TOPIC)).kind == .Hub
+        assert ct_contract(ct_find(result.diagnostics, CODE_CONFIG_INVALID_SECRET_REF)).kind == .Tls
+        assert ct_contract(ct_find(result.diagnostics, CODE_MIDDLEWARE_MISSING)).kind == .Route
+        let i: u64 = 0
+        while i < result.diagnostics.len() {
+            let d = result.diagnostics.get_cloned(i) ?? ct_dummy_diag()
+            assert d.severity == .Error
+            assert d.line >= 1u64
+            assert d.column >= 1u64
+            assert d.code.starts_with("kardio::")
+            assert d.code.split("::").len() == 3u64
+            if i > 0u64 {
+                let prev = result.diagnostics.get_cloned(i - 1u64) ?? ct_dummy_diag()
+                assert ct_diag_before(prev, d)
+            }
+            i += 1u64
+        }
+        // temp dir cleaned by the deferred close above
+    }
+}

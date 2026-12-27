@@ -383,3 +383,74 @@ test "lowering emits fails catch arms with resolved limits deterministically" {
     let again = lower_routes(scan.routes, scan.channels, scan.streams, scan.blocks, scan.error_maps, sigs, [])
     assert lowered == again
 }
+
+priv fn dt_diag_before(a: Diagnostic, b: Diagnostic) -> bool {
+    if a.file != b.file {
+        return a.file < b.file
+    }
+    if a.line != b.line {
+        return a.line < b.line
+    }
+    if a.column != b.column {
+        return a.column < b.column
+    }
+    a.code <= b.code
+}
+
+priv fn dt_find_message(diags: Vec<Diagnostic>, code: str, needle: str) -> Diagnostic {
+    for d in diags.clone() {
+        if d.code == code && d.message.contains(needle) {
+            return d.clone()
+        }
+    }
+    dt_sample_diag()
+}
+
+test "phase 2 diagnostics sort deterministically and needs patch rechecks clean" {
+    provide { ToolRunner.Fake, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-diag")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = std.path.join(t.path(), "proj")
+        dt_write(root, "kardio.toml", "[app]\nname = \"p2diag\"\nmode = \"api\"\nprofile = \"dev\"\n")?
+        dt_write(root, "app/routes.blood", "get \"/bad\" => bad\nget \"/bad2\" => bad2\n")?
+        dt_write(root, "app/actions/bad.blood", "namespace app.actions\n\npub fn bad() -> str\n    needs { sql.Db }\n    fails { kardio.NotFound }\n{\n    \"a\"\n}\n")?
+        dt_write(root, "app/actions/bad2.blood", "namespace app.actions\n\npub fn bad2() -> str\n    needs { std.sys.Env }\n    fails { kardio.NotFound }\n{\n    \"b\"\n}\n")?
+        dt_queue_blood_ok(root)
+        let cfg = load_config(root)?
+        let first = run_check(root, cfg, .None)?
+        assert !first.ok
+        assert first.schema_version == "1"
+        assert dt_count(first.diagnostics, CODE_NEEDS_NOT_SHAREABLE) == 2u64
+        let i: u64 = 1u64
+        while i < first.diagnostics.len() {
+            let prev = first.diagnostics.get_cloned(i - 1u64) ?? dt_sample_diag()
+            let cur = first.diagnostics.get_cloned(i) ?? dt_sample_diag()
+            assert dt_diag_before(prev, cur)
+            i += 1u64
+        }
+        let sql_diag = dt_find_message(first.diagnostics, CODE_NEEDS_NOT_SHAREABLE, "sql.Db")
+        assert sql_diag.code == CODE_NEEDS_NOT_SHAREABLE
+        assert dt_contract(sql_diag).kind == .Needs
+        let patch = match sql_diag.patch.clone() {
+            .Some(p) => p.diff.clone(),
+            .None => "",
+        }
+        assert patch.contains("a/app/actions/bad.blood")
+        let original = std.sys.Fs.read_text(std.path.join(root, "app/actions/bad.blood"))?
+        let applied = dt_apply(original, patch)
+        assert applied.contains("kardio.Db")
+        assert !applied.contains("sql.Db")
+        dt_write(root, "app/actions/bad.blood", applied)?
+        dt_queue_blood_ok(root)
+        let second = run_check(root, cfg, .None)?
+        assert dt_count(second.diagnostics, CODE_NEEDS_NOT_SHAREABLE) == 1u64
+        let still_sql = false
+        for d in second.diagnostics.clone() {
+            if d.code == CODE_NEEDS_NOT_SHAREABLE && d.message.contains("sql.Db") {
+                still_sql = true
+            }
+        }
+        assert !still_sql
+        // temp dir cleaned by the deferred close above
+    }
+}

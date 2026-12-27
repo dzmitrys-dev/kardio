@@ -1,0 +1,524 @@
+namespace kardio.cli
+
+// End-to-end static check coverage for Phase 2 (HTTP-02, HTTP-05, HTTP-08,
+// HEALTH-01, RT-01): route/middleware/channel/health/topic/shareability
+// rules, normal-check secret reference syntax and deterministic contract
+// diagnostics.
+
+priv fn p2_write(root: str, rel: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_atomic_text(std.path.join(root, rel), text)?
+}
+
+priv fn p2_read(root: str, rel: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(std.path.join(root, rel))?
+}
+
+priv fn p2_append(root: str, rel: str, extra: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let current = p2_read(root, rel)?
+    current.push(extra)
+    p2_write(root, rel, current)?
+}
+
+priv fn p2_apply(original: str, patch_diff: str) -> str {
+    let applied = try {
+        (diff.apply_unified(std.bytes.of_str(original), std.bytes.of_str(patch_diff))?, true)
+    } catch {
+        diff.PatchError.NotAPatch => (std.bytes.Bytes.new(), false),
+        diff.PatchError.BadHunk { .. } => (std.bytes.Bytes.new(), false),
+        diff.PatchError.Mismatch { .. } => (std.bytes.Bytes.new(), false),
+        diff.PatchError.MultiFile { .. } => (std.bytes.Bytes.new(), false),
+    }
+    if !applied.1 {
+        return ""
+    }
+    let text = try {
+        (applied.0.to_str()?, true)
+    } catch {
+        std.Malformed { .. } => ("", false),
+    }
+    text.0
+}
+
+priv fn p2_dummy_contract() -> Contract {
+    Contract {
+        kind: .Route,
+        expected: [],
+        found: [],
+        missing: [],
+        unexpected: [],
+    }
+}
+
+priv fn p2_contract(diag: Diagnostic) -> Contract {
+    match diag.contract.clone() {
+        .Some(c) => c,
+        .None => p2_dummy_contract(),
+    }
+}
+
+priv fn p2_dummy_diag() -> Diagnostic {
+    Diagnostic {
+        code: "",
+        severity: .Note,
+        message: "",
+        file: "",
+        line: 1,
+        column: 1,
+        symbol: .None,
+        contract: .None,
+        hint: .None,
+        patch: .None,
+    }
+}
+
+priv fn p2_find(diags: Vec<Diagnostic>, code: str) -> Diagnostic {
+    for d in diags {
+        if d.code == code {
+            return d.clone()
+        }
+    }
+    p2_dummy_diag()
+}
+
+priv fn p2_find_message(diags: Vec<Diagnostic>, code: str, needle: str) -> Diagnostic {
+    for d in diags.clone() {
+        if d.code == code && d.message.contains(needle) {
+            return d.clone()
+        }
+    }
+    p2_dummy_diag()
+}
+
+priv fn p2_count(diags: Vec<Diagnostic>, code: str) -> u64 {
+    let n: u64 = 0
+    for d in diags {
+        if d.code == code {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn p2_line_of(text: str, needle: str) -> u64 {
+    let line_no: u64 = 0
+    for raw in text.lines() {
+        line_no += 1
+        if raw.contains(needle) {
+            return line_no
+        }
+    }
+    0
+}
+
+priv fn p2_queue_blood_ok(root: str) needs { ToolScript } {
+    ToolScript.queue(root, "blood", ["check", "--json"], ToolOutput {
+        code: 0,
+        stdout: "{\"ok\":true,\"diagnostics\":[]}",
+        stderr: "",
+    })
+}
+
+priv fn p2_new_app(tpath: str) -> str needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+    let root = std.path.join(tpath, "p2app")
+    let _ = run_new(root, "p2app", .Fullstack, "sqlite", false)?
+    root
+}
+
+priv fn p2_channel_module(handle_needs: str) -> str {
+    let text = "namespace app.channels.room\n\n@derive(Eq, Hash)\npub struct State {\n    pub connection_id: str,\n}\n\n@derive(std.Json)\npub enum ClientEvent {\n    Ping,\n}\n\n@derive(std.Json)\npub enum ServerEvent {\n    Pong,\n}\n\npub fn connect(params: kardio.ChannelParams, ctx: kardio.ChannelCtx) -> State\n    needs { kardio.Hub }\n    fails { kardio.HubError }\n{\n    let _ = ctx\n    State { connection_id: params.connection_id.clone() }\n}\n\npub fn handle_event(move state: State, event: ClientEvent, ctx: kardio.ChannelCtx) -> kardio.ChannelOutcome<State, ServerEvent>\n    needs { __NEEDS__ }\n    fails { kardio.HubError }\n{\n    let _ = ctx\n    match event {\n        .Ping => kardio.ChannelOutcome { state: state, replies: [ServerEvent.Pong], close: .None },\n    }\n}\n\npub fn disconnect(move state: State, ctx: kardio.ChannelCtx) -> ()\n    needs { kardio.Hub }\n    fails { kardio.HubError }\n{\n    let _ = state\n    let _ = ctx\n}\n"
+    text.replace("__NEEDS__", handle_needs)
+}
+
+priv fn p2_base_project(tpath: str, with_spec: bool) -> str needs { std.sys.Fs } fails { CliError, std.sys.IoError, std.Malformed } {
+    let root = p2_new_app(tpath)?
+    if !with_spec {
+        let toml_text = p2_read(root, "kardio.toml")?
+        p2_write(root, "kardio.toml", toml_text.replace("mode = \"realtime\"", "mode = \"basic\""))?
+    }
+    p2_append(root, "app/routes.blood", "\nget \"/items\" => list_items\ngroup \"/api\" {\n    limits { max_body = 4096; body_plan = \"buffer\" }\n    middleware \"auth\" {\n        get \"/items/:id\" => view_item\n        stream \"/items/:id/events\" => item_events\n    }\n}\nchannel \"/rooms/:room_id\" => room\n")?
+    p2_write(root, "app/actions/list_items.blood", "namespace app.actions\n\npub fn list_items() -> str\n    needs { kardio.Db, std.sys.Clock }\n    fails { kardio.NotFound }\n{\n    \"items\"\n}\n")?
+    p2_write(root, "app/actions/view_item.blood", "namespace app.actions\n\npub fn view_item(id: u64) -> app.Item\n    needs { app.Items }\n    fails { kardio.NotFound }\n{\n    app.Item { id: id }\n}\n")?
+    p2_write(root, "app/actions/item_events.blood", "namespace app.actions\n\npub fn item_events(id: u64, last_event_id: Option<str>) -> kardio.Sse<app.ItemEvent>\n    needs { kardio.Hub }\n    fails { kardio.NotFound }\n{\n    let _ = id\n    let _ = last_event_id\n    let _ = kardio.Hub.subscribe(kardio.item_events_topic(id), kardio.ConnectionKey.new(1u64, 1u64))\n    kardio.Sse.subscribe(kardio.item_events_topic(id), kardio.SseFilter.all())\n}\n")?
+    p2_write(root, "app/channels/room.blood", p2_channel_module("kardio.Hub"))?
+    p2_write(root, "app/middleware/auth.blood", "namespace app.middleware.auth\n\npub fn run(req: kardio.Request, next: kardio.Next) -> kardio.HttpOutcome\n    needs { std.sys.Clock }\n    fails { kardio.ValidationError }\n{\n    next.run(req)\n}\n")?
+    p2_write(root, "app/effects.blood", p2_effects_text())?
+    if with_spec {
+        p2_write(root, "tests/channels/room_model_tests.blood", gen_channel_model_spec_content("room"))?
+    }
+    root
+}
+
+priv fn p2_effects_text() -> str {
+    "namespace app\n\n@derive(Show, Eq)\npub struct Item {\n    pub id: u64,\n}\n\n@derive(Show, Eq)\npub struct ItemEvent {\n    pub message: str,\n}\n\npub shareable service Items {\n    fn list() -> str\n}\n\npub service PlainSafe {\n    fn count() -> u64\n}\n\npub service PlainUnsafe {\n    fn get() -> str\n}\n\npub service NoLayer {\n    fn load() -> str\n}\n\npub service SharedSafe {\n    fn get() -> u64\n}\n\npub service AtomicSafe {\n    fn get() -> u64\n}\n\npub service ChannelSafe {\n    fn get() -> u64\n}\n\npub service SemaphoreSafe {\n    fn get() -> u64\n}\n\npub layer Items.Memory: Items {\n    let state: std.sync.Mutex<u64> = std.sync.Mutex.new(0)\n    fn list() -> str {\n        \"ok\"\n    }\n}\n\npub layer PlainSafe.Memory: PlainSafe {\n    let state: std.sync.Mutex<u64> = std.sync.Mutex.new(0)\n    fn count() -> u64 {\n        0\n    }\n}\n\npub layer PlainUnsafe.Memory: PlainUnsafe {\n    let cache: str = \"\"\n    fn get() -> str {\n        cache\n    }\n}\n\npub layer SharedSafe.Memory: SharedSafe {\n    let state: std.sync.Shared<u64> = std.sync.Shared.new(0)\n    fn get() -> u64 {\n        0\n    }\n}\n\npub layer AtomicSafe.Memory: AtomicSafe {\n    let state: std.sync.Atomic<u64> = std.sync.Atomic.new(0)\n    fn get() -> u64 {\n        0\n    }\n}\n\npub layer ChannelSafe.Memory: ChannelSafe {\n    let state: std.sync.Channel<u64> = std.sync.Channel.new(8)\n    fn get() -> u64 {\n        0\n    }\n}\n\npub layer SemaphoreSafe.Memory: SemaphoreSafe {\n    let state: std.sync.Semaphore = std.sync.Semaphore.new(1)\n    fn get() -> u64 {\n        0\n    }\n}\n"
+}
+
+priv fn p2_set_secret_refs(root: str, entry: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = p2_read(root, "kardio.toml")?
+    let out: Vec<str> = []
+    let replaced = false
+    for raw in text.lines() {
+        let trimmed = raw.trim()
+        if !replaced && trimmed.starts_with("secret_refs = ") {
+            let line = "secret_refs = "
+            line.push(entry)
+            out.push(line)
+            replaced = true
+        } else {
+            out.push(raw.clone())
+        }
+    }
+    let joined = std.text.join(out, "\n")
+    joined.push("\n")
+    p2_write(root, "kardio.toml", joined)?
+}
+
+test "phase2 clean multi-feature fixture passes own checks" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-phase2")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = p2_base_project(t.path(), true)?
+        let cfg = load_config(root)?
+        let diags = own_checks(root, cfg)?
+        assert diags.is_empty()
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "phase2 reserved health routes emit stable diagnostics with verified patch" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-phase2")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = p2_base_project(t.path(), true)?
+        p2_append(root, "app/routes.blood", "get \"/health/live\" => list_items\n")?
+        let cfg = load_config(root)?
+        let diags = own_checks(root, cfg)?
+        let diag = p2_find(diags, CODE_ROUTE_HEALTH_RESERVED)
+        assert diag.code == CODE_ROUTE_HEALTH_RESERVED
+        assert diag.severity == .Error
+        assert diag.file == "app/routes.blood"
+        let routes_text = p2_read(root, "app/routes.blood")?
+        assert diag.line == p2_line_of(routes_text, "/health/live")
+        let contract = p2_contract(diag)
+        assert contract.kind == .Route
+        assert contract.unexpected == ["GET /health/live"]
+        assert diag.hint.is_some()
+        match diag.patch.clone() {
+            .Some(p) => {
+                let applied = p2_apply(routes_text, p.diff)
+                assert !applied.contains("/health/live")
+                p2_write(root, "app/routes.blood", applied)?
+                let second = own_checks(root, cfg)?
+                assert p2_count(second, CODE_ROUTE_HEALTH_RESERVED) == 0
+                assert second.is_empty()
+            },
+            .None => assert false,
+        }
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "phase2 route pattern duplicate across group prefix and invalid limits diagnostics" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-phase2")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = p2_base_project(t.path(), false)?
+        p2_append(root, "app/routes.blood", "group \"/v1\" {\n    get \"/dup\" => list_items\n}\nget \"/v1/dup\" => view_item\nget \"/bad/:id:extra\" => list_items\nget \"/users/:slug\" => view_item\nlimits { unknown_key = 1 }\n")?
+        let cfg = load_config(root)?
+        let diags = own_checks(root, cfg)?
+        let duplicate = p2_find(diags, CODE_ROUTE_DUPLICATE)
+        assert duplicate.code == CODE_ROUTE_DUPLICATE
+        assert p2_contract(duplicate).kind == .Route
+        assert duplicate.hint.is_some()
+        let pattern = p2_find(diags, CODE_ROUTE_INVALID_PATTERN)
+        assert pattern.code == CODE_ROUTE_INVALID_PATTERN
+        assert p2_contract(pattern).kind == .Route
+        assert pattern.hint.is_some()
+        let mismatch = p2_find(diags, CODE_ROUTE_PARAM_MISMATCH)
+        assert mismatch.code == CODE_ROUTE_PARAM_MISMATCH
+        let mismatch_contract = p2_contract(mismatch)
+        assert mismatch_contract.expected == ["slug"]
+        assert mismatch_contract.missing == ["slug"]
+        let limits = p2_find(diags, CODE_ROUTE_INVALID_LIMITS)
+        assert limits.code == CODE_ROUTE_INVALID_LIMITS
+        assert p2_contract(limits).kind == .Route
+        assert limits.hint.is_some()
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "phase2 middleware missing invalid and misplaced diagnostics" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-phase2")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = p2_base_project(t.path(), false)?
+        p2_append(root, "app/routes.blood", "middleware \"missing_mw\" {\n    get \"/missing\" => list_items\n}\n")?
+        let cfg = load_config(root)?
+        let first = own_checks(root, cfg)?
+        let missing = p2_find(first, CODE_MIDDLEWARE_MISSING)
+        assert missing.code == CODE_MIDDLEWARE_MISSING
+        assert missing.file == "app/routes.blood"
+        let routes_text = p2_read(root, "app/routes.blood")?
+        assert missing.line == p2_line_of(routes_text, "missing_mw")
+        let missing_contract = p2_contract(missing)
+        assert missing_contract.kind == .Route
+        assert missing_contract.missing == ["app/middleware/missing_mw.blood"]
+        assert missing.hint.is_some()
+        p2_write(root, "app/middleware/missing_mw.blood", "namespace app.middleware.wrong\n\npub fn run(req: kardio.Request) -> kardio.HttpOutcome {\n    kardio.HttpOutcome.Abort\n}\n")?
+        let second = own_checks(root, cfg)?
+        assert p2_count(second, CODE_MIDDLEWARE_MISSING) == 0
+        let invalid = p2_find(second, CODE_MIDDLEWARE_INVALID_CONTRACT)
+        assert invalid.code == CODE_MIDDLEWARE_INVALID_CONTRACT
+        assert invalid.file == "app/middleware/missing_mw.blood"
+        assert p2_contract(invalid).kind == .Route
+        assert invalid.hint.is_some()
+        assert p2_find_message(second, CODE_MIDDLEWARE_INVALID_CONTRACT, "namespace").code == CODE_MIDDLEWARE_INVALID_CONTRACT
+        assert p2_find_message(second, CODE_MIDDLEWARE_INVALID_CONTRACT, "must declare needs").code == CODE_MIDDLEWARE_INVALID_CONTRACT
+        p2_write(root, "app/middleware/missing_mw.blood", "namespace app.middleware.missing_mw\n\npub fn run(req: kardio.Request, next: kardio.Next) -> kardio.HttpOutcome\n    needs { std.sys.Clock }\n    fails { kardio.ValidationError }\n{\n    next.run(req)\n}\n")?
+        let third = own_checks(root, cfg)?
+        assert p2_count(third, CODE_MIDDLEWARE_INVALID_CONTRACT) == 0
+        assert third.is_empty()
+        p2_write(root, "app/actions/misplaced_mw.blood", "namespace app.actions\n\nmiddleware \"auth\" {\n    get \"/x\" => list_items\n}\n")?
+        let fourth = own_checks(root, cfg)?
+        let misplaced = p2_find_message(fourth, CODE_MIDDLEWARE_INVALID_CONTRACT, "must live in app/routes.blood")
+        assert misplaced.code == CODE_MIDDLEWARE_INVALID_CONTRACT
+        assert misplaced.file == "app/actions/misplaced_mw.blood"
+        assert misplaced.line == 3u64
+        assert p2_contract(misplaced).kind == .Route
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "phase2 channel realtime model spec gate and channel contract diagnostics" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-phase2")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = p2_base_project(t.path(), false)?
+        let cfg = load_config(root)?
+        let clean = own_checks(root, cfg)?
+        assert clean.is_empty()
+        p2_write(root, "kardio.toml", "[app]\nname = \"p2app\"\nmode = \"fullstack\"\nprofile = \"dev\"\n\n[channels]\nmode = \"realtime\"\n")?
+        let realtime_cfg = load_config(root)?
+        let missing_checks = own_checks(root, realtime_cfg)?
+        let missing = p2_find(missing_checks, CODE_CHANNEL_MISSING_MODEL_SPEC)
+        assert missing.code == CODE_CHANNEL_MISSING_MODEL_SPEC
+        assert missing.file == "tests/channels/room_model_tests.blood"
+        assert p2_contract(missing).kind == .Hub
+        assert missing.hint.is_some()
+        match missing.patch.clone() {
+            .Some(p) => assert p.diff.contains("verify.Model<app.channels.room.State, app.channels.room.ClientEvent>"),
+            .None => assert false,
+        }
+        p2_write(root, "tests/channels/room_model_tests.blood", gen_channel_model_spec_content("room"))?
+        let ok_checks = own_checks(root, realtime_cfg)?
+        assert p2_count(ok_checks, CODE_CHANNEL_MISSING_MODEL_SPEC) == 0
+        assert ok_checks.is_empty()
+        p2_write(root, "app/channels/room.blood", "namespace app.channels.room\n\npub struct State {\n    pub connection_id: str,\n}\n\npub fn connect(params: kardio.ChannelParams) -> State {\n    let _ = params\n    State { connection_id: params.connection_id.clone() }\n}\n")?
+        let invalid_checks = own_checks(root, realtime_cfg)?
+        let invalid = p2_find(invalid_checks, CODE_CHANNEL_INVALID_CONTRACT)
+        assert invalid.code == CODE_CHANNEL_INVALID_CONTRACT
+        assert p2_contract(invalid).kind == .Hub
+        assert invalid.hint.is_some()
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "phase2 typed topic validation accepts generated and route-derived keys and rejects unknown literals" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-phase2")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = p2_base_project(t.path(), false)?
+        let cfg = load_config(root)?
+        p2_write(root, "app/actions/list_items.blood", "namespace app.actions\n\npub fn list_items() -> str\n    needs { kardio.Db, std.sys.Clock }\n    fails { kardio.NotFound }\n{\n    let _ = kardio.topic_from_key(\"api/items/1/events\")\n    let _ = kardio.topic_from_key(\"rooms/42\")\n    let _ = kardio.Hub.subscribe(\"nope/direct\", kardio.ConnectionKey.new(1u64, 1u64))\n    let _ = kardio.topic_from_key(\"items/1/bogus\")\n    let _ = kardio.topic_from_key(\"items/*/events\")\n    \"items\"\n}\n")?
+        let diags = own_checks(root, cfg)?
+        assert p2_count(diags, CODE_HUB_UNKNOWN_TOPIC) == 3
+        let diag = p2_find_message(diags, CODE_HUB_UNKNOWN_TOPIC, "items/1/bogus")
+        assert diag.code == CODE_HUB_UNKNOWN_TOPIC
+        assert diag.file == "app/actions/list_items.blood"
+        let text = p2_read(root, "app/actions/list_items.blood")?
+        assert diag.line == p2_line_of(text, "items/1/bogus")
+        let contract = p2_contract(diag)
+        assert contract.kind == .Hub
+        assert contract.expected.contains("/api/items/:id/events")
+        assert contract.expected.contains("/rooms/:room_id")
+        assert contract.found == ["items/1/bogus"]
+        assert contract.unexpected == ["items/1/bogus"]
+        assert diag.hint.is_some()
+        assert diag.patch.is_none()
+        assert p2_find_message(diags, CODE_HUB_UNKNOWN_TOPIC, "nope/direct").code == CODE_HUB_UNKNOWN_TOPIC
+        assert p2_find_message(diags, CODE_HUB_UNKNOWN_TOPIC, "items/*/events").code == CODE_HUB_UNKNOWN_TOPIC
+        let saw_valid = false
+        for d in diags.clone() {
+            if d.code == CODE_HUB_UNKNOWN_TOPIC && (d.message.contains("api/items/1/events\"") || d.message.contains("rooms/42")) {
+                saw_valid = true
+            }
+        }
+        assert !saw_valid
+        p2_write(root, "app/actions/list_items.blood", "namespace app.actions\n\npub fn list_items() -> str\n    needs { kardio.Db, std.sys.Clock }\n    fails { kardio.NotFound }\n{\n    let _ = kardio.topic_from_key(\"api/items/1/events\")\n    let _ = kardio.topic_from_key(\"rooms/42\")\n    \"items\"\n}\n")?
+        let after = own_checks(root, cfg)?
+        assert p2_count(after, CODE_HUB_UNKNOWN_TOPIC) == 0
+        assert after.is_empty()
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "phase2 shareability accepts shareable and thread-safe services and rejects non-shareable effects" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-phase2")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = p2_base_project(t.path(), false)?
+        let cfg = load_config(root)?
+        let base = own_checks(root, cfg)?
+        assert base.is_empty()
+        p2_write(root, "app/actions/shareable_ok.blood", "namespace app.actions\n\npub fn shareable_ok() -> str\n    needs { app.Items, app.PlainSafe, app.SharedSafe, app.AtomicSafe, app.ChannelSafe, app.SemaphoreSafe, kardio.Db, kardio.Queue, kardio.Hub, kardio.Crypto, kardio.SessionStore, kardio.Telemetry, kardio.Health, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, std.tasks.Tasks }\n    fails { kardio.NotFound }\n{\n    \"ok\"\n}\n")?
+        p2_append(root, "app/routes.blood", "get \"/shareable-ok\" => shareable_ok\n")?
+        let ok = own_checks(root, cfg)?
+        assert p2_count(ok, CODE_NEEDS_NOT_SHAREABLE) == 0
+        assert ok.is_empty()
+        p2_write(root, "app/actions/shareable_bad.blood", "namespace app.actions\n\npub fn shareable_bad() -> str\n    needs { app.PlainUnsafe, app.NoLayer, std.sys.Env, std.sys.Process, sql.Db, app.Unknown }\n    fails { kardio.NotFound }\n{\n    \"bad\"\n}\n")?
+        p2_append(root, "app/routes.blood", "get \"/shareable-bad\" => shareable_bad\n")?
+        let bad = own_checks(root, cfg)?
+        assert p2_count(bad, CODE_NEEDS_NOT_SHAREABLE) == 6
+        let diag = p2_find_message(bad, CODE_NEEDS_NOT_SHAREABLE, "sql.Db")
+        assert diag.code == CODE_NEEDS_NOT_SHAREABLE
+        assert diag.file == "app/actions/shareable_bad.blood"
+        let text = p2_read(root, "app/actions/shareable_bad.blood")?
+        assert diag.line == p2_line_of(text, "needs {")
+        let contract = p2_contract(diag)
+        assert contract.kind == .Needs
+        assert contract.expected.contains("app.Items")
+        assert contract.expected.contains("app.PlainSafe")
+        assert contract.expected.contains("kardio.Db")
+        assert contract.expected.contains("std.sys.Clock")
+        assert contract.found == ["sql.Db"]
+        assert contract.unexpected == ["sql.Db"]
+        assert diag.hint.is_some()
+        match diag.patch.clone() {
+            .Some(p) => {
+                let applied = p2_apply(text, p.diff)
+                assert applied.contains("kardio.Db")
+                assert !applied.contains("sql.Db")
+                p2_write(root, "app/actions/shareable_bad.blood", applied)?
+                let after_patch = own_checks(root, cfg)?
+                assert p2_count(after_patch, CODE_NEEDS_NOT_SHAREABLE) == 5
+                let saw_sql = false
+                for d in after_patch {
+                    if d.code == CODE_NEEDS_NOT_SHAREABLE && d.message.contains("sql.Db") {
+                        saw_sql = true
+                    }
+                }
+                assert !saw_sql
+            },
+            .None => assert false,
+        }
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "phase2 shareability checks middleware channel lifecycle and stream needs" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-phase2")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = p2_base_project(t.path(), false)?
+        let cfg = load_config(root)?
+        p2_write(root, "app/middleware/badneeds.blood", "namespace app.middleware.badneeds\n\npub fn run(req: kardio.Request, next: kardio.Next) -> kardio.HttpOutcome\n    needs { std.sys.Env }\n    fails { kardio.ValidationError }\n{\n    next.run(req)\n}\n")?
+        p2_append(root, "app/routes.blood", "middleware \"badneeds\" {\n    get \"/mwbad\" => list_items\n}\n")?
+        let mw_diags = own_checks(root, cfg)?
+        let mw_diag = p2_find(mw_diags, CODE_NEEDS_NOT_SHAREABLE)
+        assert mw_diag.code == CODE_NEEDS_NOT_SHAREABLE
+        assert mw_diag.file == "app/middleware/badneeds.blood"
+        assert mw_diag.message.contains("run")
+        p2_write(root, "app/channels/room.blood", p2_channel_module("std.sys.Env"))?
+        let ch_diags = own_checks(root, cfg)?
+        let ch_diag = p2_find(ch_diags, CODE_NEEDS_NOT_SHAREABLE)
+        assert ch_diag.code == CODE_NEEDS_NOT_SHAREABLE
+        assert ch_diag.file == "app/channels/room.blood"
+        let stream_parent = std.path.join(t.path(), "second")
+        std.sys.Fs.make_dir_all(stream_parent)?
+        let stream_root = p2_base_project(stream_parent, false)?
+        let stream_cfg = load_config(stream_root)?
+        p2_write(stream_root, "app/actions/bad_stream.blood", "namespace app.actions\n\npub fn bad_stream() -> kardio.Sse<app.ItemEvent>\n    needs { std.sys.Process }\n    fails { kardio.NotFound }\n{\n    kardio.Sse.empty<app.ItemEvent>()\n}\n")?
+        p2_append(stream_root, "app/routes.blood", "stream \"/bad-stream\" => bad_stream\n")?
+        let st_diags = own_checks(stream_root, stream_cfg)?
+        let st_diag = p2_find(st_diags, CODE_NEEDS_NOT_SHAREABLE)
+        assert st_diag.code == CODE_NEEDS_NOT_SHAREABLE
+        assert st_diag.file == "app/actions/bad_stream.blood"
+        assert st_diag.message.contains("std.sys.Process")
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "phase2 normal check validates secret refs syntax without echoing literals" {
+    provide { ToolRunner.Fake, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-phase2")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = p2_base_project(t.path(), true)?
+        // Empty dev/test list passes normal check.
+        p2_queue_blood_ok(root)
+        let cfg = load_config(root)?
+        let clean = run_check(root, cfg, .None)?
+        assert clean.ok
+        assert p2_count(clean.diagnostics, CODE_CONFIG_INVALID_SECRET_REF) == 0
+        // Valid env:/file: references pass normal check.
+        p2_set_secret_refs(root, "[\"env:API_TOKEN\", \"file:/run/secrets/key\"]")?
+        p2_queue_blood_ok(root)
+        let cfg_valid = load_config(root)?
+        let valid = run_check(root, cfg_valid, .None)?
+        assert valid.ok
+        assert p2_count(valid.diagnostics, CODE_CONFIG_INVALID_SECRET_REF) == 0
+        assert valid.diagnostics.is_empty()
+        // Literal secret values are rejected in normal check and never echoed.
+        p2_set_secret_refs(root, "[\"SENTINEL-LITERAL-7f3a9c\"]")?
+        p2_queue_blood_ok(root)
+        let cfg_literal = load_config(root)?
+        let literal = run_check(root, cfg_literal, .None)?
+        assert !literal.ok
+        assert literal.summary.errors >= 1u64
+        let diag = p2_find(literal.diagnostics, CODE_CONFIG_INVALID_SECRET_REF)
+        assert diag.code == CODE_CONFIG_INVALID_SECRET_REF
+        assert diag.severity == .Error
+        assert diag.file == "kardio.toml"
+        assert diag.line >= 1u64
+        let contract = p2_contract(diag)
+        assert contract.kind == .Tls
+        assert contract.found == ["redacted"]
+        assert diag.hint.is_some()
+        assert diag.patch.is_none()
+        let encoded = std.json.encode(diag)
+        assert !encoded.contains("SENTINEL-LITERAL-7f3a9c")
+        // Invalid env:/file: syntax is rejected with the same code and hint.
+        p2_set_secret_refs(root, "[\"env:BAD-NAME-SENTINEL\", \"file:\"]")?
+        p2_queue_blood_ok(root)
+        let cfg_invalid = load_config(root)?
+        let invalid = run_check(root, cfg_invalid, .None)?
+        assert !invalid.ok
+        assert p2_count(invalid.diagnostics, CODE_CONFIG_INVALID_SECRET_REF) == 2u64
+        for d in invalid.diagnostics.clone() {
+            if d.code == CODE_CONFIG_INVALID_SECRET_REF {
+                let enc = std.json.encode(d)
+                assert !enc.contains("SENTINEL")
+            }
+        }
+        // Empty-string entries are mechanical: verified patch removes only them.
+        p2_set_secret_refs(root, "[\"\", \"env:OK_VAR\"]")?
+        p2_queue_blood_ok(root)
+        let cfg_empty = load_config(root)?
+        let empty_diag = run_check(root, cfg_empty, .None)?
+        let empty = p2_find(empty_diag.diagnostics, CODE_CONFIG_INVALID_SECRET_REF)
+        assert empty.code == CODE_CONFIG_INVALID_SECRET_REF
+        match empty.patch.clone() {
+            .Some(p) => {
+                let toml_text = p2_read(root, "kardio.toml")?
+                let applied = p2_apply(toml_text, p.diff)
+                assert applied.contains("secret_refs = [\"env:OK_VAR\"]")
+                p2_write(root, "kardio.toml", applied)?
+                p2_queue_blood_ok(root)
+                let cfg_patched = load_config(root)?
+                let patched = run_check(root, cfg_patched, .None)?
+                assert patched.ok
+                assert p2_count(patched.diagnostics, CODE_CONFIG_INVALID_SECRET_REF) == 0
+            },
+            .None => assert false,
+        }
+        // temp dir cleaned by the deferred close above
+    }
+}
