@@ -96,6 +96,27 @@ priv fn st_revoke(session: Session) -> str needs { SessionStore } {
     }
 }
 
+priv fn st_rotate_revoke_boom(session: Session) -> Response needs { SessionStore } {
+    let _ = Session.rotate(session)
+    let _ = Session.revoke(session)
+    Response.text(500u16, "rotate-revoke-boom")
+}
+
+priv fn st_rotate_revoke_abort(session: Session) -> str needs { SessionStore } {
+    let _ = Session.rotate(session)
+    let ok: bool = Session.revoke(session)
+    if ok {
+        "revoke-abort"
+    } else {
+        "revoke-abort-failed"
+    }
+}
+
+priv fn st_abort_plain(session: Session) -> str needs { SessionStore } {
+    let _ = Session.set(session, "abort_plain", "1")
+    "abort-plain"
+}
+
 priv fn st_subject_alice(session: Session) -> str needs { SessionStore } {
     let _ = Session.bind_subject(session, "alice")
     let _ = Session.set(session, "who", "alice")
@@ -224,6 +245,10 @@ priv layer StRoutes: Routes needs { SessionStore } {
             RouteSpec { id: 24u64, method: "POST", kind: .Reply, path: "/secret", pattern: "/secret", handler: "st_secret", middleware: [], limits: RouteLimits {} },
             RouteSpec { id: 25u64, method: "GET", kind: .Reply, path: "/secret", pattern: "/secret", handler: "st_secret_get", middleware: [], limits: RouteLimits {} },
             RouteSpec { id: 26u64, method: "POST", kind: .Reply, path: "/fill", pattern: "/fill", handler: "st_fill", middleware: [], limits: RouteLimits {} },
+            RouteSpec { id: 27u64, method: "POST", kind: .Reply, path: "/rotate_revoke_boom", pattern: "/rotate_revoke_boom", handler: "st_rotate_revoke_boom", middleware: [], limits: RouteLimits {} },
+            RouteSpec { id: 28u64, method: "POST", kind: .Reply, path: "/rotate_revoke_abort", pattern: "/rotate_revoke_abort", handler: "st_rotate_revoke_abort", middleware: [], limits: RouteLimits {} },
+            RouteSpec { id: 29u64, method: "POST", kind: .Reply, path: "/abort_plain", pattern: "/abort_plain", handler: "st_abort_plain", middleware: [], limits: RouteLimits {} },
+            RouteSpec { id: 30u64, method: "GET", kind: .Reply, path: "/abort_plain_flag", pattern: "/abort_plain_flag", handler: "st_read_any", middleware: [], limits: RouteLimits {} },
         ]
     }
 
@@ -264,6 +289,16 @@ priv layer StRoutes: Routes needs { SessionStore } {
             24u64 => HttpOutcome.Reply(Response.text(200u16, st_secret(session))),
             25u64 => HttpOutcome.Reply(Response.text(200u16, st_secret_get(session))),
             26u64 => HttpOutcome.Reply(Response.text(200u16, st_fill(session))),
+            27u64 => HttpOutcome.Reply(st_rotate_revoke_boom(session)),
+            28u64 => {
+                let _ = st_rotate_revoke_abort(session)
+                HttpOutcome.Abort
+            },
+            29u64 => {
+                let _ = st_abort_plain(session)
+                HttpOutcome.Abort
+            },
+            30u64 => HttpOutcome.Reply(Response.text(200u16, st_read_any(session, "abort_plain"))),
             _ => HttpOutcome.Reply(Response.problem(404u16, "not_found", "Not Found", "route not found")),
         }
     }
@@ -988,5 +1023,166 @@ test "session revoke then rotate stale draft cannot resurrect revoked ids" {
         assert !SessionStore.is_loaded(check)
         assert Session.get(check, "user") is Option.None
         SessionStore.close(check)
+    }
+}
+
+test "session revoke then 5xx boundary persists revocation memory store" {
+    provide { StRoutes, SessionStore.Memory, Crypto.Memory, Security.Custom(st_settings_off()), Health.Memory, Http.Memory, Telemetry.None, std.sys.Clock.Fixed } {
+        let write: TestResponse = Http.call("POST", "/set", [], b"")
+        let cookie: str = st_response_cookie(write) ?? ""
+        assert cookie.len() > 0u64
+        assert SessionStore.active_count() == 1u64
+
+        // Rotate + revoke on a request that fails with 500: the pending
+        // revocation is applied (clear cookie) instead of discarded.
+        let boom: TestResponse = Http.call("POST", "/rotate_revoke_boom", [], b"")
+        assert boom.status == 500u16
+        assert TestResponse.body_text(boom)? == "rotate-revoke-boom"
+        let clear_header: str = TestResponse.header(boom, "Set-Cookie") ?? ""
+        assert clear_header.contains("Max-Age=0")
+        assert SessionStore.active_count() == 0u64
+
+        let replay: TestResponse = Http.call("GET", "/read", st_cookie_request(cookie.clone()), b"")
+        assert TestResponse.body_text(replay)? == "none"
+        let after: TestResponse = Http.call("GET", "/read", [], b"")
+        assert TestResponse.body_text(after)? == "none"
+    }
+}
+
+test "session revoke then abort boundary persists revocation memory store" {
+    provide { StRoutes, SessionStore.Memory, Crypto.Memory, Security.Custom(st_settings_off()), Health.Memory, Http.Memory, Telemetry.None, std.sys.Clock.Fixed } {
+        let write: TestResponse = Http.call("POST", "/set", [], b"")
+        let cookie: str = st_response_cookie(write) ?? ""
+        assert cookie.len() > 0u64
+        assert SessionStore.active_count() == 1u64
+
+        // Rotate + revoke, then Abort at the boundary: the revocation is
+        // applied server-side even though no response can carry a cookie.
+        let aborted: TestResponse = Http.call("POST", "/rotate_revoke_abort", [], b"")
+        assert aborted.status != 200u16
+        assert SessionStore.active_count() == 0u64
+
+        let replay: TestResponse = Http.call("GET", "/read", st_cookie_request(cookie.clone()), b"")
+        assert TestResponse.body_text(replay)? == "none"
+        let after: TestResponse = Http.call("GET", "/read", [], b"")
+        assert TestResponse.body_text(after)? == "none"
+
+        // A non-revoked draft on Abort still discards its changes.
+        assert TestResponse.body_text(Http.call("POST", "/set", [], b""))? == "written"
+        let plain_abort: TestResponse = Http.call("POST", "/abort_plain", [], b"")
+        assert plain_abort.status != 200u16
+        assert TestResponse.body_text(Http.call("GET", "/abort_plain_flag", [], b""))? == "none"
+        assert TestResponse.body_text(Http.call("GET", "/read", [], b""))? == "ada"
+    }
+}
+
+test "session revoke then 5xx boundary persists revocation cookie store" {
+    provide { StRoutes, SessionStore.Cookie, Crypto.Memory, Security.Custom(st_settings_off()), Health.Memory, Http.Memory, Telemetry.None, std.sys.Clock.Fixed } {
+        let write: TestResponse = Http.call("POST", "/set", [], b"")
+        let cookie: str = st_response_cookie(write) ?? ""
+        assert cookie.len() > 32u64
+
+        let boom: TestResponse = Http.call("POST", "/rotate_revoke_boom", [], b"")
+        assert boom.status == 500u16
+        let clear_header: str = TestResponse.header(boom, "Set-Cookie") ?? ""
+        assert clear_header.contains("Max-Age=0")
+
+        let replay: TestResponse = Http.call("GET", "/read", st_cookie_request(cookie.clone()), b"")
+        assert TestResponse.body_text(replay)? == "none"
+        let after: TestResponse = Http.call("GET", "/read", [], b"")
+        assert TestResponse.body_text(after)? == "none"
+    }
+    provide { StRoutes, SessionStore.Cookie, Crypto.Memory, Security.Custom(st_settings_off()), Health.Memory, Http.Memory, Telemetry.None, std.sys.Clock.Fixed } {
+        let write: TestResponse = Http.call("POST", "/set", [], b"")
+        let cookie: str = st_response_cookie(write) ?? ""
+        assert cookie.len() > 32u64
+
+        let aborted: TestResponse = Http.call("POST", "/rotate_revoke_abort", [], b"")
+        assert aborted.status != 200u16
+
+        let replay: TestResponse = Http.call("GET", "/read", st_cookie_request(cookie.clone()), b"")
+        assert TestResponse.body_text(replay)? == "none"
+        let after: TestResponse = Http.call("GET", "/read", [], b"")
+        assert TestResponse.body_text(after)? == "none"
+    }
+}
+
+test "session boundary applies pending revoke on 5xx and abort outcomes directly" {
+    provide { SessionStore.Memory, Crypto.Memory, Security.Custom(st_settings_off()), std.sys.Clock.Fixed } {
+        let first: Session = SessionStore.open_cookie(Option.None)
+        assert Session.set(first, "user", "ada")
+        let first_header: str = SessionStore.finish(first) ?? ""
+        let cookie: str = st_cookie_value_from_header(first_header) ?? ""
+        assert cookie.len() > 0u64
+
+        // 5xx Reply with a pending rotate+revoke: applied, clear cookie.
+        let h: Session = SessionStore.open_cookie(Option.Some(cookie.clone()))
+        assert Session.rotate(h)
+        assert Session.revoke(h)
+        let outcome: HttpOutcome = session_apply_boundary(h, HttpOutcome.Reply(Response.text(500u16, "x")))
+        match outcome {
+            HttpOutcome.Reply(res) => {
+                assert res.status == 500u16
+                let header: str = Response.header(res, "Set-Cookie") ?? ""
+                assert header.contains("Max-Age=0")
+            },
+            HttpOutcome.Sse(_) => assert false,
+            HttpOutcome.Upgrade(_) => assert false,
+            HttpOutcome.Abort => assert false,
+        }
+        assert SessionStore.active_count() == 0u64
+        let check: Session = SessionStore.open_cookie(Option.Some(cookie.clone()))
+        assert !SessionStore.is_loaded(check)
+        SessionStore.close(check)
+
+        // Abort with a pending revoke: applied server-side.
+        let first2: Session = SessionStore.open_cookie(Option.None)
+        assert Session.set(first2, "user", "ada")
+        let header2: str = SessionStore.finish(first2) ?? ""
+        let cookie2: str = st_cookie_value_from_header(header2) ?? ""
+        let h2: Session = SessionStore.open_cookie(Option.Some(cookie2.clone()))
+        assert Session.revoke(h2)
+        let outcome2: HttpOutcome = session_apply_boundary(h2, HttpOutcome.Abort)
+        match outcome2 {
+            HttpOutcome.Abort => (),
+            HttpOutcome.Reply(_) => assert false,
+            HttpOutcome.Sse(_) => assert false,
+            HttpOutcome.Upgrade(_) => assert false,
+        }
+        let check2: Session = SessionStore.open_cookie(Option.Some(cookie2.clone()))
+        assert !SessionStore.is_loaded(check2)
+        SessionStore.close(check2)
+
+        // Non-revoked drafts on 5xx/Abort keep discard semantics: stored
+        // data is unchanged and no cookie is emitted.
+        let first3: Session = SessionStore.open_cookie(Option.None)
+        assert Session.set(first3, "user", "ada")
+        let header3: str = SessionStore.finish(first3) ?? ""
+        let cookie3: str = st_cookie_value_from_header(header3) ?? ""
+        let h3: Session = SessionStore.open_cookie(Option.Some(cookie3.clone()))
+        assert Session.set(h3, "changed", "1")
+        let outcome3: HttpOutcome = session_apply_boundary(h3, HttpOutcome.Reply(Response.text(500u16, "x")))
+        match outcome3 {
+            HttpOutcome.Reply(res) => {
+                assert Response.header(res, "Set-Cookie") is Option.None
+            },
+            HttpOutcome.Sse(_) => assert false,
+            HttpOutcome.Upgrade(_) => assert false,
+            HttpOutcome.Abort => assert false,
+        }
+        let h4: Session = SessionStore.open_cookie(Option.Some(cookie3.clone()))
+        assert Session.set(h4, "changed", "1")
+        let outcome4: HttpOutcome = session_apply_boundary(h4, HttpOutcome.Abort)
+        match outcome4 {
+            HttpOutcome.Abort => (),
+            HttpOutcome.Reply(_) => assert false,
+            HttpOutcome.Sse(_) => assert false,
+            HttpOutcome.Upgrade(_) => assert false,
+        }
+        let check3: Session = SessionStore.open_cookie(Option.Some(cookie3.clone()))
+        assert SessionStore.is_loaded(check3)
+        assert Session.get(check3, "user") == Option.Some("ada")
+        assert Session.get(check3, "changed") is Option.None
+        SessionStore.close(check3)
     }
 }
