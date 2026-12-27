@@ -3,16 +3,16 @@ gsd_state_version: "1.0"
 current_phase: 02
 current_phase_name: HTTP, Routing, and Channels
 status: executing
-stopped_at: Completed 02-07-PLAN.md
-last_updated: "2026-12-27T08:07:01.436Z"
+stopped_at: Completed 02-08-PLAN.md
+last_updated: "2026-12-27T08:32:31.840Z"
 last_activity: 2026-12-27
 last_activity_desc: Phase 02 execution started
-state_head: 02414f892db1b796c137b3005fc09eab9c8c1d89
+state_head: 0223c145b847d828d6e396149b7ea5e0de15620c
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 27
-  completed_plans: 14
+  completed_plans: 15
   percent: 6
 ---
 
@@ -28,7 +28,7 @@ See: .planning/PROJECT.md (updated 2026-12-26)
 ## Current Position
 
 Phase: 02 (HTTP, Routing, and Channels) — EXECUTING
-Plan: 8 of 20
+Plan: 9 of 20
 Status: Ready to execute
 Last activity: 2026-12-27 — Phase 02 execution started
 
@@ -64,6 +64,7 @@ Progress: [█░░░░░░░░░] 6%
 | Phase 02 P04 | 4 min | 3 tasks | 8 files |
 | Phase 02 P05 | 22min | 3 tasks | 21 files |
 | Phase 02 P07 | 53 min | 3 tasks | 7 files |
+| Phase 02 P08 | 15 min | 3 tasks | 21 files |
 
 ## Accumulated Context
 
@@ -103,6 +104,7 @@ Recent decisions affecting current work:
 - [Phase 02]: RequestScopes registry keyed by shard/conn/request with bounded capacity; HttpExchange.Shard cancels on close and removes on send; broker registers scope before enqueue
 - [Phase 02]: RuntimeDrain ordered idempotent lifecycle (draining flag before listener shutdown, bounded drain_ms wait, deadline scope cancel, force-close hook, handle release); signal_action maps Int/Term to drain and Hup to reload
 - [Phase 02]: Unix bind targets use one reactor shard because pkg/http BoundServer.bind_unix has no SO_REUSEPORT; TCP uses one reuseport reactor per logical core
+- [Phase 02]: Canonical fails mapping matches final type-name segment; prod/test problem bodies omit detail/error_type/location/hint while dev sanitizes and redacts cookie/secret markers; group errors blocks override outer→inner and lower to sanitized catch arms
 
 ### Roadmap Evolution
 
@@ -134,8 +136,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-27T08:07:01.345Z
-Stopped at: Completed 02-07-PLAN.md
+Last session: 2026-12-27T08:32:31.757Z
+Stopped at: Completed 02-08-PLAN.md
 Resume file: None
 
 ## Rebuild Log

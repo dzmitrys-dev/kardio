@@ -92,7 +92,7 @@ Plans:
   12. Contract docs are reconciled before later generators multiply drift: admin appears in SPEC/CLI/README/templates/root ROADMAP; `kardio.Mail`/`kardio.MailError` are defined; SPEC §4.3 fixes `fails`; `kardio sync` browser-client scope/paths, `[app] base_url`, `[admin]`, capability/profile keys, prod channels adapter, TLS override, and WASM flag naming are consistent; `kardio check` phase/scope behavior is documented.
   13. A route in `app/routes.blood` names only its method, path and handler; parameters, result, `needs` and `fails` are written once, in the handler function. The same holds for channels and streams. `kardio check`, `routes` and `map` read the contract from the handler, and `kardio gen` writes no second copy.
   14. The repository, templates and docs target Blood 0.0.24 before Phase 3 starts; this may be a separate first step of this phase.
-**Plans:** 7/20 plans executed
+**Plans:** 8/20 plans executed
 
 Plans:
 **Wave 1**
@@ -113,7 +113,7 @@ Plans:
 
 **Wave 6** *(blocked on Wave 5 completion)*
 - [x] 02-07-PLAN.md — Sharded reactors, bounded worker pool, request scopes, drain
-- [ ] 02-08-PLAN.md — Fails→problem+json mapping, negotiation, sanitization, group mappings
+- [x] 02-08-PLAN.md — Fails→problem+json mapping, negotiation, sanitization, group mappings
 
 **Wave 7** *(blocked on Wave 6 completion)*
 - [ ] 02-09-PLAN.md — Middleware groups/kardio.Next and security baseline (CSP/CORS/Host/Origin/proxy)
@@ -234,6 +234,7 @@ Plans:
 **Status of `linq`**: optional but recommended dependency, adopted when `https://github.com/dzmitrys-dev/linq-blood-lang` ships its SQL builder.
 **Goal**: Apps can opt into `[db] style = "active_record"` for model-centric typed queries over `pkg/sql` and the separate `linq` package as the single typed query DSL once pinned, with explicit joins/preloads/transactions, while `mapper` remains the default and both styles share `kardio.Table` metadata and `kardio db` migrations.
 **Depends on**: Phase 3; `linq` with its Phases 11 (rows and relations) and 12 (paging and safe writes) released and pinned
+**Upstream check before planning**: verify [linq#1](https://github.com/dzmitrys-dev/linq-blood-lang/issues/1) is implemented (`KeysetQ.where_required` / fail-closed scope guard preserved through `SelectQ.keyset()`); required for tenant/authz scoping on keyset pages and `each_batch` (`AR-02`, `AR-06`).
 **Requirements**: AR-01, AR-02, AR-03, AR-04, AR-05, AR-06
 **Research inputs**: AR pagination/cursor and transaction/outbox parity with mapper.
 **Success Criteria** (what must be TRUE):
@@ -441,7 +442,7 @@ Phases execute in numeric order: 1 → 2 → 2.1 → 2.2 → 3 → 3.1 → 4 →
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
 | 1. CLI and Agent Contract | 7/7 | Complete    | 2026-12-26 |
-| 2. HTTP, Routing, and Channels | 7/20 | In Progress | - |
+| 2. HTTP, Routing, and Channels | 8/20 | In Progress | - |
 | 2.1. CLI Output and Questions | 0/0 | Not started | - |
 | 2.2. Releases and Upgrades | 0/0 | Not started | - |
 | 3. Models, Migrations, and Database | 0/0 | Not started | - |
