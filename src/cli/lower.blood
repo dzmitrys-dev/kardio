@@ -848,7 +848,7 @@ priv fn lower_channel_failure_from_type_expr(t: str, msg_expr: str) -> str {
     out
 }
 
-priv fn lower_channel_catch_arms(kind: str, fails: Vec<str>, indent: str, mut out: str) {
+priv fn lower_channel_catch_arms(kind: str, fails: Vec<str>, indent: str, restore: str, mut out: str) {
     let unique: Vec<str> = []
     for ft in fails {
         if !unique.contains(ft.clone()) {
@@ -858,25 +858,47 @@ priv fn lower_channel_catch_arms(kind: str, fails: Vec<str>, indent: str, mut ou
     for ft in unique {
         let t: str = ft.trim()
         let last: str = lower_fail_last_segment(t)
+        let pat_suffix: str = ""
+        let result: str = ""
+        if last == "ChannelError" && lower_fail_exact_canonical(t, "ChannelError") {
+            pat_suffix.push(" { kind, message }")
+            result.push(lower_channel_fail_result(kind, "kardio.channel_failure_from_kind(kind, message)"))
+        } else if last == "ValidationError" && lower_fail_exact_canonical(t, "ValidationError") {
+            pat_suffix.push(" { field: _, message }")
+            result.push(lower_channel_fail_result(kind, lower_channel_failure_from_type_expr(t, "message")))
+        } else if (last == "Unauthorized" || last == "Forbidden" || last == "Conflict") && lower_fail_exact_canonical(t, last) {
+            pat_suffix.push(" { message }")
+            result.push(lower_channel_fail_result(kind, lower_channel_failure_from_type_expr(t, "message")))
+        } else if last == "RateLimited" && lower_fail_exact_canonical(t, "RateLimited") {
+            pat_suffix.push(" { retry_after_secs: _ }")
+            result.push(lower_channel_fail_result(kind, lower_channel_failure_from_type_expr(t, "\"rate limit exceeded\"")))
+        } else {
+            pat_suffix.push(" { .. }")
+            result.push(lower_channel_fail_result(kind, lower_channel_failure_from_type_expr(t, "\"channel lifecycle failed\"")))
+        }
         out.push(indent)
         out.push(t)
-        if last == "ChannelError" && lower_fail_exact_canonical(t, "ChannelError") {
-            out.push(" { kind, message } => return ")
-            out.push(lower_channel_fail_result(kind, "kardio.channel_failure_from_kind(kind, message)"))
-        } else if last == "ValidationError" && lower_fail_exact_canonical(t, "ValidationError") {
-            out.push(" { field: _, message } => return ")
-            out.push(lower_channel_fail_result(kind, lower_channel_failure_from_type_expr(t, "message")))
-        } else if (last == "Unauthorized" || last == "Forbidden" || last == "Conflict") && lower_fail_exact_canonical(t, last) {
-            out.push(" { message } => return ")
-            out.push(lower_channel_fail_result(kind, lower_channel_failure_from_type_expr(t, "message")))
-        } else if last == "RateLimited" && lower_fail_exact_canonical(t, "RateLimited") {
-            out.push(" { retry_after_secs: _ } => return ")
-            out.push(lower_channel_fail_result(kind, lower_channel_failure_from_type_expr(t, "\"rate limit exceeded\"")))
+        out.push(pat_suffix)
+        if restore.is_empty() {
+            out.push(" => return ")
+            out.push(result)
+            out.push(",\n")
         } else {
-            out.push(" { .. } => return ")
-            out.push(lower_channel_fail_result(kind, lower_channel_failure_from_type_expr(t, "\"channel lifecycle failed\"")))
+            // WR-05: event-kind arms first restore the pre-event state via the
+            // emitted state_put(slot, connection_id, move state), so a fatal
+            // failure's queued disconnect finds the final state exactly once.
+            out.push(" => {\n")
+            out.push(indent)
+            out.push("    ")
+            out.push(restore)
+            out.push("\n")
+            out.push(indent)
+            out.push("    return ")
+            out.push(result)
+            out.push("\n")
+            out.push(indent)
+            out.push("},\n")
         }
-        out.push(",\n")
     }
 }
 
@@ -887,6 +909,7 @@ priv fn lower_channel_call(
     call: str,
     var_name: str,
     indent: str,
+    restore: str,
     mut out: str,
 ) {
     if ret_type == "()" {
@@ -906,7 +929,7 @@ priv fn lower_channel_call(
         out.push("} catch {\n")
         let arm_indent = indent.clone()
         arm_indent.push("    ")
-        lower_channel_catch_arms(kind, fails, arm_indent, mut out)
+        lower_channel_catch_arms(kind, fails, arm_indent, restore, mut out)
         out.push(indent)
         out.push("}\n")
         return
@@ -936,7 +959,7 @@ priv fn lower_channel_call(
     out.push("} catch {\n")
     let arm_indent = indent.clone()
     arm_indent.push("    ")
-    lower_channel_catch_arms(kind, fails, arm_indent, mut out)
+    lower_channel_catch_arms(kind, fails, arm_indent, restore, mut out)
     out.push(indent)
     out.push("}\n")
 }
@@ -1059,6 +1082,7 @@ priv fn lower_channel_connect_arms(adapters: Vec<LowerChannelAdapter>, mut out: 
             call,
             "connect_state",
             "                ",
+            "",
             mut out,
         )
         out.push("                ")
@@ -1089,9 +1113,31 @@ priv fn lower_channel_event_arms(adapters: Vec<LowerChannelAdapter>, mut out: st
         out.push(", connection_id)\n                let state: ")
         out.push(a.state_type)
         out.push(" = match move state_opt {\n                    .Some(v) => move v,\n                    .None => return kardio.realtime_event_not_handled(),\n                }\n")
+        // WR-05 (D-13/D-15): clone-before-move + put-back-in-catch. When the
+        // event can fail, the original state stays live across the call; every
+        // catch arm restores it via state_put before returning the failure, so
+        // disconnect(state) receives the final state exactly once (fatal) or
+        // the connection continues with pre-event state (recoverable).
+        let has_fails: bool = !a.event_fails.is_empty()
+        if has_fails {
+            out.push("                let state_for_event: ")
+            out.push(a.state_type)
+            out.push(" = state.clone()\n")
+        }
+        let restore: str = ""
+        if has_fails {
+            restore.push(pfx)
+            restore.push("state_put(")
+            restore.push(var)
+            restore.push(", connection_id, move state)")
+        }
         let call = "app.channels."
         call.push(h)
-        call.push(".handle_event(move state, event, ctx)")
+        if has_fails {
+            call.push(".handle_event(move state_for_event, event, ctx)")
+        } else {
+            call.push(".handle_event(move state, event, ctx)")
+        }
         let ret = "kardio.ChannelOutcome<"
         ret.push(a.state_type)
         ret.push(", ")
@@ -1104,8 +1150,12 @@ priv fn lower_channel_event_arms(adapters: Vec<LowerChannelAdapter>, mut out: st
             call,
             "event_outcome",
             "                ",
+            restore,
             mut out,
         )
+        if has_fails {
+            out.push("                let _ = state\n")
+        }
         out.push("                let kardio.ChannelOutcome { state: next_state, replies: reply_events, close } = move event_outcome\n                let encoded: Vec<str> = []\n                for reply in move reply_events {\n                    encoded.push(std.json.encode(reply))\n                }\n                ")
         out.push(pfx)
         out.push("state_put(")
@@ -1138,6 +1188,7 @@ priv fn lower_channel_disconnect_arms(adapters: Vec<LowerChannelAdapter>, mut ou
             call,
             "disconnect_result",
             "                        ",
+            "",
             mut out,
         )
         out.push("                        kardio.realtime_disconnect_ok()\n                    },\n                }\n            },\n")
