@@ -1,0 +1,443 @@
+namespace kardio
+
+// CSRF tests: per-session token + Origin/Sec-Fetch-Site verification on
+// unsafe session-cookie requests, exemptions (safe methods, stateless routes,
+// bearer tokens), rotation, short-circuit before handlers and no echo.
+
+priv fn ct_settings() -> SecuritySettings {
+    SecuritySettings { csrf: "token_origin" }
+}
+
+/// Shareable probe counting handler dispatches (proves CSRF short-circuits
+/// before user middleware/handler when checks fail).
+pub shareable service CsrfProbe {
+    fn hits() -> u64
+    fn bump()
+    fn reset()
+}
+
+priv fn ct_probe_new() -> std.sync.Mutex<u64> {
+    std.sync.Mutex.new(0u64)
+}
+
+pub layer CsrfProbe.Memory: CsrfProbe {
+    let state: std.sync.Mutex<u64> = ct_probe_new()
+
+    fn hits() -> u64 {
+        state.with { s => s }
+    }
+
+    fn bump() {
+        state.with { mut s => s += 1u64 }
+    }
+
+    fn reset() {
+        state.with { mut s => s = 0u64 }
+    }
+}
+
+priv fn ct_token(session: Session) -> str needs { SessionStore } {
+    match Session.csrf_token(session) {
+        .Some(t) => t,
+        .None => "none",
+    }
+}
+
+priv fn ct_rotate(session: Session) -> str needs { SessionStore } {
+    if Session.rotate(session) {
+        "rotated"
+    } else {
+        "rotate-failed"
+    }
+}
+
+priv layer CsrfRoutes: Routes needs { SessionStore, CsrfProbe } {
+    fn route_specs() -> Vec<RouteSpec> {
+        [
+            RouteSpec { id: 1u64, method: "GET", kind: .Reply, path: "/token", pattern: "/token", handler: "ct_token", middleware: [], limits: RouteLimits {} },
+            RouteSpec { id: 2u64, method: "POST", kind: .Reply, path: "/submit", pattern: "/submit", handler: "ct_submit", middleware: [], limits: RouteLimits {} },
+            RouteSpec { id: 3u64, method: "POST", kind: .Reply, path: "/plain", pattern: "/plain", handler: "ct_plain", middleware: [], limits: RouteLimits {} },
+            RouteSpec { id: 4u64, method: "POST", kind: .Reply, path: "/rotate", pattern: "/rotate", handler: "ct_rotate", middleware: [], limits: RouteLimits {} },
+            RouteSpec { id: 5u64, method: "POST", kind: .Reply, path: "/ws", pattern: "/ws", handler: "ct_ws", middleware: [], limits: RouteLimits {} },
+            RouteSpec { id: 6u64, method: "GET", kind: .Reply, path: "/safe", pattern: "/safe", handler: "ct_safe", middleware: [], limits: RouteLimits {} },
+        ]
+    }
+
+    fn dispatch(route_id: u64, req: Request, _body: BodyState) -> HttpOutcome {
+        match route_id {
+            1u64 => {
+                let session: Session = extract_session(req)
+                HttpOutcome.Reply(Response.text(200u16, ct_token(session)))
+            },
+            2u64 => {
+                CsrfProbe.bump()
+                HttpOutcome.Reply(Response.text(200u16, "ran"))
+            },
+            3u64 => {
+                CsrfProbe.bump()
+                HttpOutcome.Reply(Response.text(200u16, "plain-ran"))
+            },
+            4u64 => {
+                let session: Session = extract_session(req)
+                HttpOutcome.Reply(Response.text(200u16, ct_rotate(session)))
+            },
+            5u64 => {
+                CsrfProbe.bump()
+                HttpOutcome.Reply(Response.problem(501u16, "not_implemented", "Not Implemented", "handshake"))
+            },
+            6u64 => {
+                CsrfProbe.bump()
+                HttpOutcome.Reply(Response.text(200u16, "safe"))
+            },
+            _ => HttpOutcome.Reply(Response.problem(404u16, "not_found", "Not Found", "route not found")),
+        }
+    }
+}
+
+priv fn ct_allowed_origin() -> str {
+    "http://localhost"
+}
+
+priv fn ct_headers(move token: str) -> Vec<(str, str)> {
+    [("X-CSRF-Token", token), ("Origin", ct_allowed_origin())]
+}
+
+priv fn ct_token_headers(move token: str) -> Vec<(str, str)> {
+    [("X-CSRF-Token", token), ("Sec-Fetch-Site", "same-origin")]
+}
+
+priv fn ct_body(res: TestResponse) -> str {
+    TestResponse.body_text(res) ?? ""
+}
+
+priv fn ct_problem(res: TestResponse) -> ProblemBody fails { std.Malformed, std.json.Bad } {
+    std.json.decode<ProblemBody>(TestResponse.body_text(res)?)?
+}
+
+priv fn ct_get_token(client: TestClient) -> str needs { Http } {
+    let res: TestResponse = Http.call_client(client, "GET", "/token", [], b"")
+    assert res.status == 200u16
+    ct_body(res)
+}
+
+test "csrf token header and form fields accepted on unsafe session requests" {
+    provide { CsrfRoutes, CsrfProbe.Memory, SessionStore.Memory, Crypto.Memory, Security.Custom(ct_settings()), Health.Memory, Http.Memory, Telemetry.None, std.sys.Clock.Fixed } {
+        let c: TestClient = Http.client("localhost", true)
+        let token: str = ct_get_token(c)
+        assert token.len() == SESSION_TOKEN_TEXT_LEN
+        assert token != "none"
+
+        let via_header: TestResponse = Http.call_client(c, "POST", "/submit", ct_headers(token.clone()), b"")
+        assert via_header.status == 200u16
+        assert ct_body(via_header) == "ran"
+        assert CsrfProbe.hits() == 1u64
+
+        CsrfProbe.reset()
+        let form: str = "_csrf="
+        form.push(token)
+        form.push("&x=1")
+        let form_body: [u8] = form
+        let form_headers: Vec<(str, str)> = [
+            ("Content-Type", "application/x-www-form-urlencoded"),
+            ("Origin", ct_allowed_origin()),
+        ]
+        let via_form: TestResponse = Http.call_client(c, "POST", "/submit", form_headers, form_body)
+        assert via_form.status == 200u16
+        assert ct_body(via_form) == "ran"
+        assert CsrfProbe.hits() == 1u64
+
+        CsrfProbe.reset()
+        let mp: str = "--b\r\nContent-Disposition: form-data; name=\"_csrf\"\r\n\r\n"
+        mp.push(token)
+        mp.push("\r\n--b--\r\n")
+        let mp_body: [u8] = mp
+        let mp_headers: Vec<(str, str)> = [
+            ("Content-Type", "multipart/form-data; boundary=b"),
+            ("Origin", ct_allowed_origin()),
+        ]
+        let via_mp: TestResponse = Http.call_client(c, "POST", "/submit", mp_headers, mp_body)
+        assert via_mp.status == 200u16
+        assert ct_body(via_mp) == "ran"
+        assert CsrfProbe.hits() == 1u64
+    }
+}
+
+test "csrf missing wrong and wrong-length tokens are rejected before handler without echo" {
+    provide { CsrfRoutes, CsrfProbe.Memory, SessionStore.Memory, Crypto.Memory, Security.Custom(ct_settings()), Health.Memory, Http.Memory, Telemetry.None, std.sys.Clock.Fixed } {
+        let c: TestClient = Http.client("localhost", true)
+        let token: str = ct_get_token(c)
+        CsrfProbe.reset()
+
+        let missing: TestResponse = Http.call_client(c, "POST", "/submit", [("Origin", ct_allowed_origin())], b"")
+        assert missing.status == 403u16
+        assert TestResponse.header(missing, "Content-Type") == Option.Some("application/problem+json")
+        let mp: ProblemBody = ct_problem(missing)?
+        assert mp.code == "csrf_missing"
+        assert mp.problem.status == Option.Some(403u16)
+        assert !ct_body(missing).contains(token)
+        assert TestResponse.header(missing, "Set-Cookie") is Option.None
+        assert CsrfProbe.hits() == 0u64
+
+        let wrong: TestResponse = Http.call_client(c, "POST", "/submit", [("X-CSRF-Token", "wrong"), ("Origin", ct_allowed_origin())], b"")
+        assert wrong.status == 403u16
+        let wp: ProblemBody = ct_problem(wrong)?
+        assert wp.code == "csrf_token_invalid"
+        assert !ct_body(wrong).contains("wrong")
+        assert CsrfProbe.hits() == 0u64
+
+        let short_tok: str = "short"
+        let short: TestResponse = Http.call_client(c, "POST", "/submit", ct_headers(short_tok), b"")
+        assert short.status == 403u16
+        assert ct_problem(short)?.code == "csrf_token_invalid"
+
+        let long_tok: str = token.clone()
+        let i: u64 = 0u64
+        while i < 300u64 {
+            long_tok.push("x")
+            i += 1u64
+        }
+        let long_res: TestResponse = Http.call_client(c, "POST", "/submit", ct_headers(long_tok), b"")
+        assert long_res.status == 403u16
+        assert ct_problem(long_res)?.code == "csrf_token_invalid"
+        assert CsrfProbe.hits() == 0u64
+
+        // Failed attempts do not rotate the token or re-emit the cookie.
+        let again: TestResponse = Http.call_client(c, "GET", "/token", [], b"")
+        assert ct_body(again) == token
+        assert TestResponse.header(again, "Set-Cookie") is Option.None
+    }
+}
+
+test "csrf exemptions safe methods stateless routes and bearer tokens" {
+    provide { CsrfRoutes, CsrfProbe.Memory, SessionStore.Memory, Crypto.Memory, Security.Custom(ct_settings()), Health.Memory, Http.Memory, Telemetry.None, std.sys.Clock.Fixed } {
+        let c: TestClient = Http.client("localhost", true)
+        let token: str = ct_get_token(c)
+        CsrfProbe.reset()
+        let safe: TestResponse = Http.call_client(c, "GET", "/safe", [], b"")
+        assert safe.status == 200u16
+        assert ct_body(safe) == "safe"
+        assert CsrfProbe.hits() == 1u64
+
+        // Stateless JSON/API route without a session cookie: no token required.
+        CsrfProbe.reset()
+        let plain_client: TestClient = Http.client("localhost", true)
+        let plain: TestResponse = Http.call_client(plain_client, "POST", "/plain", [("Origin", ct_allowed_origin())], b"")
+        assert plain.status == 200u16
+        assert ct_body(plain) == "plain-ran"
+        assert CsrfProbe.hits() == 1u64
+
+        // Host/Origin validation still applies to stateless routes.
+        CsrfProbe.reset()
+        let bad_origin: TestResponse = Http.call_client(plain_client, "POST", "/plain", [("Origin", "https://evil.example")], b"")
+        assert bad_origin.status == 403u16
+        assert ct_problem(bad_origin)?.code == "invalid_origin"
+        assert CsrfProbe.hits() == 0u64
+
+        let bad_host: TestResponse = Http.call_client(plain_client, "POST", "/plain", [("Host", "evil.example")], b"")
+        assert bad_host.status == 400u16
+        assert ct_body(bad_host).contains("invalid_host")
+        assert CsrfProbe.hits() == 0u64
+
+        // Bearer-token route is exempt even with a session cookie present.
+        CsrfProbe.reset()
+        let bearer: TestResponse = Http.call_client(c, "POST", "/submit", [("Authorization", "Bearer abc.def"), ("Origin", ct_allowed_origin())], b"")
+        assert bearer.status == 200u16
+        assert ct_body(bearer) == "ran"
+        assert CsrfProbe.hits() == 1u64
+
+        // Empty bearer token is not exempt.
+        CsrfProbe.reset()
+        let no_bearer: TestResponse = Http.call_client(c, "POST", "/submit", [("Authorization", "Bearer "), ("Origin", ct_allowed_origin())], b"")
+        assert no_bearer.status == 403u16
+        assert ct_problem(no_bearer)?.code == "csrf_missing"
+        assert CsrfProbe.hits() == 0u64
+        let _ = token
+    }
+}
+
+test "csrf origin and sec-fetch-site policy enforced on session requests" {
+    provide { CsrfRoutes, CsrfProbe.Memory, SessionStore.Memory, Crypto.Memory, Security.Custom(ct_settings()), Health.Memory, Http.Memory, Telemetry.None, std.sys.Clock.Fixed } {
+        let c: TestClient = Http.client("localhost", true)
+        let token: str = ct_get_token(c)
+
+        let via_site: TestResponse = Http.call_client(c, "POST", "/submit", ct_token_headers(token.clone()), b"")
+        assert via_site.status == 200u16
+        assert ct_body(via_site) == "ran"
+
+        CsrfProbe.reset()
+        let no_origin: TestResponse = Http.call_client(c, "POST", "/submit", [("X-CSRF-Token", token.clone())], b"")
+        assert no_origin.status == 403u16
+        assert ct_problem(no_origin)?.code == "csrf_origin_missing"
+        assert CsrfProbe.hits() == 0u64
+
+        let cross: TestResponse = Http.call_client(c, "POST", "/submit", [("X-CSRF-Token", token.clone()), ("Origin", ct_allowed_origin()), ("Sec-Fetch-Site", "cross-site")], b"")
+        assert cross.status == 403u16
+        assert ct_problem(cross)?.code == "csrf_cross_site"
+
+        let same_site: TestResponse = Http.call_client(c, "POST", "/submit", [("X-CSRF-Token", token.clone()), ("Origin", ct_allowed_origin()), ("Sec-Fetch-Site", "same-site")], b"")
+        assert same_site.status == 403u16
+        assert ct_problem(same_site)?.code == "csrf_cross_site"
+
+        let same_site_no_origin: TestResponse = Http.call_client(c, "POST", "/submit", [("X-CSRF-Token", token.clone()), ("Sec-Fetch-Site", "same-site")], b"")
+        assert same_site_no_origin.status == 403u16
+        assert ct_problem(same_site_no_origin)?.code == "csrf_cross_site"
+
+        let evil_origin: TestResponse = Http.call_client(c, "POST", "/submit", [("X-CSRF-Token", token.clone()), ("Origin", "https://evil.example")], b"")
+        assert evil_origin.status == 403u16
+        assert ct_problem(evil_origin)?.code == "invalid_origin"
+        assert CsrfProbe.hits() == 0u64
+    }
+
+    let allowed_same_site = SecuritySettings { csrf: "token_origin", csrf_allow_same_site: true }
+    provide { CsrfRoutes, CsrfProbe.Memory, SessionStore.Memory, Crypto.Memory, Security.Custom(allowed_same_site), Health.Memory, Http.Memory, Telemetry.None, std.sys.Clock.Fixed } {
+        let c: TestClient = Http.client("localhost", true)
+        let token: str = ct_get_token(c)
+        let with_origin: TestResponse = Http.call_client(c, "POST", "/submit", [("X-CSRF-Token", token.clone()), ("Origin", ct_allowed_origin()), ("Sec-Fetch-Site", "same-site")], b"")
+        assert with_origin.status == 200u16
+        CsrfProbe.reset()
+        let no_origin: TestResponse = Http.call_client(c, "POST", "/submit", [("X-CSRF-Token", token.clone()), ("Sec-Fetch-Site", "same-site")], b"")
+        assert no_origin.status == 200u16
+        assert CsrfProbe.hits() == 1u64
+    }
+
+    let prod = SecuritySettings {
+        csrf: "token_origin",
+        profile: SecurityProfile.Prod,
+        base_url: "https://app.example.com",
+        allowed_origins: ["https://app.example.com"],
+    }
+    provide { CsrfRoutes, CsrfProbe.Memory, SessionStore.Memory, Crypto.Memory, Security.Custom(prod), Health.Memory, Http.Memory, Telemetry.None, std.sys.Clock.Fixed } {
+        let c: TestClient = Http.client("app.example.com", true)
+        let token: str = ct_get_token(c)
+        let ok: TestResponse = Http.call_client(c, "POST", "/submit", [("X-CSRF-Token", token.clone()), ("Origin", "https://app.example.com")], b"")
+        assert ok.status == 200u16
+        CsrfProbe.reset()
+        let disallowed: TestResponse = Http.call_client(c, "POST", "/submit", [("X-CSRF-Token", token.clone()), ("Origin", "https://other.example.com")], b"")
+        assert disallowed.status == 403u16
+        assert ct_problem(disallowed)?.code == "invalid_origin"
+        assert CsrfProbe.hits() == 0u64
+        let missing: TestResponse = Http.call_client(c, "POST", "/submit", [("Origin", "https://app.example.com")], b"")
+        assert missing.status == 403u16
+        assert ct_problem(missing)?.code == "csrf_missing"
+    }
+}
+
+test "csrf token rotates with session is distinct per session and never echoed or logged" {
+    provide { CsrfRoutes, CsrfProbe.Memory, SessionStore.Memory, Crypto.Memory, Security.Custom(ct_settings()), Health.Memory, Http.Memory, Telemetry.Memory, std.sys.Clock.Fixed } {
+        let c1: TestClient = Http.client("localhost", true)
+        let c2: TestClient = Http.client("localhost", true)
+        let tok_a: str = ct_get_token(c1)
+        let tok_b: str = ct_get_token(c2)
+        assert tok_a.len() == SESSION_TOKEN_TEXT_LEN
+        assert tok_b.len() == SESSION_TOKEN_TEXT_LEN
+        assert tok_a != tok_b
+
+        // Session B does not accept session A's token.
+        CsrfProbe.reset()
+        let cross_session: TestResponse = Http.call_client(c2, "POST", "/submit", ct_headers(tok_a.clone()), b"")
+        assert cross_session.status == 403u16
+        assert ct_problem(cross_session)?.code == "csrf_token_invalid"
+        assert CsrfProbe.hits() == 0u64
+        let own: TestResponse = Http.call_client(c2, "POST", "/submit", ct_headers(tok_b.clone()), b"")
+        assert own.status == 200u16
+
+        // Rotation invalidates the prior token and cookie.
+        let rotated: TestResponse = Http.call_client(c1, "POST", "/rotate", ct_headers(tok_a.clone()), b"")
+        assert rotated.status == 200u16
+        assert ct_body(rotated) == "rotated"
+        CsrfProbe.reset()
+        let stale: TestResponse = Http.call_client(c1, "POST", "/submit", ct_headers(tok_a.clone()), b"")
+        assert stale.status == 403u16
+        assert ct_problem(stale)?.code == "csrf_token_invalid"
+        assert CsrfProbe.hits() == 0u64
+        let tok_a2: str = ct_get_token(c1)
+        assert tok_a2.len() == SESSION_TOKEN_TEXT_LEN
+        assert tok_a2 != tok_a
+        let fresh: TestResponse = Http.call_client(c1, "POST", "/submit", ct_headers(tok_a2.clone()), b"")
+        assert fresh.status == 200u16
+
+        // Token never echoed in error bodies or response headers.
+        for pair in stale.headers {
+            assert !pair.1.contains(tok_a)
+            assert !pair.1.contains(tok_a2)
+        }
+        assert !ct_body(stale).contains(tok_a)
+        // Token never logged in telemetry events/fields.
+        let snap: TelemetrySnapshot = Telemetry.snapshot()
+        for ev in snap.events {
+            assert !ev.message.contains(tok_a)
+            assert !ev.message.contains(tok_a2)
+            for f in ev.fields {
+                assert !f.value.contains(tok_a)
+                assert !f.value.contains(tok_a2)
+            }
+        }
+    }
+}
+
+test "csrf applies once at handshake and constant-time compare handles unequal lengths" {
+    provide { CsrfRoutes, CsrfProbe.Memory, SessionStore.Memory, Crypto.Memory, Security.Custom(ct_settings()), Health.Memory, Http.Memory, Telemetry.None, std.sys.Clock.Fixed } {
+        let c: TestClient = Http.client("localhost", true)
+        let token: str = ct_get_token(c)
+        CsrfProbe.reset()
+        let rejected: TestResponse = Http.call_client(c, "POST", "/ws", [("Origin", ct_allowed_origin())], b"")
+        assert rejected.status == 403u16
+        assert ct_problem(rejected)?.code == "csrf_missing"
+        assert CsrfProbe.hits() == 0u64
+
+        let accepted: TestResponse = Http.call_client(c, "POST", "/ws", ct_headers(token.clone()), b"")
+        assert accepted.status == 501u16
+        assert CsrfProbe.hits() == 1u64
+    }
+    provide { SessionStore.Memory, Crypto.Memory, Security.Custom(ct_settings()), std.sys.Clock.Fixed } {
+        let s: Session = SessionStore.open_cookie(Option.None)
+        let tok: str = Session.csrf_token(s) ?? ""
+        assert tok.len() == SESSION_TOKEN_TEXT_LEN
+        assert SessionStore.csrf_verify(s, tok)
+        assert !SessionStore.csrf_verify(s, "short")
+        let long_tok: str = tok.clone()
+        long_tok.push("extra")
+        assert !SessionStore.csrf_verify(s, long_tok)
+        assert !SessionStore.csrf_verify(s, "")
+        SessionStore.close(s)
+    }
+    provide { SessionStore.Cookie, Crypto.Memory, Security.Custom(ct_settings()), std.sys.Clock.Fixed } {
+        let s: Session = SessionStore.open_cookie(Option.None)
+        let tok: str = Session.csrf_token(s) ?? ""
+        assert tok.len() == SESSION_TOKEN_TEXT_LEN
+        assert SessionStore.csrf_verify(s, tok)
+        assert !SessionStore.csrf_verify(s, "short")
+        let long_tok: str = tok.clone()
+        long_tok.push("extra")
+        assert !SessionStore.csrf_verify(s, long_tok)
+        SessionStore.close(s)
+    }
+}
+
+test "csrf token lazily creates the session on first token request and is stable" {
+    provide { CsrfRoutes, CsrfProbe.Memory, SessionStore.Memory, Crypto.Memory, Security.Custom(ct_settings()), Health.Memory, Http.Memory, Telemetry.None, std.sys.Clock.Fixed } {
+        let c: TestClient = Http.client("localhost", true)
+        let first: TestResponse = Http.call_client(c, "GET", "/token", [], b"")
+        assert first.status == 200u16
+        let tok: str = ct_body(first)
+        assert tok.len() == SESSION_TOKEN_TEXT_LEN
+        assert TestResponse.header(first, "Set-Cookie") is Option.Some(_)
+        let second: TestResponse = Http.call_client(c, "GET", "/token", [], b"")
+        assert ct_body(second) == tok
+        assert TestResponse.header(second, "Set-Cookie") is Option.None
+    }
+}
+
+test "csrf mode off disables token and fetch metadata checks" {
+    let off = SecuritySettings { csrf: "off" }
+    provide { CsrfRoutes, CsrfProbe.Memory, SessionStore.Memory, Crypto.Memory, Security.Custom(off), Health.Memory, Http.Memory, Telemetry.None, std.sys.Clock.Fixed } {
+        let c: TestClient = Http.client("localhost", true)
+        let token: str = ct_get_token(c)
+        let _ = token
+        CsrfProbe.reset()
+        let res: TestResponse = Http.call_client(c, "POST", "/submit", [], b"")
+        assert res.status == 200u16
+        assert ct_body(res) == "ran"
+        assert CsrfProbe.hits() == 1u64
+    }
+}

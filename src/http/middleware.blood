@@ -95,9 +95,10 @@ pub fn pipeline_pass_hook(req: Request) -> Option<HttpOutcome> {
 }
 
 /// Default pre-dispatch hooks: every stage passes through. The Exchange
-/// performs Host/Origin/trusted-proxy validation in `check_head` and security
-/// headers/CSP/request-ID in `on_send`; session/CSRF (Plan 02-11) and
-/// rate-limit (Phase 5) replace individual slots without changing order.
+/// performs Host/Origin/trusted-proxy validation in `check_head`, security
+/// headers/CSP/request-ID in `on_send`, and the SessionCsrf stage through
+/// `csrf_middleware` (after session load, before user middleware/handler);
+/// rate-limit (Phase 5) fills its slot without changing order.
 pub fn default_pipeline_hooks() -> PipelineHooks {
     PipelineHooks {
         request_id: pipeline_pass_hook,
@@ -150,6 +151,17 @@ pub fn run_builtin_pipeline(
         .None => (),
     }
     dispatch(req)
+}
+
+/// Built-in SessionCsrf pipeline stage (D-11 HTTP-09): verifies the
+/// per-session CSRF token plus `Origin`/`Sec-Fetch-Site` on unsafe methods
+/// authenticated by a session cookie. Returns `Some(403 problem)` to
+/// short-circuit before user middleware and the handler, or `None` to
+/// continue. Runs once per HTTP request/handshake (never per channel/SSE
+/// event); safe methods, bearer-token requests and stateless requests without
+/// a valid session cookie are exempt.
+pub fn csrf_middleware(req: Request, session: Session) -> Option<HttpOutcome> needs { SessionStore, Security } {
+    csrf_gate_request(req, session)
 }
 
 /// Runs a generated handshake/open continuation through the shared

@@ -115,9 +115,11 @@ priv fn exchange_route_dispatch(
 ///    and lazy),
 /// 2. binds the handle to the request so `extract_session` yields it to a
 ///    `session: kardio.Session` handler parameter (no ambient state),
-/// 3. dispatches through the built-in pipeline (session/CSRF stage lands in
-///    `csrf_middleware` before user middleware and handler),
-/// 4. commits `Set-Cookie` at the response boundary: changed session state is
+/// 3. runs the SessionCsrf stage (`csrf_middleware`) after session load and
+///    before user middleware/handler; failures short-circuit with 403
+///    `problem+json` and discard the draft without rotating/committing,
+/// 4. dispatches through the built-in pipeline (fixed stage order),
+/// 5. commits `Set-Cookie` at the response boundary: changed session state is
 ///    committed for non-5xx replies (success, redirects and 4xx errors);
 ///    5xx replies and `Abort` discard the draft without a cookie.
 /// Built-in health routes bypass session handling entirely.
@@ -125,12 +127,19 @@ priv fn exchange_dispatch_with_session(
     route_id: u64,
     kreq: Request,
     kbody: BodyState,
-) -> HttpOutcome needs { Routes, Health, SessionStore } {
+) -> HttpOutcome needs { Routes, Health, SessionStore, Security } {
     if is_builtin_health_route_id(route_id) {
         return exchange_route_dispatch(route_id, kreq, kbody)
     }
     let handle: Session = SessionStore.open_request(kreq)
     let bound: Request = kreq.with_session(handle)
+    match csrf_middleware(bound, handle) {
+        .Some(rejected) => {
+            SessionStore.close(handle)
+            return rejected
+        },
+        .None => (),
+    }
     let dispatched: HttpOutcome = run_builtin_pipeline(
         bound,
         default_pipeline_hooks(),

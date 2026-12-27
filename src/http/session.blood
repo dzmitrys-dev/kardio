@@ -57,6 +57,12 @@ pub const SESSION_COOKIE_MAX_DATA_BYTES: u64 = 1024u64
 pub const SESSION_COOKIE_MAX_DENIED: u64 = 1024u64
 /// AAD bound into every sealed session cookie envelope.
 pub const SESSION_COOKIE_AAD: str = "kardio.session.cookie.v1"
+/// CSRF request surface limits (T-02-48/T-02-50).
+pub const CSRF_HEADER_NAME: str = "X-CSRF-Token"
+pub const CSRF_FORM_FIELD: str = "_csrf"
+pub const CSRF_MAX_TOKEN_LEN: u64 = 256u64
+pub const CSRF_MAX_FORM_BYTES: u64 = 65_536u64
+pub const CSRF_MAX_MULTIPART_PARTS: u64 = 64u64
 
 @derive(Show, Eq)
 priv struct SessionPair {
@@ -225,6 +231,12 @@ pub shareable service SessionStore default SessionStore.Memory {
     /// later calls return `None`); marks the session dirty so the removal is
     /// committed at the response boundary.
     fn flash_consume(handle: Session, key: str) -> Option<str>
+    /// Per-session CSPRNG CSRF token (>=128 bits); lazily creates the
+    /// session/token on first request. Cleared by `rotate`.
+    fn csrf_token(handle: Session) -> Option<str>
+    /// Constant-time comparison of the supplied token against the session's
+    /// stored CSRF token (length mismatch/invalid shape returns false).
+    fn csrf_verify(handle: Session, supplied: str) -> bool
     fn rotate(handle: Session) -> bool
     fn revoke(handle: Session) -> bool
     fn bind_subject(handle: Session, subject_key: str) -> bool
@@ -279,6 +291,13 @@ pub fn Session.flash_set(s: Session, key: str, value: str) -> bool needs { Sessi
 /// Consumes a read-once flash value (returns it once, then removes it).
 pub fn Session.flash_consume(s: Session, key: str) -> Option<str> needs { SessionStore } {
     SessionStore.flash_consume(s, key)
+}
+
+/// Returns the per-session CSPRNG CSRF token (>=128 bits), lazily creating
+/// the session and token on first access. The token rotates with
+/// `Session.rotate()` and is never logged or echoed by error responses.
+pub fn Session.csrf_token(s: Session) -> Option<str> needs { SessionStore } {
+    SessionStore.csrf_token(s)
 }
 
 /// Replaces the session ID (invalidating the prior ID and cookie) and clears
@@ -859,6 +878,92 @@ priv fn memory_flash_set(
     }
 }
 
+priv fn memory_csrf_token(
+    state: std.sync.Mutex<SessionStoreState>,
+    handle: Session,
+    now_ns: u64,
+    idle_ns: u64,
+) -> Option<str> needs { Crypto } {
+    let existing: Option<str> = state.with { s =>
+        match session_draft_index(s.drafts, handle) {
+            .Some(idx) => {
+                if s.drafts[idx].revoked {
+                    Option.None
+                } else {
+                    s.drafts[idx].csrf_token.clone()
+                }
+            },
+            .None => Option.None,
+        }
+    }
+    match existing {
+        .Some(tok) => .Some(tok),
+        .None => {
+            let tok_opt: Option<str> = try {
+                Option.Some(Crypto.random_token(SESSION_CSRF_TOKEN_BYTES)?)
+            } catch {
+                CryptoError { .. } => Option.None,
+            }
+            let tok: str = match tok_opt {
+                .Some(t) => t,
+                .None => return Option.None,
+            }
+            let stored: bool = state.with { mut s =>
+                match session_draft_index(s.drafts, handle) {
+                    .Some(idx) => {
+                        if s.drafts[idx].revoked {
+                            return false
+                        }
+                        if !s.drafts[idx].loaded && !s.drafts[idx].created {
+                            let pruned: Vec<SessionEntry> = session_prune_expired(
+                                std.mem.take(mut s.entries), now_ns, idle_ns)
+                            s.entries = move pruned
+                            if s.entries.len() >= SESSION_MAX_STORED {
+                                return false
+                            }
+                            if !memory_ensure_session_id(mut s.drafts[idx], now_ns) {
+                                return false
+                            }
+                        }
+                        s.drafts[idx].csrf_token = Option.Some(tok.clone())
+                        s.drafts[idx].dirty = true
+                        s.drafts[idx].last_seen_ns = now_ns
+                        true
+                    },
+                    .None => false,
+                }
+            }
+            if stored { Option.Some(tok) } else { Option.None }
+        },
+    }
+}
+
+priv fn memory_csrf_verify(
+    state: std.sync.Mutex<SessionStoreState>,
+    handle: Session,
+    supplied: str,
+) -> bool needs { Crypto } {
+    let stored: Option<str> = state.with { s =>
+        match session_draft_index(s.drafts, handle) {
+            .Some(idx) => s.drafts[idx].csrf_token.clone(),
+            .None => Option.None,
+        }
+    }
+    match stored {
+        .Some(token) => csrf_token_matches(token, supplied),
+        .None => false,
+    }
+}
+
+priv fn csrf_token_matches(stored: str, supplied: str) -> bool needs { Crypto } {
+    if stored.len() == 0u64 || supplied.len() == 0u64 || supplied.len() > CSRF_MAX_TOKEN_LEN {
+        return false
+    }
+    let a: Vec<u8> = std.bytes.of_str(supplied)
+    let b: Vec<u8> = std.bytes.of_str(stored)
+    Crypto.ct_equal(a, b)
+}
+
 priv fn memory_flash_consume(
     state: std.sync.Mutex<SessionStoreState>,
     handle: Session,
@@ -1189,6 +1294,15 @@ pub layer SessionStore.Memory: SessionStore needs { std.sys.Clock, Crypto, Secur
 
     fn flash_consume(handle: Session, key: str) -> Option<str> {
         memory_flash_consume(state, handle, key)
+    }
+
+    fn csrf_token(handle: Session) -> Option<str> {
+        let now_ns: u64 = std.sys.Clock.now()
+        memory_csrf_token(state, handle, now_ns, SESSION_DEFAULT_IDLE_NS)
+    }
+
+    fn csrf_verify(handle: Session, supplied: str) -> bool {
+        memory_csrf_verify(state, handle, supplied)
     }
 
     fn rotate(handle: Session) -> bool {
@@ -1768,6 +1882,76 @@ priv fn cookie_flash_consume(
     }
 }
 
+priv fn cookie_csrf_token(
+    state: std.sync.Mutex<CookieStoreState>,
+    handle: Session,
+    now_ns: u64,
+) -> Option<str> needs { Crypto } {
+    let existing: Option<str> = state.with { s =>
+        match cookie_draft_index(s.drafts, handle) {
+            .Some(idx) => {
+                if s.drafts[idx].revoked {
+                    Option.None
+                } else {
+                    s.drafts[idx].csrf_token.clone()
+                }
+            },
+            .None => Option.None,
+        }
+    }
+    match existing {
+        .Some(tok) => .Some(tok),
+        .None => {
+            let tok_opt: Option<str> = try {
+                Option.Some(Crypto.random_token(SESSION_CSRF_TOKEN_BYTES)?)
+            } catch {
+                CryptoError { .. } => Option.None,
+            }
+            let tok: str = match tok_opt {
+                .Some(t) => t,
+                .None => return Option.None,
+            }
+            let stored: bool = state.with { mut s =>
+                match cookie_draft_index(s.drafts, handle) {
+                    .Some(idx) => {
+                        if s.drafts[idx].revoked {
+                            return false
+                        }
+                        if !s.drafts[idx].loaded && !s.drafts[idx].created {
+                            if !cookie_ensure_jti(mut s.drafts[idx], now_ns) {
+                                return false
+                            }
+                        }
+                        s.drafts[idx].csrf_token = Option.Some(tok.clone())
+                        s.drafts[idx].dirty = true
+                        s.drafts[idx].last_seen_ns = now_ns
+                        true
+                    },
+                    .None => false,
+                }
+            }
+            if stored { Option.Some(tok) } else { Option.None }
+        },
+    }
+}
+
+priv fn cookie_csrf_verify(
+    state: std.sync.Mutex<CookieStoreState>,
+    handle: Session,
+    supplied: str,
+) -> bool needs { Crypto } {
+    let stored: Option<str> = state.with { s =>
+        match cookie_draft_index(s.drafts, handle) {
+            .Some(idx) => s.drafts[idx].csrf_token.clone(),
+            .None => Option.None,
+        }
+    }
+    match stored {
+        .Some(token) => csrf_token_matches(token, supplied),
+        .None => false,
+    }
+}
+
 priv fn cookie_rotate(state: std.sync.Mutex<CookieStoreState>, handle: Session, now_ns: u64) -> bool needs { Crypto } {
     let jti_opt: Option<str> = try {
         Option.Some(Crypto.random_token(SESSION_MIN_ID_BYTES)?)
@@ -2069,6 +2253,15 @@ pub layer SessionStore.Cookie: SessionStore needs { std.sys.Clock, Crypto, Secur
         cookie_flash_consume(state, handle, key)
     }
 
+    fn csrf_token(handle: Session) -> Option<str> {
+        let now_ns: u64 = std.sys.Clock.now()
+        cookie_csrf_token(state, handle, now_ns)
+    }
+
+    fn csrf_verify(handle: Session, supplied: str) -> bool {
+        cookie_csrf_verify(state, handle, supplied)
+    }
+
     fn rotate(handle: Session) -> bool {
         let now_ns: u64 = std.sys.Clock.now()
         cookie_rotate(state, handle, now_ns)
@@ -2094,5 +2287,289 @@ pub layer SessionStore.Cookie: SessionStore needs { std.sys.Clock, Crypto, Secur
 
     fn active_count() -> u64 {
         0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CSRF token + Origin/Sec-Fetch-Site verification (D-11, HTTP-09).
+//
+// Safe methods (GET/HEAD/OPTIONS/TRACE), bearer-token requests and stateless
+// requests without a valid session cookie are exempt from the token
+// requirement (Host/Origin baseline validation still runs in `check_head`).
+// Unsafe requests authenticated by a valid session cookie require:
+//   - an `Origin` matching the allowlist (same-origin included), or, when
+//     `Origin` is absent, `Sec-Fetch-Site: same-origin` (`same-site` only when
+//     `SecuritySettings.csrf_allow_same_site` is enabled);
+//   - the session CSRF token in `X-CSRF-Token` or the `_csrf` form field
+//     (urlencoded or multipart), compared in constant time.
+// Failures return 403 `application/problem+json` with a stable code before
+// user middleware or handler dispatch; tokens/session state are never rotated
+// or committed by a failed attempt.
+// ---------------------------------------------------------------------------
+
+/// Whether `method` is safe for CSRF purposes (exempt from token checks).
+pub fn csrf_safe_method(method: str) -> bool {
+    !method_requires_origin(method)
+}
+
+/// Whether the request carries a non-empty `Authorization: Bearer <token>`
+/// header (bearer-token routes are exempt from cookie CSRF).
+pub fn csrf_bearer_exempt(req: Request) -> bool {
+    match Request.header(req, "Authorization") {
+        .Some(raw) => {
+            let v: str = raw.trim().clone()
+            if v.len() <= 7u64 {
+                return false
+            }
+            v[0..6u64].eq_ignore_ascii_case("bearer")
+                && v.byte(6u64) == 32u8
+                && v[7u64..].trim().len() > 0u64
+        },
+        .None => false,
+    }
+}
+
+/// Whether `Sec-Fetch-Site` value `value` satisfies the CSRF fetch-metadata
+/// policy: `same-origin` always; `same-site` only when configured.
+pub fn sec_fetch_site_allowed(settings: SecuritySettings, value: str) -> bool {
+    let v: str = std.text.ascii_lower_str(value.trim())
+    if v == "same-origin" {
+        true
+    } else if v == "same-site" {
+        settings.csrf_allow_same_site
+    } else {
+        false
+    }
+}
+
+priv fn csrf_content_type(req: Request) -> str {
+    match Request.header(req, "Content-Type") {
+        .Some(v) => std.text.ascii_lower_str(v.trim()),
+        .None => "",
+    }
+}
+
+priv fn csrf_multipart_boundary(content_type: str) -> Option<str> {
+    let at: u64 = try {
+        content_type.find("boundary=")?
+    } catch {
+        std.NotFound { .. } => return Option.None,
+    }
+    let rest: str = content_type[at + 9u64..].trim().clone()
+    let semi: u64 = try {
+        rest.find(";")?
+    } catch {
+        std.NotFound { .. } => rest.len(),
+    }
+    let mut_b: str = rest[0..semi].trim().clone()
+    if mut_b.len() >= 2u64 && mut_b.byte(0) == 34u8 && mut_b.byte(mut_b.len() - 1u64) == 34u8 {
+        mut_b = mut_b[1..mut_b.len() - 1u64].trim().clone()
+    }
+    if mut_b.len() == 0u64 || mut_b.len() > 70u64 {
+        return Option.None
+    }
+    for i in 0..mut_b.len() {
+        let b: u8 = mut_b.byte(i)
+        if b < 33u8 || b == 34u8 || b == 59u8 {
+            return Option.None
+        }
+    }
+    Option.Some(mut_b)
+}
+
+priv fn csrf_multipart_token(body: [u8], boundary: str) -> Option<str> {
+    let marker: str = "--"
+    marker.push(boundary)
+    let marker_bytes: Vec<u8> = std.bytes.of_str(marker)
+    let marker_len: u64 = marker_bytes.len()
+    let end: u64 = body.len()
+    let sep_bytes: Vec<u8> = std.bytes.of_str("\r\n\r\n")
+    let pos: u64 = 0u64
+    let parts: u64 = 0u64
+    while parts < CSRF_MAX_MULTIPART_PARTS {
+        let m: u64 = std.bytes.find(body, pos, end, marker_bytes)
+        if m >= end {
+            return Option.None
+        }
+        let after: u64 = m + marker_len
+        if after + 1u64 < end && body[after] == 45u8 && body[after + 1u64] == 45u8 {
+            return Option.None
+        }
+        let part_start: u64 = if after + 1u64 < end && body[after] == 13u8 && body[after + 1u64] == 10u8 {
+            after + 2u64
+        } else if after < end && body[after] == 10u8 {
+            after + 1u64
+        } else {
+            after
+        }
+        let next_m: u64 = std.bytes.find(body, after, end, marker_bytes)
+        let raw_end: u64 = if next_m >= end { end } else { next_m }
+        if part_start <= raw_end {
+            let sep: u64 = std.bytes.find(body, part_start, raw_end, sep_bytes)
+            if sep < raw_end {
+                let hdr_opt: Option<str> = try {
+                    Option.Some(std.text.from_utf8_slice(body[part_start..sep])?)
+                } catch {
+                    std.Malformed { .. } => Option.None,
+                }
+                match hdr_opt {
+                    .Some(hdr_text) => {
+                        let hdr_lower: str = std.text.ascii_lower_str(hdr_text)
+                        let named: bool = hdr_lower.contains("form-data")
+                            && (hdr_lower.contains("name=\"_csrf\"") || hdr_lower.contains("name=_csrf"))
+                        if named {
+                            let vstart: u64 = sep + 4u64
+                            let mut_end: u64 = raw_end
+                            if mut_end >= vstart + 2u64 && body[mut_end - 1u64] == 10u8 && body[mut_end - 2u64] == 13u8 {
+                                mut_end -= 2u64
+                            } else if mut_end > vstart && body[mut_end - 1u64] == 10u8 {
+                                mut_end -= 1u64
+                            }
+                            let val_opt: Option<str> = try {
+                                Option.Some(std.text.from_utf8_slice(body[vstart..mut_end])?)
+                            } catch {
+                                std.Malformed { .. } => Option.None,
+                            }
+                            match val_opt {
+                                .Some(val) => {
+                                    let trimmed: str = val.trim().clone()
+                                    if trimmed.len() > 0u64 && trimmed.len() <= CSRF_MAX_TOKEN_LEN {
+                                        return Option.Some(trimmed)
+                                    }
+                                    return Option.None
+                                },
+                                .None => return Option.None,
+                            }
+                        }
+                    },
+                    .None => (),
+                }
+            }
+        }
+        if next_m >= end {
+            return Option.None
+        }
+        pos = next_m
+        parts += 1u64
+    }
+    Option.None
+}
+
+priv fn csrf_form_token(req: Request) -> Option<str> {
+    let body: [u8] = req.body_view()
+    if body.len() == 0u64 || body.len() > CSRF_MAX_FORM_BYTES {
+        return Option.None
+    }
+    let ct: str = csrf_content_type(req)
+    if ct.len() == 0u64 || ct.starts_with("application/x-www-form-urlencoded") {
+        let text: str = try {
+            std.text.from_utf8_slice(body)?
+        } catch {
+            std.Malformed { .. } => return Option.None,
+        }
+        let pairs: Vec<(str, str)> = http.Form.parse(text)
+        for pair in pairs {
+            if pair.0 == CSRF_FORM_FIELD {
+                let trimmed: str = pair.1.trim().clone()
+                if trimmed.len() > 0u64 && trimmed.len() <= CSRF_MAX_TOKEN_LEN {
+                    return Option.Some(trimmed)
+                }
+                return Option.None
+            }
+        }
+        return Option.None
+    }
+    if ct.starts_with("multipart/form-data") {
+        match csrf_multipart_boundary(ct) {
+            .Some(boundary) => return csrf_multipart_token(body, boundary),
+            .None => return Option.None,
+        }
+    }
+    Option.None
+}
+
+/// Extracts the supplied CSRF token from `X-CSRF-Token` or the `_csrf` form
+/// field (urlencoded/multipart), bounded and never echoing the value in errors.
+pub fn csrf_token_from_request(req: Request) -> Option<str> {
+    match Request.header(req, CSRF_HEADER_NAME) {
+        .Some(raw) => {
+            let trimmed: str = raw.trim().clone()
+            if trimmed.len() > 0u64 {
+                return Option.Some(trimmed)
+            }
+        },
+        .None => (),
+    }
+    csrf_form_token(req)
+}
+
+priv fn csrf_problem(settings: SecuritySettings, code: str, message: str) -> Response {
+    problem_response_for_mapping(
+        settings.profile.problem_profile(),
+        "kardio.CsrfRejected",
+        403u16,
+        code,
+        message,
+        Option.None,
+        Option.None,
+        Option.None,
+        Option.None,
+        Option.Some("send a session CSRF token from X-CSRF-Token or the _csrf form field with an allowed Origin or same-origin fetch metadata"),
+    )
+}
+
+/// CSRF gate for one request/session handle: returns a 403 problem outcome
+/// when the request fails a required check, or `None` when allowed/exempt.
+pub fn csrf_gate_request(req: Request, session: Session) -> Option<HttpOutcome> needs { SessionStore, Security } {
+    let settings: SecuritySettings = Security.settings()
+    if settings.csrf.trim().eq_ignore_ascii_case("off") {
+        return Option.None
+    }
+    if csrf_safe_method(Request.method(req)) {
+        return Option.None
+    }
+    if csrf_bearer_exempt(req) {
+        return Option.None
+    }
+    if !SessionStore.is_loaded(session) {
+        return Option.None
+    }
+    let method: str = Request.method(req)
+    let origin_opt: Option<str> = Request.header(req, "Origin")
+    let site_opt: Option<str> = Request.header(req, "Sec-Fetch-Site")
+    match origin_opt {
+        .Some(origin) => {
+            if !origin_header_allowed(settings, origin, method) {
+                return Option.Some(HttpOutcome.Reply(csrf_problem(settings, "invalid_origin", "origin is not allowed")))
+            }
+            match site_opt {
+                .Some(site) => {
+                    if !sec_fetch_site_allowed(settings, site) {
+                        return Option.Some(HttpOutcome.Reply(csrf_problem(settings, "csrf_cross_site", "cross-site request rejected")))
+                    }
+                },
+                .None => (),
+            }
+        },
+        .None => match site_opt {
+            .Some(site) => {
+                if !sec_fetch_site_allowed(settings, site) {
+                    return Option.Some(HttpOutcome.Reply(csrf_problem(settings, "csrf_cross_site", "cross-site request rejected")))
+                }
+            },
+            .None => {
+                return Option.Some(HttpOutcome.Reply(csrf_problem(settings, "csrf_origin_missing", "origin or fetch metadata required")))
+            },
+        },
+    }
+    match csrf_token_from_request(req) {
+        .None => Option.Some(HttpOutcome.Reply(csrf_problem(settings, "csrf_missing", "csrf token is required"))),
+        .Some(token) => {
+            if SessionStore.csrf_verify(session, token) {
+                Option.None
+            } else {
+                Option.Some(HttpOutcome.Reply(csrf_problem(settings, "csrf_token_invalid", "csrf token is invalid")))
+            }
+        },
     }
 }
