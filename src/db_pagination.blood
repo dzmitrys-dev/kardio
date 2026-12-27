@@ -1,0 +1,292 @@
+namespace kardio
+
+// Pagination (DB-04 / D-20): Page<T> / PageParams supporting both
+// limit/offset and cursor (keyset) modes with a mandatory max limit
+// and deterministic ordering on a stable (sort_key, id) key.
+//
+// The cursor is an opaque base64url JSON token {sort_key, id,
+// sort_value, filter_hash}; the filter hash binds the cursor to the
+// requested sort and filter, so a cursor minted for a different sort
+// or filter is rejected. `has_more` is computed by fetching
+// limit+1 internally and discarding the extra row. This module is
+// pure: it never touches state; layers apply it to filtered results
+// after sorting by (sort_key, id), with id as the immutable
+// tie-breaker, so insertion order is never the page order.
+
+/// Default page size when the caller does not set one.
+pub const PAGE_DEFAULT_LIMIT: u64 = 20
+
+/// Default max limit: a request above this fails before any query.
+pub const PAGE_DEFAULT_MAX_LIMIT: u64 = 100
+
+/// Hard cap on any max limit: a max above this is rejected outright.
+pub const PAGE_HARD_MAX_LIMIT: u64 = 1000
+
+/// Pagination parameters: limit/offset or cursor mode.
+///
+/// `limit` must be at least 1 and at most `max_limit`; `cursor`
+/// and a non-zero `offset` are mutually exclusive. `sort_key` names
+/// the stable sort key (e.g. "id", "name", "email"); `filter`
+/// is the canonical filter string the cursor is bound to.
+@derive(Show, Eq, std.Json)
+pub struct PageParams {
+    pub limit: u64 = PAGE_DEFAULT_LIMIT,
+    pub offset: u64 = 0,
+    pub cursor: Option<str> = .None,
+    pub sort_key: str = "id",
+    pub max_limit: u64 = PAGE_DEFAULT_MAX_LIMIT,
+    pub filter: str = "",
+}
+
+/// One page of results. The JSON envelope fields are exactly
+/// `items`, `next_cursor`, `has_more`, `limit` and `effective_limit`.
+@derive(Show, Eq, std.Json)
+pub struct Page<T> {
+    pub items: Vec<T>,
+    pub next_cursor: Option<str>,
+    pub has_more: bool,
+    pub limit: u64,
+    pub effective_limit: u64,
+}
+
+/// Opaque cursor payload: the last emitted (sort_key, id) pair
+/// plus the sort value and the filter/sort hash it was minted for.
+@derive(Show, Eq, std.Json)
+pub struct CursorPayload {
+    pub sort_key: str,
+    pub id: u64,
+    pub sort_value: str,
+    pub filter_hash: str,
+}
+
+/// Fixed test/seed item for the pure paginate_items path: a
+/// (sort_key, id) pair in declaration order.
+@derive(Show, Eq, std.Json)
+pub struct PageItem {
+    pub sort_key: str,
+    pub id: u64,
+}
+
+priv fn pagination_error(field: str, code: str, message: str) -> ValidationError {
+    ValidationError { field: field.clone(), code: code.clone(), message: message.clone() }
+}
+
+/// Hash binding a cursor to its sort key and filter. The same
+/// hash is recomputed on decode; a mismatch means the cursor was
+/// minted for a different sort or filter.
+pub fn cursor_filter_hash(sort_key: str, filter: str) -> str {
+    let input: str = ""
+    input.push(sort_key)
+    input.push("\0")
+    input.push(filter)
+    std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(input)))
+}
+
+/// Validate pagination parameters before any query runs. Rejects a
+/// zero limit, a limit above `max_limit`, a `max_limit` above the
+/// hard cap, mixing cursor and offset, an empty sort key and an
+/// invalid or filter/sort-mismatched cursor, all as a single
+/// `ValidationError` with field `cursor` (or `limit` / `max_limit`
+/// / `sort_key`) and a stable `kardio::pagination::*` code.
+pub fn validate_page_params(params: PageParams) -> () fails { ValidationError } {
+    if params.max_limit == 0u64 || params.max_limit > PAGE_HARD_MAX_LIMIT {
+        fail pagination_error("max_limit", "kardio::pagination::invalid_max_limit", "max_limit must be between 1 and 1000")
+    }
+    if params.limit == 0u64 {
+        fail pagination_error("limit", "kardio::pagination::invalid_limit", "limit must be at least 1")
+    }
+    if params.limit > params.max_limit {
+        fail pagination_error("limit", "kardio::pagination::limit_exceeds_max", "limit exceeds max_limit")
+    }
+    if params.sort_key.is_empty() {
+        fail pagination_error("sort_key", "kardio::pagination::invalid_sort_key", "sort_key must not be empty")
+    }
+    match params.cursor {
+        .Some(token) => {
+            if params.offset != 0u64 {
+                fail pagination_error("cursor", "kardio::pagination::cursor_offset_mixed", "cursor and offset are mutually exclusive")
+            }
+            let _decoded: CursorPayload = decode_cursor(token, params.sort_key, params.filter)?
+        },
+        .None => {},
+    }
+    ()
+}
+
+/// Convert a single `ValidationError` from `validate_page_params`
+/// into the multi-error aggregate generated ops fail with.
+pub fn validate_page_params_errors(params: PageParams) -> () fails { ValidationErrors } {
+    let result: Result<(), ValidationError> = try validate_page_params(params)
+    match result {
+        .Ok(_) => (),
+        .Err(err) => fail ValidationErrors { errors: [err] },
+    }
+}
+
+/// Mint an opaque cursor token for the last emitted item.
+pub fn encode_cursor(sort_key: str, id: u64, sort_value: str, filter: str) -> str {
+    let payload: CursorPayload = CursorPayload {
+        sort_key: sort_key.clone(),
+        id,
+        sort_value: sort_value.clone(),
+        filter_hash: cursor_filter_hash(sort_key, filter),
+    }
+    std.enc.base64_str(std.bytes.of_str(std.json.encode(payload)), .UrlNoPad)
+}
+
+/// Decode and validate a cursor token against the requested sort
+/// key and filter. Invalid tokens and tokens minted for a different
+/// sort or filter fail with a `ValidationError` on field `cursor`.
+pub fn decode_cursor(token: str, expected_sort_key: str, expected_filter: str) -> CursorPayload fails { ValidationError } {
+    let decoded: Vec<u8> = try {
+        std.enc.base64_decode_vec_with(std.bytes.of_str(token), .UrlNoPad, .Strict)?
+    } catch {
+        std.Malformed { .. } => fail pagination_error("cursor", "kardio::pagination::invalid_cursor", "cursor is not a valid base64url token"),
+    }
+    let text: str = try {
+        std.text.from_utf8(decoded)?
+    } catch {
+        std.Malformed { .. } => fail pagination_error("cursor", "kardio::pagination::invalid_cursor", "cursor payload is not valid UTF-8"),
+    }
+    let payload: CursorPayload = try {
+        std.json.decode<CursorPayload>(text)?
+    } catch {
+        std.json.Bad { .. } => fail pagination_error("cursor", "kardio::pagination::invalid_cursor", "cursor payload is not a valid cursor"),
+    }
+    if payload.sort_key != expected_sort_key {
+        fail pagination_error("cursor", "kardio::pagination::cursor_sort_mismatch", "cursor was minted for a different sort key")
+    }
+    if payload.filter_hash != cursor_filter_hash(expected_sort_key, expected_filter) {
+        fail pagination_error("cursor", "kardio::pagination::cursor_filter_mismatch", "cursor was minted for a different filter")
+    }
+    payload
+}
+
+/// Sort value for a `User` under `sort_key`: the `name` field for
+/// "name", the `email` field for "email", else the id as text.
+/// Lexical order of the value, then id, is the deterministic order.
+pub fn user_sort_value(user: User, sort_key: str) -> str {
+    if sort_key == "name" {
+        match user.name {
+            .Some(n) => n.clone(),
+            .None => "",
+        }
+    } else if sort_key == "email" {
+        user.email.clone()
+    } else {
+        let out: str = ""
+        std.text.push_u64(mut out, user.id)
+        out
+    }
+}
+
+/// Sort a copy of `items` by (sort_key, id) under `params.sort_key`.
+/// `sort_value` is the lexical key; `id` is the immutable tie-breaker.
+pub fn sort_users_by_key(items: Vec<User>, sort_key: str) -> Vec<User> {
+    let sorted: Vec<User> = items.clone()
+    sorted.sort_by { a, b =>
+        let av: str = user_sort_value(a, sort_key)
+        let bv: str = user_sort_value(b, sort_key)
+        av.cmp(bv).then(a.id.cmp(b.id))
+    }
+    sorted
+}
+
+/// Paginate a filtered, unsorted user set: validate, sort by
+/// (sort_key, id), apply cursor or offset, fetch limit+1 and
+/// compute `has_more` / `next_cursor` from the extra row.
+pub fn paginate_users(items: Vec<User>, params: PageParams) -> Page<User> fails { ValidationError } {
+    validate_page_params(params)?
+    let sorted: Vec<User> = sort_users_by_key(items, params.sort_key)
+    let start: u64 = match params.cursor {
+        .Some(token) => {
+            let payload: CursorPayload = decode_cursor(token, params.sort_key, params.filter)?
+            let idx: u64 = 0
+            while idx < sorted.len() {
+                let candidate: User = sorted[idx]
+                let value: str = user_sort_value(candidate, params.sort_key)
+                let after: bool = value > payload.sort_value || (value == payload.sort_value && candidate.id > payload.id)
+                if after {
+                    break
+                }
+                idx += 1
+            }
+            idx
+        },
+        .None => params.offset,
+    }
+    if start >= sorted.len() {
+        return Page { items: [], next_cursor: .None, has_more: false, limit: params.limit, effective_limit: params.limit }
+    }
+    let window_end: u64 = std.num.min(sorted.len(), start + params.limit + 1)
+    let window: Vec<User> = []
+    for i in start..window_end {
+        window.push(sorted[i].clone())
+    }
+    let has_more: bool = window.len() > params.limit
+    let page_items: Vec<User> = []
+    for i in 0..std.num.min(window.len(), params.limit) {
+        page_items.push(window[i].clone())
+    }
+    let next_cursor: Option<str> = if has_more {
+        let last: User = page_items[page_items.len() - 1]
+        .Some(encode_cursor(params.sort_key, last.id, user_sort_value(last, params.sort_key), params.filter))
+    } else {
+        .None
+    }
+    Page { items: page_items, next_cursor, has_more, limit: params.limit, effective_limit: params.limit }
+}
+
+/// Paginate a fixed (sort_key, id) sequence the same way:
+/// validate, sort by (sort_key, id), apply cursor or offset,
+/// fetch limit+1 for `has_more` / `next_cursor`.
+pub fn paginate_items(items: Vec<PageItem>, params: PageParams) -> Page<PageItem> fails { ValidationError } {
+    validate_page_params(params)?
+    let sorted: Vec<PageItem> = items.clone()
+    sorted.sort_by { a, b =>
+        a.sort_key.cmp(b.sort_key).then(a.id.cmp(b.id))
+    }
+    let start: u64 = match params.cursor {
+        .Some(token) => {
+            let payload: CursorPayload = decode_cursor(token, params.sort_key, params.filter)?
+            let idx: u64 = 0
+            while idx < sorted.len() {
+                let candidate: PageItem = sorted[idx]
+                let after: bool = candidate.sort_key > payload.sort_value || (candidate.sort_key == payload.sort_value && candidate.id > payload.id)
+                if after {
+                    break
+                }
+                idx += 1
+            }
+            idx
+        },
+        .None => params.offset,
+    }
+    if start >= sorted.len() {
+        return Page { items: [], next_cursor: .None, has_more: false, limit: params.limit, effective_limit: params.limit }
+    }
+    let window_end: u64 = std.num.min(sorted.len(), start + params.limit + 1)
+    let window: Vec<PageItem> = []
+    for i in start..window_end {
+        window.push(sorted[i].clone())
+    }
+    let has_more: bool = window.len() > params.limit
+    let page_items: Vec<PageItem> = []
+    for i in 0..std.num.min(window.len(), params.limit) {
+        page_items.push(window[i].clone())
+    }
+    let next_cursor: Option<str> = if has_more {
+        let last: PageItem = page_items[page_items.len() - 1]
+        .Some(encode_cursor(params.sort_key, last.id, last.sort_key, params.filter))
+    } else {
+        .None
+    }
+    Page { items: page_items, next_cursor, has_more, limit: params.limit, effective_limit: params.limit }
+}
+
+/// JSON envelope field names for a `Page`, in order. The envelope
+/// itself is the `Page` struct; this helper lets pure tests assert
+/// the exact field names without a concrete `T: std.Json`.
+pub fn page_envelope_fields() -> Vec<str> {
+    ["items", "next_cursor", "has_more", "limit", "effective_limit"]
+}

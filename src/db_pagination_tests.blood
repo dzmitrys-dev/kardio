@@ -1,0 +1,191 @@
+namespace kardio
+
+priv fn pg_sequence() -> Vec<PageItem> {
+    [
+        PageItem { sort_key: "b", id: 2 },
+        PageItem { sort_key: "a", id: 1 },
+        PageItem { sort_key: "c", id: 3 },
+        PageItem { sort_key: "a", id: 4 },
+        PageItem { sort_key: "b", id: 5 },
+    ]
+}
+
+priv fn pg_params(limit: u64, offset: u64, sort_key: str, filter: str) -> PageParams {
+    PageParams { limit, offset, cursor: .None, sort_key: sort_key.clone(), max_limit: 100, filter: filter.clone() }
+}
+
+test "pagination limit offset page over a fixed sequence sorts deterministically" {
+    let page: Page<PageItem> = paginate_items(pg_sequence(), pg_params(2, 0, "sort_key", ""))?
+    assert page.items.len() == 2
+    assert page.items[0] == PageItem { sort_key: "a", id: 1 }
+    assert page.items[1] == PageItem { sort_key: "a", id: 4 }
+    assert page.has_more
+    assert page.next_cursor.is_some()
+    assert page.limit == 2
+    assert page.effective_limit == 2
+    let second: Page<PageItem> = paginate_items(pg_sequence(), pg_params(2, 2, "sort_key", ""))?
+    assert second.items.len() == 2
+    assert second.items[0] == PageItem { sort_key: "b", id: 2 }
+    assert second.items[1] == PageItem { sort_key: "b", id: 5 }
+    assert second.has_more
+    let third: Page<PageItem> = paginate_items(pg_sequence(), pg_params(2, 4, "sort_key", ""))?
+    assert third.items.len() == 1
+    assert third.items[0] == PageItem { sort_key: "c", id: 3 }
+    assert !third.has_more
+    assert third.next_cursor.is_none()
+    // Offset exactly at the last item returns an empty page.
+    let at_last: Page<PageItem> = paginate_items(pg_sequence(), pg_params(2, 5, "sort_key", ""))?
+    assert at_last.items.is_empty()
+    assert !at_last.has_more
+    assert at_last.next_cursor.is_none()
+}
+
+test "pagination cursor walk yields every item once in sort_key id order" {
+    let first: Page<PageItem> = paginate_items(pg_sequence(), pg_params(2, 0, "sort_key", ""))?
+    assert first.items.len() == 2
+    let cursor1: str = first.next_cursor ?? ""
+    let second: Page<PageItem> = paginate_items(pg_sequence(), PageParams { limit: 2, offset: 0, cursor: .Some(cursor1), sort_key: "sort_key", max_limit: 100, filter: "" })?
+    assert second.items.len() == 2
+    assert second.items[0] == PageItem { sort_key: "b", id: 2 }
+    assert second.items[1] == PageItem { sort_key: "b", id: 5 }
+    let cursor2: str = second.next_cursor ?? ""
+    let third: Page<PageItem> = paginate_items(pg_sequence(), PageParams { limit: 2, offset: 0, cursor: .Some(cursor2), sort_key: "sort_key", max_limit: 100, filter: "" })?
+    assert third.items.len() == 1
+    assert third.items[0] == PageItem { sort_key: "c", id: 3 }
+    assert !third.has_more
+    assert third.next_cursor.is_none()
+    // No duplicates and no misses across the walk.
+    let all: Vec<PageItem> = []
+    for item in first.items { all.push(item.clone()) }
+    for item in second.items { all.push(item.clone()) }
+    for item in third.items { all.push(item.clone()) }
+    assert all.len() == 5
+    assert all[0].id == 1 && all[1].id == 4 && all[2].id == 2 && all[3].id == 5 && all[4].id == 3
+}
+
+test "pagination limit above max rejected and boundary succeeds" {
+    // Limit exactly at max succeeds.
+    let ok: Page<PageItem> = paginate_items(pg_sequence(), PageParams { limit: 100, offset: 0, cursor: .None, sort_key: "sort_key", max_limit: 100, filter: "" })?
+    assert ok.items.len() == 5
+    assert !ok.has_more
+    // Limit max+1 fails before any page is produced.
+    let over = try {
+        paginate_items(pg_sequence(), PageParams { limit: 101, offset: 0, cursor: .None, sort_key: "sort_key", max_limit: 100, filter: "" })?
+        "ok"
+    } catch {
+        ValidationError { field, code } => {
+            assert field == "limit"
+            assert code == "kardio::pagination::limit_exceeds_max"
+            "errors"
+        },
+    }
+    assert over == "errors"
+    // A hard cap above 1000 is rejected even when limit fits.
+    let capped = try {
+        validate_page_params(PageParams { limit: 2, offset: 0, cursor: .None, sort_key: "sort_key", max_limit: 1001, filter: "" })?
+        "ok"
+    } catch {
+        ValidationError { field, code } => {
+            assert field == "max_limit"
+            assert code == "kardio::pagination::invalid_max_limit"
+            "errors"
+        },
+    }
+    assert capped == "errors"
+}
+
+test "pagination mixed cursor and offset rejected" {
+    let mixed = try {
+        validate_page_params(PageParams { limit: 2, offset: 1, cursor: .Some("abc"), sort_key: "sort_key", max_limit: 100, filter: "" })?
+        "ok"
+    } catch {
+        ValidationError { field, code } => {
+            assert field == "cursor"
+            assert code == "kardio::pagination::cursor_offset_mixed"
+            "errors"
+        },
+    }
+    assert mixed == "errors"
+}
+
+test "pagination invalid cursor rejected" {
+    let invalid = try {
+        decode_cursor("not-a-cursor", "sort_key", "")?
+        "ok"
+    } catch {
+        ValidationError { field, code } => {
+            assert field == "cursor"
+            assert code == "kardio::pagination::invalid_cursor"
+            "errors"
+        },
+    }
+    assert invalid == "errors"
+    // A well-formed token for a different payload shape is also invalid.
+    let bogus = try {
+        decode_cursor(std.enc.base64_str(std.bytes.of_str("{\"x\":1}"), .UrlNoPad), "sort_key", "")?
+        "ok"
+    } catch {
+        ValidationError { field, .. } => {
+            assert field == "cursor"
+            "errors"
+        },
+    }
+    assert bogus == "errors"
+}
+
+test "pagination cursor minted for a different filter or sort is rejected" {
+    let token: str = encode_cursor("sort_key", 1, "a", "email=ada@example.com")
+    let filter_bad = try {
+        decode_cursor(token, "sort_key", "email=bob@example.com")?
+        "ok"
+    } catch {
+        ValidationError { field, code } => {
+            assert field == "cursor"
+            assert code == "kardio::pagination::cursor_filter_mismatch"
+            "errors"
+        },
+    }
+    assert filter_bad == "errors"
+    let sort_bad = try {
+        decode_cursor(token, "title", "email=ada@example.com")?
+        "ok"
+    } catch {
+        ValidationError { field, code } => {
+            assert field == "cursor"
+            assert code == "kardio::pagination::cursor_sort_mismatch"
+            "errors"
+        },
+    }
+    assert sort_bad == "errors"
+    // The same token decodes for its own sort and filter.
+    let decoded: CursorPayload = decode_cursor(token, "sort_key", "email=ada@example.com")?
+    assert decoded.id == 1
+    assert decoded.sort_value == "a"
+    assert decoded.sort_key == "sort_key"
+}
+
+test "pagination envelope field names are exactly items next_cursor has_more limit effective_limit" {
+    assert page_envelope_fields() == ["items", "next_cursor", "has_more", "limit", "effective_limit"]
+    let page: Page<PageItem> = paginate_items(pg_sequence(), pg_params(2, 0, "sort_key", ""))?
+    assert page.items.len() == 2
+    assert page.next_cursor.is_some()
+    assert page.has_more
+    assert page.limit == 2
+    assert page.effective_limit == 2
+    // A Page over a JSON item encodes with those field names.
+    let encoded: str = std.json.encode(page)
+    assert encoded.contains("\"items\"")
+    assert encoded.contains("\"next_cursor\"")
+    assert encoded.contains("\"has_more\"")
+    assert encoded.contains("\"limit\"")
+    assert encoded.contains("\"effective_limit\"")
+}
+
+test "pagination empty sequence returns an empty page not an error" {
+    let page: Page<PageItem> = paginate_items([], pg_params(2, 0, "sort_key", ""))?
+    assert page.items.is_empty()
+    assert page.next_cursor.is_none()
+    assert !page.has_more
+    assert page.limit == 2
+    assert page.effective_limit == 2
+}
