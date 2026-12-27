@@ -79,7 +79,7 @@ how the seed works around gaps. Kardio, its templates, CI and fixtures target Bl
 | Target | Gap in Blood 0.0.24 | Current approach |
 |---|---|---|
 | `@kardio.post` / `@kardio.job` attributes | A package cannot add its own attributes to a plain function, but it can offer a derive for one: `@derive(http.Route)` on functions is tested in Blood 0.0.24 (`pkg/http/route_derive_tests.blood`). Not tried in Kardio | `kardio` parsers read route/job/main declarations from `app/routes.blood` and `app/jobs/` and lower them to plain Blood wrappers under `app/generated/`; seed uses plain functions |
-| `@derive(kardio.Table)` | None known for the derive itself; relations and row decoding are untested | Generate typed SQL wrappers from model declarations in `kardio gen` / `kardio check`; derive versus codegen is an open decision (SPEC §9) |
+| `@derive(kardio.Table)` | `@derive(sql.Table)` refuses fields with a refinement (`email: Email`): "refined fields are not supported by sql.Table". A package derive itself works; relations and row decoding are untested | Generate typed SQL wrappers from model declarations in `kardio gen` / `kardio check`; derive versus codegen is an open decision (SPEC §9) |
 | Generic `kardio.Db.insert<T>` | Generic CRUD ops are not expressible as a simple service op | Seed uses concrete typed ops (`insert_user`, `get_user`); per-model generated layers planned |
 | `std.sys.MemFs` in tests | Supported (`provide { std.sys.MemFs }`) | Used directly |
 | `where` email rule with `str.contains` | `contains` is not accepted by the totality checker for `where` | `has_at` pure loop helper in `src/types.blood`; untrusted input goes through `parse_email` returning `ValidationError` |

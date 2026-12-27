@@ -150,7 +150,7 @@ The ideology in `PROJECT.md`, as testable requirements. Research: `docs/research
 
 ### Models & Validation
 
-- [ ] **MOD-01**: Models in `app/models/` combine `std.Json` serialization with `@derive(kardio.Table(name: "..."))` SQL mapping; `kardio gen`/`kardio check` lower model declarations into SQL column mapping, SELECT/INSERT/UPDATE fragments, and schema metadata
+- [ ] **MOD-01**: Models in `app/models/` combine `std.Json` serialization with `@derive(kardio.Table(name: "..."))` SQL mapping; `kardio gen`/`kardio check` lower model declarations into SQL column mapping, SELECT/INSERT/UPDATE fragments, and schema metadata; fields with refined types such as `Email` work without extra code, although Blood's own `sql.Table` derive refuses them
 - [ ] **MOD-02**: Validation lives in refined `where` types in `app/models/`; untrusted input crosses a validating boundary returning `kardio.ValidationError` with the exact field, direct construction traps on violation, and `kardio check --json` reports validation failures with the exact field and a patch hint
 - [ ] **MOD-03**: Per-model typed operations (`insert`, `get`, `update`, `query`, or equivalent generated wrappers) are generated from model declarations so handlers contain no dynamic SQL
 - [ ] **MOD-04**: Model metadata supports relations/foreign keys, indexes/unique constraints, defaults, timestamps, enums, JSON, arrays, and composite keys; `kardio check`/`db status` validate them and admin auto-discovery consumes the same metadata

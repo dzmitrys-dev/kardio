@@ -152,7 +152,7 @@ Plans:
 **Requirements**: MOD-01, MOD-02, MOD-03, MOD-04, MOD-05, MOD-06, MOD-07, DB-01, DB-02, DB-03, DB-04, MIG-01, MIG-02, DX-02
 **Research inputs**: Rails/Laravel/Ecto model metadata and migrations, Ecto.Multi/Oban transactional enqueue, Laravel/Phoenix/etc. pagination/model conformance.
 **Success Criteria** (what must be TRUE):
-  1. A model in `app/models/` using `std.Json` and `kardio.Table(name: "...")` yields generated SQL mapping/schema metadata and concrete per-model typed insert/get/update/query operations built on `pkg/sql` (`sql.Table`, `sql.Row`, query fragments); handlers contain no dynamic SQL.
+  1. A model in `app/models/` using `std.Json` and `kardio.Table(name: "...")` yields generated SQL mapping/schema metadata and concrete per-model typed insert/get/update/query operations built on `pkg/sql` (`sql.Table`, `sql.Row`, query fragments), including a model with a refined field such as `email: Email`; handlers contain no dynamic SQL.
   2. Invalid refinement input returns `kardio.ValidationError` with the exact field and a patch hint in `kardio check --json`; direct construction traps; no side effects occur on failed validation.
   3. `kardio db migrate`, `kardio db rollback [--to VERSION]`, and `kardio db status --json` apply and revert ordered migrations via `sql.migrate`/`sql.Migration`, and status reports applied/pending plus drift entries (`table`, `model`, `missing_columns`, `extra_columns`).
   4. The same model operations work through SQLite (`pkg/sql` + `bsqlite`) and PostgreSQL (`pkg/pg`) layers, `kardio.Db.Memory` matches them for the documented supported subset in deterministic tests, and `kardio check` reports SQL/schema drift diagnostics.

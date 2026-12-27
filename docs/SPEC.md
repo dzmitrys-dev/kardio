@@ -683,7 +683,9 @@ Not yet in Blood, therefore provided by codegen or deferred (see `IMPLEMENTATION
 - Whether `kardio.Table` should be a package-defined derive or stay a `kardio gen` codegen step.
   Blood 0.0.24 supports package derives through `@deriver`, and a trial `Table` derive with field
   attributes compiled and passed its test on 2026-12-26. Relations and row decoding are untested.
-  Compare both before Phase 3.
+  Compare both before Phase 3. Blood's own `@derive(sql.Table)` refuses fields with a refinement
+  such as `email: Email` (checked on 0.0.24, 2026-12-27), so `kardio.Table` cannot simply pass a
+  model to it.
 - Exact stable schema for the `kardio check --json` contract envelope vs wrapping Blood's native
   diagnostics.
 - Pin the `linq` package version/API and resolve the `kardio.Db` vs `sql.Db` effect bridge before
