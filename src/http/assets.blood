@@ -527,6 +527,8 @@ priv fn asset_not_found() -> Response {
 priv fn asset_accepts_encoding(accept_encoding: str, coding: str) -> bool {
     let i: u64 = 0
     let parts: Vec<str> = accept_encoding.split(",")
+    let mut_explicit: Option<u64> = Option.None
+    let mut_wildcard: Option<u64> = Option.None
     while i < parts.len() {
         let token: str = (parts.get_cloned(i) ?? "").trim().clone()
         if token.len() > 0u64 {
@@ -551,13 +553,63 @@ priv fn asset_accepts_encoding(accept_encoding: str, coding: str) -> bool {
                 }
                 j += 1u64
             }
-            if (name == coding || name == "*") && mut_q > 0u64 {
-                return true
+            if name == coding {
+                mut_explicit = Option.Some(mut_q)
+            } else if name == "*" {
+                mut_wildcard = Option.Some(mut_q)
             }
         }
         i += 1u64
     }
-    false
+    match mut_explicit {
+        .Some(q) => q > 0u64,
+        .None => match mut_wildcard {
+            .Some(q) => q > 0u64,
+            .None => false,
+        },
+    }
+}
+
+/// Blanks one request header in `rx` in place (length preserving: the name
+/// becomes `x…x` and the value spaces), so a later reader no longer sees it
+/// while every span into `rx` stays valid. `name` is lowercase.
+priv fn asset_blank_header(move rx: std.bytes.Bytes, name: str) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = move rx
+    {
+        let total: u64 = out.len()
+        if total > 0u64 {
+            let view: [u8] = out.slice_mut(0u64, total)
+            let first_eol: u64 = std.bytes.find_byte(view, 0u64, total, 13u8)
+            if first_eol < total {
+                let mut_at: u64 = first_eol + 2u64
+                while mut_at < total {
+                    let mut_end: u64 = std.bytes.find_byte(view, mut_at, total, 13u8)
+                    if mut_end >= total || mut_end == mut_at {
+                        break
+                    }
+                    let mut_colon: u64 = std.bytes.find_byte(view, mut_at, mut_end, 58u8)
+                    if mut_colon > mut_at && mut_colon < mut_end {
+                        let raw_name: str = std.bytes.to_str(view[mut_at..mut_colon]) ?? ""
+                        let lowered: str = std.text.ascii_lower_str(raw_name.trim())
+                        if lowered == name {
+                            let mut_k: u64 = mut_at
+                            while mut_k < mut_colon {
+                                view[mut_k] = 120u8
+                                mut_k += 1u64
+                            }
+                            let mut_v: u64 = mut_colon + 1u64
+                            while mut_v < mut_end {
+                                view[mut_v] = 32u8
+                                mut_v += 1u64
+                            }
+                        }
+                    }
+                    mut_at = mut_end + 2u64
+                }
+            }
+        }
+    }
+    out
 }
 
 priv fn asset_has_precompressed(entry: AssetEntry) -> bool {
@@ -663,6 +715,22 @@ pub fn serve_asset(server: AssetServer, req: Request) -> Response needs { std.sy
         return asset_not_found()
     }
     let http_req: http.Request = Request.http_clone(req)
+    // Conditionals were judged once above against the advertised etag.
+    // Blank them from the clone so the file-open check inside
+    // `open_static_file` cannot re-judge them against the file's own etag.
+    // A mismatched `If-Range` also drops `Range` (serve the full body).
+    let if_range_ok: bool = match req.header("If-Range") {
+        .Some(v) => http.if_range_matches(v, Option.None, Option.Some(etag.clone())),
+        .None => true,
+    }
+    http_req.rx = asset_blank_header(move http_req.rx, "if-match")
+    http_req.rx = asset_blank_header(move http_req.rx, "if-none-match")
+    http_req.rx = asset_blank_header(move http_req.rx, "if-range")
+    http_req.rx = asset_blank_header(move http_req.rx, "if-unmodified-since")
+    http_req.rx = asset_blank_header(move http_req.rx, "if-modified-since")
+    if !if_range_ok {
+        http_req.rx = asset_blank_header(move http_req.rx, "range")
+    }
     let options: http.FileOptions = http.FileOptions {
         index: Option.None,
         cache_control: Option.Some(cache_control.clone()),
