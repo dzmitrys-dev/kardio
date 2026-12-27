@@ -38,6 +38,19 @@ The ideology in `PROJECT.md`, as testable requirements. Research: `docs/research
 - [ ] **CLI-15**: `kardio new` without arguments asks for name, mode and database on a terminal; every question has an equal flag
 - [ ] **CLI-16**: `kardio dev --tui` shows check, server, database, worker and log; the line log stays the default and uses the same events
 
+### Releases and Upgrades
+
+- [ ] **REL-01**: Every generated app records the Kardio version that made it, in `.kardio/generated.json` and `SKILLS.md`, and the CLI can produce the old template text, so a later upgrade can merge user edits
+- [ ] **REL-02**: `kardio upgrade` prints a plan and writes nothing; `--apply` does one version step on a clean git tree; `--verify` checks the result; `--json` has a schema. User edits are merged, never overwritten
+- [ ] **REL-03**: `[app] defaults = "x.y"` in `kardio.toml` fixes behavior defaults; a new version changes a default only after the user raises it, except for security
+- [ ] **REL-04**: JSON output may gain fields within a `schema_version`: consumers are told to ignore unknown fields, each schema version has its own URL, and saved output of old releases stays valid
+- [ ] **REL-05**: `kardio check` warns about an unknown key or section in `kardio.toml` and names the nearest known one (today it says nothing, so a renamed key fails silently)
+- [ ] **REL-06**: A deprecation warning names the old and new form, the version, the earliest removal version and date, and a patch or guide; deprecated is a warning with exit 0, removed is an error with exit 1
+- [ ] **REL-07**: CI fails when a public name, command output or exit code changes since the last release without an entry in `docs/upgrade/`, and when an app of the last release cannot be upgraded with the documented steps
+- [ ] **REL-08**: A version tag makes a draft GitHub Release from the changelog after all checks; the owner publishes it
+- [ ] **REL-09**: An upgrade and a rollback work with waiting jobs and live sessions: a release reads the previous format before a later one stops writing it
+- [ ] **REL-10**: Version 1.0 is released only when every condition in `STABILITY.md` is met, each with a link to its proof
+
 ### Docs & Contract Reconciliation (from Phase 2)
 
 - [ ] **DOCS-01**: Before later generators multiply contract drift, reconcile `docs/SPEC.md`, `docs/CLI.md`, `README.md`, `ROADMAP.md`, `.planning/*`, and `templates/*` (D-33; after TOOL-01 and before runtime API work): include the admin contract in SPEC/CLI/README/templates and root ROADMAP; define `kardio.Mail`/`kardio.MailError`; fix SPEC §4.3 `fails`; define `kardio sync` browser-client scope/paths (`app/assets/kardio-client.js`, Phase 9); add `[app] base_url`, `[admin]`, capability keys, consistent profile keys, and production `channels.adapter = "postgres"`; name the TLS override flag (`--allow-direct-tls`) and unify WASM flag naming (`--target wasm32`); make `kardio check` scope-aware; link the research report from affected docs; keep `templates/SKILLS.md` library-served auth + `--eject <screen>` wording
@@ -91,7 +104,7 @@ The ideology in `PROJECT.md`, as testable requirements. Research: `docs/research
 
 ### Cryptography, Secrets & Security
 
-- [ ] **CRYPTO-01**: `kardio.Crypto` is a narrow `shareable service` adapter over Blood's cryptography primitives (`std.crypto`: Argon2id, CSPRNG, HMAC/HKDF, AES-GCM/ChaCha20-Poly1305, constant-time compare, key derivation/rotation); Blood cryptography is the trusted backend (no custom algorithms); secrets load once at startup; deterministic test layer via `provide`
+- [x] **CRYPTO-01**: `kardio.Crypto` is a narrow `shareable service` adapter over Blood's cryptography primitives (`std.crypto`: Argon2id, CSPRNG, HMAC/HKDF, AES-GCM/ChaCha20-Poly1305, constant-time compare, key derivation/rotation); Blood cryptography is the trusted backend (no custom algorithms); secrets load once at startup; deterministic test layer via `provide`
 - [ ] **CRYPTO-02**: Passwords and tokens use Blood cryptography: Argon2id hashing with rehash-on-login, CSPRNG tokens ≥128 bits, hashed/expiring reset/verify/API tokens, key rotation, timing-safe comparisons; passphrases allow Unicode/long input with no composition rules or forced rotation and an optional breached-password hook
 - [ ] **SEC-02**: `kardio check --deploy` / `kardio doctor --profile prod` fail closed on insecure production defaults (placeholder/missing secrets, insecure cookie/TLS/proxy settings, missing CSP/rate limits on auth, weak crypto settings) with stable codes and patch hints
 - [ ] **SEC-03**: Secrets/config are read at startup into layer state (never via `std.sys.Env` in handlers), support key rotation with previous keys, redact secrets in logs/errors, and provide an explicit encrypted-field wrapper with opt-in deterministic mode and documented rotation
@@ -376,7 +389,7 @@ Which phases cover which requirements. Updated during roadmap creation.
 | HUB-03 | Phase 9 | Pending |
 | HUB-04 | Phase 9 | Pending |
 | HUB-05 | Phase 9 | Pending |
-| CRYPTO-01 | Phase 2 | Pending |
+| CRYPTO-01 | Phase 2 | Complete |
 | CRYPTO-02 | Phase 6 | Pending |
 | SEC-02 | Phase 5.2 | Pending |
 | SEC-03 | Phase 5.2 | Pending |
@@ -527,13 +540,23 @@ Which phases cover which requirements. Updated during roadmap creation.
 | ADMIN-09 | Phase 10 | Pending |
 | API-04 | Phase 12 | Pending |
 | API-05 | Phase 12 | Pending |
+| REL-01 | Phase 2.2 | Pending |
+| REL-02 | Phase 2.2 | Pending |
+| REL-03 | Phase 2.2 | Pending |
+| REL-04 | Phase 2.2 | Pending |
+| REL-05 | Phase 2.2 | Pending |
+| REL-06 | Phase 2.2 | Pending |
+| REL-07 | Phase 2.2 | Pending |
+| REL-08 | Phase 2.2 | Pending |
+| REL-09 | Phase 7 | Pending |
+| REL-10 | Phase 12 | Pending |
 
 **Coverage:**
-- v1 requirements: 190 total
-- Mapped to phases: 190
+- v1 requirements: 200 total
+- Mapped to phases: 200
 - Unmapped: 0 ✓
 
 ---
 
 *Requirements defined: 2026-12-26*
-*Last updated: 2026-12-27: split Phase 5 into 5, 5.1 and 5.2, added Phase 2.1 (CLI output) and the view, interactivity and admin requirements; earlier the same day added Phase 3.1 (local development) and the missing batteries from `docs/research/cloud-patterns.md`; earlier the same day the ideology (DX), login providers and SSO, access rules, Redis, events and brokers, microservices; phases 6-9 became 7, 9, 10 and 12*
+*Last updated: 2026-12-27: added Phase 2.2 (releases and upgrades, REL); earlier the same day split Phase 5 into 5, 5.1 and 5.2, added Phase 2.1 (CLI output) and the view, interactivity and admin requirements; earlier the same day added Phase 3.1 (local development) and the missing batteries from `docs/research/cloud-patterns.md`; earlier the same day the ideology (DX), login providers and SSO, access rules, Redis, events and brokers, microservices; phases 6-9 became 7, 9, 10 and 12*

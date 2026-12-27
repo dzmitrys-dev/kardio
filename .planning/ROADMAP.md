@@ -19,6 +19,7 @@ Decimal phases appear between their surrounding integers in numeric order.
 - [x] **Phase 1: CLI and Agent Contract** - Scaffold fullstack-default or API-mode apps, check, generate, introspect, sync, and selectively test Kardio apps through a stable JSON CLI over the Blood compiler. (completed 2026-12-26)
 - [ ] **Phase 2: HTTP, Routing, and Channels** - Serve and test routes, middleware groups, request types, sessions/CSRF, security/HTTP hardening, crypto/health/logging primitives, and SSE/WebSocket channels over `kardio.Http` with a compiled route tree and multi-core runtime.
 - [ ] **Phase 2.1: CLI Output and Questions** (INSERTED) - Shared printed output and questions over `pkg/tui`, with plain text for pipes, CI and agents.
+- [ ] **Phase 2.2: Releases and Upgrades** (INSERTED) - `kardio upgrade`, version records, fixed defaults, deprecation dates and CI checks, so that new versions do not surprise users.
 - [ ] **Phase 3: Models, Migrations, and Database** - Lower models with relations/constraints to typed SQL over `pkg/sql`, shared migrations, transactions/outbox, pagination, seeds/factories, and drift checks across SQLite, PostgreSQL, and `Db.Memory`.
 - [ ] **Phase 3.1: Local Development** (INSERTED) - One command after cloning an app gives a running app with its database; missing services start in containers, and the orchestrator is refused in production.
 - [ ] **Phase 4: Optional ActiveRecord-Style Query Layer** - Add an opt-in model-centric API and typed query composition with explicit preloads, joins, transactions, pagination, and no lazy loading or callbacks.
@@ -91,7 +92,7 @@ Plans:
   12. Contract docs are reconciled before later generators multiply drift: admin appears in SPEC/CLI/README/templates/root ROADMAP; `kardio.Mail`/`kardio.MailError` are defined; SPEC §4.3 fixes `fails`; `kardio sync` browser-client scope/paths, `[app] base_url`, `[admin]`, capability/profile keys, prod channels adapter, TLS override, and WASM flag naming are consistent; `kardio check` phase/scope behavior is documented.
   13. A route in `app/routes.blood` names only its method, path and handler; parameters, result, `needs` and `fails` are written once, in the handler function. The same holds for channels and streams. `kardio check`, `routes` and `map` read the contract from the handler, and `kardio gen` writes no second copy.
   14. The repository, templates and docs target Blood 0.0.24 before Phase 3 starts; this may be a separate first step of this phase.
-**Plans:** 3/20 plans executed
+**Plans:** 4/20 plans executed
 
 Plans:
 **Wave 1**
@@ -108,7 +109,7 @@ Plans:
 
 **Wave 5** *(blocked on Wave 4 completion)*
 - [ ] 02-05-PLAN.md — HTTP core tracer: kardio.Routes/Exchange/Http.Memory, typed extractors, shareable seed
-- [ ] 02-06-PLAN.md — kardio.Crypto over std.crypto + secret reference validation
+- [x] 02-06-PLAN.md — kardio.Crypto over std.crypto + secret reference validation
 
 **Wave 6** *(blocked on Wave 5 completion)*
 - [ ] 02-07-PLAN.md — Sharded reactors, bounded worker pool, request scopes, drain
@@ -165,6 +166,24 @@ Plans:
   7. An app that depends on `kardio` needs no grant for `tui` or `terminal`.
   8. `kardio --help` starts at most 1 ms slower, and the binary grows by less than 1 MB.
 **Prototype first**: move the CLI to its own package and check `blood build` and CI.
+**Plans**: TBD
+**UI hint**: no
+
+### Phase 2.2: Releases and Upgrades (INSERTED)
+**Goal**: A user moves to a new Kardio version with a command and a guide, keeps their edits, and never learns about a break from a failed build.
+**Depends on**: Phase 2 (deprecation registry), Phase 2.1
+**Requirements**: REL-01, REL-02, REL-03, REL-04, REL-05, REL-06, REL-07, REL-08
+**Research inputs**: `docs/research/stability-policy.md`, `docs/research/upgrades-and-releases.md`. The rules are in `STABILITY.md` and the skill `release-and-break`.
+**Success Criteria** (what must be TRUE):
+  1. An app made by the previous version, with typical user edits, upgrades in CI with the documented steps only; an untouched one then equals a new app.
+  2. `kardio upgrade` without `--apply` writes nothing; on a dirty git tree `--apply` refuses.
+  3. A generated file that the user edited is merged; a conflict stays visible and no edit is lost.
+  4. Raising the Kardio version changes no default behavior until `defaults` is raised; `kardio check` lists the differences.
+  5. A misspelled or renamed key in `kardio.toml` gives a warning with the right name.
+  6. A deprecated form warns with exit code 0 and a date; a removed form fails with exit code 1 and a patch.
+  7. Renaming a public function without an entry in `docs/upgrade/` fails CI.
+  8. A pushed version tag makes a draft release with the notes from `CHANGELOG.md`; nothing is published without the owner.
+**Do first**: REL-01 before the first tag. An app without a version record cannot be upgraded by a tool later.
 **Plans**: TBD
 **UI hint**: no
 
@@ -303,7 +322,7 @@ Plans:
 ### Phase 7: Jobs, Runtime Ops, Dev Loop, and Build
 **Goal**: Background jobs and cron schedules run reliably through a durable retrying queue with operational CLI/UI, outbox delivery, seeds/factories/console, deploy/CI/doctor, and `kardio build` ships a single release binary (embedding migrations and fullstack assets) or pure-handler WASM module under the TLS guardrail.
 **Depends on**: Phase 5.2, Phase 6
-**Requirements**: JOB-01, JOB-02, JOB-03, JOB-04, JOB-05, JOB-06, JOB-07, JOB-08, JOB-09, MAIL-03, DB-05, CLI-10, HEALTH-02, OBS-02, DEPLOY-01, DEPLOY-02, BUILD-01, BUILD-02, BUILD-03, HOOK-01, HOOK-02, OBS-04, OBS-05, JOB-11, FLAG-01, DEPLOY-03, DEPLOY-04
+**Requirements**: JOB-01, JOB-02, JOB-03, JOB-04, JOB-05, JOB-06, JOB-07, JOB-08, JOB-09, MAIL-03, DB-05, CLI-10, HEALTH-02, OBS-02, DEPLOY-01, DEPLOY-02, BUILD-01, BUILD-02, BUILD-03, HOOK-01, HOOK-02, OBS-04, OBS-05, JOB-11, FLAG-01, DEPLOY-03, DEPLOY-04, REL-09
 **Research inputs**: `docs/research/cloud-patterns.md` (webhooks, feature flags, metrics, data tasks), `docs/research/local-development.md` (`kardio gen deploy`, startup checks); Horizon/Oban/Solid Queue job ops, Rails 8.1 continuations/local CI, Loco `doctor`/seeds/fixtures/console, OTel propagation, Docker/systemd/Caddy/SRI deployment.
 **Success Criteria** (what must be TRUE):
   1. Jobs in `app/jobs/` declare queue, retries, and `needs`/`fails`; `kardio check` rejects a job whose queue is not declared in `kardio.toml` and cron schedules that are invalid or target unknown jobs.
@@ -321,6 +340,7 @@ Plans:
   13. `kardio gen deploy` writes systemd and web server files that belong to the user; Kardio generates no production database and never runs its development orchestrator there.
   14. A release app refuses to start with a missing URL, credentials made by `kardio dev`, or a memory driver.
   15. A one-off data task runs once and resumes after a deploy.
+  16. An upgrade to the next version and a rollback both work while jobs wait and users are logged in (`docs/research/stability-policy.md`).
 **Plans**: TBD
 **UI hint**: no
 
@@ -396,7 +416,7 @@ Plans:
 ### Phase 12: Hardening and Ecosystem
 **Goal**: Kardio is hardened and released: OpenAPI/typed client/agent MCP surfaces exist; cross-cutting static checks cover views, SQL/schema, SEO, and effects; model-checking stories cover channels/hub and core domain invariants; benchmarks establish performance and size baselines; and the framework is published as a Blood package and listed in HOL.
 **Depends on**: Phase 10, Phase 11
-**Requirements**: HARD-01, HARD-02, HARD-03, HARD-04, API-01, API-02, CLI-11, DX-04, API-03, API-04, API-05
+**Requirements**: HARD-01, HARD-02, HARD-03, HARD-04, API-01, API-02, CLI-11, DX-04, API-03, API-04, API-05, REL-10
 **Research inputs**: `docs/research/views-and-interactivity.md` (Vite, Inertia), `docs/research/cloud-patterns.md` (API end dates); Laravel Boost MCP/Wayfinder/Phoenix AGENTS.md, OpenAPI 3.1/typed TS client, read-only query CLI, `llms.txt`, benchmarks/publish.
 **Success Criteria** (what must be TRUE):
   1. View/template diagnostics, SQL/schema checks, SEO metadata validation, and realtime declaration checks are integrated across `kardio check`/`kardio build` and reported with file/line locations.
@@ -408,19 +428,21 @@ Plans:
   7. Five reference tasks (CRUD with login, a background job, a filtered list, one added field, one override plus an upgrade) have measured baselines for hand-written lines, files touched and repeated facts, and CI fails on an unapproved increase. Results are compared with Rails, Laravel and Phoenix. Baselines are recorded as soon as a phase makes a task possible.
   8. A route group can declare its deprecation and end dates, and responses carry them.
   9. A Vite app works in `kardio dev` and ships inside the release binary; the server needs no Node.js.
+  10. Each condition for 1.0 in `STABILITY.md` has a link to its proof before the version is tagged.
 **Plans**: TBD
 **UI hint**: no
 
 ## Progress
 
 **Execution Order:**
-Phases execute in numeric order: 1 → 2 → 2.1 → 3 → 3.1 → 4 → 5 → 5.1 → 5.2 → 6 → 7 → 8 → 9 → 10 → 11 → 12
+Phases execute in numeric order: 1 → 2 → 2.1 → 2.2 → 3 → 3.1 → 4 → 5 → 5.1 → 5.2 → 6 → 7 → 8 → 9 → 10 → 11 → 12
 
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
 | 1. CLI and Agent Contract | 7/7 | Complete    | 2026-12-26 |
-| 2. HTTP, Routing, and Channels | 3/20 | In Progress | - |
+| 2. HTTP, Routing, and Channels | 4/20 | In Progress | - |
 | 2.1. CLI Output and Questions | 0/0 | Not started | - |
+| 2.2. Releases and Upgrades | 0/0 | Not started | - |
 | 3. Models, Migrations, and Database | 0/0 | Not started | - |
 | 3.1. Local Development | 0/0 | Not started | - |
 | 4. Optional ActiveRecord-Style Query Layer | 0/0 | Not started | - |

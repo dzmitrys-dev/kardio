@@ -3,16 +3,16 @@ gsd_state_version: "1.0"
 current_phase: 02
 current_phase_name: HTTP, Routing, and Channels
 status: executing
-stopped_at: Completed 02-03-PLAN.md
-last_updated: "2026-12-27T06:12:11.270Z"
+stopped_at: Completed 02-06-PLAN.md
+last_updated: "2026-12-27T06:31:35.935Z"
 last_activity: 2026-12-27
 last_activity_desc: Phase 02 execution started
-state_head: 887a1533141ffeff7bb763ffe1cad263e6888e3f
+state_head: cff0a8e34655da617379394cd8ce615114cc35a1
 progress:
-  total_phases: 16
+  total_phases: 17
   completed_phases: 1
   total_plans: 27
-  completed_plans: 10
+  completed_plans: 11
   percent: 6
 ---
 
@@ -28,7 +28,7 @@ See: .planning/PROJECT.md (updated 2026-12-26)
 ## Current Position
 
 Phase: 02 (HTTP, Routing, and Channels) — EXECUTING
-Plan: 4 of 20
+Plan: 5 of 20
 Status: Ready to execute
 Last activity: 2026-12-27 — Phase 02 execution started
 
@@ -60,6 +60,7 @@ Progress: [█░░░░░░░░░] 6%
 | Phase 02 P01 | 7min | 3 tasks | 17 files |
 | Phase 02 P02 | 9min | 3 tasks | 14 files |
 | Phase 02 P03 | 18min | 3 tasks | 19 files |
+| Phase 02 P06 | 13 min | 3 tasks | 8 files |
 
 ## Accumulated Context
 
@@ -87,6 +88,8 @@ Recent decisions affecting current work:
 - [Phase 02]: DX-01 route/channel/stream declarations resolve handler contracts from app/actions or app/channels; no signature types in routes.blood
 - [Phase 02]: D-19 limits blocks resolve by group scope span and targeted method/path with outer-inner and targeted precedence; strict parse rejects invalid entries, lenient scan feeds kardio::route::invalid_limits
 - [Phase 02]: Legacy inline declarations produce kardio::route::legacy_signature verified patches applied by line span; lowering skips legacy/invalid-limit routes until fixed
+- [Phase 02]: CRYPTO-01: kardio.Crypto is a shareable service over std.crypto with bounded Argon2id (19 MiB,t=2,p=1), CSPRNG tokens, HMAC/HKDF, AES-GCM/ChaCha20-Poly1305 envelopes, ct_equal, SHA-2 hex, wipe and raw helpers; Crypto.Live takes startup CryptoKeyMaterial and test-only Crypto.Memory uses keys test/test-old
+- [Phase 02]: CRYPTO-01: [security] secret_refs accepts only env:VAR/file:path (literal/invalid rejected with redacted kardio::config::invalid_secret_ref); resolve_secret_ref_with/resolve_secret_sources pure startup seam preserves reference order (index 0 active) and fails typed kardio::security::secret_missing
 
 ### Roadmap Evolution
 
@@ -94,6 +97,7 @@ Recent decisions affecting current work:
 - Phase 8 added: Automatic Admin Panel (Alpine.js; auto-discovered resources + ActiveAdmin-style widgets/actions/views; auth/CSRF/masking/audit; research-first, borrowing from sqlx-admin); Hardening and Ecosystem renumbered to Phase 9
 - 2026-12-27, approved by the owner: login and access rules split out of Phase 5 into Phase 6; Phase 8 (Redis, events, brokers) and Phase 11 (microservices) added; old Phases 6, 7, 8, 9 are now 7, 9, 10, 12. Older notes use the old numbers.
 - 2026-12-27: Phase 5 split into 5 (views, forms, SEO), 5.1 (interactivity, drop-in JavaScript) and 5.2 (mail, storage, cache, limits); Phase 2.1 (CLI output over `pkg/tui`) added; the admin panel no longer uses Alpine.js. Phase 2 plans that name Alpine are history.
+- 2026-12-27: Phase 2.2 (releases and upgrades) added with REL-01..10; `STABILITY.md` holds the policy. D-32 says that already deprecated APIs give an error; the policy and plan 02-19 say warning, exit 0. The policy wins. Plan 02-19 should also store `deprecated_on` and `remove_not_before`.
 - 2026-12-27: Phase 2 gained DX-01 (a handler signature is written only in the handler) and TOOL-01 (Blood 0.0.24 before Phase 3).
 
 ### Pending Todos
@@ -117,8 +121,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-27T06:12:11.185Z
-Stopped at: Completed 02-03-PLAN.md
+Last session: 2026-12-27T06:31:35.847Z
+Stopped at: Completed 02-06-PLAN.md
 Resume file: None
 
 ## Rebuild Log
