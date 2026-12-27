@@ -141,14 +141,17 @@ package (the split moves CLI code only).
 
 ## Budget note for Plan 05 CI wiring
 
-`scripts/check-cli-budget.sh` uses the plan's wall-clock median-of-20.
-On this heavily loaded dev machine transient contention moved the
-median between ~0.5 ms and ~4 ms within minutes (load average ~19);
-quiet medians were 0.51–0.68 ms. The +1 ms gate is therefore
-load-sensitive on a shared dev box; CI runners (quiet) are the
-intended enforcement surface. CPU-time medians were stable
-(~0.48–0.51 ms) throughout, recorded here as a fallback measurement
-option if Plan 05's CI lane proves flaky — thresholds unchanged.
+`scripts/check-cli-budget.sh` measures the median of 20 `--help` runs
+as child CPU time (user+sys, `getrusage`), thresholds unchanged
+(+1 ms / +1 MB). This method was adopted during this plan after the
+wall-clock median proved unusable on a shared host: with an unchanged
+binary it swung between ~0.5 ms and ~4 ms within minutes under load
+(load average 19–51; one run breached the +1 ms budget at 2.897 ms
+wall vs a 0.680 ms wall baseline). CPU-time medians stayed in a
+~0.3 ms band across repeated runs under the same load
+(1.25–1.56 ms at load ~51 in the final check). The baseline fixture
+records `"clock": "child_cpu_user_sys"` so the method is explicit;
+Plan 05 wires the script into CI as planned.
 
 ## Spike disposition
 
