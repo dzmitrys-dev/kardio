@@ -661,6 +661,68 @@ test "spool positive cap accepted at registration and dispatch" {
     assert disp2.max_bytes == 500u64
 }
 
+test "zero timeouts rejected by name at effective config parse" {
+    // Each unsupported zero timeout fails with kardio::config::invalid naming
+    // the field; caps and h2_max_streams still parse (zero translated later).
+    let fields: Vec<str> = ["idle_ms", "read_progress_ms", "write_ms", "linger_ms"]
+    let i: u64 = 0u64
+    while i < fields.len() {
+        let field: str = fields.get_cloned(i) ?? ""
+        let text: str = "[app]\nprofile = \"dev\"\n[server.limits]\n"
+        text.push(field)
+        text.push(" = 0\n")
+        let rejected: bool = match lt_parse(text, Option.None) {
+            .Ok(_) => false,
+            .Err(err) => err.code == kardio.cli.CODE_CONFIG_INVALID.clone()
+                && err.message.contains(field)
+                && err.message.contains("must be positive"),
+        }
+        assert rejected
+        // Minimal positive value 1 parses and lands exactly.
+        let one_text: str = "[app]\nprofile = \"dev\"\n[server.limits]\n"
+        one_text.push(field)
+        one_text.push(" = 1\n")
+        let eff1: kardio.cli.EffectiveConfig = match lt_parse(one_text, Option.None) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; lt_empty_config() }
+        }
+        assert eff1.limits.idle_ms >= 1u64
+        i += 1u64
+    }
+    // Byte caps at zero still parse OK and are recorded in zero_flags.
+    let cap_eff: kardio.cli.EffectiveConfig = match lt_parse("[app]\nprofile = \"dev\"\n[server.limits]\nmax_body = 0\nh2_max_streams = 0\n", Option.None) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; lt_empty_config() }
+    }
+    assert cap_eff.limits.max_body == 0u64
+    assert cap_eff.zero_flags.contains("max_body")
+    assert cap_eff.zero_flags.contains("h2_max_streams")
+    // h2_max_streams disposition: translated to u32::MAX (unbounded), never
+    // rejected and never a literal 0 stream cap.
+    assert to_h2_config(cap_eff.limits).max_streams == std.u32.MAX
+    let one_eff: kardio.cli.EffectiveConfig = match lt_parse("[app]\nprofile = \"dev\"\n[server.limits]\nh2_max_streams = 1\n", Option.None) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; lt_empty_config() }
+    }
+    assert to_h2_config(one_eff.limits).max_streams == 1u32
+    // Deploy prod parse stays lenient so check --deploy flags zero timeouts
+    // as weakened limits (existing zero_flags mechanism) instead of dying
+    // at parse before diagnostics can fire.
+    let prod_text: str = "[app]\nprofile = \"prod\"\n[server.limits]\nidle_ms = 0\nmax_body = 0\n"
+    let prod_result: Result<kardio.cli.EffectiveConfig, kardio.cli.CliError> = try {
+        Result.Ok(kardio.cli.parse_prod_effective_config(prod_text)?)
+    } catch {
+        err => Result.Err(err)
+    }
+    let prod_eff: kardio.cli.EffectiveConfig = match prod_result {
+        .Ok(v) => v,
+        .Err(_) => { assert false; lt_empty_config() }
+    }
+    assert prod_eff.limits.idle_ms == 0u64
+    assert prod_eff.zero_flags.contains("idle_ms")
+    assert prod_eff.zero_flags.contains("max_body")
+}
+
 test "bounded compression decode and encode enforce ratio and size guards" {
     let payload: Vec<u8> = lt_repeat(65u8, 4_096u64)
     let gz: Vec<u8> = std.compress.gzip.compress(payload)
