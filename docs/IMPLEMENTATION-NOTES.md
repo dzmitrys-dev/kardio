@@ -914,9 +914,16 @@ All three must pass before a commit.
     version emits `kardio::startup::invalid_contract` (error, hint; stale literal version gets a
     verified patch updating the return line to `kardio.STARTUP_CONTRACT_VERSION`). Generated
     `package.blood` uses `entry: "app.generated.main"` and
-    `unloaded: ["app/routes.blood", "app/models", "app/jobs"]`; the `kardio` dependency declares
-    caps `.Clock .Fs .Net .Process .Random .Scheduler .Env .Stdio .Tty` and grants for
-    `http -> schedule` (`.Clock`), `http -> tls` (`.Fs`), `http -> tls.io` (`.Fs, .Net`).
+    `unloaded: ["app/routes.blood", "app/models", "app/jobs"]`; the `kardio` dependency is a
+    pinned `.Git` source (`KARDIO_GIT_URL`/`KARDIO_GIT_REV` in `src/cli/templates.blood`, exact
+    commit `f3c31f2394512011f41a493290fd0f3c2dedbeca`) with a matching generated `package.lock`;
+    its caps are `.Clock .Fs .Net .Process .Random .Scheduler .Env .Stdio .Tty` and grants cover
+    `kardio -> diff` (FFI plus the 10 callbacks), `kardio -> http` (`.Clock .Fs .Net .Process
+    .Random .Scheduler`) and `http -> schedule` (`.Clock`), `http -> tls` (`.Fs`), `http ->
+    tls.io` (`.Fs, .Net`). Generating from a local Kardio checkout (`./kardio-bin new shop` in
+    the quickstart) rewrites the source to that checkout's absolute path at its exact HEAD commit
+    and refreshes `package.lock` via `blood pkg lock`, so the app checks and tests offline before
+    the commit is published; outside a checkout the published `.Git` URL and lock are used.
     No `toolchain` auto-download is added.
   - **`[server] runtime = "generated" | "custom"` (default `"generated"`).** Parsed by
     `ProjectConfig.runtime` (`load_config`) and the effective-config resolver. Generated mode

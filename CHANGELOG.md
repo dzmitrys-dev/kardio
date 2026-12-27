@@ -32,6 +32,14 @@ What changed for people who use Kardio. There is no release yet, and anything ca
   `POST /users` route, deterministic memory layers in `tests/prelude.blood`, and generated
   `app/generated/server.blood` + `http_helpers.blood`.
 
+### Fixed
+
+- `kardio new` apps depend on Kardio through a pinned `.Git` commit and ship `package.lock`, so the
+  README quickstart's `./kardio-bin new shop && cd shop && ../kardio-bin check` works outside a
+  workspace.
+- The generated `app/generated/server.blood` entry builds with `blood build`, and `package.blood`
+  names its real entry `app.generated.main` instead of `app.generated.server.main`.
+
 ### Not yet
 
 - `kardio dev`, `kardio build`, the database commands, login/access rules, full production `kardio.Hub`

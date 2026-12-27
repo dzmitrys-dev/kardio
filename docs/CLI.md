@@ -33,7 +33,8 @@ Defaults to `--mode fullstack`. Creates in `<app>/`:
 
 - `kardio.toml` with `mode = "fullstack" | "api"`;
 - `package.blood` (package name/entry; target declarations stay `unloaded`, see
-  `docs/IMPLEMENTATION-NOTES.md`);
+  `docs/IMPLEMENTATION-NOTES.md`; the `kardio` dependency is a pinned `.Git` source);
+- `package.lock` (matching locked Kardio and Blood 0.0.24 dependencies);
 - `.gitignore` (`.blood/`, `var/`, build artifacts, `.kardio/test-state.json`);
 - `SKILLS.md` tailored to the selected mode;
 - app tree (`app/routes.blood`, `app/actions/`, `app/models/`, `app/jobs/`), including a JSON
