@@ -173,7 +173,7 @@ Plans:
 **Depends on**: Phase 2
 **Requirements**: MOD-01, MOD-02, MOD-03, MOD-04, MOD-05, MOD-06, MOD-07, DB-01, DB-02, DB-03, DB-04, MIG-01, MIG-02, DX-02, DB-06
 **Prototype first**: a `kardio.Db` to `sql.Db` bridge with nested transactions and savepoints, because `pkg/sql` keeps its transaction hooks private; wrapper types for timestamps, UUID, decimal and JSON.
-**Research inputs**: Rails/Laravel/Ecto model metadata and migrations, Ecto.Multi/Oban transactional enqueue, Laravel/Phoenix/etc. pagination/model conformance.
+**Research inputs**: `docs/research/cloud-patterns.md` (default timeouts); Rails/Laravel/Ecto model metadata and migrations, Ecto.Multi/Oban transactional enqueue, Laravel/Phoenix/etc. pagination/model conformance.
 **Success Criteria** (what must be TRUE):
   1. A model in `app/models/` using `std.Json` and `kardio.Table(name: "...")` yields generated SQL mapping/schema metadata and concrete per-model typed insert/get/update/query operations built on `pkg/sql` (`sql.Table`, `sql.Row`, query fragments), including a model with a refined field such as `email: Email`; handlers contain no dynamic SQL.
   2. Invalid refinement input returns `kardio.ValidationError` with the exact field and a patch hint in `kardio check --json`; direct construction traps; no side effects occur on failed validation.
@@ -304,7 +304,7 @@ Plans:
 **Goal**: Background jobs and cron schedules run reliably through a durable retrying queue with operational CLI/UI, outbox delivery, seeds/factories/console, deploy/CI/doctor, and `kardio build` ships a single release binary (embedding migrations and fullstack assets) or pure-handler WASM module under the TLS guardrail.
 **Depends on**: Phase 5.2, Phase 6
 **Requirements**: JOB-01, JOB-02, JOB-03, JOB-04, JOB-05, JOB-06, JOB-07, JOB-08, JOB-09, MAIL-03, DB-05, CLI-10, HEALTH-02, OBS-02, DEPLOY-01, DEPLOY-02, BUILD-01, BUILD-02, BUILD-03, HOOK-01, HOOK-02, OBS-04, OBS-05, JOB-11, FLAG-01, DEPLOY-03, DEPLOY-04
-**Research inputs**: Horizon/Oban/Solid Queue job ops, Rails 8.1 continuations/local CI, Loco `doctor`/seeds/fixtures/console, OTel propagation, Docker/systemd/Caddy/SRI deployment.
+**Research inputs**: `docs/research/cloud-patterns.md` (webhooks, feature flags, metrics, data tasks), `docs/research/local-development.md` (`kardio gen deploy`, startup checks); Horizon/Oban/Solid Queue job ops, Rails 8.1 continuations/local CI, Loco `doctor`/seeds/fixtures/console, OTel propagation, Docker/systemd/Caddy/SRI deployment.
 **Success Criteria** (what must be TRUE):
   1. Jobs in `app/jobs/` declare queue, retries, and `needs`/`fails`; `kardio check` rejects a job whose queue is not declared in `kardio.toml` and cron schedules that are invalid or target unknown jobs.
   2. `kardio.Queue` runs jobs with retries/backoff through its persistent layer over `pkg/schedule`, while `kardio.Queue.Inline` runs them inline in tests with deterministic results.
@@ -343,7 +343,7 @@ Plans:
 **Goal**: Kardio provides an Action Cable-style realtime hub: typed topics/streams, subscriptions, broadcasts from actions/jobs/channels, presence and authorization, memory and PostgreSQL adapters, reliability limits/catch-up, notifications, a generated browser client, and model-checked channel/hub state machines.
 **Depends on**: Phase 2, Phase 5.1, Phase 6, Phase 7
 **Requirements**: HUB-01, HUB-02, HUB-03, HUB-04, HUB-05, NOTIF-01, HUB-06
-**Research inputs**: Phoenix Channels/Presence security lessons, Solid Cable/Postgres NOTIFY at-most-once and 8 KB limits, Reverb lifecycle, Laravel Notifications.
+**Research inputs**: `docs/research/views-and-interactivity.md` (live regions); Phoenix Channels/Presence security lessons, Solid Cable/Postgres NOTIFY at-most-once and 8 KB limits, Reverb lifecycle, Laravel Notifications.
 **Success Criteria** (what must be TRUE):
   1. `kardio.Hub` exposes typed topics/streams with subscribe/unsubscribe/broadcast; channels, actions, and jobs broadcast only through explicit `needs { kardio.Hub }` with errors in `fails`, and `kardio check` rejects undeclared hub usage.
   2. `kardio.Hub.Memory` behaves deterministically in tests and `kardio.Hub.Postgres` broadcasts across processes via PostgreSQL `LISTEN/NOTIFY`, selected in `kardio.toml`, with the same typed API and no Redis dependency.
@@ -378,7 +378,7 @@ Plans:
 **Goal**: A module starts as an ordinary service inside one app and moves to its own process with one config line. Kardio generates the client, server side, deadlines, retries and tracing; network failures stay visible in `fails`.
 **Depends on**: Phase 2, Phase 3, Phase 7
 **Requirements**: SVC-01, SVC-02, SVC-03, SVC-04, SVC-05, SVC-06, SVC-07, SVC-08
-**Research inputs**: `docs/research/microservices.md`.
+**Research inputs**: `docs/research/cloud-patterns.md` (module boundaries, signed calls); `docs/research/microservices.md`.
 **Prototype first**: a remote layer derived from a service, including how it receives the deadline and trace context.
 **Success Criteria** (what must be TRUE):
   1. A new service is one hand-edited file, and calling it from another module is an ordinary function call.
@@ -397,7 +397,7 @@ Plans:
 **Goal**: Kardio is hardened and released: OpenAPI/typed client/agent MCP surfaces exist; cross-cutting static checks cover views, SQL/schema, SEO, and effects; model-checking stories cover channels/hub and core domain invariants; benchmarks establish performance and size baselines; and the framework is published as a Blood package and listed in HOL.
 **Depends on**: Phase 10, Phase 11
 **Requirements**: HARD-01, HARD-02, HARD-03, HARD-04, API-01, API-02, CLI-11, DX-04, API-03, API-04, API-05
-**Research inputs**: Laravel Boost MCP/Wayfinder/Phoenix AGENTS.md, OpenAPI 3.1/typed TS client, read-only query CLI, `llms.txt`, benchmarks/publish.
+**Research inputs**: `docs/research/views-and-interactivity.md` (Vite, Inertia), `docs/research/cloud-patterns.md` (API end dates); Laravel Boost MCP/Wayfinder/Phoenix AGENTS.md, OpenAPI 3.1/typed TS client, read-only query CLI, `llms.txt`, benchmarks/publish.
 **Success Criteria** (what must be TRUE):
   1. View/template diagnostics, SQL/schema checks, SEO metadata validation, and realtime declaration checks are integrated across `kardio check`/`kardio build` and reported with file/line locations.
   2. `pkg/verify` model-checking stories cover channel/hub state machines and pagination, billing, and permissions invariants, and `kardio test` executes them.
