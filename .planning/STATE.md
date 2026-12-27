@@ -4,11 +4,11 @@ milestone: v0.4.1
 current_phase: 02
 current_phase_name: HTTP, Routing, and Channels
 status: executing
-stopped_at: Completed 02-15-PLAN.md
-last_updated: "2026-12-27T11:22:31.460Z"
+stopped_at: Completed 02-14-PLAN.md
+last_updated: "2026-12-27T11:53:27.730Z"
 last_activity: 2026-12-27
 last_activity_desc: Phase 02 execution started
-state_head: 848366e90d7afcafdc4378d0aebbf36c3e2b7aae
+state_head: 9d4cb912e28c63740a0f950f642339e206e61dca
 progress:
   total_phases: 17
   completed_phases: 1
@@ -28,7 +28,7 @@ See: .planning/PROJECT.md (updated 2026-12-26)
 ## Current Position
 
 Phase: 02 (HTTP, Routing, and Channels) — EXECUTING
-Plan: 15 of 20
+Plan: 16 of 20
 Status: Ready to execute
 Last activity: 2026-12-27 — Phase 02 execution started
 
@@ -71,6 +71,7 @@ Progress: [█░░░░░░░░░] 6%
 | Phase 02 P11 | 14min | 3 tasks | 24 files |
 | Phase 02 P13 | 20min | 3 tasks | 18 files |
 | Phase 02 P15 | 25min | 3 tasks | 28 files |
+| Phase 02 P14 | 13min | 3 tasks | 23 files |
 
 ## Accumulated Context
 
@@ -132,6 +133,10 @@ Recent decisions affecting current work:
 - [Phase 02]: Channel modules require app.channels.<handler> namespace, State and std.Json ClientEvent/ServerEvent enums, connect/handle_event/disconnect signatures with explicit needs/fails; checks emit .Hub contract diagnostics with stable channel codes
 - [Phase 02]: Realtime [channels] mode requires tests/channels/<name>_model_tests.blood bound via pkg/verify Model/spec to channel State/ClientEvent/ServerEvent; absent mode defaults basic, generated template explicit realtime; gen channel writes manifest-tracked module+spec and arrow marker
 - [Phase 02]: kardio test --changed widens for app/channels, app/middleware and app/startup.blood edits; tests/channels model specs are first-class discovered tests
+- [Phase 02]: kardio.Hub is a shareable typed-topic pub/sub service; Hub.Memory keeps bounded per-subscription FIFO queues, topic/connection caps, serialize-before-enqueue, typed overflow and per-shard wake attachment
+- [Phase 02]: SseFilter is a typed declarative predicate (fn pointers are not Portable in shareable service state); topic constructors/table are generated from channel/stream routes for handlers and jobs
+- [Phase 02]: SSE descriptors stage in handler dispatch, activate Hub subscriptions in Exchange.on_send, clean up in on_close; HubSseHub keys connections by (shard_id, conn_id) and drain queues a typed server-draining event
+- [Phase 02]: SSE-aware exchange layers isolate SseRuntime from base HttpExchange/Http.Memory providers; routes --json exposes channel/stream route_kind and topic constructor
 
 ### Roadmap Evolution
 
@@ -163,8 +168,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-27T11:22:31.366Z
-Stopped at: Completed 02-15-PLAN.md
+Last session: 2026-12-27T11:53:27.638Z
+Stopped at: Completed 02-14-PLAN.md
 Resume file: None
 
 ## Rebuild Log

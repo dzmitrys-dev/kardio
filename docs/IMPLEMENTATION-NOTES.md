@@ -588,6 +588,60 @@ environment error envelope with exit `2`.
   edits), so channel model specs and middleware/startup coverage execute. The local
   `test-state.json` shape and dirty fingerprint format are unchanged.
 
+- **Phase 2 minimal Hub core and typed SSE routes (Plan 02-14, RT-03; D-16/D-17).**
+  `src/http/hub.blood` defines the shareable `kardio.Hub` service with typed `Topic`
+  keys, explicit `ConnectionKey { shard_id, conn_id }` identities, typed `HubMessage`
+  metadata, `HubSubscription` handles and `HubError`/`HubErrorKind` failures.
+  `Hub.Memory` / `Hub.MemoryBounded` hold fresh `Mutex<HubState>` per `provide`: bounded
+  per-subscription FIFO queues (message + byte caps), topic/subscriber/connection caps,
+  serialize-before-enqueue broadcasting (payload serialized once by the caller), typed
+  overflow marking instead of unbounded growth, and per-shard `OffloadWake` attachment
+  that `broadcast`/`signal_wake` signals outside the lock. Linear `OffloadWake` lists use
+  Blood's linear-vector API (`Vec.new_linear`, `push_linear`, `remove`, `drain_with`).
+  `src/cli/analysis.blood` derives deterministic typed topic constructors from
+  `channel`/`stream` declarations (`orders_id_events_topic`, root -> `/` -> `root_topic`,
+  path params escaped by `topic_escape_param`) and `src/cli/lower.blood` exports them
+  plus `topic_table()` / `Routes.topic_specs()` in `app/generated/routes.blood`;
+  generated constructors take path parameters typed from the resolved stream handler
+  signature (fallback `str` for channels/unknown types). `kardio routes --json` exposes
+  `route_kind` (`upgrade`/`sse`) and the topic constructor per channel/stream.
+- **Blood 0.0.24 limits found.** Function pointers/closures are not `Portable`, so a
+  `shareable service` layer `Mutex` state cannot store a `fn` predicate. `kardio.SseFilter`
+  is therefore a typed declarative predicate (`SseFilterKind` + value: `All`, `Event`,
+  `Id`, `Topic`, `DataContains`) evaluated by pure `SseFilter.accepts` over
+  `SseEventView`; it stays deterministic and shareable. `pkg/http` `SseFrame` has no
+  `retry` field: descriptors and kardio wire frames carry `retry_ms` and
+  `sse_encode_frame` (via `http.write_sse_event`) emits `retry:` lines, but live
+  `http.SseHub` deliveries through `flush_sse_hub` can only carry event/id/data; retry
+  metadata across the live reactor flush is a Phase 9 extension. Single-shot
+  `http.call_exchange`/`TestServer` provides `SseHub.None` and never calls
+  `Exchange.on_close` for `Outcome.Sse`, so live close/overflow/drain coverage lives in
+  the deterministic `SseRuntime`/adapter tests; `SseConfig.heartbeat_ms = 0` disables
+  heartbeats in pkg/http, so the template/server limits default remains positive and
+  `to_sse_config` passes limits literals through.
+- **SSE descriptors/runtime/exchange wiring.** `src/http/sse.blood` provides
+  `kardio.Sse.subscribe`/`with_initial`/`with_metadata`/`empty`, `SseEventMeta`, framing
+  (`sse_encode_frame` strips/neutralizes CR/LF/control bytes via `sse_sanitize_field`/
+  `sse_sanitize_data` and splits data lines with `http.write_sse_event`),
+  `extract_last_event_id` (header then query fallback, bounded/sanitized),
+  `sse_response_head` (`Content-Type: text/event-stream`, `Cache-Control: no-cache,
+  no-transform`, `X-Accel-Buffering: no`, `Vary: Accept`), and `SseRuntime.Memory`
+  (staged descriptors -> Hub subscription on `on_send`, bounded direct/Hub queues,
+  initial frames, typed Overflow close, `kardio.server_draining` event on drain with
+  reconnect delay, telemetry `http.sse.streams` open/close counts, new-subscription
+  rejection while draining). `HubSseHub(shard_id)` implements `http.SseHub` over the
+  shareable `kardio.Hub` registry (multi-shard keys, claim/release reactor ownership,
+  wake attach/detach, publish/push/drain, no single-reactor `http.SseHub.Memory`);
+  `SseDrainHooks` wires `DrainHooks.on_drain`/`on_force_close`. `HttpOutcome.Sse` carries
+  the descriptor to `http.Outcome.Sse` with `to_sse_config(limits)`;
+  SSE-aware exchange layers (`HttpExchange.ConfiguredSse`, `ShardSpoolingAssetsSse`,
+  `HttpWorkerHandler.SpoolingSse`, `Http.Memory.Sse`) stage in handle, activate in
+  `on_send`, close in `on_close`, and add Set-Cookie/CORS/security headers to the SSE
+  head. `Http.run` requires `Hub`, provides `SseRuntime.Memory`, `SseDrainHooks`,
+  `HttpWorkerHandler.SpoolingSse`, per-shard `HubSseHub`, and the SSE-aware shard
+  exchange. Base `HttpExchange`/`Http.Memory` layers stay unchanged so existing
+  deterministic provider preludes keep working.
+
 ## Verification
 
 ```sh
