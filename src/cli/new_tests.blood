@@ -22,6 +22,22 @@ priv fn find_gen(files: Vec<GenFile>, path: str) -> GenFile {
     GenFile { path: "", action: .Skip, language: "", diff: "" }
 }
 
+/// Assert a scaffolded route table contains only arrow entries: no `fn`
+/// signature, parameter list, `needs` row or `fails` row.
+priv fn nt_assert_arrow_only_routes(routes_text: str) {
+    for raw in routes_text.split("\n") {
+        let trimmed = raw.trim()
+        if trimmed.is_empty() || trimmed.starts_with("//") {
+            continue
+        }
+        assert trimmed.contains("=>")
+        assert !trimmed.contains("fn ")
+        assert !trimmed.contains("(")
+        assert !trimmed.contains("needs")
+        assert !trimmed.contains("fails")
+    }
+}
+
 priv fn plan_new_error_code(app_name: str, mode: AppMode, db: str) -> str {
     try { plan_new(app_name, mode, db)?; "ok" } catch { CliError { code, .. } => code.clone() }
 }
@@ -246,6 +262,29 @@ test "api plan omits fullstack artifacts and disables capability flags" {
     assert toml_file.content.contains("authz = true")
     for p in planned {
         assert !p.content.contains("{{")
+    }
+}
+
+test "scaffolded route tables are arrow-only with handler-owned signatures" {
+    let modes: Vec<AppMode> = [.Fullstack, .Api]
+    for mode in modes {
+        let planned = plan_new("arrowapp", mode, "sqlite")?
+        let routes = find_planned(planned, "app/routes.blood")
+        nt_assert_arrow_only_routes(routes.content)
+        assert routes.content.contains("get \"/health\" => health")
+        assert !routes.content.contains("@kardio.")
+        if mode == .Fullstack {
+            assert routes.content.contains("get \"/\" => index")
+            let index_action = find_planned(planned, "app/actions/index.blood")
+            assert index_action.content.contains("pub fn index() -> str")
+            assert index_action.content.split("pub fn ").len() == 2
+        } else {
+            assert !routes.content.contains("get \"/\" => index")
+            assert find_planned(planned, "app/actions/index.blood").path == ""
+        }
+        let health_action = find_planned(planned, "app/actions/health.blood")
+        assert health_action.content.contains("pub fn health() -> app.Health")
+        assert health_action.content.split("pub fn ").len() == 2
     }
 }
 

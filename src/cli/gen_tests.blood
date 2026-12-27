@@ -88,6 +88,22 @@ priv fn gt_find(files: Vec<GenFile>, path: str) -> GenFile {
     GenFile { path: "", action: .Skip, language: "", diff: "" }
 }
 
+/// Assert a generated route table contains only arrow entries: no `fn`
+/// signature, parameter list, `needs` row or `fails` row.
+priv fn gt_assert_arrow_only_routes(routes_text: str) {
+    for raw in routes_text.split("\n") {
+        let trimmed = raw.trim()
+        if trimmed.is_empty() || trimmed.starts_with("//") {
+            continue
+        }
+        assert trimmed.contains("=>")
+        assert !trimmed.contains("fn ")
+        assert !trimmed.contains("(")
+        assert !trimmed.contains("needs")
+        assert !trimmed.contains("fails")
+    }
+}
+
 priv fn gt_run_error(root: str, mode: AppMode, kind: GenKind, name: str, fields: Option<str>, dry_run: bool, force: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let cfg = gt_config(root, mode)
     try { run_gen(root, cfg, kind, name, fields, dry_run, force)?; "ok" } catch { CliError { code, .. } => code.clone(), _ => ? }
@@ -529,6 +545,10 @@ test "gen action dry-run and real run scaffold a compiling handler" {
         assert real.generator == "action"
         let content = gt_read(root, "app/actions/create_widget.blood")?
         assert content.contains("status: \"ok\"")
+        assert content.contains("pub fn create_widget() -> CreateWidgetResponse")
+        assert content.split("pub fn create_widget").len() == 2
+        let routes_text = gt_read(root, "app/routes.blood")?
+        gt_assert_arrow_only_routes(routes_text)
         let manifest = load_manifest(root)?
         assert manifest_hash(manifest, "app/actions/create_widget.blood") == .Some(sha256_hex(content))
         let check = gt_run_blood(root, ["check", "--json"])?
@@ -597,8 +617,11 @@ test "gen channel scaffolds module route marker and lowered routes" {
         assert module.contains("pub fn handle_event(move state: State, event: ClientEvent) -> ChannelOutcome")
         assert module.contains("pub fn disconnect(move state: State) -> ()")
         assert module.split("pub fn connect(").len() == 2
+        assert module.split("pub fn handle_event(").len() == 2
+        assert module.split("pub fn disconnect(").len() == 2
         assert !gt_exists(root, "app/actions/chat_room.blood")?
         let routes_text = gt_read(root, "app/routes.blood")?
+        gt_assert_arrow_only_routes(routes_text)
         assert routes_text.contains("// BEGIN GENERATED: channel ChatRoom")
         assert routes_text.contains("channel \"/chat_room\" => chat_room")
         assert !routes_text.contains("@kardio.channel(")
@@ -636,6 +659,7 @@ test "gen resource fullstack scaffolds everything and passes blood check and tes
             assert gt_exists(root, path)?
         }
         let routes_text = gt_read(root, "app/routes.blood")?
+        gt_assert_arrow_only_routes(routes_text)
         assert routes_text.contains("// BEGIN GENERATED: resource Invoice")
         assert routes_text.contains("get \"/invoices/:id\" => get_invoice")
         assert routes_text.contains("post \"/invoices\" => create_invoice")
@@ -743,6 +767,11 @@ test "gen resource in api mode stays json only with no view artifacts" {
         assert gt_exists(root, "app/models/invoice.blood")?
         assert gt_exists(root, "app/actions/get_invoice.blood")?
         assert !gt_exists(root, "app/views/invoice.blood")?
+        let routes_text = gt_read(root, "app/routes.blood")?
+        gt_assert_arrow_only_routes(routes_text)
+        let get_action = gt_read(root, "app/actions/get_invoice.blood")?
+        assert get_action.contains("pub fn get_invoice(id: u64) -> app.Invoice")
+        assert get_action.split("pub fn get_invoice").len() == 2
         let manifest = load_manifest(root)?
         assert manifest_hash(manifest, "app/views/invoice.blood").is_none()
         assert manifest_hash(manifest, "app/models/invoice.blood").is_some()
@@ -803,11 +832,13 @@ test "gen resource force rerun preserves other marker blocks and user routes" {
         let customer_block = before[customer_at..].clone()
         let _ = run_gen(root, cfg, .Resource, "Invoice", .Some("title:str,total:u64,note:str"), false, true)?
         let after = gt_read(root, "app/routes.blood")?
+        gt_assert_arrow_only_routes(after)
         assert after.contains(customer_block)
         assert after.contains("get \"/mine\" => mine")
         assert after.contains("// BEGIN GENERATED: resource Invoice")
         let get_action = gt_read(root, "app/actions/get_invoice.blood")?
         assert get_action.contains("note: \"\"")
+        assert get_action.split("pub fn get_invoice").len() == 2
         // temp dir cleaned by the deferred close above
     }
 }

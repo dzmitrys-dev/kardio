@@ -841,3 +841,37 @@ test "invalid limits overrides emit deterministic route diagnostics" {
         // temp dir cleaned by the deferred close above
     }
 }
+
+test "generated project passes own checks and legacy route patch migrates cleanly" {
+    provide { ToolRunner.Live, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-check")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = ct_new_app(t.path(), .Fullstack)?
+        let cfg = load_config(root)?
+        let _ = run_gen(root, cfg, .Resource, "Invoice", .Some("title:str,total:u64"), false, false)?
+        let _ = run_gen(root, cfg, .Channel, "ChatRoom", .None, false, false)?
+        let own = own_checks(root, cfg)?
+        assert ct_count(own, CODE_ROUTE_LEGACY_SIGNATURE) == 0
+        assert own.is_empty()
+        let clean = run_check(root, cfg, .None)?
+        assert clean.ok
+        assert ct_count(clean.diagnostics, CODE_ROUTE_LEGACY_SIGNATURE) == 0
+        ct_write(root, "app/actions/legacy.blood", "namespace app.actions\n\npub fn legacy() -> str {\n    \"legacy\"\n}\n")?
+        ct_append(root, "app/routes.blood", "\n@kardio.get(\"/legacy\")\nfn legacy() -> str\n")?
+        let first = run_check(root, cfg, .None)?
+        assert !first.ok
+        let diag = ct_find(first.diagnostics, CODE_ROUTE_LEGACY_SIGNATURE)
+        assert ct_contract(diag).expected == ["get \"/legacy\" => legacy"]
+        let patch_text = ct_patch_diff(diag)
+        assert patch_text.contains("+get \"/legacy\" => legacy")
+        let routes_text = ct_read(root, "app/routes.blood")?
+        let applied = ct_apply(routes_text, patch_text)
+        assert applied.contains("get \"/legacy\" => legacy")
+        assert !applied.contains("@kardio.get(\"/legacy\")")
+        ct_write(root, "app/routes.blood", applied)?
+        let second = run_check(root, cfg, .None)?
+        assert second.ok
+        assert ct_count(second.diagnostics, CODE_ROUTE_LEGACY_SIGNATURE) == 0
+        // temp dir cleaned by the deferred close above
+    }
+}
