@@ -461,6 +461,92 @@ test "sse multi-shard identical local ids stage activate and close isolated per 
     }
 }
 
+test "sse replacement activation keeps new subscription and discards old topic" {
+    provide { Hub.Memory, SseRuntime.Memory(default_sse_runtime_config()), std.sys.Clock.Fixed } {
+        let conn: ConnectionKey = ConnectionKey.new(1u64, 301u64)
+        let topic_a: Topic = st_topic("repl/a/events")
+        let topic_b: Topic = st_topic("repl/b/events")
+        let base_a: Sse<StEvent> = Sse.subscribe(topic_a, SseFilter.all())
+        let with_a: Sse<StEvent> = Sse.with_initial(move base_a, [StEvent { id: 1u64 }])
+        assert SseRuntime.open_descriptor(st_key(1u64, 301u64, 1u64), conn, sse_descriptor(move with_a)) == SseOpenResult.Opened
+        assert Hub.subscription_count(topic_a) == 1u64
+        // Replacement on the same connection: stage B, activate it. The old
+        // connection's Hub subscriptions must be cleared BEFORE B subscribes,
+        // so B's new subscription survives and receives broadcasts.
+        let base_b: Sse<StEvent> = Sse.subscribe(topic_b, SseFilter.all())
+        let with_b: Sse<StEvent> = Sse.with_initial(move base_b, [StEvent { id: 2u64 }])
+        let key_b: SseStreamKey = st_key(1u64, 301u64, 2u64)
+        SseRuntime.stage(key_b, sse_descriptor(move with_b))
+        assert SseRuntime.activate(key_b, conn) == SseOpenResult.Opened
+        assert SseRuntime.active_count() == 1u64
+        assert Hub.subscription_count(topic_a) == 0u64
+        assert Hub.subscription_count(topic_b) == 1u64
+        assert Hub.broadcast_message(topic_a, hub_message_event("tick", st_bytes("a-stale")))? == 0u64
+        assert Hub.broadcast_message(topic_b, hub_message_event("tick", st_bytes("b-live")))? == 1u64
+        let batch: SseDrainBatch = SseRuntime.adapter_drain(1u64)
+        assert batch.deliveries.len() == 2u64
+        assert batch.deliveries[0].frame.data == "{\"id\":2}"
+        assert batch.deliveries[1].frame.data == "b-live"
+        // Same ordering guarantee through open_descriptor (second replacement).
+        let topic_c: Topic = st_topic("repl/c/events")
+        let base_c: Sse<StEvent> = Sse.subscribe(topic_c, SseFilter.all())
+        assert SseRuntime.open_descriptor(st_key(1u64, 301u64, 3u64), conn, sse_descriptor(move base_c)) == SseOpenResult.Opened
+        assert SseRuntime.active_count() == 1u64
+        assert Hub.subscription_count(topic_b) == 0u64
+        assert Hub.subscription_count(topic_c) == 1u64
+        assert Hub.broadcast_message(topic_c, hub_message_event("tick", st_bytes("c-live")))? == 1u64
+        let batch_c: SseDrainBatch = SseRuntime.adapter_drain(1u64)
+        assert batch_c.deliveries.len() == 1u64
+        assert batch_c.deliveries[0].frame.data == "c-live"
+    }
+}
+
+test "sse staged descriptor discarded on close and explicit discard" {
+    provide { Hub.Memory, SseRuntime.Memory(default_sse_runtime_config()), Telemetry.Memory, std.sys.Clock.Fixed } {
+        let key: SseStreamKey = st_key(1u64, 401u64, 1u64)
+        let conn: ConnectionKey = ConnectionKey.new(1u64, 401u64)
+        SseRuntime.stage(key, sse_descriptor(Sse.empty<StEvent>()))
+        assert SseRuntime.has_staged(key)
+        SseRuntime.discard_staged(key)
+        assert !SseRuntime.has_staged(key)
+        assert SseRuntime.activate(key, conn) == SseOpenResult.NoDescriptor
+        // close_request on a never-activated key also drops the staged entry
+        // (the Exchange.on_close abort/failure exit).
+        SseRuntime.stage(key, sse_descriptor(Sse.empty<StEvent>()))
+        assert SseRuntime.has_staged(key)
+        SseRuntime.close_request(key)
+        assert !SseRuntime.has_staged(key)
+        assert SseRuntime.activate(key, conn) == SseOpenResult.NoDescriptor
+        // The close helper used by exchange on_close discards via the same path.
+        let meta: http.RequestMeta = st_meta(402u64, 2u64)
+        let key2: SseStreamKey = sse_stream_key(meta, 1u64)
+        SseRuntime.stage(key2, sse_descriptor(Sse.empty<StEvent>()))
+        assert SseRuntime.has_staged(key2)
+        sse_close_stream(meta, 1u64, http.StreamCloseReason.PeerClosed)
+        assert !SseRuntime.has_staged(key2)
+    }
+}
+
+test "sse staged list capped at SSE_MAX_STAGED rejects new without evicting" {
+    provide { Hub.Memory, SseRuntime.Memory(default_sse_runtime_config()), std.sys.Clock.Fixed } {
+        for i in 0..SSE_MAX_STAGED {
+            SseRuntime.stage(st_key(1u64, 1000u64 + i, 1u64), sse_descriptor(Sse.empty<StEvent>()))
+        }
+        let first: SseStreamKey = st_key(1u64, 1000u64, 1u64)
+        assert SseRuntime.has_staged(first)
+        // Re-staging an existing key at the cap replaces it (still admitted).
+        SseRuntime.stage(first, sse_descriptor(Sse.empty<StEvent>()))
+        assert SseRuntime.has_staged(first)
+        // A new key beyond the cap is rejected without evicting any entry.
+        let extra: SseStreamKey = st_key(1u64, 9999u64, 1u64)
+        SseRuntime.stage(extra, sse_descriptor(Sse.empty<StEvent>()))
+        assert !SseRuntime.has_staged(extra)
+        assert SseRuntime.activate(extra, ConnectionKey.new(1u64, 9999u64)) == SseOpenResult.NoDescriptor
+        assert SseRuntime.has_staged(first)
+        assert SseRuntime.activate(first, ConnectionKey.new(1u64, 1000u64)) == SseOpenResult.Opened
+    }
+}
+
 test "sse exchange shards with identical meta open only their own descriptors" {
     provide {
         StSseRoutes,

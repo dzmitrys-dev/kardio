@@ -28,6 +28,11 @@ pub const SSE_DRAIN_RETRY_MS: u64 = 1_000u64
 pub const SSE_LAST_EVENT_ID_MAX: u64 = 256u64
 /// Maximum bytes for one framed SSE message (default message limit).
 pub const SSE_MAX_MESSAGE_BYTES: u64 = HUB_DEFAULT_MAX_MESSAGE_BYTES
+/// Maximum descriptors staged between handler dispatch and `Exchange.on_send`
+/// in one `SseRuntime`. Staging beyond the cap is rejected (never evicting an
+/// in-flight descriptor); activation of a rejected key fails `NoDescriptor`
+/// and the stream aborts safely instead of opening with a wrong descriptor.
+pub const SSE_MAX_STAGED: u64 = 1024
 
 // ---------------------------------------------------------------------------
 // Typed constructors and filters.
@@ -638,7 +643,9 @@ pub fn sse_open_stream(meta: http.RequestMeta, shard_id: u64) -> bool needs { Ss
 /// Closes the SSE stream on `on_close`: unsubscribes/cleans up and emits
 /// stream-close telemetry with the deterministic close reason (no secrets).
 pub fn sse_close_stream(meta: http.RequestMeta, shard_id: u64, reason: http.StreamCloseReason) needs { SseRuntime, Telemetry, std.sys.Clock } {
-    SseRuntime.close_request(sse_stream_key(meta, shard_id))
+    let key: SseStreamKey = sse_stream_key(meta, shard_id)
+    SseRuntime.discard_staged(key)
+    SseRuntime.close_request(key)
     let now_ns: u64 = std.sys.Clock.now()
     let reason_name: str = sse_close_reason_name(reason)
     let event: TelemetryEvent = sse_stream_telemetry_event("stream_close", meta, Option.Some(reason_name.clone()), now_ns)
@@ -944,7 +951,11 @@ pub layer SseRuntime.Memory(config: SseRuntimeConfig): SseRuntime needs { Hub } 
                 }
                 keep.push(st)
             }
-            keep.push(SseStaged { key, descriptor: move snapshot })
+            // Reject-new at the cap: entries already staged are never evicted
+            // (re-staging an existing key replaces it in place above).
+            if keep.len() < SSE_MAX_STAGED {
+                keep.push(SseStaged { key, descriptor: move snapshot })
+            }
             s.staged = move keep
         }
     }
@@ -989,16 +1000,11 @@ pub layer SseRuntime.Memory(config: SseRuntimeConfig): SseRuntime needs { Hub } 
             .None => return SseOpenResult.NoDescriptor,
         }
         let topic_key: Option<str> = sse_opt_str_copy(desc.topic)
-        let handle_opt: Option<HubSubscription> = Option.None
+        let topic_opt: Option<Topic> = Option.None
         match topic_key {
             .Some(raw_topic) => {
                 match topic_parse_key(raw_topic) {
-                    .Some(topic) => {
-                        match sse_hub_subscribe(topic, connection) {
-                            .Ok(sub) => handle_opt = Option.Some(sub),
-                            .Err(err) => return sse_open_result_for_hub(err.kind),
-                        }
-                    },
+                    .Some(topic) => topic_opt = Option.Some(topic),
                     .None => return SseOpenResult.TopicLimit,
                 }
             },
@@ -1011,11 +1017,27 @@ pub layer SseRuntime.Memory(config: SseRuntimeConfig): SseRuntime needs { Hub } 
         let direct_bytes: u64 = collected.1
         let overflow: bool = collected.2
         if overflow {
-            match handle_opt {
-                .Some(handle) => Hub.unsubscribe(handle),
-                .None => (),
-            }
             return SseOpenResult.QueueOverflow
+        }
+        // Replacement ordering (WR-13): remove the old connection state and
+        // clear its Hub subscriptions BEFORE subscribing the replacement, so
+        // clear_connection can never wipe the new descriptor's subscription.
+        let old: Option<SseConnState> = state.with { mut s => sse_take_conn(mut s, connection) }
+        match old {
+            .Some(conn) => {
+                let _ = Hub.clear_connection(conn.connection)
+            },
+            .None => (),
+        }
+        let handle_opt: Option<HubSubscription> = Option.None
+        match topic_opt {
+            .Some(topic) => {
+                match sse_hub_subscribe(topic, connection) {
+                    .Ok(sub) => handle_opt = Option.Some(sub),
+                    .Err(err) => return sse_open_result_for_hub(err.kind),
+                }
+            },
+            .None => (),
         }
         let subs: Vec<SseSubEntry> = []
         match handle_opt {
@@ -1028,8 +1050,7 @@ pub layer SseRuntime.Memory(config: SseRuntimeConfig): SseRuntime needs { Hub } 
             },
             .None => (),
         }
-        let old: Option<SseConnState> = state.with { mut s =>
-            let gone: Option<SseConnState> = sse_take_conn(mut s, connection)
+        state.with { mut s =>
             s.conns.push(SseConnState {
                 connection,
                 stream_key: Option.Some(key),
@@ -1042,13 +1063,6 @@ pub layer SseRuntime.Memory(config: SseRuntimeConfig): SseRuntime needs { Hub } 
                 draining_notified: false,
                 closed: false,
             })
-            gone
-        }
-        match old {
-            .Some(conn) => {
-                let _ = Hub.clear_connection(conn.connection)
-            },
-            .None => (),
         }
         SseOpenResult.Opened
     }
@@ -1064,7 +1078,9 @@ pub layer SseRuntime.Memory(config: SseRuntimeConfig): SseRuntime needs { Hub } 
                 }
                 keep.push(st)
             }
-            keep.push(SseStaged { key, descriptor: move snapshot })
+            if keep.len() < SSE_MAX_STAGED {
+                keep.push(SseStaged { key, descriptor: move snapshot })
+            }
             s.staged = move keep
         }
         let draining: bool = state.with { s => s.draining }
@@ -1081,16 +1097,11 @@ pub layer SseRuntime.Memory(config: SseRuntimeConfig): SseRuntime needs { Hub } 
             .None => return SseOpenResult.NoDescriptor,
         }
         let topic_key: Option<str> = sse_opt_str_copy(desc.topic)
-        let handle_opt: Option<HubSubscription> = Option.None
+        let topic_opt: Option<Topic> = Option.None
         match topic_key {
             .Some(raw_topic) => {
                 match topic_parse_key(raw_topic) {
-                    .Some(topic) => {
-                        match sse_hub_subscribe(topic, connection) {
-                            .Ok(sub) => handle_opt = Option.Some(sub),
-                            .Err(err) => return sse_open_result_for_hub(err.kind),
-                        }
-                    },
+                    .Some(topic) => topic_opt = Option.Some(topic),
                     .None => return SseOpenResult.TopicLimit,
                 }
             },
@@ -1103,11 +1114,26 @@ pub layer SseRuntime.Memory(config: SseRuntimeConfig): SseRuntime needs { Hub } 
         let direct_bytes: u64 = collected.1
         let overflow: bool = collected.2
         if overflow {
-            match handle_opt {
-                .Some(handle) => Hub.unsubscribe(handle),
-                .None => (),
-            }
             return SseOpenResult.QueueOverflow
+        }
+        // Replacement ordering (WR-13): clear the old connection's Hub
+        // subscriptions BEFORE subscribing/pushing the replacement (see activate).
+        let old: Option<SseConnState> = state.with { mut s => sse_take_conn(mut s, connection) }
+        match old {
+            .Some(conn) => {
+                let _ = Hub.clear_connection(conn.connection)
+            },
+            .None => (),
+        }
+        let handle_opt: Option<HubSubscription> = Option.None
+        match topic_opt {
+            .Some(topic) => {
+                match sse_hub_subscribe(topic, connection) {
+                    .Ok(sub) => handle_opt = Option.Some(sub),
+                    .Err(err) => return sse_open_result_for_hub(err.kind),
+                }
+            },
+            .None => (),
         }
         let subs: Vec<SseSubEntry> = []
         match handle_opt {
@@ -1120,8 +1146,7 @@ pub layer SseRuntime.Memory(config: SseRuntimeConfig): SseRuntime needs { Hub } 
             },
             .None => (),
         }
-        let old: Option<SseConnState> = state.with { mut s =>
-            let gone: Option<SseConnState> = sse_take_conn(mut s, connection)
+        state.with { mut s =>
             s.conns.push(SseConnState {
                 connection,
                 stream_key: Option.Some(key),
@@ -1134,19 +1159,27 @@ pub layer SseRuntime.Memory(config: SseRuntimeConfig): SseRuntime needs { Hub } 
                 draining_notified: false,
                 closed: false,
             })
-            gone
-        }
-        match old {
-            .Some(conn) => {
-                let _ = Hub.clear_connection(conn.connection)
-            },
-            .None => (),
         }
         SseOpenResult.Opened
     }
 
     fn close_request(key: SseStreamKey) {
-        let gone: Option<SseConnState> = state.with { mut s => sse_take_conn_by_stream(mut s, key) }
+        // Also drop any never-activated staged descriptor for this key, so an
+        // abort/failure exit (Exchange.on_close without a successful open)
+        // cannot leak it past the request.
+        let gone: Option<SseConnState> = state.with { mut s =>
+            let conn: Option<SseConnState> = sse_take_conn_by_stream(mut s, key)
+            let all: Vec<SseStaged> = std.mem.replace(mut s.staged, Vec.new<SseStaged>())
+            let keep: Vec<SseStaged> = []
+            for st in move all {
+                if sse_stream_key_eq(st.key, key) {
+                    continue
+                }
+                keep.push(st)
+            }
+            s.staged = move keep
+            conn
+        }
         match gone {
             .Some(conn) => {
                 let _ = Hub.clear_connection(conn.connection)
