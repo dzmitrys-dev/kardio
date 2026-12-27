@@ -1465,8 +1465,10 @@ priv fn rt_io_error_is_would_block(err: std.sys.IoError) -> bool {
 /// Classifies a send `IoError`: WouldBlock (and EINTR, per the 0.0.24
 /// kqueue_server example) retry when writable; anything else is fatal.
 priv fn rt_send_attempt_of(err: std.sys.IoError) -> RtSendAttempt {
+    if rt_io_error_is_would_block(err) {
+        return RtSendAttempt.Blocked
+    }
     match err.kind {
-        .WouldBlock => RtSendAttempt.Blocked,
         .Other(code) => if code == std.os.EINTR { RtSendAttempt.Blocked } else { RtSendAttempt.Failed },
         _ => RtSendAttempt.Failed,
     }
@@ -3278,16 +3280,11 @@ priv fn rt_live_poll_loop(inner: std.sync.Shared<RealtimeInner>) needs { Request
                                 registered[j].want_write = t.want_write
                             }
                         }
-                    } else {
-                        let keep: Vec<RtRegisteredFd> = []
-                        for j in 0..registered.len() {
-                            let r: RtRegisteredFd = registered[j]
-                            if r.fd != t.fd {
-                                keep.push(r)
-                            }
-                        }
-                        registered = keep
                     }
+                    // Modify failure: leave `registered` unchanged so the next
+                    // iteration retries Modify (WR-06). Dropping the entry
+                    // would wedge the fd on the Register path (EPOLL_CTL_ADD
+                    // on an already-registered fd fails on Poll.Live).
                 },
                 RtPollAction.Deregister(fd) => {
                     let del_ok: bool = try {

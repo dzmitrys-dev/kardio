@@ -1606,6 +1606,7 @@ pub layer RuntimeDrain.Live: RuntimeDrain needs {
     RequestScopes,
     DrainHooks,
     RealtimeRuntime,
+    SseRuntime,
     Telemetry,
     std.sys.Clock,
 } {
@@ -1644,9 +1645,13 @@ pub layer RuntimeDrain.Live: RuntimeDrain needs {
         // Admitted-work wait BEFORE listener shutdown so the flipped
         // readiness stays observable: listeners keep accepting (new work is
         // admission-rejected with 503) and in-flight requests complete,
-        // until quiescence or the drain deadline.
+        // until quiescence or the drain deadline. SSE streams count here
+        // too (WR-02): they were notified at begin_drain but stay active
+        // until their clients disconnect or the deadline force-closes.
+        // Inline reactor requests (health routes) are served while listeners
+        // stay up, so their drained readiness (503) is observable as well.
         loop {
-            if WorkerBroker.in_flight() == 0u64 && RealtimeRuntime.active_count() == 0u64 {
+            if WorkerBroker.in_flight() == 0u64 && RealtimeRuntime.active_count() == 0u64 && SseRuntime.active_count() == 0u64 {
                 break
             }
             let now_ns: u64 = std.sys.Clock.now()
@@ -1670,7 +1675,7 @@ pub layer RuntimeDrain.Live: RuntimeDrain needs {
             let slice_ns: u64 = std.num.min<u64>(remaining_ns, 1_000_000u64)
             std.sys.Clock.sleep(std.time.Duration { ns: slice_ns.to_i64() })
         }
-        let timed_out: bool = WorkerBroker.in_flight() > 0u64 || !ListenerSet.all_done() || RealtimeRuntime.active_count() > 0u64
+        let timed_out: bool = WorkerBroker.in_flight() > 0u64 || !ListenerSet.all_done() || RealtimeRuntime.active_count() > 0u64 || SseRuntime.active_count() > 0u64
         RuntimeState.mark_scopes_cancelled()
         let _ = RequestScopes.cancel_all()
         if timed_out {

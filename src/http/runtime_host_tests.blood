@@ -809,6 +809,7 @@ test "drain sequence flips readiness before listener shutdown and is idempotent"
         Security.Default,
         Crypto.Memory,
         WorkerBroker.Live(BrokerConfig { max_in_flight: 2u64 }),
+        SseRuntime.None,
         RuntimeDrain.Live,
         RealtimeRuntime.None,
         std.sys.Clock.Fixed,
@@ -873,6 +874,7 @@ test "drain rejects new admission while in-flight request completes within drain
         Security.Default,
         Crypto.Memory,
         WorkerBroker.Live(BrokerConfig { max_in_flight: 2u64, retry_after_secs: 1u64 }),
+        SseRuntime.None,
         RuntimeDrain.Live,
         RealtimeRuntime.None,
         std.sys.Clock.Fixed,
@@ -949,6 +951,7 @@ test "drain deadline cancels running and queued slow work releases slots and for
         Security.Default,
         Crypto.Memory,
         WorkerBroker.Live(BrokerConfig { max_in_flight: 2u64, retry_after_secs: 1u64 }),
+        SseRuntime.None,
         RuntimeDrain.Live,
         RealtimeRuntime.None,
         std.sys.Clock.Fixed,
@@ -1014,6 +1017,7 @@ test "drain defers listener shutdown until in-flight completes so readiness stay
         Security.Default,
         Crypto.Memory,
         WorkerBroker.Live(BrokerConfig { max_in_flight: 2u64, retry_after_secs: 1u64 }),
+        SseRuntime.None,
         RuntimeDrain.Live,
         RealtimeRuntime.None,
         std.sys.Clock.Fixed,
@@ -1084,6 +1088,54 @@ test "drain defers listener shutdown until in-flight completes so readiness stay
         assert DrainHookLog.force_calls() == 0u64
         assert ListenerSet.shutdown_calls() == 1u64
         assert ListenerSet.release_calls() == 1u64
+    }
+}
+
+test "drain defers listener shutdown while SSE stream is active" {
+    provide {
+        SessionStore.Memory,
+        RuntimeState.Memory,
+        ListenerSet.Memory,
+        DrainHooks.Recording,
+        RequestScopes.Memory,
+        BrokerRoutes,
+        Health.Memory, HttpWorkerHandler,
+        Security.Default,
+        Crypto.Memory,
+        WorkerBroker.Live(BrokerConfig { max_in_flight: 2u64 }),
+        SseRuntime.Memory(default_sse_runtime_config()),
+        Hub.Memory,
+        RuntimeDrain.Live,
+        RealtimeRuntime.None,
+        std.sys.Clock.Fixed,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        Telemetry.Memory,
+    } {
+        let key: SseStreamKey = SseStreamKey { shard_id: 1u64, conn_id: 77u64, request_id: 1u64, start_ns: 1u64 }
+        let conn: ConnectionKey = ConnectionKey.new(1u64, 77u64)
+        assert SseRuntime.open_descriptor(key, conn, sse_descriptor(Sse.empty<StEvent>())) == SseOpenResult.Opened
+        assert SseRuntime.active_count() == 1u64
+        assert RuntimeDrain.begin_drain()
+        scope {
+            let drain_task = fork {
+                RuntimeDrain.run_drain(3_600_000u64)
+            }
+            let seen_start: bool = false
+            for _i in 0..5000u64 {
+                if Telemetry.events().len() > 0u64 {
+                    seen_start = true
+                }
+            }
+            assert seen_start
+            assert ListenerSet.shutdown_calls() == 0u64
+            SseRuntime.close_request(key)
+            assert SseRuntime.active_count() == 0u64
+            let drain_code: u8 = std.tasks.Task.join_ok<u8>(move drain_task)
+            assert drain_code == 0u8
+        }
+        assert RuntimeState.is_stopped()
+        assert ListenerSet.shutdown_calls() == 1u64
+        assert DrainHookLog.force_calls() == 0u64
     }
 }
 
