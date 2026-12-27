@@ -188,14 +188,14 @@ Plans:
   12. The set of 12 seeded defects for `verify.breaks` exists and runs in CI, because the gate of every later phase needs it.
 **Debt from Phase 2**: criteria 10-12. The owner put it here on 2026-12-27. Do it before the CLI work: the defects are in code that is already public. Two other items go to the phases that need them: middleware with its own `needs` to Phase 6, a check behind a real Caddy and nginx to Phase 7.
 **Prototype first**: move the CLI to its own package and check `blood build` and CI.
-**Plans:** 1/8 plans executed
+**Plans:** 2/8 plans executed
 
 Plans:
 **Wave 1**
 - [x] 02.1-01-PLAN.md — Wave 0 baseline/budget + split spike + 12-defect verify.breaks corpus (Crit. 9/12)
 
 **Wave 2** *(blocked on Wave 1 completion)*
-- [ ] 02.1-02-PLAN.md — Crit. 10 batch A: WR-01/06/07/08 fail-first fixes
+- [x] 02.1-02-PLAN.md — Crit. 10 batch A: WR-01/06/07/08 fail-first fixes
 
 **Wave 3** *(blocked on Wave 2 completion)*
 - [ ] 02.1-03-PLAN.md — Crit. 10 batch B: WR-11/15/16/18 + IN-04 (WR-15 silent break disclosed)
@@ -509,7 +509,7 @@ Phases execute in numeric order: 1 → 2 → 2.1 → 2.2 → 3 → 3.1 → 4 →
 |-------|----------------|--------|-----------|
 | 1. CLI and Agent Contract | 7/7 | Complete    | 2026-12-26 |
 | 2. HTTP, Routing, and Channels | 30/30 | Complete    | 2026-12-27 |
-| 2.1. CLI Output and Questions | 1/8 | In Progress | - |
+| 2.1. CLI Output and Questions | 2/8 | In Progress | - |
 | 2.2. Releases and Upgrades | 0/0 | Not started | - |
 | 3. Models, Migrations, and Database | 0/0 | Not started | - |
 | 3.1. Local Development | 0/0 | Not started | - |
