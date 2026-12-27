@@ -237,6 +237,18 @@ priv fn lower_param_extract(param: HandlerParam, path_params: Vec<str>, idx: u64
     let pname: str = lower_pname(idx)
     let raw_type: str = param.type_name.trim().clone()
     let param_name: str = param.name.trim().clone()
+    if param_name == "last_event_id" {
+        if raw_type.starts_with("Option<") {
+            out.push("                let ")
+            out.push(pname)
+            out.push(": Option<str> = kardio.extract_last_event_id(req)\n")
+        } else {
+            out.push("                let ")
+            out.push(pname)
+            out.push(": str = kardio.extract_last_event_id(req) ?? \"\"\n")
+        }
+        return
+    }
     let kind: str = an_param_wrapper_kind(raw_type)
     if kind == "session" {
         out.push("                let ")
@@ -327,7 +339,7 @@ priv fn lower_param_extract(param: HandlerParam, path_params: Vec<str>, idx: u64
     lower_extract_stmt(pname, raw_type, call, mut out)
 }
 
-priv fn lower_mapping_expr(result_kind: str) -> str {
+priv fn lower_mapping_expr(result_kind: str, output_type: str) -> str {
     if result_kind == "unit" {
         return "kardio.HttpOutcome.Reply(kardio.Response.no_content())"
     }
@@ -344,7 +356,17 @@ priv fn lower_mapping_expr(result_kind: str) -> str {
         return "result"
     }
     if result_kind == "sse" {
-        return "kardio.HttpOutcome.Reply(kardio.Response.problem(501u16, \"not_implemented\", \"Not Implemented\", \"sse response is planned\"))"
+        let inner: str = match an_wrapper_inner(output_type, "Sse") {
+            .Some(v) => v,
+            .None => "",
+        }
+        if inner.len() > 0u64 {
+            let out: str = "kardio.sse_outcome<"
+            out.push(inner)
+            out.push(">(move result)")
+            return out
+        }
+        return "kardio.sse_outcome(move result)"
     }
     if result_kind == "str" {
         return "kardio.HttpOutcome.Reply(kardio.Response.text(200u16, result))"
@@ -443,8 +465,8 @@ priv fn lower_arm_with_sig(e: LowerRouteEntry, sig: HandlerSig, mapping: kardio.
         call.push("?")
     }
     let result_kind: str = an_result_kind(sig.output_type)
-    let mapping_expr: str = lower_mapping_expr(result_kind)
-    let binds_result: bool = result_kind != "unit" && result_kind != "sse"
+    let mapping_expr: str = lower_mapping_expr(result_kind, sig.output_type)
+    let binds_result: bool = result_kind != "unit"
     if sig.fails.is_empty() {
         out.push("                ")
         if binds_result {

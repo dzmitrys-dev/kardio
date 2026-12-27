@@ -529,6 +529,255 @@ priv fn exchange_handle_inline_spooling(
     outcome_to_http(move secured)
 }
 
+/// Records a stream descriptor for `meta` (staged between handler dispatch
+/// and `Exchange.on_send`) and rejects new streams once drain has started.
+priv fn exchange_stage_sse(meta: http.RequestMeta, move outcome: HttpOutcome) -> HttpOutcome needs { SseRuntime } {
+    match move outcome {
+        HttpOutcome.Sse(desc) => {
+            if SseRuntime.is_draining() {
+                return HttpOutcome.Reply(
+                    Response.problem(503u16, "server_draining", "Service Unavailable", "server is draining")
+                        .with_header("Retry-After", "5"),
+                )
+            }
+            SseRuntime.stage(sse_stream_key(meta), desc)
+            HttpOutcome.Sse(move desc)
+        },
+        other => other,
+    }
+}
+
+/// Inline dispatch for SSE-aware in-memory exchange layers: identical to
+/// `exchange_handle_inline_with` plus descriptor staging; `on_send` activates
+/// the Hub subscription and `on_close` cleans it up.
+priv fn exchange_handle_inline_sse(
+    meta: http.RequestMeta,
+    mut req: http.Request,
+    body: http.CompletedBody,
+    server_limits: ServerLimits,
+) -> http.Outcome needs { Routes, Security, Health, SessionStore, SseRuntime } {
+    if meta.match_status == 405u16 {
+        let allow: str = req.allow.clone()
+        let kreq_early: Request = request_from_http(req)
+        let res: http.Response = http.Response.wrong_method(allow)
+        http.apply_cors(Request.wire(kreq_early), Request.rx_view(kreq_early), mut res, Security.cors_config())
+        return http.Outcome.Reply(res)
+    }
+    if meta.match_status == 404u16 || meta.route_id == http.NO_ROUTE {
+        let kreq_early: Request = request_from_http(req)
+        let res: http.Response = http.Response.status(404u16)
+        http.apply_cors(Request.wire(kreq_early), Request.rx_view(kreq_early), mut res, Security.cors_config())
+        return http.Outcome.Reply(res)
+    }
+    let held_allow: str = std.mem.take(mut req.allow)
+    let held_pattern: str = std.mem.take(mut req.pattern)
+    let held_rx: std.bytes.Bytes = std.mem.take(mut req.rx)
+    let local: http.Request = http.Request {
+        head: req.head,
+        body_span: req.body_span,
+        trailers: req.trailers,
+        params: req.params,
+        param_count: req.param_count,
+        route_id: req.route_id,
+        match_status: req.match_status,
+        allow: move held_allow,
+        pattern: move held_pattern,
+        rx: move held_rx,
+    }
+    let secured: HttpOutcome = {
+        let kreq: Request = request_from_http(local)
+        let kbody: BodyState = body_state_from_completed(body)
+        let route_id: u64 = meta.route_id.to_u64()
+        let dispatched: HttpOutcome = exchange_dispatch_with_session(route_id, kreq, kbody, server_limits)
+        apply_cors_to_outcome(kreq, move dispatched, Security.cors_config())
+    }
+    let http.Request {
+        head: _,
+        body_span: _,
+        trailers: _,
+        params: _,
+        param_count: _,
+        route_id: _,
+        match_status: _,
+        allow,
+        pattern,
+        rx,
+    } = move local
+    req.allow = move allow
+    req.pattern = move pattern
+    req.rx = move rx
+    let staged: HttpOutcome = exchange_stage_sse(meta, move secured)
+    outcome_to_http_with_limits(move staged, server_limits)
+}
+
+/// Spooling dispatch for the SSE-aware runtime exchange: identical to
+/// `exchange_handle_inline_spooling` plus SSE descriptor staging.
+priv fn exchange_handle_inline_spooling_sse(
+    meta: http.RequestMeta,
+    mut req: http.Request,
+    body: http.CompletedBody,
+    server_limits: ServerLimits,
+    shard_id: u64,
+    spool_root: str,
+    assets: AssetServer,
+) -> http.Outcome needs { Routes, Security, Health, SessionStore, SseRuntime, std.sys.Fs } {
+    if meta.match_status == 405u16 {
+        let allow: str = req.allow.clone()
+        let kreq_early: Request = request_from_http(req)
+        let res: http.Response = http.Response.wrong_method(allow)
+        http.apply_cors(Request.wire(kreq_early), Request.rx_view(kreq_early), mut res, Security.cors_config())
+        return http.Outcome.Reply(res)
+    }
+    if meta.match_status == 404u16 || meta.route_id == http.NO_ROUTE {
+        let kreq_early: Request = request_from_http(req)
+        let res: http.Response = http.Response.status(404u16)
+        http.apply_cors(Request.wire(kreq_early), Request.rx_view(kreq_early), mut res, Security.cors_config())
+        return http.Outcome.Reply(res)
+    }
+    let held_allow: str = std.mem.take(mut req.allow)
+    let held_pattern: str = std.mem.take(mut req.pattern)
+    let held_rx: std.bytes.Bytes = std.mem.take(mut req.rx)
+    let local: http.Request = http.Request {
+        head: req.head,
+        body_span: req.body_span,
+        trailers: req.trailers,
+        params: req.params,
+        param_count: req.param_count,
+        route_id: req.route_id,
+        match_status: req.match_status,
+        allow: move held_allow,
+        pattern: move held_pattern,
+        rx: move held_rx,
+    }
+    let secured: HttpOutcome = {
+        let kreq: Request = request_from_http(local)
+        let kbody: BodyState = body_state_from_completed(body)
+        let route_id: u64 = meta.route_id.to_u64()
+        let dispatched: HttpOutcome = if is_asset_route_id(route_id) {
+            serve_asset_outcome(assets, kreq)
+        } else {
+            exchange_dispatch_with_session_spooling(
+                route_id,
+                kreq,
+                kbody,
+                server_limits,
+                shard_id,
+                spool_root,
+                meta.conn_id.raw(),
+                meta.request_id,
+            )
+        }
+        apply_cors_to_outcome(kreq, move dispatched, Security.cors_config())
+    }
+    let http.Request {
+        head: _,
+        body_span: _,
+        trailers: _,
+        params: _,
+        param_count: _,
+        route_id: _,
+        match_status: _,
+        allow,
+        pattern,
+        rx,
+    } = move local
+    req.allow = move allow
+    req.pattern = move pattern
+    req.rx = move rx
+    let staged: HttpOutcome = exchange_stage_sse(meta, move secured)
+    outcome_to_http_with_limits(move staged, server_limits)
+}
+
+/// SSE-aware configured exchange used by `Http.Memory.Sse` deterministic
+/// tests (no shard scopes, no filesystem). `on_send` activates the staged
+/// stream descriptor and `on_close` unsubscribes/cleans up.
+pub layer HttpExchange.ConfiguredSse(limits: ServerLimits): http.Exchange needs { Routes, Security, Telemetry, Crypto, Health, SessionStore, SseRuntime, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        exchange_register_routes_with(mut b, limits)?
+    }
+
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        exchange_check_head(meta, req)
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        exchange_handle_inline_sse(meta, mut req, body, limits)
+    }
+
+    fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
+        let _ = sse_open_stream(meta, 0u64)
+        exchange_on_send(meta, mut head)
+    }
+
+    fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
+        sse_close_stream(meta, reason)
+        exchange_on_close(meta, reason)
+    }
+}
+
+/// SSE-aware worker handler used by the production runtime: runs dispatch in
+/// the worker scope, stages any SSE descriptor and returns `Outcome.Sse`; the
+/// reactor then activates it in `on_send` and cleans it in `on_close`.
+pub layer HttpWorkerHandler.SpoolingSse(limits: ServerLimits, spool_root: str): http.WorkerHandler needs { Routes, Security, Telemetry, Crypto, Health, SessionStore, SseRuntime, std.sys.Clock, std.sys.Fs } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        match Telemetry.peek_context(request_trace_key(meta)) {
+            .Some(ctx) => {
+                Telemetry.emit(worker_offload_event(ctx, std.sys.Clock.now()))
+                Telemetry.add_counter("worker.offloaded", 1u64, [])
+            },
+            .None => (),
+        }
+        let kreq: Request = request_from_http(req)
+        let kbody: BodyState = body_state_from_completed(body)
+        let outcome: HttpOutcome = exchange_dispatch_with_session_spooling(
+            meta.route_id.to_u64(),
+            kreq,
+            kbody,
+            limits,
+            0u64,
+            spool_root,
+            meta.conn_id.raw(),
+            meta.request_id,
+        )
+        let secured: HttpOutcome = apply_cors_to_outcome(kreq, move outcome, Security.cors_config())
+        let staged: HttpOutcome = exchange_stage_sse(meta, move secured)
+        outcome_to_http_with_limits(move staged, limits)
+    }
+}
+
+/// SSE-aware per-shard runtime exchange: spooling, request scopes, manifest
+/// assets, Hub-backed SSE activation in `on_send`, unsubscribe/cleanup in
+/// `on_close` and stream-close telemetry.
+pub layer HttpExchange.ShardSpoolingAssetsSse(shard_id: u64, limits: ServerLimits, spool_root: str, assets: AssetServer): http.Exchange needs { Routes, RequestScopes, Security, Telemetry, Crypto, Health, SessionStore, SseRuntime, std.sys.Clock, std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        exchange_register_routes_full(mut b, limits, assets)?
+    }
+
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        let _ = shard_id
+        exchange_check_head(meta, req)
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        exchange_handle_inline_spooling_sse(meta, mut req, body, limits, shard_id, spool_root, assets)
+    }
+
+    fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
+        let _ = sse_open_stream(meta, shard_id)
+        exchange_on_send(meta, mut head)
+        let key: RequestKey = RequestKey.for_request(shard_id, meta.conn_id, meta)
+        let _ = RequestScopes.remove(key)
+    }
+
+    fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
+        sse_close_stream(meta, reason)
+        let key: RequestKey = RequestKey.for_request(shard_id, meta.conn_id, meta)
+        let _ = RequestScopes.cancel(key)
+        cleanup_spool_for_request(spool_root, shard_id, meta.conn_id.raw(), meta.request_id)
+        exchange_on_close(meta, reason)
+    }
+}
+
 /// Per-reactor `pkg/http.Exchange` layer translating compiled
 /// `kardio.Routes` route specs and Kardio request/response wrappers to
 /// `pkg/http`. Non-shareable: one instance is provided per reactor/worker

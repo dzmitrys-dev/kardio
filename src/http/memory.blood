@@ -554,3 +554,56 @@ pub layer Http.Memory.Assets(manifest: AssetManifest, root: str): Http needs { R
         memory_call_on_spooling(state, client, method, path, headers, body, default_server_limits(), BODY_SPOOL_ROOT_DEFAULT, assets)
     }
 }
+
+priv fn memory_call_on_sse(
+    state: std.sync.Mutex<MemoryState>,
+    client: TestClient,
+    method: str,
+    path: str,
+    headers: Vec<(str, str)>,
+    body: [u8],
+    limits: ServerLimits,
+) -> TestResponse needs { Routes, Security, Telemetry, Crypto, Health, SessionStore, SseRuntime, std.sys.Clock } {
+    let prepared = memory_prepare_call(state, client, method, path, headers, body)
+    let pair: (http.TestReq, u64) = match prepared {
+        .Ok(v) => v,
+        .Err(err_resp) => return err_resp,
+    }
+    let res: http.TestRes = provide { HttpExchange.ConfiguredSse(limits) } {
+        http.call_exchange(pair.0)
+    }
+    memory_finish_call(state, client.id, res, pair.1)
+}
+
+/// SSE-aware deterministic in-memory `Http` layer: same pipeline as
+/// `Http.Memory` plus Hub-backed SSE descriptor activation on the configured
+/// exchange layer (no sockets or ports). Single-shot `http.call_exchange`
+/// does not invoke live SSE `on_close`; close via the runtime registry or a
+/// dedicated `SseRuntime` test.
+pub layer Http.Memory.Sse(limits: ServerLimits): Http needs { Routes, Security, Telemetry, Crypto, Health, SessionStore, SseRuntime, std.sys.Clock } {
+    let state: std.sync.Mutex<MemoryState> = new_memory_state()
+
+    fn call(method: str, path: str, headers: Vec<(str, str)>, body: [u8]) -> TestResponse {
+        memory_call_on_sse(state, TestClient { id: MEMORY_DEFAULT_CLIENT_ID }, method, path, headers, body, limits)
+    }
+
+    fn client(host: str, https: bool) -> TestClient {
+        state.with { mut s =>
+            if s.clients.len() >= MEMORY_MAX_CLIENTS {
+                return TestClient { id: MEMORY_DEFAULT_CLIENT_ID }
+            }
+            let id: u64 = s.clients.len()
+            s.clients.push(MemoryClient {
+                id,
+                host: host.trim().clone(),
+                https,
+                cookies: [],
+            })
+            TestClient { id }
+        }
+    }
+
+    fn call_client(client: TestClient, method: str, path: str, headers: Vec<(str, str)>, body: [u8]) -> TestResponse {
+        memory_call_on_sse(state, client, method, path, headers, body, limits)
+    }
+}

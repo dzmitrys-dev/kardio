@@ -1,0 +1,582 @@
+namespace kardio
+
+// ---------------------------------------------------------------------------
+// SSE descriptor, framing, Hub-backed adapter and runtime tests (RT-03).
+// All tests are deterministic in-memory: no sockets, ports or wall-clock.
+// Single-shot `http.call_exchange` does not exercise live SSE `on_close`;
+// adapter/runtime lifecycle tests cover open/drain/close/overflow directly.
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Show, Eq, std.Json)
+priv struct StEvent {
+    pub id: u64,
+}
+
+priv fn st_topic(key: str) -> Topic {
+    topic_from_key(key)
+}
+
+priv fn st_bytes(text: str) -> Vec<u8> {
+    std.bytes.of_str(text)
+}
+
+priv fn st_key(conn_id: u64, request_id: u64) -> SseStreamKey {
+    SseStreamKey { conn_id, request_id, start_ns: 1u64 }
+}
+
+priv fn st_meta(conn: u64, request_id: u64) -> http.RequestMeta {
+    http.RequestMeta {
+        request_id,
+        start_ns: 1u64,
+        conn_id: http.ConnId { slot: conn.to_u32(), gen: 1u32 },
+        route_id: 1u32,
+        match_status: 200u16,
+        body_plan: http.BodyPlan.Buffer { max_bytes: Option.Some(0u64) },
+        trace: Option.None,
+        cancelled: false,
+    }
+}
+
+priv fn st_empty_request() -> http.Request {
+    let empty: std.bytes.Bytes = std.bytes.Bytes.new()
+    let sp: std.bytes.Span = std.bytes.Span { off: 0u32, len: 0u32 }
+    let head: http.RequestHead = http.RequestHead {
+        method: http.Method.Get,
+        target: sp,
+        path_len: 0u32,
+        minor: 1u8,
+        headers: sp,
+        header_count: 0u32,
+        content_length: 0u64,
+        chunked: false,
+        keep_alive: false,
+    }
+    http.Request.from_wire(http.WireRequest { head, body: sp, trailers: sp }, move empty)
+}
+
+priv fn st_parse_request(raw: str) -> http.Request {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    rx.push_str(raw)
+    let scan: u64 = 0u64
+    match http.next_request(rx.view_of(), mut scan, rx.len()) {
+        http.Parsed.Whole { req } => http.Request.from_wire(req, move rx),
+        _ => {
+            assert false
+            st_empty_request()
+        },
+    }
+}
+
+test "sse descriptors constructors metadata filters and last event id" {
+    let topic: Topic = st_topic("orders/1/events")
+    let base: Sse<StEvent> = Sse.subscribe(topic, SseFilter.event("tick"))
+    let events: Vec<StEvent> = [StEvent { id: 1u64 }]
+    let with_initial: Sse<StEvent> = Sse.with_initial(move base, move events)
+    let meta: SseEventMeta = sse_event_meta(Option.Some("42"), Option.Some("tick"), Option.Some(1500u64))
+    let stream: Sse<StEvent> = Sse.with_metadata(move with_initial, move meta)
+    let desc: SseDescriptor = sse_descriptor(move stream)
+    assert desc.topic == Option.Some("orders/1/events")
+    assert desc.initial.len() == 1u64
+    assert desc.initial[0].event == "tick"
+    assert desc.initial[0].id == "42"
+    assert desc.initial[0].retry_ms == Option.Some(1500u64)
+    assert desc.initial[0].data == "{\"id\":1}"
+    assert desc.meta.retry == Option.Some(1500u64)
+
+    // Filter is a pure predicate over event fields.
+    let tick_filter: SseFilter = SseFilter.event("tick")
+    let view_tick: SseEventView = SseEventView { topic: "orders/1/events", event: "tick", id: "42", data: "x" }
+    let view_other: SseEventView = SseEventView { topic: "orders/1/events", event: "other", id: "42", data: "x" }
+    assert SseFilter.accepts(tick_filter, view_tick)
+    assert !SseFilter.accepts(tick_filter, view_other)
+    assert SseFilter.accepts(SseFilter.all(), view_other)
+    assert SseFilter.accepts(SseFilter.id("42"), view_tick)
+    assert !SseFilter.accepts(SseFilter.id("7"), view_tick)
+    assert SseFilter.accepts(SseFilter.topic("orders/1/events"), view_tick)
+    assert !SseFilter.accepts(SseFilter.topic("rooms/1"), view_tick)
+    assert SseFilter.accepts(SseFilter.data_contains("x"), view_tick)
+    assert !SseFilter.accepts(SseFilter.data_contains("zzz"), view_tick)
+
+    // Empty descriptor and subscribe-without-initial are valid.
+    let empty: Sse<StEvent> = Sse.empty()
+    let empty_desc: SseDescriptor = sse_descriptor(move empty)
+    assert empty_desc.topic is Option.None
+    assert empty_desc.initial.is_empty()
+    let subscribe_only: Sse<StEvent> = Sse.subscribe(st_topic("feed"), SseFilter.all())
+    let sub_desc: SseDescriptor = sse_descriptor(move subscribe_only)
+    assert sub_desc.initial.is_empty()
+    assert sub_desc.topic == Option.Some("feed")
+
+    // sse_outcome maps a handler return to HttpOutcome.Sse.
+    let out_stream: Sse<StEvent> = Sse.subscribe(st_topic("feed"), SseFilter.all())
+    let outcome: HttpOutcome = sse_outcome(move out_stream)
+    match outcome {
+        HttpOutcome.Sse(desc) => assert desc.topic == Option.Some("feed"),
+        _ => assert false,
+    }
+}
+
+test "sse outcome maps to head config heartbeat and stream key" {
+    let head: http.ResponseHead = sse_response_head()
+    assert head.status == 200u16
+    assert head.content_type() == Option.Some("text/event-stream; charset=utf-8")
+    assert head.header("Cache-Control") is Option.Some(_)
+    assert head.header("X-Accel-Buffering") == Option.Some("no")
+    assert head.header("Vary") == Option.Some("Accept")
+
+    let limits: ServerLimits = default_server_limits()
+    let scfg: http.SseConfig = to_sse_config(limits)
+    assert scfg.heartbeat_ms > 0u64
+    assert scfg.max_queue_bytes > 0u64
+    assert scfg.write_timeout_ms > 0u64
+    let rcfg: SseRuntimeConfig = sse_runtime_config(limits)
+    assert rcfg.heartbeat_ms > 0u64
+    assert rcfg.max_pending_per_connection > 0u64
+    // Explicit zero keeps the documented zero-meaning (heartbeat disabled).
+    let zero_cfg: http.SseConfig = to_sse_config(ServerLimits { sse_heartbeat_ms: 0u64 })
+    assert zero_cfg.heartbeat_ms == 0u64
+
+    let stream: Sse<StEvent> = Sse.subscribe(st_topic("orders/1/events"), SseFilter.all())
+    let outcome: HttpOutcome = sse_outcome(move stream)
+    match outcome_to_http_with_limits(move outcome, limits) {
+        http.Outcome.Sse { head: h, config, flight: _ } => {
+            assert h.status == 200u16
+            assert h.content_type() == Option.Some("text/event-stream; charset=utf-8")
+            assert config.heartbeat_ms > 0u64
+            assert config.max_queue_bytes == limits.sse_max_queue_bytes
+            assert config.write_timeout_ms == limits.write_ms
+        },
+        _ => assert false,
+    }
+    let key: SseStreamKey = sse_stream_key(st_meta(3u64, 9u64))
+    assert key.conn_id == st_meta(3u64, 9u64).conn_id.raw()
+    assert key.request_id == 9u64
+    assert key.start_ns == 1u64
+}
+
+test "last event id reads header and query fallback and strips controls" {
+    let raw: str = "GET /orders/1/events HTTP/1.1\r\nHost: localhost\r\nLast-Event-ID: evt-42\r\n\r\n"
+    let hreq: http.Request = st_parse_request(raw)
+    let kreq: Request = request_from_http(hreq)
+    assert extract_last_event_id(kreq) == Option.Some("evt-42")
+    let raw_q: str = "GET /orders/1/events?last_event_id=evt%2D7 HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    let qreq: http.Request = st_parse_request(raw_q)
+    let kq: Request = request_from_http(qreq)
+    assert extract_last_event_id(kq) == Option.Some("evt-7")
+    let raw_ctl: str = "GET /orders/1/events?last_event_id=a%01b HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    let creq: http.Request = st_parse_request(raw_ctl)
+    let kc: Request = request_from_http(creq)
+    assert extract_last_event_id(kc) == Option.Some("ab")
+    let raw_none: str = "GET /orders/1/events HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    let nreq: http.Request = st_parse_request(raw_none)
+    let kn: Request = request_from_http(nreq)
+    assert extract_last_event_id(kn) is Option.None
+}
+
+test "sse frames sanitize line breaks and control chars and keep utf8" {
+    let frame: SseWireFrame = SseWireFrame {
+        event: "a\r\ndata: forged",
+        id: "1\n2",
+        data: "line1\r\nline2\u{0}evil",
+        retry_ms: Option.Some(1500u64),
+    }
+    let text: str = sse_encode_frame(frame)
+    assert text.starts_with("event: a  data: forged\n")
+    assert text.contains("id: 1 2\n")
+    assert text.contains("retry: 1500\n")
+    assert text.contains("data: line1\ndata: line2evil\n")
+    // No injected second event/id field from the payload.
+    assert !text.contains("\ndata: forged\n")
+    let utf8_frame: SseWireFrame = SseWireFrame {
+        event: "note",
+        id: "",
+        data: "привет\nмир",
+        retry_ms: Option.None,
+    }
+    let utf8_text: str = sse_encode_frame(utf8_frame)
+    assert utf8_text.contains("привет")
+    assert utf8_text.contains("data: мир\n")
+    assert sse_keepalive_frame() == ": keepalive\n\n"
+    assert sse_copy_meta(SseEventMeta { id: Option.Some("a"), event: Option.Some("b"), retry: Option.Some(1u64) }).event == Option.Some("b")
+}
+
+test "sse runtime opens descriptor subscribes hub filters and delivers initial events" {
+    provide { Hub.Memory, SseRuntime.Memory(default_sse_runtime_config()), std.sys.Clock.Fixed } {
+        let topic: Topic = st_topic("orders/9/events")
+        let conn: ConnectionKey = ConnectionKey.new(1u64, 101u64)
+        let base: Sse<StEvent> = Sse.subscribe(topic, SseFilter.event("tick"))
+        let events: Vec<StEvent> = [StEvent { id: 5u64 }]
+        let stream: Sse<StEvent> = Sse.with_initial(move base, move events)
+        let desc: SseDescriptor = sse_descriptor(move stream)
+        let key: SseStreamKey = st_key(101u64, 1u64)
+        let opened: SseOpenResult = SseRuntime.open_descriptor(key, conn, desc)
+        assert opened == SseOpenResult.Opened
+        assert SseRuntime.active_count() == 1u64
+        assert SseRuntime.is_connection_active(conn)
+        assert Hub.subscription_count(topic) == 1u64
+
+        // Broadcasts flow through Hub: matching filter event accepted, other dropped.
+        assert Hub.broadcast_message(topic, hub_message_event("other", st_bytes("skip")))? == 1u64
+        assert Hub.broadcast_message(topic, hub_message_event("tick", st_bytes("hello")))? == 1u64
+        let batch: SseDrainBatch = SseRuntime.adapter_drain(1u64)
+        assert batch.deliveries.len() == 2u64
+        assert batch.deliveries[0].frame.data == "{\"id\":5}"
+        assert batch.deliveries[1].frame.event == "tick"
+        assert batch.deliveries[1].frame.data == "hello"
+        assert batch.overflows.is_empty()
+        // Empty queue after drain.
+        assert SseRuntime.queue_len(conn) == 0u64
+        // Shard isolation: shard 2 drain sees nothing.
+        assert SseRuntime.adapter_drain(2u64).deliveries.is_empty()
+    }
+}
+
+test "sse adapter subscribe publish push unsubscribe and close cleanup" {
+    provide { Hub.Memory, SseRuntime.Memory(default_sse_runtime_config()), HubSseHub(1u64), std.sys.Clock.Fixed } {
+        let conn_id: http.ConnId = http.ConnId { slot: 12u32, gen: 1u32 }
+        assert http.SseHub.is_active()
+        assert http.SseHub.subscribe(conn_id, "rooms/1")
+        assert http.SseHub.subscribe(conn_id, "rooms/1")
+        assert http.SseHub.subscriber_count("rooms/1") == 1u64
+        let accepted: u64 = http.SseHub.publish("rooms/1", http.SseFrame { event: "msg", id: "1", data: "a" })
+        assert accepted == 1u64
+        assert http.SseHub.push_to(conn_id, http.SseFrame { event: "", id: "", data: "b" })
+        let deliveries: Vec<http.SseDelivery> = http.SseHub.drain_pending()
+        assert deliveries.len() == 2u64
+        assert deliveries[0].conn.raw() == conn_id.raw()
+        assert deliveries[1].conn.raw() == conn_id.raw()
+        // Direct push_to frame drains before the Hub subscription queue.
+        assert deliveries[0].frame.data == "b"
+        assert deliveries[1].frame.event == "msg"
+        assert deliveries[1].frame.data == "a"
+        // Invalid topic strings are rejected by the typed topic parser.
+        assert !http.SseHub.subscribe(conn_id, "rooms/*")
+        assert http.SseHub.publish("rooms/*", http.SseFrame.data("x")) == 0u64
+        // Unsubscribe stops deliveries.
+        http.SseHub.unsubscribe(conn_id, "rooms/1")
+        assert http.SseHub.subscriber_count("rooms/1") == 0u64
+        assert http.SseHub.publish("rooms/1", http.SseFrame.data("c")) == 0u64
+        http.SseHub.unsubscribe_all(conn_id)
+        assert SseRuntime.active_count() == 0u64
+        // Single-reactor ownership contract (claim/release) is honored by the
+        // Hub-backed adapter; another reactor cannot steal the shard hub.
+        assert http.SseHub.claim_reactor(10u64, http.OffloadWake.none())
+        assert !http.SseHub.claim_reactor(11u64, http.OffloadWake.none())
+        http.SseHub.release_reactor(10u64)
+        assert http.SseHub.claim_reactor(11u64, http.OffloadWake.none())
+        http.SseHub.release_reactor(11u64)
+    }
+    // Two shards sharing one Hub registry never collide on equal ConnId values.
+    provide { Hub.Memory, SseRuntime.Memory(default_sse_runtime_config()) } {
+        let topic: Topic = st_topic("rooms/shared")
+        let c1: ConnectionKey = ConnectionKey.new(1u64, 5u64)
+        let c2: ConnectionKey = ConnectionKey.new(2u64, 5u64)
+        assert SseRuntime.adapter_subscribe(c1, topic)
+        assert SseRuntime.adapter_subscribe(c2, topic)
+        assert SseRuntime.adapter_subscriber_count(topic) == 2u64
+        assert SseRuntime.adapter_publish(topic, SseWireFrame { event: "msg", id: "", data: "x", retry_ms: Option.None }) == 2u64
+        let b1: SseDrainBatch = SseRuntime.adapter_drain(1u64)
+        let b2: SseDrainBatch = SseRuntime.adapter_drain(2u64)
+        assert b1.deliveries.len() == 1u64
+        assert b2.deliveries.len() == 1u64
+        assert b1.deliveries[0].connection == c1
+        assert b2.deliveries[0].connection == c2
+        assert SseRuntime.close_connection(c1)
+        assert !SseRuntime.is_connection_active(c1)
+        assert SseRuntime.is_connection_active(c2)
+    }
+}
+
+test "sse slow consumer queue caps overflow with typed overflow close reason" {
+    let cfg: SseRuntimeConfig = SseRuntimeConfig {
+        max_pending_per_connection: 2u64,
+        max_pending_bytes: 4u64,
+        max_message_bytes: 2u64,
+        max_topics_per_connection: 2u64,
+        heartbeat_ms: 1000u64,
+        write_timeout_ms: 1000u64,
+    }
+    provide { Hub.Memory, SseRuntime.Memory(cfg), std.sys.Clock.Fixed } {
+        let conn: ConnectionKey = ConnectionKey.new(1u64, 77u64)
+        let desc: SseDescriptor = sse_descriptor(Sse.empty<StEvent>())
+        let key: SseStreamKey = st_key(77u64, 1u64)
+        assert SseRuntime.open_descriptor(key, conn, desc) == SseOpenResult.Opened
+        assert SseRuntime.adapter_push_to(conn, SseWireFrame { event: "", id: "", data: "a", retry_ms: Option.None })
+        assert SseRuntime.adapter_push_to(conn, SseWireFrame { event: "", id: "", data: "b", retry_ms: Option.None })
+        assert SseRuntime.queue_len(conn) == 2u64
+        // Third frame exceeds the pending count cap: slow consumer overflows.
+        assert !SseRuntime.adapter_push_to(conn, SseWireFrame { event: "", id: "", data: "c", retry_ms: Option.None })
+        let batch: SseDrainBatch = SseRuntime.adapter_drain(1u64)
+        assert batch.deliveries.is_empty()
+        assert batch.overflows.len() == 1u64
+        assert batch.overflows[0].connection == conn
+        assert batch.overflows[0].reason == sse_overflow_close_reason()
+        assert batch.overflows[0].reason == http.StreamCloseReason.Overflow
+        assert !SseRuntime.is_connection_active(conn)
+        // Oversized direct frames are rejected without queueing.
+        assert SseRuntime.open_descriptor(st_key(78u64, 2u64), ConnectionKey.new(1u64, 78u64), sse_descriptor(Sse.empty<StEvent>())) == SseOpenResult.Opened
+        assert !SseRuntime.adapter_push_to(ConnectionKey.new(1u64, 78u64), SseWireFrame { event: "", id: "", data: "toolong", retry_ms: Option.None })
+        assert SseRuntime.adapter_publish(st_topic("oversized"), SseWireFrame { event: "", id: "", data: "toolong", retry_ms: Option.None }) == 0u64
+    }
+    // Hub-level per-subscription overflow also surfaces as Overflow close.
+    let hub_cfg: HubConfig = HubConfig {
+        max_pending_per_subscription: 1u64,
+        max_queue_bytes: 1024u64,
+        max_message_bytes: 64u64,
+        max_topics: 8u64,
+        max_subscribers_per_topic: 8u64,
+        max_topics_per_connection: 4u64,
+    }
+    provide { Hub.MemoryBounded(hub_cfg), SseRuntime.Memory(default_sse_runtime_config()), std.sys.Clock.Fixed } {
+        let conn: ConnectionKey = ConnectionKey.new(1u64, 88u64)
+        let topic: Topic = st_topic("slow/room")
+        assert SseRuntime.adapter_subscribe(conn, topic)
+        assert SseRuntime.adapter_publish(topic, SseWireFrame { event: "", id: "", data: "1", retry_ms: Option.None }) == 1u64
+        assert SseRuntime.adapter_publish(topic, SseWireFrame { event: "", id: "", data: "2", retry_ms: Option.None }) == 0u64
+        let batch: SseDrainBatch = SseRuntime.adapter_drain(1u64)
+        assert batch.overflows.len() == 1u64
+        assert batch.overflows[0].reason == http.StreamCloseReason.Overflow
+        assert !SseRuntime.is_connection_active(conn)
+    }
+}
+
+test "sse drain signals typed server draining event stops new subscriptions and force closes" {
+    provide { Hub.Memory, SseRuntime.Memory(default_sse_runtime_config()), std.sys.Clock.Fixed } {
+        let conn: ConnectionKey = ConnectionKey.new(1u64, 55u64)
+        let key: SseStreamKey = st_key(55u64, 1u64)
+        let stream: Sse<StEvent> = Sse.subscribe(st_topic("orders/5/events"), SseFilter.all())
+        let events: Vec<StEvent> = [StEvent { id: 1u64 }]
+        let with_init: Sse<StEvent> = Sse.with_initial(move stream, move events)
+        let desc: SseDescriptor = sse_descriptor(move with_init)
+        assert SseRuntime.open_descriptor(key, conn, desc) == SseOpenResult.Opened
+        assert SseRuntime.begin_drain() == 1u64
+        assert SseRuntime.is_draining()
+        // New subscriptions/open are rejected during drain.
+        assert !SseRuntime.adapter_subscribe(ConnectionKey.new(1u64, 56u64), st_topic("orders/5/events"))
+        let desc2: SseDescriptor = sse_descriptor(Sse.empty<StEvent>())
+        assert SseRuntime.open_descriptor(st_key(56u64, 2u64), ConnectionKey.new(1u64, 56u64), desc2) == SseOpenResult.Draining
+        let batch: SseDrainBatch = SseRuntime.adapter_drain(1u64)
+        assert batch.deliveries.len() == 2u64
+        assert batch.deliveries[0].frame.data == "{\"id\":1}"
+        assert batch.deliveries[1].frame.event == SSE_DRAIN_EVENT
+        assert batch.deliveries[1].frame.data.contains("server_draining")
+        assert batch.deliveries[1].frame.data.contains("reconnect")
+        assert batch.deliveries[1].frame.retry_ms == Option.Some(SSE_DRAIN_RETRY_MS)
+        // DrainHooks layer delegates on_drain/on_force_close to the runtime.
+        assert SseRuntime.force_close() == 1u64
+        assert SseRuntime.active_count() == 0u64
+    }
+    provide { Hub.Memory, SseRuntime.Memory(default_sse_runtime_config()), SseDrainHooks, std.sys.Clock.Fixed } {
+        let conn: ConnectionKey = ConnectionKey.new(1u64, 65u64)
+        let desc: SseDescriptor = sse_descriptor(Sse.empty<StEvent>())
+        assert SseRuntime.open_descriptor(st_key(65u64, 1u64), conn, desc) == SseOpenResult.Opened
+        DrainHooks.on_drain()
+        assert SseRuntime.is_draining()
+        DrainHooks.on_force_close()
+        assert SseRuntime.active_count() == 0u64
+    }
+}
+
+test "sse open and close helpers activate staged descriptor emit telemetry and clean up" {
+    provide { Hub.Memory, SseRuntime.Memory(default_sse_runtime_config()), Telemetry.Memory, std.sys.Clock.Fixed } {
+        let meta: http.RequestMeta = st_meta(4u64, 12u64)
+        let conn: ConnectionKey = ConnectionKey.new(1u64, meta.conn_id.raw())
+        let key: SseStreamKey = sse_stream_key(meta)
+        let stream: Sse<StEvent> = Sse.subscribe(st_topic("orders/4/events"), SseFilter.all())
+        let desc: SseDescriptor = sse_descriptor(move stream)
+        SseRuntime.stage(key, desc)
+        assert SseRuntime.has_staged(key)
+        assert sse_open_stream(meta, 1u64)
+        assert SseRuntime.is_connection_active(conn)
+        let snap_open: TelemetrySnapshot = Telemetry.snapshot()
+        assert snap_open.events.len() >= 1u64
+        assert snap_open.events[0].name == "stream_open"
+        sse_close_stream(meta, http.StreamCloseReason.PeerClosed)
+        assert !SseRuntime.is_connection_active(conn)
+        let snap_close: TelemetrySnapshot = Telemetry.snapshot()
+        assert snap_close.events.len() >= 2u64
+        assert snap_close.events[1].name == "stream_close"
+        assert snap_close.events[1].fields.len() >= 4u64
+        assert Telemetry.counters().len() == 2u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Handshake middleware, in-memory stream-open dispatch and idle/close tests.
+// ---------------------------------------------------------------------------
+
+priv fn st_make_stream(id: u64, last: Option<str>) -> HttpOutcome {
+    let topic: Topic = st_topic("orders/1/events")
+    let base: Sse<StEvent> = Sse.subscribe(topic, SseFilter.all())
+    let ev_id: u64 = match last {
+        .Some(v) => if v == "evt-9" { 99u64 } else { id },
+        .None => id,
+    }
+    let events: Vec<StEvent> = [StEvent { id: ev_id }]
+    let with_init: Sse<StEvent> = Sse.with_initial(move base, move events)
+    let meta: SseEventMeta = sse_event_meta(Option.None, Option.Some("snapshot"), Option.None)
+    let stream: Sse<StEvent> = Sse.with_metadata(move with_init, move meta)
+    sse_outcome(move stream)
+}
+
+priv layer StSseRoutes: Routes {
+    fn route_specs() -> Vec<RouteSpec> {
+        [
+            RouteSpec { id: 1u64, method: "GET", kind: RouteKind.Sse, path: "/orders/:id/events", pattern: "/orders/{id}/events", handler: "order_events", middleware: [], limits: RouteLimits {} },
+            RouteSpec { id: 2u64, method: "GET", kind: RouteKind.Sse, path: "/empty/events", pattern: "/empty/events", handler: "empty_events", middleware: [], limits: RouteLimits {} },
+        ]
+    }
+
+    fn dispatch(route_id: u64, req: Request, _body: BodyState) -> HttpOutcome {
+        match route_id {
+            1u64 => {
+                let id: u64 = extract_path_u64(req, "id") ?? 1u64
+                let last: Option<str> = extract_last_event_id(req)
+                st_make_stream(id, last)
+            },
+            2u64 => {
+                let empty: Sse<StEvent> = Sse.empty()
+                sse_outcome(move empty)
+            },
+            _ => HttpOutcome.Reply(Response.problem(404u16, "not_found", "Not Found", "route not found")),
+        }
+    }
+}
+
+priv fn st_counting_mw(req: Request, next: Next) -> HttpOutcome {
+    let out: HttpOutcome = next.run(req)
+    match out {
+        HttpOutcome.Sse(desc) => {
+            let extra: Vec<(str, str)> = [("X-Runs", "1")]
+            HttpOutcome.Sse(sse_descriptor_with_headers(move desc, move extra))
+        },
+        other => other,
+    }
+}
+
+priv fn st_deny_mw(req: Request, next: Next) -> HttpOutcome {
+    let _ = req
+    let _ = next
+    HttpOutcome.Reply(Response.problem(403u16, "forbidden", "Forbidden", "denied by middleware"))
+}
+
+priv fn st_allow_terminal(req: view Request, mut slot: HttpOutcome) {
+    let _ = req
+    let s: Sse<StEvent> = Sse.subscribe(st_topic("orders/3/events"), SseFilter.all())
+    let events: Vec<StEvent> = [StEvent { id: 3u64 }]
+    let with_init: Sse<StEvent> = Sse.with_initial(move s, move events)
+    let desc: SseDescriptor = sse_descriptor(move with_init)
+    slot = HttpOutcome.Sse(move desc)
+}
+
+priv fn st_allow_chain(req: view Request, mut slot: HttpOutcome) {
+    let next: Next = Next.from_advance(st_allow_terminal)
+    slot = st_counting_mw(req, next)
+}
+
+priv fn st_deny_chain(req: view Request, mut slot: HttpOutcome) {
+    let next: Next = Next.from_advance(st_allow_terminal)
+    slot = st_deny_mw(req, next)
+}
+
+test "sse handshake middleware runs once rejects before open and allows descriptor" {
+    provide { Hub.Memory, SseRuntime.Memory(default_sse_runtime_config()), std.sys.Clock.Fixed } {
+        let raw: str = "GET /orders/3/events HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        let hreq: http.Request = st_parse_request(raw)
+        let kreq: Request = request_from_http(hreq)
+        let denied: HttpOutcome = run_handshake_middleware(kreq, Next.from_advance(st_deny_chain))
+        match denied {
+            HttpOutcome.Reply(res) => {
+                assert res.status == 403u16
+                assert res.content_type == "application/problem+json"
+                let body_text: str = match res.body {
+                    ResponseBody.Text(t) => t,
+                    _ => "",
+                }
+                assert body_text.contains("forbidden")
+            },
+            _ => assert false,
+        }
+        assert SseRuntime.active_count() == 0u64
+        // Allowed handshake runs the middleware chain exactly once (one header
+        // mark) and returns the typed descriptor; the stream is not opened
+        // until on_send.
+        let allowed: HttpOutcome = run_handshake_middleware(kreq, Next.from_advance(st_allow_chain))
+        match allowed {
+            HttpOutcome.Sse(desc) => {
+                assert desc.initial.len() == 1u64
+                assert desc.headers.len() == 1u64
+                assert desc.headers[0].0 == "X-Runs"
+            },
+            _ => assert false,
+        }
+        assert SseRuntime.active_count() == 0u64
+    }
+}
+
+test "sse stream route dispatches through memory exchange subscribes hub and drains framed events" {
+    provide {
+        StSseRoutes,
+        SessionStore.Memory,
+        Crypto.Memory,
+        Security.Default,
+        Telemetry.Memory,
+        Health.Memory,
+        Hub.Memory,
+        SseRuntime.Memory(default_sse_runtime_config()),
+        Http.Memory.Sse(default_server_limits()),
+        std.sys.Clock.Fixed,
+    } {
+        let res: TestResponse = Http.call("GET", "/orders/1/events", [("Last-Event-ID", "evt-9")], b"")
+        assert res.status == 200u16
+        match TestResponse.header(res, "content-type") {
+            .Some(v) => assert v.contains("text/event-stream"),
+            .None => assert false,
+        }
+        let conns: Vec<ConnectionKey> = SseRuntime.active_connections()
+        assert conns.len() == 1u64
+        let conn: ConnectionKey = conns[0]
+        let topic: Topic = st_topic("orders/1/events")
+        assert Hub.subscription_count(topic) == 1u64
+        let batch: SseDrainBatch = SseRuntime.adapter_drain(0u64)
+        assert batch.deliveries.len() == 1u64
+        assert batch.deliveries[0].frame.event == "snapshot"
+        assert batch.deliveries[0].frame.data == "{\"id\":99}"
+        // The handler returned once; the idle stream keeps only lightweight
+        // runtime/Hub state outside the request worker and receives broadcasts.
+        assert Hub.broadcast_message(topic, hub_message_event("tick", st_bytes("payload")))? == 1u64
+        let batch2: SseDrainBatch = SseRuntime.adapter_drain(0u64)
+        assert batch2.deliveries.len() == 1u64
+        assert batch2.deliveries[0].frame.event == "tick"
+        assert batch2.deliveries[0].frame.data == "payload"
+        assert sse_encode_frame(batch2.deliveries[0].frame) == "event: tick\ndata: payload\n\n"
+        // Explicit close cleanup (what Exchange.on_close calls in the runtime).
+        assert SseRuntime.close_connection(conn)
+        assert Hub.subscription_count(topic) == 0u64
+        assert !SseRuntime.is_connection_active(conn)
+    }
+}
+
+test "sse empty descriptor route is valid and opens with no subscription" {
+    provide {
+        StSseRoutes,
+        SessionStore.Memory,
+        Crypto.Memory,
+        Security.Default,
+        Telemetry.Memory,
+        Health.Memory,
+        Hub.Memory,
+        SseRuntime.Memory(default_sse_runtime_config()),
+        Http.Memory.Sse(default_server_limits()),
+        std.sys.Clock.Fixed,
+    } {
+        let res: TestResponse = Http.call("GET", "/empty/events", [], b"")
+        assert res.status == 200u16
+        assert SseRuntime.active_count() == 1u64
+        let conns: Vec<ConnectionKey> = SseRuntime.active_connections()
+        assert conns.len() == 1u64
+        let batch: SseDrainBatch = SseRuntime.adapter_drain(0u64)
+        assert batch.deliveries.is_empty()
+        assert Hub.subscription_total() == 0u64
+    }
+}

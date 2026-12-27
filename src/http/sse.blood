@@ -1,0 +1,1598 @@
+namespace kardio
+
+// ---------------------------------------------------------------------------
+// First-class typed SSE routes (RT-03; D-16, D-22, D-08).
+//
+// A stream handler returns `kardio.Sse<Event>`: a typed descriptor built from
+// explicit constructors (`Sse.subscribe(topic, filter)`, `Sse.with_initial`,
+// `Sse.with_metadata`). The handler returns once; the descriptor maps to
+// `http.Outcome.Sse` with an SSE head, explicit positive heartbeat from
+// `[server.limits]` and bounded queue/write limits. The Hub-backed
+// `http.SseHub` adapter (`HubSseHub`) subscribes through the shareable
+// `kardio.Hub` registry keyed per `(shard_id, conn_id)`, filters/encodes frames
+// and drains bounded per-connection deliveries. `Exchange.on_close` releases
+// the descriptor/subscription; drain queues a typed server-draining event and
+// stops new subscriptions. Phase 2 implements wire semantics only (durable
+// replay/outbox is Phase 9).
+// ---------------------------------------------------------------------------
+
+/// Default SSE event name emitted by an event without a name.
+pub const SSE_DEFAULT_EVENT: str = "message"
+/// Typed server-draining close/reconnect event name (D-22).
+pub const SSE_DRAIN_EVENT: str = "kardio.server_draining"
+/// Deterministic data payload for the server-draining event.
+pub const SSE_DRAIN_DATA: str = "{\"reason\":\"server_draining\",\"reconnect\":true}"
+/// Reconnect delay hint (ms) carried by the server-draining event.
+pub const SSE_DRAIN_RETRY_MS: u64 = 1_000u64
+/// Maximum bytes accepted for a `Last-Event-ID` value.
+pub const SSE_LAST_EVENT_ID_MAX: u64 = 256u64
+/// Maximum bytes for one framed SSE message (default message limit).
+pub const SSE_MAX_MESSAGE_BYTES: u64 = HUB_DEFAULT_MAX_MESSAGE_BYTES
+
+// ---------------------------------------------------------------------------
+// Typed constructors and filters.
+// ---------------------------------------------------------------------------
+
+/// Typed SSE stream descriptor returned by a stream handler (`kardio.Sse<Event>`).
+/// `topic` is the generated typed topic to subscribe to (`None` = empty
+/// stream descriptor with no hub subscription), `filter` filters future hub
+/// events, `initial` holds optional snapshot events serialized before live
+/// events, and `meta` carries optional id/event/retry metadata. The handler
+/// returns this once; the runtime owns the live stream outside the worker.
+pub struct Sse<Event> {
+    pub topic: Option<Topic>,
+    pub filter: SseFilter,
+    pub initial: Vec<Event>,
+    pub meta: SseEventMeta,
+}
+
+
+/// Accept-all filter constructor.
+pub fn SseFilter.all() -> SseFilter {
+    SseFilter { kind: SseFilterKind.All, value: "" }
+}
+
+/// Filter matching events whose SSE `event` name equals `name`.
+pub fn SseFilter.event(name: str) -> SseFilter {
+    SseFilter { kind: SseFilterKind.Event, value: name.clone() }
+}
+
+/// Filter matching events whose SSE `id` equals `value`.
+pub fn SseFilter.id(value: str) -> SseFilter {
+    SseFilter { kind: SseFilterKind.Id, value: value.clone() }
+}
+
+/// Filter matching events published on topic key `value`.
+pub fn SseFilter.topic(value: str) -> SseFilter {
+    SseFilter { kind: SseFilterKind.Topic, value: value.clone() }
+}
+
+/// Filter matching events whose data contains `needle`.
+pub fn SseFilter.data_contains(needle: str) -> SseFilter {
+    SseFilter { kind: SseFilterKind.DataContains, value: needle.clone() }
+}
+
+/// Copies a filter (owned value string).
+pub fn sse_copy_filter(filter: SseFilter) -> SseFilter {
+    SseFilter { kind: filter.kind, value: filter.value.clone() }
+}
+
+/// Pure predicate: whether `filter` accepts `view`.
+pub fn SseFilter.accepts(filter: SseFilter, view: SseEventView) -> bool {
+    match filter.kind {
+        SseFilterKind.All => true,
+        SseFilterKind.Event => view.event == filter.value,
+        SseFilterKind.Id => view.id == filter.value,
+        SseFilterKind.Topic => view.topic == filter.value,
+        SseFilterKind.DataContains => view.data.contains(filter.value),
+    }
+}
+
+/// Stream descriptor subscribing to generated `topic` (`None` topic is an
+/// empty descriptor that still opens and waits for future events), with an
+/// explicit filter and no initial events.
+pub fn Sse.subscribe<Event>(topic: Topic, filter: SseFilter) -> Sse<Event> {
+    Sse {
+        topic: Option.Some(topic_from_key(Topic.name(topic))),
+        filter: sse_copy_filter(filter),
+        initial: [],
+        meta: SseEventMeta {},
+    }
+}
+
+/// Empty stream descriptor (valid: no topic subscription, no initial events).
+pub fn Sse.empty<Event>() -> Sse<Event> {
+    Sse { topic: Option.None, filter: SseFilter.all(), initial: [], meta: SseEventMeta {} }
+}
+
+/// Returns `stream` carrying `events` as initial/snapshot events serialized
+/// before any live hub event.
+pub fn Sse.with_initial<Event>(move stream: Sse<Event>, move events: Vec<Event>) -> Sse<Event> {
+    let Sse { topic, filter, initial: _, meta } = move stream
+    Sse { topic, filter, initial: move events, meta }
+}
+
+/// Returns `stream` carrying optional SSE `id`/`event`/`retry` metadata.
+pub fn Sse.with_metadata<Event>(move stream: Sse<Event>, move meta: SseEventMeta) -> Sse<Event> {
+    let Sse { topic, filter, initial, meta: _ } = move stream
+    Sse { topic, filter, initial, meta: move meta }
+}
+
+/// Builds explicit SSE event metadata.
+pub fn sse_event_meta(id: Option<str>, event: Option<str>, retry: Option<u64>) -> SseEventMeta {
+    SseEventMeta { id: sse_opt_str_copy(id), event: sse_opt_str_copy(event), retry }
+}
+
+// ---------------------------------------------------------------------------
+// Runtime descriptor and framing helpers.
+// ---------------------------------------------------------------------------
+
+/// One SSE wire frame (sanitized text ready for `http.write_sse_event`).
+@derive(Show, Eq)
+pub struct SseWireFrame {
+    pub event: str,
+    pub id: str,
+    pub data: str,
+    pub retry_ms: Option<u64>,
+}
+
+/// Non-generic runtime descriptor produced from `kardio.Sse<Event>`.
+pub struct SseDescriptor {
+    pub topic: Option<str>,
+    pub filter: SseFilter,
+    pub initial: Vec<SseWireFrame>,
+    pub meta: SseEventMeta,
+    pub headers: Vec<(str, str)>,
+}
+
+priv fn sse_opt_str_copy(value: Option<str>) -> Option<str> {
+    match value {
+        .Some(v) => Option.Some(v.clone()),
+        .None => Option.None,
+    }
+}
+
+/// Copies `SseEventMeta` (owned strings).
+pub fn sse_copy_meta(meta: SseEventMeta) -> SseEventMeta {
+    SseEventMeta {
+        id: sse_opt_str_copy(meta.id),
+        event: sse_opt_str_copy(meta.event),
+        retry: meta.retry,
+    }
+}
+
+/// Copies one wire frame.
+pub fn sse_copy_frame(frame: SseWireFrame) -> SseWireFrame {
+    SseWireFrame {
+        event: frame.event.clone(),
+        id: frame.id.clone(),
+        data: frame.data.clone(),
+        retry_ms: frame.retry_ms,
+    }
+}
+
+/// Copies a runtime descriptor (used when staging and returning outcomes).
+pub fn sse_copy_descriptor(desc: SseDescriptor) -> SseDescriptor {
+    let initial: Vec<SseWireFrame> = []
+    for frame in desc.initial {
+        initial.push(sse_copy_frame(frame))
+    }
+    let headers: Vec<(str, str)> = []
+    for pair in desc.headers {
+        headers.push((pair.0.clone(), pair.1.clone()))
+    }
+    SseDescriptor {
+        topic: sse_opt_str_copy(desc.topic),
+        filter: sse_copy_filter(desc.filter),
+        initial: move initial,
+        meta: sse_copy_meta(desc.meta),
+        headers: move headers,
+    }
+}
+
+/// Converts a typed `kardio.Sse<Event>` handler result into the runtime
+/// descriptor: serializes initial events once, carries metadata and leaves
+/// the live stream to the reactor/Hub.
+pub fn sse_descriptor<Event: std.Json>(move stream: Sse<Event>) -> SseDescriptor {
+    let Sse { topic, filter, initial, meta } = move stream
+    let topic_key: Option<str> = match topic {
+        .Some(t) => Option.Some(Topic.name(t)),
+        .None => Option.None,
+    }
+    let frames: Vec<SseWireFrame> = []
+    for ev in move initial {
+        let data: str = std.json.encode(ev)
+        frames.push(SseWireFrame {
+            event: match meta.event {
+                .Some(name) => name.clone(),
+                .None => "",
+            },
+            id: match meta.id {
+                .Some(value) => value.clone(),
+                .None => "",
+            },
+            data: move data,
+            retry_ms: meta.retry,
+        })
+    }
+    SseDescriptor {
+        topic: move topic_key,
+        filter,
+        initial: move frames,
+        meta,
+        headers: [],
+    }
+}
+
+/// Maps a stream handler result to an `HttpOutcome.Sse` descriptor outcome.
+pub fn sse_outcome<Event: std.Json>(move stream: Sse<Event>) -> HttpOutcome {
+    HttpOutcome.Sse(sse_descriptor(move stream))
+}
+
+/// Appends extra response headers (session cookie, CORS, etc.) to a descriptor.
+pub fn sse_descriptor_with_headers(move desc: SseDescriptor, move extra: Vec<(str, str)>) -> SseDescriptor {
+    let SseDescriptor { topic, filter, initial, meta, headers } = move desc
+    let all: Vec<(str, str)> = headers
+    for pair in move extra {
+        all.push(pair)
+    }
+    SseDescriptor { topic, filter, initial, meta, headers: move all }
+}
+
+/// Builds the SSE response head: status 200, `text/event-stream`,
+/// `Cache-Control: no-cache, no-transform`, `X-Accel-Buffering: no`,
+/// `Vary: Accept`. pkg/http normalizes conflicting framing headers when the
+/// stream starts (`SseWriter.from_response` keeps `Vary` and rewrites the
+/// canonical SSE control headers).
+pub fn sse_response_head() -> http.ResponseHead {
+    let head: http.ResponseHead = http.ResponseHead.sse()
+    head.headers.set("Cache-Control", "no-cache, no-transform") ?? ()
+    head.headers.set("X-Accel-Buffering", "no") ?? ()
+    head.headers.set("Vary", "Accept") ?? ()
+    let _ = head
+    head
+}
+
+/// SSE head with descriptor-specific headers (Set-Cookie, CORS, security).
+pub fn sse_response_head_with_headers(headers: Vec<(str, str)>) -> http.ResponseHead {
+    let head: http.ResponseHead = sse_response_head()
+    for pair in headers {
+        head.headers.set(pair.0, pair.1) ?? ()
+    }
+    head
+}
+
+/// Converts a descriptor outcome to `pkg/http` `Outcome.Sse` using the
+/// resolved server limits for bounded queues and positive heartbeat.
+pub fn sse_outcome_to_http(move desc: SseDescriptor, limits: ServerLimits) -> http.Outcome {
+    let SseDescriptor { topic: _, filter: _, initial: _, meta: _, headers } = move desc
+    let head: http.ResponseHead = sse_response_head_with_headers(headers)
+    let config: http.SseConfig = to_sse_config(limits)
+    http.Outcome.Sse { head: move head, config, flight: http.FlightId.new(0u64) }
+}
+
+/// Configuration for the runtime SSE connection registry and adapter.
+@derive(Copy, Show, Eq)
+pub struct SseRuntimeConfig {
+    pub max_pending_per_connection: u64 = SSE_HUB_MAX_PENDING_PER_CONN,
+    pub max_pending_bytes: u64 = LIMITS_DEFAULT_SSE_MAX_QUEUE_BYTES,
+    pub max_message_bytes: u64 = SSE_MAX_MESSAGE_BYTES,
+    pub max_topics_per_connection: u64 = SSE_HUB_MAX_TOPICS_PER_CONN,
+    pub heartbeat_ms: u64 = LIMITS_DEFAULT_SSE_HEARTBEAT_MS,
+    pub write_timeout_ms: u64 = LIMITS_DEFAULT_WRITE_MS,
+}
+
+/// Default runtime SSE configuration (matches server limit defaults).
+pub fn default_sse_runtime_config() -> SseRuntimeConfig {
+    SseRuntimeConfig {}
+}
+
+/// Maps `[server.limits]` into the runtime SSE configuration.
+pub fn sse_runtime_config(limits: ServerLimits) -> SseRuntimeConfig {
+    SseRuntimeConfig {
+        max_pending_per_connection: SSE_HUB_MAX_PENDING_PER_CONN,
+        max_pending_bytes: limits.sse_max_queue_bytes,
+        max_message_bytes: limits.sse_max_queue_bytes,
+        max_topics_per_connection: SSE_HUB_MAX_TOPICS_PER_CONN,
+        heartbeat_ms: limits.sse_heartbeat_ms,
+        write_timeout_ms: limits.write_ms,
+    }
+}
+
+/// Typed server-draining frame (queued on drain before streams are closed).
+pub fn sse_draining_frame() -> SseWireFrame {
+    SseWireFrame {
+        event: SSE_DRAIN_EVENT,
+        id: "",
+        data: SSE_DRAIN_DATA,
+        retry_ms: Option.Some(SSE_DRAIN_RETRY_MS),
+    }
+}
+
+/// Deterministic keepalive comment frame (matches `http.sse_keepalive`).
+pub fn sse_keepalive_frame() -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    http.sse_keepalive(mut out)
+    std.text.from_utf8_slice(out.view_of()) ?? ": keepalive\n\n"
+}
+
+/// Byte length of a frame's event/id/data fields used for queue/message caps.
+pub fn sse_frame_bytes(frame: SseWireFrame) -> u64 {
+    frame.data.len() + frame.event.len() + frame.id.len()
+}
+
+priv fn sse_next_boundary(s: str, pos: u64) -> u64 {
+    let n: u64 = s.len()
+    loop (b: u64 = pos + 1u64) {
+        if b >= n {
+            break n
+        }
+        if s.is_char_boundary(b) {
+            break b
+        }
+        continue(b + 1u64)
+    }
+}
+
+/// Sanitizes a single SSE field (`event`/`id`): CR/LF/tab become spaces and
+/// C0/DEL control bytes are removed, so no value can inject another SSE field
+/// or frame line.
+pub fn sse_sanitize_field(raw: str) -> str {
+    let out: str = ""
+    let at: u64 = 0
+    while at < raw.len() {
+        let b: u8 = raw.byte(at)
+        if b == 13u8 || b == 10u8 || b == 9u8 {
+            out.push(" ")
+            at += 1u64
+        } else if b < 0x20u8 || b == 0x7fu8 {
+            at += 1u64
+        } else {
+            let next: u64 = sse_next_boundary(raw, at)
+            out.push(raw[at..next].clone())
+            at = next
+        }
+    }
+    out
+}
+
+/// Sanitizes SSE `data` text: preserves CR/LF (framed as separate `data:`
+/// lines by `http.write_sse_event`), turns tabs into spaces and drops other
+/// control characters. Input is valid UTF-8 text; output stays valid UTF-8.
+pub fn sse_sanitize_data(raw: str) -> str {
+    let out: str = ""
+    let at: u64 = 0
+    while at < raw.len() {
+        let b: u8 = raw.byte(at)
+        if b == 10u8 {
+            out.push("\n")
+            at += 1u64
+        } else if b == 13u8 {
+            out.push("\r")
+            at += 1u64
+        } else if b == 9u8 {
+            out.push(" ")
+            at += 1u64
+        } else if b < 0x20u8 || b == 0x7fu8 {
+            at += 1u64
+        } else {
+            let next: u64 = sse_next_boundary(raw, at)
+            out.push(raw[at..next].clone())
+            at = next
+        }
+    }
+    out
+}
+
+/// Encodes one SSE frame using `pkg/http` `write_sse_event` (line-break
+/// safe fields, data split per line, optional `retry` metadata).
+pub fn sse_encode_frame(frame: SseWireFrame) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let event_opt: Option<str> = if frame.event.len() > 0u64 {
+        Option.Some(sse_sanitize_field(frame.event))
+    } else {
+        Option.None
+    }
+    let id_opt: Option<str> = if frame.id.len() > 0u64 {
+        Option.Some(sse_sanitize_field(frame.id))
+    } else {
+        Option.None
+    }
+    let data: str = sse_sanitize_data(frame.data)
+    http.write_sse_event(mut out, event_opt, id_opt, data, frame.retry_ms)
+    std.text.from_utf8_slice(out.view_of()) ?? ""
+}
+
+/// Decodes a hub message data byte vector as UTF-8; invalid UTF-8 drops the
+/// delivery rather than emitting a malformed frame.
+priv fn sse_data_to_text(data: Vec<u8>) -> Option<str> {
+    let parsed: Option<str> = try {
+        Option.Some(std.bytes.to_str(data)?)
+    } catch {
+        std.Malformed { .. } => Option.None,
+    }
+    parsed
+}
+
+/// Builds a `http.SseFrame` from a wire frame (retry metadata is only carried
+/// by the kardio framing helper; pkg/http `SseFrame` has no retry field).
+pub fn sse_wire_to_http_frame(frame: SseWireFrame) -> http.SseFrame {
+    http.SseFrame {
+        event: frame.event.clone(),
+        id: frame.id.clone(),
+        data: frame.data.clone(),
+    }
+}
+
+/// Converts a `pkg/http` `SseFrame` into a kardio wire frame.
+pub fn sse_http_to_wire_frame(frame: http.SseFrame) -> SseWireFrame {
+    SseWireFrame {
+        event: frame.event.clone(),
+        id: frame.id.clone(),
+        data: frame.data.clone(),
+        retry_ms: Option.None,
+    }
+}
+
+/// Extracts the explicit `last_event_id` stream-open parameter from the
+/// request: `Last-Event-ID` header first, then the `last_event_id` query
+/// fallback. Sanitized (controls stripped, bounded `SSE_LAST_EVENT_ID_MAX`).
+pub fn extract_last_event_id(req: Request) -> Option<str> {
+    match req.header("Last-Event-ID") {
+        .Some(raw) => {
+            let clean: str = sse_sanitize_last_event_id(raw)
+            if clean.len() > 0u64 {
+                return Option.Some(clean)
+            }
+        },
+        .None => (),
+    }
+    let raw_q: str = try {
+        std.bytes.to_str(req.query_bytes())?
+    } catch {
+        std.Malformed { .. } => return Option.None,
+    }
+    let pairs: Vec<(str, str)> = try {
+        http.parse_query_pairs(raw_q)?
+    } catch {
+        http.QueryError.MalformedQuery { .. } => [],
+        http.QueryError.InvalidField { .. } => [],
+        http.QueryError.MissingField { .. } => [],
+        http.QueryError.DuplicateField { .. } => [],
+    }
+    let out: Option<str> = Option.None
+    for pair in pairs {
+        if pair.0 == "last_event_id" {
+            let clean: str = sse_sanitize_last_event_id(pair.1)
+            if clean.len() > 0u64 {
+                out = Option.Some(clean)
+            }
+        }
+    }
+    out
+}
+
+priv fn sse_sanitize_last_event_id(raw: str) -> str {
+    let trimmed: str = raw.trim().clone()
+    let out: str = ""
+    let at: u64 = 0
+    while at < trimmed.len() && out.len() < SSE_LAST_EVENT_ID_MAX {
+        let b: u8 = trimmed.byte(at)
+        if b < 0x20u8 || b == 0x7fu8 {
+            at += 1u64
+            continue
+        }
+        let next: u64 = sse_next_boundary(trimmed, at)
+        if out.len() + (next - at) > SSE_LAST_EVENT_ID_MAX {
+            break
+        }
+        out.push(trimmed[at..next].clone())
+        at = next
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Stream lifecycle/telemetry helpers.
+// ---------------------------------------------------------------------------
+
+/// Correlation key of one stream request while its descriptor is staged
+/// between handler dispatch and `Exchange.on_send`.
+@derive(Copy, Show, Eq)
+pub struct SseStreamKey {
+    pub conn_id: u64,
+    pub request_id: u64,
+    pub start_ns: u64,
+}
+
+/// Builds the stream request key from `pkg/http` request metadata.
+pub fn sse_stream_key(meta: http.RequestMeta) -> SseStreamKey {
+    SseStreamKey {
+        conn_id: meta.conn_id.raw(),
+        request_id: meta.request_id,
+        start_ns: meta.start_ns,
+    }
+}
+
+/// Result of activating a staged SSE descriptor for a connection.
+@derive(Copy, Show, Eq)
+pub enum SseOpenResult {
+    Opened,
+    NoDescriptor,
+    Draining,
+    TopicLimit,
+    ConnectionLimit,
+    HubClosed,
+    HubRejected,
+    QueueOverflow,
+}
+
+/// One drained delivery targeted at a connection key.
+@derive(Show, Eq)
+pub struct SseOutboxItem {
+    pub connection: ConnectionKey,
+    pub frame: SseWireFrame,
+}
+
+/// Typed slow-consumer overflow close emitted by the adapter/runtime.
+@derive(Copy, Show, Eq)
+pub struct SseOverflowClose {
+    pub connection: ConnectionKey,
+    pub reason: http.StreamCloseReason,
+}
+
+/// Batch drained for one shard by the Hub-backed `http.SseHub` adapter.
+@derive(Show, Eq)
+pub struct SseDrainBatch {
+    pub deliveries: Vec<SseOutboxItem>,
+    pub overflows: Vec<SseOverflowClose>,
+}
+
+/// Deterministic close reason for slow-consumer overflow.
+pub fn sse_overflow_close_reason() -> http.StreamCloseReason {
+    http.StreamCloseReason.Overflow
+}
+
+/// Stable snake_case name for a pkg/http stream close reason.
+pub fn sse_close_reason_name(reason: http.StreamCloseReason) -> str {
+    match reason {
+        http.StreamCloseReason.PeerClosed => "peer_closed",
+        http.StreamCloseReason.Overflow => "overflow",
+        http.StreamCloseReason.WriteTimeout => "write_timeout",
+        http.StreamCloseReason.IoError => "io_error",
+        http.StreamCloseReason.Closed => "closed",
+        http.StreamCloseReason.Shutdown => "shutdown",
+    }
+}
+
+priv fn sse_u64_text(n: u64) -> str {
+    let out: str = ""
+    std.text.push_u64(mut out, n)
+    out
+}
+
+/// Stream telemetry event (`stream_open` / `stream_close`) carrying request/
+/// trace context when available and no secrets.
+pub fn sse_stream_telemetry_event(
+    name: str,
+    meta: http.RequestMeta,
+    reason: Option<str>,
+    now_ns: u64,
+) -> TelemetryEvent needs { Telemetry } {
+    let ctx_opt: Option<RequestTraceContext> = Telemetry.peek_context(request_trace_key(meta))
+    let request_id: Option<str> = Option.None
+    let trace_id: Option<str> = Option.None
+    let span_id: Option<str> = Option.None
+    match ctx_opt {
+        .Some(ctx) => {
+            request_id = Option.Some(ctx.request_id.clone())
+            trace_id = Option.Some(ctx.trace_id.clone())
+            span_id = Option.Some(ctx.span_id.clone())
+        },
+        .None => (),
+    }
+    let fields: Vec<TelemetryField> = [
+        TelemetryField { name: "conn_id", value: sse_u64_text(meta.conn_id.raw()) },
+        TelemetryField { name: "request_id", value: sse_u64_text(meta.request_id) },
+        TelemetryField { name: "route_id", value: sse_u64_text(meta.route_id.to_u64()) },
+    ]
+    match reason {
+        .Some(r) => fields.push(TelemetryField { name: "reason", value: r.clone() }),
+        .None => (),
+    }
+    let message: str = if name == "stream_open" { "sse stream opened" } else { "sse stream closed" }
+    TelemetryEvent {
+        kind: "http",
+        name: name.clone(),
+        level: TelemetryLevel.Info,
+        message,
+        timestamp_ns: now_ns,
+        request_id,
+        trace_id,
+        span_id,
+        fields,
+    }
+}
+
+/// Opens the staged SSE stream on `on_send` for `meta`/`shard_id`, emitting
+/// stream-open telemetry. Returns whether a descriptor was activated.
+pub fn sse_open_stream(meta: http.RequestMeta, shard_id: u64) -> bool needs { SseRuntime, Telemetry, std.sys.Clock } {
+    let key: SseStreamKey = sse_stream_key(meta)
+    let connection: ConnectionKey = ConnectionKey.new(shard_id, meta.conn_id.raw())
+    let result: SseOpenResult = SseRuntime.activate(key, connection)
+    if result == SseOpenResult.Opened {
+        let now_ns: u64 = std.sys.Clock.now()
+        let event: TelemetryEvent = sse_stream_telemetry_event("stream_open", meta, Option.None, now_ns)
+        Telemetry.emit(move event)
+        Telemetry.add_counter("http.sse.streams", 1u64, [TelemetryField { name: "state", value: "opened" }])
+        return true
+    }
+    false
+}
+
+/// Closes the SSE stream on `on_close`: unsubscribes/cleans up and emits
+/// stream-close telemetry with the deterministic close reason (no secrets).
+pub fn sse_close_stream(meta: http.RequestMeta, reason: http.StreamCloseReason) needs { SseRuntime, Telemetry, std.sys.Clock } {
+    SseRuntime.close_request(sse_stream_key(meta))
+    let now_ns: u64 = std.sys.Clock.now()
+    let reason_name: str = sse_close_reason_name(reason)
+    let event: TelemetryEvent = sse_stream_telemetry_event("stream_close", meta, Option.Some(reason_name.clone()), now_ns)
+    Telemetry.emit(move event)
+    Telemetry.add_counter("http.sse.streams", 1u64, [TelemetryField { name: "state", value: "closed" }])
+}
+
+/// Maps a Hub failure kind onto the typed SSE open result.
+priv fn sse_open_result_for_hub(kind: HubErrorKind) -> SseOpenResult {
+    match kind {
+        HubErrorKind.TopicLimit => SseOpenResult.TopicLimit,
+        HubErrorKind.SubscriberLimit => SseOpenResult.TopicLimit,
+        HubErrorKind.ConnectionLimit => SseOpenResult.ConnectionLimit,
+        HubErrorKind.Closed => SseOpenResult.HubClosed,
+        _ => SseOpenResult.HubRejected,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shareable runtime registry + Hub-backed http.SseHub adapter.
+// ---------------------------------------------------------------------------
+
+/// Shareable SSE connection registry and Hub-backed fan-out bridge. One
+/// instance is shared across shards; connection keys include the shard id.
+/// Handlers finish once they return the descriptor; the runtime keeps only
+/// lightweight bounded queue/subscription state outside request workers.
+pub shareable service SseRuntime default SseRuntime.None {
+    /// Records a stream handler descriptor awaiting `on_send`.
+    fn stage(key: SseStreamKey, descriptor: SseDescriptor) {}
+    /// Whether a descriptor is staged for `key`.
+    fn has_staged(key: SseStreamKey) -> bool { false }
+    /// Drops a staged descriptor (no response was opened).
+    fn discard_staged(key: SseStreamKey) {}
+    /// Activates the staged descriptor for `connection` (Hub subscribe,
+    /// initial frames, bounded queue). Called from `Exchange.on_send`.
+    fn activate(key: SseStreamKey, connection: ConnectionKey) -> SseOpenResult { SseOpenResult.NoDescriptor }
+    /// Stages then activates a descriptor in one call.
+    fn open_descriptor(key: SseStreamKey, connection: ConnectionKey, descriptor: SseDescriptor) -> SseOpenResult { SseOpenResult.NoDescriptor }
+    /// Cleans up the stream opened for `key` (unsubscribe + drop queue).
+    fn close_request(key: SseStreamKey) {}
+    /// Removes a connection by key (adapter `unsubscribe_all`/close hook).
+    fn close_connection(connection: ConnectionKey) -> bool { false }
+    /// Whether `connection` currently has an active stream/subscription.
+    fn is_connection_active(connection: ConnectionKey) -> bool { false }
+    /// Active connection keys in insertion order.
+    fn active_connections() -> Vec<ConnectionKey> { [] }
+    /// Number of active connections.
+    fn active_count() -> u64 { 0u64 }
+    /// Whether server drain has started (new subscriptions are rejected).
+    fn is_draining() -> bool { false }
+    /// Starts drain: stops new subscriptions, queues a typed server-draining
+    /// close/reconnect frame for every active stream, signals wakes. Returns
+    /// the number of connections notified.
+    fn begin_drain() -> u64 { 0u64 }
+    /// Force-closes every active connection (drain deadline).
+    fn force_close() -> u64 { 0u64 }
+    /// Adapter `subscribe`: subscribes a `(shard, conn)` to a topic.
+    fn adapter_subscribe(connection: ConnectionKey, topic: Topic) -> bool { false }
+    /// Adapter `unsubscribe`: removes one topic subscription.
+    fn adapter_unsubscribe(connection: ConnectionKey, topic: Topic) {}
+    /// Adapter `unsubscribe_all`: removes every subscription for a connection.
+    fn adapter_unsubscribe_all(connection: ConnectionKey) {}
+    /// Adapter `publish`: broadcasts a frame through the Hub registry.
+    fn adapter_publish(topic: Topic, frame: SseWireFrame) -> u64 { 0u64 }
+    /// Adapter `push_to`: queues a frame directly for one connection.
+    fn adapter_push_to(connection: ConnectionKey, frame: SseWireFrame) -> bool { false }
+    /// Adapter `drain_pending`: drains bounded deliveries for one shard and
+    /// reports slow-consumer overflow closes.
+    fn adapter_drain(shard_id: u64) -> SseDrainBatch {
+        SseDrainBatch { deliveries: [], overflows: [] }
+    }
+    /// Adapter `subscriber_count`.
+    fn adapter_subscriber_count(topic: Topic) -> u64 { 0u64 }
+    /// Queued (direct + Hub) frame count for one connection.
+    fn queue_len(connection: ConnectionKey) -> u64 { 0u64 }
+    /// Queued (direct + Hub) byte count for one connection.
+    fn queue_bytes(connection: ConnectionKey) -> u64 { 0u64 }
+}
+
+/// No-op default `SseRuntime` layer (all ops inherit the service defaults).
+pub layer SseRuntime.None: SseRuntime {}
+
+priv struct SseSubEntry {
+    topic: str,
+    handle: HubSubscription,
+    filter: SseFilter,
+}
+
+priv struct SseConnState {
+    connection: ConnectionKey,
+    stream_key: Option<SseStreamKey>,
+    subs: Vec<SseSubEntry>,
+    meta: SseEventMeta,
+    direct: Vec<SseWireFrame>,
+    direct_bytes: u64,
+    overflowed: bool,
+    overflow_kind: Option<HubErrorKind>,
+    draining_notified: bool,
+    closed: bool,
+}
+
+priv struct SseStaged {
+    key: SseStreamKey,
+    descriptor: SseDescriptor,
+}
+
+priv struct SseRuntimeState {
+    config: SseRuntimeConfig,
+    staged: Vec<SseStaged>,
+    conns: Vec<SseConnState>,
+    draining: bool,
+}
+
+priv fn sse_conn_key_eq(a: ConnectionKey, b: ConnectionKey) -> bool {
+    a.shard_id == b.shard_id && a.conn_id == b.conn_id
+}
+
+priv fn sse_stream_key_eq(a: SseStreamKey, b: SseStreamKey) -> bool {
+    a.conn_id == b.conn_id && a.request_id == b.request_id && a.start_ns == b.start_ns
+}
+
+priv fn sse_find_conn(conns: [SseConnState], connection: ConnectionKey) -> Option<u64> {
+    for i in 0..conns.len() {
+        if sse_conn_key_eq(conns[i].connection, connection) {
+            return Option.Some(i)
+        }
+    }
+    Option.None
+}
+
+priv fn sse_find_conn_by_stream(conns: [SseConnState], key: SseStreamKey) -> Option<u64> {
+    for i in 0..conns.len() {
+        match conns[i].stream_key {
+            .Some(sk) => if sse_stream_key_eq(sk, key) {
+                return Option.Some(i)
+            },
+            .None => (),
+        }
+    }
+    Option.None
+}
+
+priv fn sse_new_mutex_state(config: SseRuntimeConfig) -> std.sync.Mutex<SseRuntimeState> {
+    std.sync.Mutex.new(SseRuntimeState {
+        config,
+        staged: [],
+        conns: [],
+        draining: false,
+    })
+}
+
+priv fn sse_take_staged(mut s: SseRuntimeState, key: SseStreamKey) -> Option<SseDescriptor> {
+    let all: Vec<SseStaged> = std.mem.replace(mut s.staged, Vec.new<SseStaged>())
+    let keep: Vec<SseStaged> = []
+    let found: Option<SseDescriptor> = Option.None
+    for st in move all {
+        if found is Option.None && sse_stream_key_eq(st.key, key) {
+            let SseStaged { key: _, descriptor } = st
+            found = Option.Some(descriptor)
+        } else {
+            keep.push(st)
+        }
+    }
+    s.staged = move keep
+    found
+}
+
+priv fn sse_take_conn(mut s: SseRuntimeState, connection: ConnectionKey) -> Option<SseConnState> {
+    let all: Vec<SseConnState> = std.mem.replace(mut s.conns, Vec.new<SseConnState>())
+    let keep: Vec<SseConnState> = []
+    let found: Option<SseConnState> = Option.None
+    for conn in move all {
+        if found is Option.None && sse_conn_key_eq(conn.connection, connection) {
+            found = Option.Some(conn)
+        } else {
+            keep.push(conn)
+        }
+    }
+    s.conns = move keep
+    found
+}
+
+priv fn sse_take_conn_by_stream(mut s: SseRuntimeState, key: SseStreamKey) -> Option<SseConnState> {
+    let all: Vec<SseConnState> = std.mem.replace(mut s.conns, Vec.new<SseConnState>())
+    let keep: Vec<SseConnState> = []
+    let found: Option<SseConnState> = Option.None
+    for conn in move all {
+        let matches: bool = match conn.stream_key {
+            .Some(sk) => sse_stream_key_eq(sk, key),
+            .None => false,
+        }
+        if found is Option.None && matches {
+            found = Option.Some(conn)
+        } else {
+            keep.push(conn)
+        }
+    }
+    s.conns = move keep
+    found
+}
+
+priv fn sse_hub_subscribe(topic: Topic, connection: ConnectionKey) -> Result<HubSubscription, HubError> needs { Hub } {
+    let res: Result<HubSubscription, HubError> = try {
+        Result.Ok<HubSubscription, HubError>(Hub.subscribe(topic, connection)?)
+    } catch {
+        err => Result.Err<HubSubscription, HubError>(err)
+    }
+    res
+}
+
+priv fn sse_hub_broadcast_message(topic: Topic, message: HubMessage) -> Result<u64, HubError> needs { Hub } {
+    let res: Result<u64, HubError> = try {
+        Result.Ok<u64, HubError>(Hub.broadcast_message(topic, message)?)
+    } catch {
+        err => Result.Err<u64, HubError>(err)
+    }
+    res
+}
+
+priv fn sse_frame_from_hub(
+    topic: str,
+    filter: SseFilter,
+    meta: SseEventMeta,
+    msg: HubMessage,
+) -> Option<SseWireFrame> {
+    let data_opt: Option<str> = sse_data_to_text(msg.data)
+    match data_opt {
+        .None => Option.None,
+        .Some(data) => {
+            let event_name: str = ""
+            match meta.event {
+                .Some(name) => event_name = name.clone(),
+                .None => event_name = "",
+            }
+            if msg.event.len() > 0u64 {
+                event_name = msg.event.clone()
+            }
+            let id_val: str = ""
+            match meta.id {
+                .Some(value) => id_val = value.clone(),
+                .None => id_val = "",
+            }
+            if msg.id.len() > 0u64 {
+                id_val = msg.id.clone()
+            }
+            let retry: Option<u64> = match msg.retry_ms {
+                .Some(value) => Option.Some(value),
+                .None => meta.retry,
+            }
+            let view: SseEventView = SseEventView {
+                topic: topic.clone(),
+                event: event_name.clone(),
+                id: id_val.clone(),
+                data: data.clone(),
+            }
+            if !SseFilter.accepts(filter, view) {
+                return Option.None
+            }
+            Option.Some(SseWireFrame { event: event_name, id: id_val, data, retry_ms: retry })
+        },
+    }
+}
+
+priv fn sse_collect_initial(
+    move frames: Vec<SseWireFrame>,
+    cfg: SseRuntimeConfig,
+) -> (Vec<SseWireFrame>, u64, bool) {
+    let direct: Vec<SseWireFrame> = []
+    let bytes: u64 = 0u64
+    for frame in move frames {
+        let size: u64 = sse_frame_bytes(frame)
+        if direct.len() >= cfg.max_pending_per_connection || bytes + size > cfg.max_pending_bytes {
+            return (Vec.new<SseWireFrame>(), 0u64, true)
+        }
+        bytes += size
+        direct.push(frame)
+    }
+    (direct, bytes, false)
+}
+
+priv fn sse_subs_have_topic(subs: [SseSubEntry], topic_name: str) -> bool {
+    for sub in subs {
+        if sub.topic == topic_name {
+            return true
+        }
+    }
+    false
+}
+
+/// Deterministic in-memory `SseRuntime` layer backed by the shareable
+/// `kardio.Hub` registry. Fresh state per `provide`.
+pub layer SseRuntime.Memory(config: SseRuntimeConfig): SseRuntime needs { Hub } {
+    let state: std.sync.Mutex<SseRuntimeState> = sse_new_mutex_state(config)
+
+    fn stage(key: SseStreamKey, descriptor: SseDescriptor) {
+        let snapshot: SseDescriptor = sse_copy_descriptor(descriptor)
+        state.with { mut s =>
+            let all: Vec<SseStaged> = std.mem.replace(mut s.staged, Vec.new<SseStaged>())
+            let keep: Vec<SseStaged> = []
+            for st in move all {
+                if sse_stream_key_eq(st.key, key) {
+                    continue
+                }
+                keep.push(st)
+            }
+            keep.push(SseStaged { key, descriptor: move snapshot })
+            s.staged = move keep
+        }
+    }
+
+    fn has_staged(key: SseStreamKey) -> bool {
+        state.with { s =>
+            for st in s.staged {
+                if sse_stream_key_eq(st.key, key) {
+                    return true
+                }
+            }
+            false
+        }
+    }
+
+    fn discard_staged(key: SseStreamKey) {
+        state.with { mut s =>
+            let all: Vec<SseStaged> = std.mem.replace(mut s.staged, Vec.new<SseStaged>())
+            let keep: Vec<SseStaged> = []
+            for st in move all {
+                if sse_stream_key_eq(st.key, key) {
+                    continue
+                }
+                keep.push(st)
+            }
+            s.staged = move keep
+        }
+    }
+
+    fn activate(key: SseStreamKey, connection: ConnectionKey) -> SseOpenResult {
+        let draining: bool = state.with { s => s.draining }
+        if draining {
+            state.with { mut s =>
+                let gone: Option<SseDescriptor> = sse_take_staged(mut s, key)
+                let _ = gone
+            }
+            return SseOpenResult.Draining
+        }
+        let desc_opt: Option<SseDescriptor> = state.with { mut s => sse_take_staged(mut s, key) }
+        let desc: SseDescriptor = match desc_opt {
+            .Some(d) => d,
+            .None => return SseOpenResult.NoDescriptor,
+        }
+        let topic_key: Option<str> = sse_opt_str_copy(desc.topic)
+        let handle_opt: Option<HubSubscription> = Option.None
+        match topic_key {
+            .Some(raw_topic) => {
+                match topic_parse_key(raw_topic) {
+                    .Some(topic) => {
+                        match sse_hub_subscribe(topic, connection) {
+                            .Ok(sub) => handle_opt = Option.Some(sub),
+                            .Err(err) => return sse_open_result_for_hub(err.kind),
+                        }
+                    },
+                    .None => return SseOpenResult.TopicLimit,
+                }
+            },
+            .None => (),
+        }
+        let cfg: SseRuntimeConfig = state.with { s => s.config }
+        let frames: Vec<SseWireFrame> = desc.initial
+        let collected: (Vec<SseWireFrame>, u64, bool) = sse_collect_initial(move frames, cfg)
+        let direct: Vec<SseWireFrame> = collected.0
+        let direct_bytes: u64 = collected.1
+        let overflow: bool = collected.2
+        if overflow {
+            match handle_opt {
+                .Some(handle) => Hub.unsubscribe(handle),
+                .None => (),
+            }
+            return SseOpenResult.QueueOverflow
+        }
+        let subs: Vec<SseSubEntry> = []
+        match handle_opt {
+            .Some(handle) => {
+                let sub_topic: str = match topic_key {
+                    .Some(t) => t,
+                    .None => "",
+                }
+                subs.push(SseSubEntry { topic: sub_topic, handle, filter: sse_copy_filter(desc.filter) })
+            },
+            .None => (),
+        }
+        let old: Option<SseConnState> = state.with { mut s =>
+            let gone: Option<SseConnState> = sse_take_conn(mut s, connection)
+            s.conns.push(SseConnState {
+                connection,
+                stream_key: Option.Some(key),
+                subs: move subs,
+                meta: sse_copy_meta(desc.meta),
+                direct: move direct,
+                direct_bytes,
+                overflowed: false,
+                overflow_kind: Option.None,
+                draining_notified: false,
+                closed: false,
+            })
+            gone
+        }
+        match old {
+            .Some(conn) => {
+                let _ = Hub.clear_connection(conn.connection)
+            },
+            .None => (),
+        }
+        SseOpenResult.Opened
+    }
+
+    fn open_descriptor(key: SseStreamKey, connection: ConnectionKey, descriptor: SseDescriptor) -> SseOpenResult {
+        let snapshot: SseDescriptor = sse_copy_descriptor(descriptor)
+        state.with { mut s =>
+            let all: Vec<SseStaged> = std.mem.replace(mut s.staged, Vec.new<SseStaged>())
+            let keep: Vec<SseStaged> = []
+            for st in move all {
+                if sse_stream_key_eq(st.key, key) {
+                    continue
+                }
+                keep.push(st)
+            }
+            keep.push(SseStaged { key, descriptor: move snapshot })
+            s.staged = move keep
+        }
+        let draining: bool = state.with { s => s.draining }
+        if draining {
+            state.with { mut s =>
+                let gone: Option<SseDescriptor> = sse_take_staged(mut s, key)
+                let _ = gone
+            }
+            return SseOpenResult.Draining
+        }
+        let desc_opt: Option<SseDescriptor> = state.with { mut s => sse_take_staged(mut s, key) }
+        let desc: SseDescriptor = match desc_opt {
+            .Some(d) => d,
+            .None => return SseOpenResult.NoDescriptor,
+        }
+        let topic_key: Option<str> = sse_opt_str_copy(desc.topic)
+        let handle_opt: Option<HubSubscription> = Option.None
+        match topic_key {
+            .Some(raw_topic) => {
+                match topic_parse_key(raw_topic) {
+                    .Some(topic) => {
+                        match sse_hub_subscribe(topic, connection) {
+                            .Ok(sub) => handle_opt = Option.Some(sub),
+                            .Err(err) => return sse_open_result_for_hub(err.kind),
+                        }
+                    },
+                    .None => return SseOpenResult.TopicLimit,
+                }
+            },
+            .None => (),
+        }
+        let cfg: SseRuntimeConfig = state.with { s => s.config }
+        let frames: Vec<SseWireFrame> = desc.initial
+        let collected: (Vec<SseWireFrame>, u64, bool) = sse_collect_initial(move frames, cfg)
+        let direct: Vec<SseWireFrame> = collected.0
+        let direct_bytes: u64 = collected.1
+        let overflow: bool = collected.2
+        if overflow {
+            match handle_opt {
+                .Some(handle) => Hub.unsubscribe(handle),
+                .None => (),
+            }
+            return SseOpenResult.QueueOverflow
+        }
+        let subs: Vec<SseSubEntry> = []
+        match handle_opt {
+            .Some(handle) => {
+                let sub_topic: str = match topic_key {
+                    .Some(t) => t,
+                    .None => "",
+                }
+                subs.push(SseSubEntry { topic: sub_topic, handle, filter: sse_copy_filter(desc.filter) })
+            },
+            .None => (),
+        }
+        let old: Option<SseConnState> = state.with { mut s =>
+            let gone: Option<SseConnState> = sse_take_conn(mut s, connection)
+            s.conns.push(SseConnState {
+                connection,
+                stream_key: Option.Some(key),
+                subs: move subs,
+                meta: sse_copy_meta(desc.meta),
+                direct: move direct,
+                direct_bytes,
+                overflowed: false,
+                overflow_kind: Option.None,
+                draining_notified: false,
+                closed: false,
+            })
+            gone
+        }
+        match old {
+            .Some(conn) => {
+                let _ = Hub.clear_connection(conn.connection)
+            },
+            .None => (),
+        }
+        SseOpenResult.Opened
+    }
+
+    fn close_request(key: SseStreamKey) {
+        let gone: Option<SseConnState> = state.with { mut s => sse_take_conn_by_stream(mut s, key) }
+        match gone {
+            .Some(conn) => {
+                let _ = Hub.clear_connection(conn.connection)
+            },
+            .None => (),
+        }
+    }
+
+    fn close_connection(connection: ConnectionKey) -> bool {
+        let gone: Option<SseConnState> = state.with { mut s => sse_take_conn(mut s, connection) }
+        match gone {
+            .Some(conn) => {
+                Hub.clear_connection(conn.connection)
+                true
+            },
+            .None => false,
+        }
+    }
+
+    fn is_connection_active(connection: ConnectionKey) -> bool {
+        state.with { s => sse_find_conn(s.conns, connection) is Option.Some(_) }
+    }
+
+    fn active_connections() -> Vec<ConnectionKey> {
+        state.with { s =>
+            let out: Vec<ConnectionKey> = []
+            for i in 0..s.conns.len() {
+                out.push(s.conns[i].connection)
+            }
+            out
+        }
+    }
+
+    fn active_count() -> u64 {
+        state.with { s => s.conns.len() }
+    }
+
+    fn is_draining() -> bool {
+        state.with { s => s.draining }
+    }
+
+    fn begin_drain() -> u64 {
+        let already: bool = state.with { s => s.draining }
+        if already {
+            return 0u64
+        }
+        let pair: (u64, Vec<u64>) = state.with { mut s =>
+            s.draining = true
+            let notified: u64 = 0u64
+            let shards: Vec<u64> = []
+            for i in 0..s.conns.len() {
+                if s.conns[i].draining_notified {
+                    continue
+                }
+                s.conns[i].draining_notified = true
+                let frame: SseWireFrame = sse_draining_frame()
+                let size: u64 = sse_frame_bytes(frame)
+                if s.conns[i].direct.len() >= s.config.max_pending_per_connection || s.conns[i].direct_bytes + size > s.config.max_pending_bytes {
+                    s.conns[i].overflowed = true
+                    s.conns[i].overflow_kind = Option.Some(HubErrorKind.QueueFull)
+                } else {
+                    s.conns[i].direct.push(frame)
+                    s.conns[i].direct_bytes += size
+                }
+                notified += 1u64
+                let sid: u64 = s.conns[i].connection.shard_id
+                if !shards.contains(sid) {
+                    shards.push(sid)
+                }
+            }
+            (notified, move shards)
+        }
+        for sid in pair.1 {
+            Hub.signal_wake(sid)
+        }
+        pair.0
+    }
+
+    fn force_close() -> u64 {
+        let gone: Vec<SseConnState> = state.with { mut s =>
+            let staged_gone: Vec<SseStaged> = std.mem.replace(mut s.staged, Vec.new<SseStaged>())
+            let _ = staged_gone
+            std.mem.replace(mut s.conns, Vec.new<SseConnState>())
+        }
+        let count: u64 = gone.len()
+        for conn in move gone {
+            Hub.clear_connection(conn.connection)
+        }
+        count
+    }
+
+    fn adapter_subscribe(connection: ConnectionKey, topic: Topic) -> bool {
+        let draining: bool = state.with { s => s.draining }
+        if draining {
+            return false
+        }
+        let topic_name: str = Topic.name(topic)
+        let existing: Option<bool> = state.with { s =>
+            match sse_find_conn(s.conns, connection) {
+                .Some(idx) => Option.Some(sse_subs_have_topic(s.conns[idx].subs, topic_name)),
+                .None => Option.None,
+            }
+        }
+        match existing {
+            .Some(found) => if found { return true },
+            .None => (),
+        }
+        let over_cap: bool = state.with { s =>
+            match sse_find_conn(s.conns, connection) {
+                .Some(idx) => s.conns[idx].subs.len() >= s.config.max_topics_per_connection,
+                .None => false,
+            }
+        }
+        if over_cap {
+            return false
+        }
+        match sse_hub_subscribe(topic, connection) {
+            .Err(_) => false,
+            .Ok(handle) => {
+                state.with { mut s =>
+                    match sse_find_conn(s.conns, connection) {
+                        .Some(idx) => {
+                            s.conns[idx].subs.push(SseSubEntry { topic: topic_name, handle, filter: SseFilter.all() })
+                        },
+                        .None => {
+                            let subs: Vec<SseSubEntry> = [
+                                SseSubEntry { topic: topic_name, handle, filter: SseFilter.all() },
+                            ]
+                            s.conns.push(SseConnState {
+                                connection,
+                                stream_key: Option.None,
+                                subs: move subs,
+                                meta: SseEventMeta {},
+                                direct: [],
+                                direct_bytes: 0u64,
+                                overflowed: false,
+                                overflow_kind: Option.None,
+                                draining_notified: false,
+                                closed: false,
+                            })
+                        },
+                    }
+                }
+                true
+            },
+        }
+    }
+
+    fn adapter_unsubscribe(connection: ConnectionKey, topic: Topic) {
+        let topic_name: str = Topic.name(topic)
+        let removed: Option<HubSubscription> = state.with { mut s =>
+            match sse_find_conn(s.conns, connection) {
+                .Some(idx) => {
+                    let found: Option<u64> = Option.None
+                    for j in 0..s.conns[idx].subs.len() {
+                        if s.conns[idx].subs[j].topic == topic_name {
+                            found = Option.Some(j)
+                            break
+                        }
+                    }
+                    match found {
+                        .Some(j) => {
+                            let handle: HubSubscription = s.conns[idx].subs[j].handle
+                            let _removed: Option<SseSubEntry> = try {
+                                Option.Some(s.conns[idx].subs.remove(j)?)
+                            } catch {
+                                std.NotFound { .. } => Option.None,
+                            }
+                            Option.Some(handle)
+                        },
+                        .None => Option.None,
+                    }
+                },
+                .None => Option.None,
+            }
+        }
+        match removed {
+            .Some(handle) => Hub.unsubscribe(handle),
+            .None => (),
+        }
+    }
+
+    fn adapter_unsubscribe_all(connection: ConnectionKey) {
+        let gone: Option<SseConnState> = state.with { mut s => sse_take_conn(mut s, connection) }
+        match gone {
+            .Some(conn) => {
+                let _ = Hub.clear_connection(conn.connection)
+            },
+            .None => (),
+        }
+    }
+
+    fn adapter_publish(topic: Topic, frame: SseWireFrame) -> u64 {
+        let cfg: SseRuntimeConfig = state.with { s => s.config }
+        if sse_frame_bytes(frame) > cfg.max_message_bytes {
+            return 0u64
+        }
+        let message: HubMessage = HubMessage {
+            data: std.bytes.of_str(frame.data),
+            event: frame.event.clone(),
+            id: frame.id.clone(),
+            retry_ms: frame.retry_ms,
+        }
+        match sse_hub_broadcast_message(topic, message) {
+            .Ok(count) => count,
+            .Err(_) => 0u64,
+        }
+    }
+
+    fn adapter_push_to(connection: ConnectionKey, frame: SseWireFrame) -> bool {
+        let cfg: SseRuntimeConfig = state.with { s => s.config }
+        let size: u64 = sse_frame_bytes(frame)
+        if size > cfg.max_message_bytes {
+            return false
+        }
+        let snapshot: SseWireFrame = sse_copy_frame(frame)
+        let ok: bool = state.with { mut s =>
+            match sse_find_conn(s.conns, connection) {
+                .None => false,
+                .Some(idx) => {
+                    if s.conns[idx].closed || s.conns[idx].overflowed {
+                        return false
+                    }
+                    if s.conns[idx].direct.len() >= s.config.max_pending_per_connection || s.conns[idx].direct_bytes + size > s.config.max_pending_bytes {
+                        s.conns[idx].overflowed = true
+                        s.conns[idx].overflow_kind = Option.Some(HubErrorKind.QueueFull)
+                        false
+                    } else {
+                        s.conns[idx].direct.push(move snapshot)
+                        s.conns[idx].direct_bytes += size
+                        true
+                    }
+                },
+            }
+        }
+        if ok {
+            Hub.signal_wake(connection.shard_id)
+        }
+        ok
+    }
+
+    fn adapter_drain(shard_id: u64) -> SseDrainBatch {
+        state.with { mut s =>
+            let deliveries: Vec<SseOutboxItem> = []
+            let overflows: Vec<SseOverflowClose> = []
+            let all: Vec<SseConnState> = std.mem.replace(mut s.conns, Vec.new<SseConnState>())
+            let keep: Vec<SseConnState> = []
+            for conn in move all {
+                if conn.connection.shard_id != shard_id {
+                    keep.push(conn)
+                    continue
+                }
+                let mut_conn = conn
+                let mut_overflow: bool = mut_conn.overflowed
+                if !mut_overflow {
+                    for sub in mut_conn.subs {
+                        if Hub.is_overflowed(sub.handle) {
+                            mut_overflow = true
+                            break
+                        }
+                    }
+                }
+                if mut_overflow {
+                    overflows.push(SseOverflowClose {
+                        connection: mut_conn.connection,
+                        reason: sse_overflow_close_reason(),
+                    })
+                    Hub.clear_connection(mut_conn.connection)
+                    continue
+                }
+                let pending: Vec<SseWireFrame> = std.mem.replace(mut mut_conn.direct, Vec.new<SseWireFrame>())
+                mut_conn.direct_bytes = 0u64
+                for frame in move pending {
+                    deliveries.push(SseOutboxItem { connection: mut_conn.connection, frame })
+                }
+                for sub in mut_conn.subs {
+                    let msgs: Vec<HubMessage> = Hub.drain(sub.handle)
+                    for msg in move msgs {
+                        match sse_frame_from_hub(sub.topic, sub.filter, sse_copy_meta(mut_conn.meta), msg) {
+                            .Some(frame) => deliveries.push(SseOutboxItem { connection: mut_conn.connection, frame }),
+                            .None => (),
+                        }
+                    }
+                    if Hub.is_overflowed(sub.handle) {
+                        mut_overflow = true
+                    }
+                }
+                if mut_overflow {
+                    overflows.push(SseOverflowClose {
+                        connection: mut_conn.connection,
+                        reason: sse_overflow_close_reason(),
+                    })
+                    Hub.clear_connection(mut_conn.connection)
+                    continue
+                }
+                keep.push(mut_conn)
+            }
+            s.conns = move keep
+            SseDrainBatch { deliveries, overflows }
+        }
+    }
+
+    fn adapter_subscriber_count(topic: Topic) -> u64 {
+        Hub.subscription_count(topic)
+    }
+
+    fn queue_len(connection: ConnectionKey) -> u64 {
+        state.with { s =>
+            match sse_find_conn(s.conns, connection) {
+                .None => 0u64,
+                .Some(idx) => {
+                    let total: u64 = s.conns[idx].direct.len()
+                    for sub in s.conns[idx].subs {
+                        total += Hub.queue_len(sub.handle)
+                    }
+                    total
+                },
+            }
+        }
+    }
+
+    fn queue_bytes(connection: ConnectionKey) -> u64 {
+        state.with { s =>
+            match sse_find_conn(s.conns, connection) {
+                .None => 0u64,
+                .Some(idx) => {
+                    let total: u64 = s.conns[idx].direct_bytes
+                    for sub in s.conns[idx].subs {
+                        total += Hub.queue_bytes(sub.handle)
+                    }
+                    total
+                },
+            }
+        }
+    }
+}
+
+/// Hub-backed `http.SseHub` adapter for one logical shard. Connection keys
+/// include `shard_id`, so two shards sharing one `kardio.Hub` registry never
+/// collide even when reactor-local `ConnId`s are identical. Never uses
+/// pkg/http's single-reactor `SseHub.Memory`.
+pub layer HubSseHub(shard_id: u64): http.SseHub needs { Hub, SseRuntime } {
+    let state: std.sync.Mutex<HubSseAdapterState> = std.sync.Mutex.new(HubSseAdapterState { owner_reactor: 0u64 })
+
+    fn is_active() -> bool {
+        true
+    }
+
+    fn subscribe(conn: http.ConnId, topic: str) -> bool {
+        match topic_parse_key(topic) {
+            .Some(t) => SseRuntime.adapter_subscribe(ConnectionKey.new(shard_id, conn.raw()), t),
+            .None => false,
+        }
+    }
+
+    fn unsubscribe(conn: http.ConnId, topic: str) {
+        match topic_parse_key(topic) {
+            .Some(t) => SseRuntime.adapter_unsubscribe(ConnectionKey.new(shard_id, conn.raw()), t),
+            .None => (),
+        }
+    }
+
+    fn unsubscribe_all(conn: http.ConnId) {
+        SseRuntime.adapter_unsubscribe_all(ConnectionKey.new(shard_id, conn.raw()))
+    }
+
+    fn publish(topic: str, frame: http.SseFrame) -> u64 {
+        match topic_parse_key(topic) {
+            .Some(t) => SseRuntime.adapter_publish(t, sse_http_to_wire_frame(frame)),
+            .None => 0u64,
+        }
+    }
+
+    fn push_to(conn: http.ConnId, frame: http.SseFrame) -> bool {
+        SseRuntime.adapter_push_to(ConnectionKey.new(shard_id, conn.raw()), sse_http_to_wire_frame(frame))
+    }
+
+    fn drain_pending() -> Vec<http.SseDelivery> {
+        let batch: SseDrainBatch = SseRuntime.adapter_drain(shard_id)
+        let out: Vec<http.SseDelivery> = []
+        for item in batch.deliveries {
+            let conn_id: http.ConnId = sse_conn_id_from_raw(item.connection.conn_id)
+            out.push(http.SseDelivery { conn: conn_id, frame: sse_wire_to_http_frame(item.frame) })
+        }
+        out
+    }
+
+    fn subscriber_count(topic: str) -> u64 {
+        match topic_parse_key(topic) {
+            .Some(t) => SseRuntime.adapter_subscriber_count(t),
+            .None => 0u64,
+        }
+    }
+
+    fn claim_reactor(reactor_id: u64, move wake: http.OffloadWake) -> bool {
+        let incoming = move wake
+        if reactor_id == 0u64 {
+            incoming.release()
+            return false
+        }
+        let ok: bool = state.with { mut s =>
+            if s.owner_reactor != 0u64 && s.owner_reactor != reactor_id {
+                false
+            } else {
+                s.owner_reactor = reactor_id
+                true
+            }
+        }
+        if !ok {
+            incoming.release()
+            return false
+        }
+        Hub.attach_wake(shard_id, move incoming)
+        true
+    }
+
+    fn release_reactor(reactor_id: u64) {
+        let owned: bool = state.with { mut s =>
+            if reactor_id != 0u64 && s.owner_reactor == reactor_id {
+                s.owner_reactor = 0u64
+                true
+            } else {
+                false
+            }
+        }
+        if owned {
+            Hub.detach_wake(shard_id)
+        }
+    }
+}
+
+@derive(Copy, Show, Eq)
+priv struct HubSseAdapterState {
+    owner_reactor: u64,
+}
+
+priv fn sse_conn_id_from_raw(raw: u64) -> http.ConnId {
+    let slot: u64 = raw & 0xFFFF_FFFFu64
+    let gen: u64 = raw >> 32u64
+    http.ConnId { slot: slot.to_u32(), gen: gen.to_u32() }
+}
+
+/// Drain hook layer for the runtime: `on_drain` queues the typed
+/// server-draining event and stops new subscriptions; `on_force_close`
+/// force-closes at the deadline.
+pub layer SseDrainHooks: DrainHooks needs { SseRuntime } {
+    fn on_drain() {
+        let _ = SseRuntime.begin_drain()
+    }
+
+    fn on_force_close() {
+        let _ = SseRuntime.force_close()
+    }
+}
