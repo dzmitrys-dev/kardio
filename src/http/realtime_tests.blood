@@ -1382,3 +1382,109 @@ test "poll reconcile fd reuse registers fresh after deregister" {
         _ => assert false,
     }
 }
+
+// --- WebSocket decoder zero-cap = unbounded (WR-02 part, plan 02-22 Task 3) -
+
+test "decoder zero cap message accepts fragmented oversized message" {
+    // max_message_bytes = 0 means unbounded (D-19 zero contract), never a
+    // literal zero cap that rejects every non-empty payload.
+    let cfg: RealtimeConfig = RealtimeConfig {
+        max_frame_bytes: 4096u64,
+        max_message_bytes: 0u64,
+    }
+    let chunk: Vec<u8> = []
+    for _i in 0..1500u64 {
+        chunk.push(97u8)
+    }
+    let dec: RealtimeFrameDecoder = realtime_frame_decoder_new(cfg)
+    let f1: Vec<u8> = realtime_client_frame(false, http.WS_OPCODE_BINARY, chunk.view_of(), [1u8, 1u8, 1u8, 1u8])
+    let b1: FrameDecodeBatch = realtime_decoder_feed(mut dec, f1.view_of())
+    assert b1.violation is Option.None && b1.messages.len() == 0u64
+    let f2: Vec<u8> = realtime_client_frame(false, http.WS_OPCODE_CONTINUATION, chunk.view_of(), [2u8, 2u8, 2u8, 2u8])
+    let b2: FrameDecodeBatch = realtime_decoder_feed(mut dec, f2.view_of())
+    assert b2.violation is Option.None && b2.messages.len() == 0u64
+    let f3: Vec<u8> = realtime_client_frame(true, http.WS_OPCODE_CONTINUATION, chunk.view_of(), [3u8, 3u8, 3u8, 3u8])
+    let b3: FrameDecodeBatch = realtime_decoder_feed(mut dec, f3.view_of())
+    assert b3.violation is Option.None
+    assert b3.messages.len() == 1u64
+    match b3.messages[0] {
+        RealtimeMessage.Binary { data } => assert data.len() == 4500u64,
+        _ => assert false,
+    }
+    // Single-frame payload over any small positive cap also passes with 0.
+    let big: Vec<u8> = []
+    for _i in 0..3000u64 {
+        big.push(98u8)
+    }
+    let single: Vec<u8> = realtime_client_frame(true, http.WS_OPCODE_BINARY, big.view_of(), [4u8, 4u8, 4u8, 4u8])
+    let b4: FrameDecodeBatch = realtime_decoder_feed(mut dec, single.view_of())
+    assert b4.violation is Option.None && b4.messages.len() == 1u64
+}
+
+test "decoder zero cap frame accepts oversized frame and incomplete header" {
+    // max_frame_bytes = 0 means unbounded at the frame layer too.
+    let cfg: RealtimeConfig = RealtimeConfig {
+        max_frame_bytes: 0u64,
+        max_message_bytes: 1_000_000u64,
+    }
+    let payload: Vec<u8> = []
+    for _i in 0..5000u64 {
+        payload.push(99u8)
+    }
+    let frame: Vec<u8> = realtime_client_frame(true, http.WS_OPCODE_BINARY, payload.view_of(), [5u8, 5u8, 5u8, 5u8])
+    let dec: RealtimeFrameDecoder = realtime_frame_decoder_new(cfg)
+    let whole: FrameDecodeBatch = realtime_decoder_feed(mut dec, frame.view_of())
+    assert whole.violation is Option.None && whole.messages.len() == 1u64
+    // A partial (incomplete) large frame waits for more bytes instead of
+    // tripping the incomplete-buffer guard as FrameTooLarge.
+    let dec2: RealtimeFrameDecoder = realtime_frame_decoder_new(cfg)
+    let partial: [u8] = frame[0..100u64]
+    let waiting: FrameDecodeBatch = realtime_decoder_feed(mut dec2, partial)
+    assert waiting.violation is Option.None && waiting.messages.len() == 0u64
+    let rest: [u8] = frame[100u64..frame.len()]
+    let done: FrameDecodeBatch = realtime_decoder_feed(mut dec2, rest)
+    assert done.violation is Option.None && done.messages.len() == 1u64
+}
+
+test "decoder positive caps unchanged at-cap accepted cap-plus-one rejected" {
+    let cfg: RealtimeConfig = RealtimeConfig {
+        max_frame_bytes: 64u64,
+        max_message_bytes: 24u64,
+    }
+    let at: Vec<u8> = []
+    for _i in 0..24u64 {
+        at.push(65u8)
+    }
+    let dec: RealtimeFrameDecoder = realtime_frame_decoder_new(cfg)
+    let at_frame: Vec<u8> = realtime_client_frame(true, http.WS_OPCODE_BINARY, at.view_of(), [6u8, 6u8, 6u8, 6u8])
+    let b_at: FrameDecodeBatch = realtime_decoder_feed(mut dec, at_frame.view_of())
+    assert b_at.violation is Option.None && b_at.messages.len() == 1u64
+    let over: Vec<u8> = []
+    for _i in 0..25u64 {
+        over.push(65u8)
+    }
+    let over_frame: Vec<u8> = realtime_client_frame(true, http.WS_OPCODE_BINARY, over.view_of(), [6u8, 6u8, 6u8, 6u8])
+    let b_over: FrameDecodeBatch = realtime_decoder_feed(mut dec, over_frame.view_of())
+    match b_over.violation {
+        Option.Some(v) => assert v is FrameViolation.MessageTooLarge && frame_violation_close_code(v) == 1009u16,
+        Option.None => assert false,
+    }
+    // Fragmented projected size: 20 + 5 exceeds the 24-byte message cap.
+    let first: Vec<u8> = []
+    for _i in 0..20u64 {
+        first.push(66u8)
+    }
+    let cont: Vec<u8> = []
+    for _i in 0..5u64 {
+        cont.push(66u8)
+    }
+    let dec2: RealtimeFrameDecoder = realtime_frame_decoder_new(cfg)
+    let f1: Vec<u8> = realtime_client_frame(false, http.WS_OPCODE_BINARY, first.view_of(), [7u8, 7u8, 7u8, 7u8])
+    let _ = realtime_decoder_feed(mut dec2, f1.view_of())
+    let f2: Vec<u8> = realtime_client_frame(true, http.WS_OPCODE_CONTINUATION, cont.view_of(), [8u8, 8u8, 8u8, 8u8])
+    let b_frag: FrameDecodeBatch = realtime_decoder_feed(mut dec2, f2.view_of())
+    match b_frag.violation {
+        Option.Some(v) => assert v is FrameViolation.MessageTooLarge,
+        Option.None => assert false,
+    }
+}
