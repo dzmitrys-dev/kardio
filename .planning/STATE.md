@@ -1,18 +1,18 @@
 ---
 gsd_state_version: "1.0"
-current_phase: 2
+current_phase: 02
 current_phase_name: HTTP, Routing, and Channels
 status: executing
-stopped_at: Phase 2 context updated for DX-01 and TOOL-01
-last_updated: "2026-12-27T05:24:52.039Z"
+stopped_at: Completed 02-01-PLAN.md
+last_updated: "2026-12-27T05:35:41.093Z"
 last_activity: 2026-12-27
-last_activity_desc: Phase 2 planning complete
-state_head: 81bdc5d4fa9670dfba07becad04e420b33a398a9
+last_activity_desc: Phase 02 execution started
+state_head: 40e468dac2b932eac36a5ca19d5e6fc1c02f181e
 progress:
   total_phases: 12
   completed_phases: 1
   total_plans: 27
-  completed_plans: 7
+  completed_plans: 8
   percent: 8
 ---
 
@@ -23,14 +23,14 @@ progress:
 See: .planning/PROJECT.md (updated 2026-12-26)
 
 **Core value:** A developer or coding agent can scaffold, check, test, and ship a full-stack Blood web app through one canonical layout and a stable machine-readable CLI, with every effect and failure declared in the function signature.
-**Current focus:** Phase 01 — CLI and Agent Contract
+**Current focus:** Phase 02 — HTTP, Routing, and Channels
 
 ## Current Position
 
-Phase: 2 (HTTP, Routing, and Channels) — READY TO EXECUTE
-Plan: Not started
+Phase: 02 (HTTP, Routing, and Channels) — EXECUTING
+Plan: 2 of 20
 Status: Ready to execute
-Last activity: 2026-12-27 — Phase 2 planning complete
+Last activity: 2026-12-27 — Phase 02 execution started
 
 Progress: [█░░░░░░░░░] 8%
 
@@ -53,6 +53,11 @@ Progress: [█░░░░░░░░░] 8%
 - Trend: Stable
 
 *Updated after each plan completion*
+**Per-Plan Metrics:**
+
+| Plan | Duration | Tasks | Files |
+|------|----------|-------|-------|
+| Phase 02 P01 | 7min | 3 tasks | 17 files |
 
 ## Accumulated Context
 
@@ -70,6 +75,9 @@ Recent decisions affecting current work:
 - Query layer: reuse separate Blood package `linq` over `pkg/sql` as the single typed query DSL for Phase 4 once pinned; `kardio.Table` lowers to `sql.Table`/`sql.Row`; generated wrappers delegate filters/order/joins/aggregates to `linq`; resolve `needs { kardio.Db }` vs `linq`'s `needs { sql.Db }` via bridge/wrappers; explicit preloads/joins stay Kardio-generated; no second DSL; `linq` in-memory ops are not `Db.Memory` parity. Reference: `https://github.com/dzmitrys-dev/linq-blood-lang` (`AGENTS.md`).
 - Runtime (SPEC §2.6, HTTP-07/HTTP-08/RT-03, PROC-01): default one process with sharded `pkg/http` reactors (SO_REUSEPORT) + bounded `std.tasks.PoolTasks` worker pool; sync handlers in request scopes, 503 + `Retry-After` backpressure, graceful drain, first-class SSE/WebSocket; `kardio.Db`/`Queue`/`Hub` and test layers are `shareable service`s; process-per-core mode deferred to a config/flag with unchanged app API.
 - Research incorporation (2026-12-26): gap analysis mapped into roadmap phases starting from Phase 2 (Phase 1 was planned before the research): DOCS-01, HTTP-09..13, CRYPTO/SEC/AUTH/AUTHZ/MAIL/NOTIF/FILE/CACHE/RATE/OBS/HEALTH, MOD/DB/AR/HUB-05/JOB-04..08/DEPLOY/API/ADMIN-08, and v2 ECO-01..05; Blood cryptography trusted via `kardio.Crypto` over `std.crypto` (TLS proxy boundary unchanged).
+- [Phase 02]: SUPPORTED_BLOOD_VERSION = "0.0.24" is the single CLI constant behind the Blood-missing hint
+- [Phase 02]: Observed Blood 0.0.24 blood lint --json uses numeric schema_version/counts and findings with rule/severity/message (no code field); decoded by LintReport/LintFinding/lint_report_ok
+- [Phase 02]: site/src/data/status.ts had no target-version literal, so the Blood 0.0.24 bump left it unchanged
 
 ### Roadmap Evolution
 
@@ -97,9 +105,9 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-26T21:18:02.707Z
-Stopped at: Phase 2 context updated for DX-01 and TOOL-01
-Resume file: /home/dzmitry/Coding/kardio/.planning/phases/02-http-routing-and-channels/02-CONTEXT.md
+Last session: 2026-12-27T05:35:41.025Z
+Stopped at: Completed 02-01-PLAN.md
+Resume file: None
 
 ## Rebuild Log
 
