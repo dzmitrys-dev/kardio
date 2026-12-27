@@ -32,6 +32,7 @@ pub struct ProjectConfig {
     pub forms_enabled: bool,
     pub sessions_enabled: bool,
     pub admin_enabled: bool,
+    pub secret_refs: Vec<str>,
 }
 
 priv fn is_lower_byte(b: u8) -> bool {
@@ -311,6 +312,7 @@ pub fn load_config(root: str) -> ProjectConfig needs { std.sys.Fs } fails { CliE
     let channels_table = parsed.get_table("channels")
     let cap_table = parsed.get_table("capabilities")
     let admin_table = parsed.get_table("admin")
+    let security_table = parsed.get_table("security")
     let mode_str = opt_str(app_table, "mode", "fullstack")
     let mode: AppMode = if mode_str == "api" { .Api } else { .Fullstack }
     let fullstack_default = mode == .Fullstack
@@ -332,6 +334,7 @@ pub fn load_config(root: str) -> ProjectConfig needs { std.sys.Fs } fails { CliE
         forms_enabled: opt_bool(cap_table, "forms", fullstack_default),
         sessions_enabled: opt_bool(cap_table, "sessions", fullstack_default),
         admin_enabled,
+        secret_refs: sr_toml_strings(security_table, "secret_refs"),
     }
 }
 
@@ -361,4 +364,399 @@ pub fn walk_project_files(root: str) -> Vec<str> needs { std.sys.Fs } fails { st
     walk_into(root, root, mut acc)?
     let sorted = sorted_strings(acc.clone())
     sorted
+}
+
+
+/// One configuration secret reference: only environment-variable and file
+/// sources are allowed; literal secret values are rejected.
+@derive(Show, Eq)
+pub enum SecretRef {
+    Env { var: str },
+    File { path: str },
+}
+
+/// Typed startup secret-resolution failure. Messages never include resolved
+/// secret values, environment variable names or raw configuration literals.
+@derive(Show, Eq)
+pub struct SecretRefError {
+    pub code: str,
+    pub message: str,
+}
+
+priv const SR_MAX_ENV_VAR_LEN: u64 = 128
+priv const SR_SECRET_MISSING_CODE: str = "kardio::security::secret_missing"
+
+priv fn sr_toml_strings(table: Option<toml.Value>, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    match table {
+        .Some(v) => match v.get_array(key) {
+            .Some(items) => {
+                for item in items {
+                    match item {
+                        toml.Value.Str { v } => out.push(v.clone()),
+                        _ => {},
+                    }
+                }
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+    out
+}
+
+priv fn sr_is_env_start(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_'
+}
+
+priv fn sr_is_env_rest(b: u8) -> bool {
+    sr_is_env_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn sr_valid_env_var(name: str) -> bool {
+    let n = name.len()
+    if n == 0 || n > SR_MAX_ENV_VAR_LEN {
+        return false
+    }
+    if !sr_is_env_start(name.byte(0)) {
+        return false
+    }
+    let i: u64 = 1
+    while i < n {
+        if !sr_is_env_rest(name.byte(i)) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn sr_valid_file_path(path: str) -> bool {
+    if path.trim().is_empty() {
+        return false
+    }
+    let n = path.len()
+    let i: u64 = 0
+    while i < n {
+        let b = path.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 {
+            return false
+        }
+        i += 1
+    }
+    let normalized = std.path.normalize(path)
+    !normalized.is_empty() && normalized != "." && normalized != ".."
+}
+
+/// Parse a `[security] secret_refs` entry. Accepts only `env:VAR`
+/// (`[A-Za-z_][A-Za-z0-9_]*`, max 128 bytes) and
+/// `file:/absolute-or-relative-path` (non-empty, no NUL/control bytes).
+/// Literal values and unknown schemes return `None`.
+pub fn parse_secret_ref(raw: str) -> Option<SecretRef> {
+    if raw.starts_with("env:") {
+        let var = raw[4..].clone()
+        if sr_valid_env_var(var) {
+            return .Some(SecretRef.Env { var })
+        }
+        return .None
+    }
+    if raw.starts_with("file:") {
+        let path = raw[5..].clone()
+        if sr_valid_file_path(path) {
+            return .Some(SecretRef.File { path })
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn sr_invalid_diag(file: str, line: u64, patch: Option<Patch>) -> Diagnostic {
+    Diagnostic {
+        code: CODE_CONFIG_INVALID_SECRET_REF.clone(),
+        severity: .Error,
+        message: "invalid [security] secret_refs entry: expected env:VAR or file:/path",
+        file: file.clone(),
+        line: if line == 0 { 1 } else { line },
+        column: 1,
+        symbol: .None,
+        contract: .Some(Contract {
+            kind: .Tls,
+            expected: ["env:VAR", "file:/path"],
+            found: ["redacted"],
+            missing: [],
+            unexpected: [],
+        }),
+        hint: .Some("Reference secrets as env:VAR or file:/path; literal secret values are rejected and never stored in kardio.toml."),
+        patch: patch.clone(),
+    }
+}
+
+priv struct SrArraySection {
+    section: str,
+    items: Vec<toml.Value>,
+}
+
+priv fn sr_collect_arrays(parsed: toml.Value) -> Vec<SrArraySection> {
+    let out: Vec<SrArraySection> = []
+    match parsed.get_table("security") {
+        .Some(sec) => match sec.get_array("secret_refs") {
+            .Some(items) => out.push(SrArraySection { section: "security", items }),
+            .None => {},
+        },
+        .None => {},
+    }
+    match parsed.get_table("profiles") {
+        .Some(profiles) => match profiles {
+            toml.Value.Table { entries } => {
+                for e in entries {
+                    match e.value.get_table("security") {
+                        .Some(sec) => match sec.get_array("secret_refs") {
+                            .Some(items) => {
+                                let section = "profiles."
+                                section.push(e.key)
+                                section.push(".security")
+                                out.push(SrArraySection { section, items })
+                            },
+                            .None => {},
+                        },
+                        .None => {},
+                    }
+                }
+            },
+            _ => {},
+        },
+        .None => {},
+    }
+    out
+}
+
+priv fn sr_find_line(text: str, section: str) -> u64 {
+    let wanted = "["
+    wanted.push(section)
+    wanted.push("]")
+    let in_section = false
+    let line_no: u64 = 0
+    for raw in text.lines() {
+        line_no += 1
+        let trimmed = raw.trim()
+        if trimmed.starts_with("[") && trimmed.ends_with("]") {
+            in_section = trimmed == wanted
+            continue
+        }
+        if in_section && trimmed.starts_with("secret_refs") && trimmed.contains("=") {
+            return line_no
+        }
+    }
+    1
+}
+
+priv fn sr_is_ascii(s: str) -> bool {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        if s.byte(i) >= 0x80u8 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn sr_quote_toml(raw: str) -> str {
+    let out = "\""
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        let b = raw.byte(i)
+        if b == '\\' || b == '"' {
+            out.push("\\")
+        }
+        out.push(raw[i..i + 1].clone())
+        i += 1
+    }
+    out.push("\"")
+    out
+}
+
+priv fn sr_patch_for_empties(original: str, line_no: u64, items: Vec<toml.Value>) -> Option<Patch> {
+    let empty_count: u64 = 0
+    let keep: Vec<str> = []
+    for item in items {
+        match item {
+            toml.Value.Str { v } => {
+                if v.trim().is_empty() {
+                    empty_count += 1
+                } else {
+                    if parse_secret_ref(v).is_none() {
+                        return .None
+                    }
+                    if !sr_is_ascii(v) || v.contains("#") {
+                        return .None
+                    }
+                    keep.push(v.clone())
+                }
+            },
+            _ => return .None,
+        }
+    }
+    if empty_count == 0 {
+        return .None
+    }
+    let lines = original.split("\n")
+    if line_no == 0 || line_no > lines.len() {
+        return .None
+    }
+    let raw_line = lines.get_cloned(line_no - 1) ?? ""
+    if !raw_line.contains("[") || !raw_line.contains("]") {
+        return .None
+    }
+    let indent = ""
+    let i: u64 = 0
+    while i < raw_line.len() && (raw_line.byte(i) == ' ' || raw_line.byte(i) == '\t') {
+        indent.push(raw_line[i..i + 1].clone())
+        i += 1
+    }
+    let comment = ""
+    let eq_at = try {
+        raw_line.find("=")?
+    } catch {
+        NotFound { .. } => 999999999u64,
+    }
+    if eq_at < raw_line.len() {
+        let after = raw_line[eq_at + 1..].clone()
+        let hash_at = try {
+            after.find("#")?
+        } catch {
+            NotFound { .. } => 999999999u64,
+        }
+        if hash_at < after.len() {
+            comment = after[hash_at..].clone()
+        }
+    }
+    let array = "["
+    let k: u64 = 0
+    while k < keep.len() {
+        if k > 0 {
+            array.push(", ")
+        }
+        array.push(sr_quote_toml(keep.get_cloned(k) ?? ""))
+        k += 1
+    }
+    array.push("]")
+    let new_line = indent.clone()
+    new_line.push("secret_refs = ")
+    new_line.push(array)
+    if !comment.is_empty() {
+        new_line.push(" ")
+        new_line.push(comment)
+    }
+    let out: Vec<str> = []
+    let li: u64 = 0
+    while li < lines.len() {
+        if li == line_no - 1 {
+            out.push(new_line.clone())
+        } else {
+            out.push(lines.get_cloned(li) ?? "")
+        }
+        li += 1
+    }
+    let edited = std.text.join(out, "\n")
+    make_verified_patch(original, edited, "kardio.toml")
+}
+
+/// Validate every `[security] secret_refs` array in `kardio.toml` (base table
+/// and each `[profiles.<name>.security]` table). Literal or malformed entries
+/// emit error diagnostics with stable code
+/// `kardio::config::invalid_secret_ref` and never echo the entry value. An
+/// empty string entry may carry a verified patch removing only that entry when
+/// every other entry in the same array is valid; literal entries never get a
+/// patch (a unified diff would repeat the secret).
+pub fn validate_secret_refs(root: str) -> Vec<Diagnostic> needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+    let path = std.path.join(root, "kardio.toml")
+    if !std.sys.Fs.exists(path)? {
+        return []
+    }
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.Malformed { .. } => fail config_invalid_error("kardio.toml is not valid UTF-8"),
+        _ => ?,
+    }
+    let parsed = try {
+        toml.parse(text)?
+    } catch {
+        toml.Error { .. } => fail config_invalid_error("kardio.toml is not valid TOML"),
+    }
+    let diags: Vec<Diagnostic> = []
+    for sec in sr_collect_arrays(parsed) {
+        let line = sr_find_line(text, sec.section)
+        let patch = sr_patch_for_empties(text, line, sec.items)
+        for item in sec.items {
+            match item {
+                toml.Value.Str { v } => {
+                    if parse_secret_ref(v).is_none() {
+                        diags.push(sr_invalid_diag("kardio.toml", line, patch))
+                    }
+                },
+                _ => diags.push(sr_invalid_diag("kardio.toml", line, .None)),
+            }
+        }
+    }
+    diags
+}
+
+/// Validate an already-parsed list of `secret_refs` entries (for merged
+/// effective profiles) at a known `kardio.toml` line. Same diagnostics as
+/// `validate_secret_refs`; never echoes values and attaches no patch.
+pub fn validate_secret_refs_list(refs: Vec<str>, file: str, line: u64) -> Vec<Diagnostic> {
+    let out: Vec<Diagnostic> = []
+    for raw in refs {
+        if parse_secret_ref(raw).is_none() {
+            out.push(sr_invalid_diag(file, line, .None))
+        }
+    }
+    out
+}
+
+priv fn sr_missing_error(kind: str) -> SecretRefError {
+    let message = "secret "
+    message.push(kind)
+    message.push(" reference source is missing")
+    SecretRefError { code: SR_SECRET_MISSING_CODE.clone(), message }
+}
+
+/// Resolve one parsed `SecretRef` against already-read environment/file values.
+/// Actual `std.sys.Env`/`std.sys.Fs` reads happen only at startup bootstrap
+/// (Plan 02-19); this pure seam lets tests inject deterministic sources.
+/// File paths are normalized with `std.path`; the normalized path is looked up
+/// first and the raw path is a fallback. Missing sources fail typed without
+/// echoing names or values.
+pub fn resolve_secret_ref_with(ref: SecretRef, env_lookup: Map<str, str>, file_lookup: Map<str, Vec<u8>>) -> Result<Vec<u8>, SecretRefError> {
+    match ref {
+        .Env { var } => match env_lookup.lookup(var) {
+            .Some(value) => .Ok(std.bytes.of_str(value)),
+            .None => .Err(sr_missing_error("environment")),
+        },
+        .File { path } => {
+            let normalized = std.path.normalize(path)
+            match file_lookup.lookup(normalized) {
+                .Some(value) => .Ok(value),
+                .None => match file_lookup.lookup(path) {
+                    .Some(value) => .Ok(value),
+                    .None => .Err(sr_missing_error("file")),
+                },
+            }
+        },
+    }
+}
+
+/// Resolve parsed secret references in declaration order. Entry 0 is the
+/// active key material; later entries are reserved for Phase 5 rotation.
+pub fn resolve_secret_sources(refs: Vec<SecretRef>, env_lookup: Map<str, str>, file_lookup: Map<str, Vec<u8>>) -> Result<Vec<Vec<u8>>, SecretRefError> {
+    let out: Vec<Vec<u8>> = []
+    for r in refs {
+        let bytes = resolve_secret_ref_with(r, env_lookup, file_lookup)?
+        out.push(bytes)
+    }
+    .Ok(out)
 }
