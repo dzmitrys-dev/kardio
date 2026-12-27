@@ -1,0 +1,580 @@
+namespace kardio
+
+// ---------------------------------------------------------------------------
+// Manifest loader and secure static asset delivery tests (Plan 02-13 Task 3).
+// ---------------------------------------------------------------------------
+
+priv fn at_hex(alg: str, nbytes: u64, byte_pair: str) -> str {
+    let out: str = alg.clone()
+    out.push(":")
+    let i: u64 = 0
+    while i < nbytes {
+        out.push(byte_pair)
+        i += 1u64
+    }
+    out
+}
+
+priv fn at_test_sri(hash: str) -> str {
+    match sri_for_content_hash(hash) {
+        .Some(v) => v,
+        .None => "sha384-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    }
+}
+
+priv fn at_variant_json(url: str, hash: str, size: u64) -> str {
+    let out: str = "{\"url\":"
+    out.push(std.json.encode(url))
+    out.push(",\"content_hash\":")
+    out.push(std.json.encode(hash))
+    out.push(",\"size\":")
+    std.text.push_u64(mut out, size)
+    out.push("}")
+    out
+}
+
+priv fn at_entry_raw(url: str, hash: str, size: u64, mime: str, sri: str, pc_json: str) -> str {
+    let out: str = "{\"url\":"
+    out.push(std.json.encode(url))
+    out.push(",\"content_hash\":")
+    out.push(std.json.encode(hash))
+    out.push(",\"size\":")
+    std.text.push_u64(mut out, size)
+    out.push(",\"mime\":")
+    out.push(std.json.encode(mime))
+    out.push(",\"sri\":")
+    out.push(std.json.encode(sri))
+    if pc_json.len() > 0u64 {
+        out.push(",\"precompressed\":")
+        out.push(pc_json)
+    }
+    out.push("}")
+    out
+}
+
+priv fn at_entry_json(
+    url: str,
+    hash: str,
+    size: u64,
+    mime: str,
+    gz_url: str,
+    gz_hash: str,
+    gz_size: u64,
+    br_url: str,
+    br_hash: str,
+    br_size: u64,
+) -> str {
+    let pc_parts: Vec<str> = []
+    if gz_url.len() > 0u64 {
+        let part: str = "\"gzip\":"
+        part.push(at_variant_json(gz_url, gz_hash, gz_size))
+        pc_parts.push(part)
+    }
+    if br_url.len() > 0u64 {
+        let part: str = "\"br\":"
+        part.push(at_variant_json(br_url, br_hash, br_size))
+        pc_parts.push(part)
+    }
+    let pc: str = if pc_parts.is_empty() {
+        ""
+    } else if pc_parts.len() == 1u64 {
+        let one: str = "{"
+        one.push(pc_parts.get_cloned(0u64) ?? "")
+        one.push("}")
+        one
+    } else {
+        let both: str = "{"
+        both.push(pc_parts.get_cloned(0u64) ?? "")
+        both.push(",")
+        both.push(pc_parts.get_cloned(1u64) ?? "")
+        both.push("}")
+        both
+    }
+    at_entry_raw(url, hash, size, mime, at_test_sri(hash), pc)
+}
+
+priv fn at_manifest_of(pairs: Vec<(str, str)>) -> str {
+    let out: str = "{\"schema_version\":\"1\",\"assets\":{"
+    let first: bool = true
+    for pair in pairs {
+        if !first {
+            out.push(",")
+        }
+        first = false
+        out.push(std.json.encode(pair.0))
+        out.push(":")
+        out.push(pair.1)
+    }
+    out.push("}}")
+    out
+}
+
+priv fn at_load_res(source: str) -> Result<AssetManifest, AssetError> {
+    let result: Result<AssetManifest, AssetError> = try {
+        Result.Ok(load_asset_manifest(source)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    result
+}
+
+priv fn at_load_ok(source: str) -> AssetManifest {
+    match at_load_res(source) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            empty_asset_manifest()
+        },
+    }
+}
+
+priv fn at_err_code(source: str) -> str {
+    match at_load_res(source) {
+        .Ok(_) => "",
+        .Err(err) => err.code.clone(),
+    }
+}
+
+priv fn at_file_res(root: str) -> Result<AssetManifest, AssetError> needs { std.sys.Fs } {
+    let result: Result<AssetManifest, AssetError> = try {
+        Result.Ok(load_asset_manifest_file(root)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    result
+}
+
+priv fn at_opt_eq(opt: Option<str>, want: str) -> bool {
+    match opt {
+        .Some(v) => v == want,
+        .None => false,
+    }
+}
+
+priv fn at_first(manifest: AssetManifest) -> (str, AssetEntry) {
+    match manifest.assets.get_cloned(0u64) {
+        .Some(pair) => pair,
+        .None => ("", AssetEntry { url: "", content_hash: "", size: 0u64, mime: "", sri: "" }),
+    }
+}
+
+priv fn at_entry_at(manifest: AssetManifest, idx: u64) -> (str, AssetEntry) {
+    match manifest.assets.get_cloned(idx) {
+        .Some(pair) => pair,
+        .None => ("", AssetEntry { url: "", content_hash: "", size: 0u64, mime: "", sri: "" }),
+    }
+}
+
+priv fn at_gzip_variant(entry: AssetEntry) -> Option<PrecompressedVariant> {
+    match entry.precompressed {
+        .Some(pc) => pc.gzip,
+        .None => .None,
+    }
+}
+
+priv fn at_mkdir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(path)?
+}
+
+priv fn at_write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+priv layer AtRoutes: Routes {
+    fn route_specs() -> Vec<RouteSpec> {
+        []
+    }
+
+    fn dispatch(_route_id: u64, _req: Request, _body: BodyState) -> HttpOutcome {
+        HttpOutcome.Reply(Response.problem(404u16, "not_found", "Not Found", "route not found"))
+    }
+}
+
+test "asset manifest loader decodes valid manifests deterministically" {
+    let h0: str = at_hex("sha384", 48u64, "00")
+    let h1: str = at_hex("sha384", 48u64, "11")
+    let sri0: str = at_test_sri(h0)
+    assert asset_sri_valid(sri0)
+    assert at_opt_eq(sri_for_content_hash(h0), sri0)
+    let h256: str = at_hex("sha256", 32u64, "ab")
+    let sri256: str = at_test_sri(h256)
+    assert asset_sri_valid(sri256)
+    assert at_opt_eq(sri_for_content_hash(h256), sri256)
+
+    let entry_z: str = at_entry_json(
+        "/assets/app-abc.js",
+        h0,
+        11u64,
+        "text/javascript",
+        "/assets/app-abc.js.gz",
+        h1,
+        5u64,
+        "/assets/app-abc.js.br",
+        h1,
+        4u64,
+    )
+    let entry_a: str = at_entry_json("/assets/style-def.css", h1, 7u64, "text/css", "", "", 0u64, "", "", 0u64)
+    let manifest_text: str = at_manifest_of([
+        ("app/assets/app.js", entry_z),
+        ("app/assets/style.css", entry_a),
+    ])
+    let manifest: AssetManifest = at_load_ok(manifest_text)
+    assert manifest.schema_version == "1"
+    assert manifest.assets.len() == 2u64
+    assert at_entry_at(manifest, 0u64).0 == "app/assets/app.js"
+    assert at_entry_at(manifest, 1u64).0 == "app/assets/style.css"
+    let e0: AssetEntry = at_first(manifest).1
+    assert e0.url == "/assets/app-abc.js"
+    assert e0.content_hash == h0
+    assert e0.size == 11u64
+    assert e0.mime == "text/javascript"
+    assert e0.sri == sri0
+    let gz_opt: Option<PrecompressedVariant> = at_gzip_variant(e0)
+    assert gz_opt is .Some(_)
+    let gz: PrecompressedVariant = match gz_opt {
+        .Some(v) => v,
+        .None => PrecompressedVariant { url: "", content_hash: "", size: 0u64 },
+    }
+    assert gz.url == "/assets/app-abc.js.gz"
+    assert gz.size == 5u64
+    match e0.precompressed {
+        .Some(pc) => {
+            assert pc.br is .Some(_)
+            assert pc.zstd is .None
+        },
+        .None => assert false,
+    }
+    assert at_load_ok("").assets.is_empty()
+    assert at_load_ok("   \n").assets.is_empty()
+    assert at_load_ok("").schema_version == "1"
+
+    // Lookup helpers.
+    assert asset_lookup(manifest, "app/assets/app.js") is .Some(_)
+    assert asset_lookup(manifest, "missing.js") is .None
+    assert asset_lookup_url(manifest, "/assets/app-abc.js") is .Some(_)
+    assert at_opt_eq(asset_sri(manifest, "app/assets/app.js"), sri0)
+    assert asset_sri(manifest, "missing.js") is .None
+    assert asset_content_hash_valid(h0)
+    assert !asset_content_hash_valid("sha384:")
+    assert !asset_content_hash_valid("md5:abcd")
+    assert !asset_content_hash_valid("sha384:ABCD")
+    assert asset_sri_valid(sri0)
+    assert !asset_sri_valid("sha384-short")
+    assert !asset_sri_valid("md5-AAAA")
+    assert !asset_sri_valid("sha384-!!!")
+    assert sri_for_content_hash("sha384:abcd") is .None
+    assert sri_for_content_hash("md5:abcd") is .None
+    assert asset_etag("sha384:00") == "\"sha384:00\""
+    assert asset_request_path_safe("/assets/app-abc.js")
+    assert !asset_request_path_safe("/assets/../app-abc.js")
+    assert !asset_request_path_safe("assets/app.js")
+}
+
+test "asset manifest loader rejects malformed and invalid manifests" {
+    let h0: str = at_hex("sha384", 48u64, "00")
+    let sri0: str = at_test_sri(h0)
+    let good_entry: str = at_entry_raw("/assets/a.js", h0, 3u64, "text/javascript", sri0, "")
+    let good: str = at_manifest_of([("app/assets/a.js", good_entry.clone())])
+    assert at_load_ok(good).assets.len() == 1u64
+
+    assert at_err_code("{") == ASSET_INVALID_MANIFEST_CODE
+    assert at_err_code("{}") == ASSET_INVALID_MANIFEST_CODE
+    assert at_err_code("{\"schema_version\":\"2\",\"assets\":{}}") == ASSET_INVALID_MANIFEST_CODE
+    assert at_err_code("{\"schema_version\":\"1\"}") == ASSET_INVALID_MANIFEST_CODE
+    assert at_err_code("{\"schema_version\":\"1\",\"assets\":{},\"extra\":1}") == ASSET_INVALID_MANIFEST_CODE
+    assert at_err_code("{\"schema_version\":\"1\",\"assets\":[]}") == ASSET_INVALID_MANIFEST_CODE
+    assert at_err_code("{\"schema_version\":\"1\",\"assets\":{},\"schema_version\":\"1\"}") == ASSET_INVALID_MANIFEST_CODE
+    assert at_err_code("{\"schema_version\":\"1\",\"assets\":{}} trailing") == ASSET_INVALID_MANIFEST_CODE
+    assert at_err_code("{\"schema_version\":\"1\",\"assets\":{\"\":{}}}") == ASSET_INVALID_MANIFEST_CODE
+
+    let missing_sri: str = "{\"schema_version\":\"1\",\"assets\":{\"a.js\":{\"url\":\"/assets/a.js\",\"content_hash\":\"sha384:00\",\"size\":1,\"mime\":\"text/javascript\"}}}"
+    assert at_err_code(missing_sri) == ASSET_INVALID_MANIFEST_CODE
+    let bad_url: str = at_entry_raw("assets/no-slash.js", h0, 3u64, "text/javascript", sri0, "")
+    assert at_err_code(at_manifest_of([("a.js", bad_url)])) == ASSET_INVALID_MANIFEST_CODE
+    let dotdot: str = at_entry_raw("/assets/../evil.js", h0, 3u64, "text/javascript", sri0, "")
+    assert at_err_code(at_manifest_of([("a.js", dotdot)])) == ASSET_INVALID_MANIFEST_CODE
+    let bad_hash: str = at_entry_raw("/assets/a.js", "md5:00", 3u64, "text/javascript", sri0, "")
+    assert at_err_code(at_manifest_of([("a.js", bad_hash)])) == ASSET_INVALID_MANIFEST_CODE
+    let bad_mime: str = at_entry_raw("/assets/a.js", h0, 3u64, "not-a-mime", sri0, "")
+    assert at_err_code(at_manifest_of([("a.js", bad_mime)])) == ASSET_INVALID_MANIFEST_CODE
+    let bad_sri: str = at_entry_raw("/assets/a.js", h0, 3u64, "text/javascript", "sha384-short", "")
+    assert at_err_code(at_manifest_of([("a.js", bad_sri)])) == ASSET_INVALID_SRI_CODE
+    let bad_gz_hash: str = at_entry_raw("/assets/a.js", h0, 3u64, "text/javascript", sri0, "{\"gzip\":{\"url\":\"/assets/a.js.gz\",\"content_hash\":\"nope\",\"size\":2}}")
+    assert at_err_code(at_manifest_of([("a.js", bad_gz_hash)])) == ASSET_INVALID_MANIFEST_CODE
+    let bad_gz_pc: str = "{\"gzip\":"
+    bad_gz_pc.push(at_variant_json("no-slash.gz", h0, 2u64))
+    bad_gz_pc.push("}")
+    let bad_gz_url: str = at_entry_raw("/assets/a.js", h0, 3u64, "text/javascript", sri0, bad_gz_pc)
+    assert at_err_code(at_manifest_of([("a.js", bad_gz_url)])) == ASSET_INVALID_MANIFEST_CODE
+    let unknown_pc_json: str = "{\"brotli\":"
+    unknown_pc_json.push(at_variant_json("/a.br", h0, 1u64))
+    unknown_pc_json.push("}")
+    let unknown_pc: str = at_entry_raw("/assets/a.js", h0, 3u64, "text/javascript", sri0, unknown_pc_json)
+    assert at_err_code(at_manifest_of([("a.js", unknown_pc)])) == ASSET_INVALID_MANIFEST_CODE
+    let dup_assets: str = "{\"schema_version\":\"1\",\"assets\":{\"a.js\":"
+    dup_assets.push(good_entry)
+    dup_assets.push(",\"a.js\":")
+    dup_assets.push(good_entry)
+    dup_assets.push("}}")
+    assert at_err_code(dup_assets) == ASSET_INVALID_MANIFEST_CODE
+
+    provide { std.sys.MemFs } {
+        assert at_file_res("site") is Result.Ok(_)
+        at_mkdir("site/.kardio")?
+        let m_text: str = at_manifest_of([("app/assets/a.js", at_entry_raw("/assets/a.js", h0, 3u64, "text/javascript", sri0, ""))])
+        at_write("site/.kardio/assets.json", m_text)?
+        let loaded: AssetManifest = match at_file_res("site") {
+            .Ok(v) => v,
+            .Err(_) => { assert false; empty_asset_manifest() }
+        }
+        assert loaded.assets.len() == 1u64
+        at_write("site/.kardio/assets.json", "{")?
+        assert at_file_res("site") is Result.Err(_)
+    }
+}
+
+test "static assets serve full GET conditional HEAD and Range semantics" {
+    let h0: str = at_hex("sha384", 48u64, "00")
+    let h1: str = at_hex("sha384", 48u64, "11")
+    let h2: str = at_hex("sha384", 48u64, "22")
+    let sri0: str = at_test_sri(h0)
+    let entry_js: str = at_entry_json(
+        "/assets/app-abc.js",
+        h0,
+        11u64,
+        "text/javascript",
+        "/assets/app-abc.js.gz",
+        h1,
+        5u64,
+        "/assets/app-abc.js.br",
+        h1,
+        4u64,
+    )
+    let entry_empty: str = at_entry_json("/assets/empty.txt", h2, 0u64, "text/plain", "", "", 0u64, "", "", 0u64)
+    let manifest_text: str = at_manifest_of([
+        ("app/assets/app.js", entry_js),
+        ("app/assets/empty.txt", entry_empty),
+    ])
+    let manifest: AssetManifest = at_load_ok(manifest_text)
+    let etag0: str = asset_etag(h0)
+
+    provide {
+        SessionStore.Memory,
+        AtRoutes,
+        Crypto.Memory,
+        Security.Default,
+        Health.Memory,
+        Telemetry.None,
+        std.sys.Clock.Fixed,
+        std.sys.MemFs,
+        Http.Memory.Assets(manifest, "site"),
+    } {
+        at_mkdir("site/assets")?
+        at_write("site/assets/app-abc.js", "hello world")?
+        at_write("site/assets/app-abc.js.gz", "GZIP!")?
+        at_write("site/assets/app-abc.js.br", "BR00")?
+        at_write("site/assets/empty.txt", "")?
+        at_write("site/assets/unlisted.js", "secret")?
+
+        let res: TestResponse = Http.call("GET", "/assets/app-abc.js", [], b"")
+        assert res.status == 200u16
+        assert TestResponse.body_text(res)? == "hello world"
+        assert at_opt_eq(TestResponse.header(res, "ETag"), etag0)
+        assert TestResponse.header(res, "Cache-Control") == Option.Some(ASSET_IMMUTABLE_CACHE_CONTROL)
+        assert TestResponse.header(res, "Content-Type") == Option.Some("text/javascript")
+        assert TestResponse.header(res, "X-Content-Type-Options") == Option.Some("nosniff")
+        assert TestResponse.header(res, "Accept-Ranges") == Option.Some("bytes")
+        assert at_opt_eq(TestResponse.header(res, "Integrity"), sri0)
+        assert TestResponse.header(res, "Vary") == Option.Some("Accept-Encoding")
+        assert TestResponse.header(res, "Content-Encoding") is .None
+
+        let cond: TestResponse = Http.call("GET", "/assets/app-abc.js", [("If-None-Match", etag0.clone())], b"")
+        assert cond.status == 304u16
+        assert cond.body.is_empty()
+        assert at_opt_eq(TestResponse.header(cond, "ETag"), etag0)
+        assert TestResponse.header(cond, "Cache-Control") == Option.Some(ASSET_IMMUTABLE_CACHE_CONTROL)
+        let cond_miss: TestResponse = Http.call("GET", "/assets/app-abc.js", [("If-None-Match", "\"other\"")], b"")
+        assert cond_miss.status == 200u16
+        assert TestResponse.body_text(cond_miss)? == "hello world"
+
+        let head: TestResponse = Http.call("HEAD", "/assets/app-abc.js", [("Accept-Encoding", "gzip")], b"")
+        assert head.status == 200u16
+        assert head.body.is_empty()
+        assert at_opt_eq(TestResponse.header(head, "ETag"), etag0)
+        assert TestResponse.header(head, "Content-Length") == Option.Some("11")
+        assert TestResponse.header(head, "Content-Encoding") is .None
+        assert at_opt_eq(TestResponse.header(head, "Integrity"), sri0)
+
+        let r1: TestResponse = Http.call("GET", "/assets/app-abc.js", [("Range", "bytes=0-4"), ("Accept-Encoding", "gzip")], b"")
+        assert r1.status == 206u16
+        assert TestResponse.body_text(r1)? == "hello"
+        assert TestResponse.header(r1, "Content-Range") == Option.Some("bytes 0-4/11")
+        assert at_opt_eq(TestResponse.header(r1, "ETag"), etag0)
+        assert TestResponse.header(r1, "Content-Encoding") is .None
+        let r2: TestResponse = Http.call("GET", "/assets/app-abc.js", [("Range", "bytes=6-")], b"")
+        assert r2.status == 206u16
+        assert TestResponse.body_text(r2)? == "world"
+        assert TestResponse.header(r2, "Content-Range") == Option.Some("bytes 6-10/11")
+        let r3: TestResponse = Http.call("GET", "/assets/app-abc.js", [("Range", "bytes=0-0")], b"")
+        assert r3.status == 206u16
+        assert TestResponse.body_text(r3)? == "h"
+        let r4: TestResponse = Http.call("GET", "/assets/app-abc.js", [("Range", "bytes=10-10")], b"")
+        assert r4.status == 206u16
+        assert TestResponse.body_text(r4)? == "d"
+        let r416: TestResponse = Http.call("GET", "/assets/app-abc.js", [("Range", "bytes=11-12")], b"")
+        assert r416.status == 416u16
+        assert TestResponse.header(r416, "Content-Range") == Option.Some("bytes */11")
+        let r416b: TestResponse = Http.call("GET", "/assets/app-abc.js", [("Range", "bytes=-0")], b"")
+        assert r416b.status == 416u16
+        let r_ignore1: TestResponse = Http.call("GET", "/assets/app-abc.js", [("Range", "bytes=9-2")], b"")
+        assert r_ignore1.status == 200u16
+        let r_ignore2: TestResponse = Http.call("GET", "/assets/app-abc.js", [("Range", "bytes=0-1,3-4")], b"")
+        assert r_ignore2.status == 200u16
+        let r_ignore3: TestResponse = Http.call("GET", "/assets/app-abc.js", [("Range", "items=0-1")], b"")
+        assert r_ignore3.status == 200u16
+
+        let empty: TestResponse = Http.call("GET", "/assets/empty.txt", [], b"")
+        assert empty.status == 200u16
+        assert empty.body.is_empty()
+        assert TestResponse.header(empty, "ETag") == Option.Some(asset_etag(h2))
+        let empty_range: TestResponse = Http.call("GET", "/assets/empty.txt", [("Range", "bytes=0-0")], b"")
+        assert empty_range.status == 416u16
+
+        assert Http.call("GET", "/assets/unlisted.js", [], b"").status == 404u16
+        assert Http.call("GET", "/assets/unknown.js", [], b"").status == 404u16
+        assert Http.call("GET", "/assets/../app-abc.js", [], b"").status == 404u16
+        assert Http.call("POST", "/assets/app-abc.js", [], b"").status == 405u16
+    }
+}
+
+test "static assets select precompressed variants only for full GET" {
+    let h0: str = at_hex("sha384", 48u64, "00")
+    let hg: str = at_hex("sha384", 48u64, "11")
+    let hb: str = at_hex("sha384", 48u64, "22")
+    let entry_js: str = at_entry_json(
+        "/assets/app-abc.js",
+        h0,
+        11u64,
+        "text/javascript",
+        "/assets/app-abc.js.gz",
+        hg,
+        5u64,
+        "/assets/app-abc.js.br",
+        hb,
+        4u64,
+    )
+    let manifest: AssetManifest = at_load_ok(at_manifest_of([("app/assets/app.js", entry_js)]))
+    let etag_id: str = asset_etag(h0)
+    let etag_gz: str = asset_etag(hg)
+    let etag_br: str = asset_etag(hb)
+    provide {
+        SessionStore.Memory,
+        AtRoutes,
+        Crypto.Memory,
+        Security.Default,
+        Health.Memory,
+        Telemetry.None,
+        std.sys.Clock.Fixed,
+        std.sys.MemFs,
+        Http.Memory.Assets(manifest, "site"),
+    } {
+        at_mkdir("site/assets")?
+        at_write("site/assets/app-abc.js", "hello world")?
+        at_write("site/assets/app-abc.js.gz", "GZIP!")?
+        at_write("site/assets/app-abc.js.br", "BR00")?
+
+        let gz: TestResponse = Http.call("GET", "/assets/app-abc.js", [("Accept-Encoding", "gzip")], b"")
+        assert gz.status == 200u16
+        assert TestResponse.body_text(gz)? == "GZIP!"
+        assert TestResponse.header(gz, "Content-Encoding") == Option.Some("gzip")
+        assert at_opt_eq(TestResponse.header(gz, "ETag"), etag_gz)
+        assert TestResponse.header(gz, "Vary") == Option.Some("Accept-Encoding")
+        assert TestResponse.header(gz, "Content-Type") == Option.Some("text/javascript")
+
+        let br: TestResponse = Http.call("GET", "/assets/app-abc.js", [("Accept-Encoding", "gzip, br")], b"")
+        assert TestResponse.body_text(br)? == "BR00"
+        assert TestResponse.header(br, "Content-Encoding") == Option.Some("br")
+        assert at_opt_eq(TestResponse.header(br, "ETag"), etag_br)
+        let gz_only: TestResponse = Http.call("GET", "/assets/app-abc.js", [("Accept-Encoding", "br;q=0, gzip")], b"")
+        assert TestResponse.body_text(gz_only)? == "GZIP!"
+        assert TestResponse.header(gz_only, "Content-Encoding") == Option.Some("gzip")
+        let ident: TestResponse = Http.call("GET", "/assets/app-abc.js", [("Accept-Encoding", "zstd")], b"")
+        assert TestResponse.body_text(ident)? == "hello world"
+        assert at_opt_eq(TestResponse.header(ident, "ETag"), etag_id)
+        assert TestResponse.header(ident, "Content-Encoding") is .None
+        assert TestResponse.header(ident, "Vary") == Option.Some("Accept-Encoding")
+
+        let ranged: TestResponse = Http.call("GET", "/assets/app-abc.js", [("Accept-Encoding", "br"), ("Range", "bytes=0-4")], b"")
+        assert ranged.status == 206u16
+        assert TestResponse.body_text(ranged)? == "hello"
+        assert at_opt_eq(TestResponse.header(ranged, "ETag"), etag_id)
+        assert TestResponse.header(ranged, "Content-Encoding") is .None
+        let cond: TestResponse = Http.call("GET", "/assets/app-abc.js", [("Accept-Encoding", "gzip"), ("If-None-Match", etag_gz.clone())], b"")
+        assert cond.status == 304u16
+        assert TestResponse.header(cond, "Content-Encoding") is .None
+        assert at_opt_eq(TestResponse.header(cond, "ETag"), etag_gz)
+        let head: TestResponse = Http.call("HEAD", "/assets/app-abc.js", [("Accept-Encoding", "br")], b"")
+        assert head.status == 200u16
+        assert head.body.is_empty()
+        assert at_opt_eq(TestResponse.header(head, "ETag"), etag_id)
+        assert TestResponse.header(head, "Content-Encoding") is .None
+    }
+}
+
+test "static assets deny escaping symlinks and missing files" {
+    let h0: str = at_hex("sha384", 48u64, "00")
+    let entry_leak: str = at_entry_json("/assets/leak.txt", h0, 6u64, "text/plain", "", "", 0u64, "", "", 0u64)
+    let entry_missing: str = at_entry_json("/assets/missing.txt", h0, 6u64, "text/plain", "", "", 0u64, "", "", 0u64)
+    let manifest: AssetManifest = at_load_ok(at_manifest_of([
+        ("app/assets/leak.txt", entry_leak),
+        ("app/assets/missing.txt", entry_missing),
+    ]))
+    provide {
+        SessionStore.Memory,
+        AtRoutes,
+        Crypto.Memory,
+        Security.Default,
+        Health.Memory,
+        Telemetry.None,
+        std.sys.Clock.Fixed,
+        std.sys.MemFs,
+        Http.Memory.Assets(manifest, "site"),
+    } {
+        at_mkdir("site/assets")?
+        at_write("site/outside.txt", "secret")?
+        at_write("site/assets/other.txt", "other")?
+        let linked: bool = try {
+            std.sys.Fs.symlink("../outside.txt", "site/assets/leak.txt")?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let _ = linked
+        assert Http.call("GET", "/assets/leak.txt", [], b"").status == 404u16
+        assert Http.call("GET", "/assets/missing.txt", [], b"").status == 404u16
+        assert Http.call("GET", "/assets/other.txt", [], b"").status == 404u16
+    }
+}
+
+test "asset route ids are reserved and deterministic" {
+    let h0: str = at_hex("sha384", 48u64, "00")
+    let manifest: AssetManifest = at_load_ok(at_manifest_of([
+        ("a.js", at_entry_json("/assets/a-1.js", h0, 1u64, "text/javascript", "", "", 0u64, "", "", 0u64)),
+        ("b.js", at_entry_json("/assets/b-2.js", h0, 1u64, "text/javascript", "", "", 0u64, "", "", 0u64)),
+    ]))
+    assert is_asset_route_id(asset_route_id_for(0u64))
+    assert is_asset_route_id(asset_route_id_for(4095u64))
+    assert !is_asset_route_id(1u64)
+    let fallback: (str, AssetEntry) = ("", AssetEntry { url: "", content_hash: "", size: 0u64, mime: "", sri: "" })
+    let pair0: (str, AssetEntry) = match asset_for_route_id(manifest, asset_route_id_for(0u64)) {
+        .Some(v) => v,
+        .None => fallback,
+    }
+    assert pair0.0 == "a.js"
+    let pair1: (str, AssetEntry) = match asset_for_route_id(manifest, asset_route_id_for(1u64)) {
+        .Some(v) => v,
+        .None => fallback,
+    }
+    assert pair1.0 == "b.js"
+    assert asset_for_route_id(manifest, asset_route_id_for(2u64)) is .None
+}

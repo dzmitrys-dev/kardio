@@ -88,9 +88,27 @@ priv fn exchange_register_one(
     }
 }
 
-priv fn exchange_register_routes_with(
+priv fn exchange_register_asset_routes(
+    mut b: http.RouterBuilder,
+    assets: AssetServer,
+) fails { http.RouteConflict } {
+    let index: u64 = 0
+    for pair in assets.manifest.assets {
+        let id: u64 = asset_route_id_for(index)
+        let policy: http.RoutePolicy = http.RoutePolicy {
+            route_kind: http.RouteKind.Reply,
+            max_body: Option.Some(0u64),
+            body_plan: http.BodyPlan.Buffer { max_bytes: Option.Some(0u64) },
+        }
+        b.add(http.Method.Get, pair.1.url, id.to_u32(), policy)?
+        index += 1u64
+    }
+}
+
+priv fn exchange_register_routes_full(
     mut b: http.RouterBuilder,
     server_limits: ServerLimits,
+    assets: AssetServer,
 ) needs { Routes } fails { http.RouteConflict } {
     let specs: Vec<RouteSpec> = Routes.route_specs()
     for spec in builtin_route_specs() {
@@ -101,6 +119,14 @@ priv fn exchange_register_routes_with(
         exchange_register_one(mut b, spec, index, server_limits)?
         index += 1u64
     }
+    exchange_register_asset_routes(mut b, assets)?
+}
+
+priv fn exchange_register_routes_with(
+    mut b: http.RouterBuilder,
+    server_limits: ServerLimits,
+) needs { Routes } fails { http.RouteConflict } {
+    exchange_register_routes_full(mut b, server_limits, empty_asset_server())?
 }
 
 priv fn exchange_register_routes(mut b: http.RouterBuilder) needs { Routes } fails { http.RouteConflict } {
@@ -435,6 +461,7 @@ priv fn exchange_handle_inline_spooling(
     server_limits: ServerLimits,
     shard_id: u64,
     spool_root: str,
+    assets: AssetServer,
 ) -> http.Outcome needs { Routes, Security, Health, SessionStore, std.sys.Fs } {
     if meta.match_status == 405u16 {
         let allow: str = req.allow.clone()
@@ -468,16 +495,20 @@ priv fn exchange_handle_inline_spooling(
         let kreq: Request = request_from_http(local)
         let kbody: BodyState = body_state_from_completed(body)
         let route_id: u64 = meta.route_id.to_u64()
-        let dispatched: HttpOutcome = exchange_dispatch_with_session_spooling(
-            route_id,
-            kreq,
-            kbody,
-            server_limits,
-            shard_id,
-            spool_root,
-            meta.conn_id.raw(),
-            meta.request_id,
-        )
+        let dispatched: HttpOutcome = if is_asset_route_id(route_id) {
+            serve_asset_outcome(assets, kreq)
+        } else {
+            exchange_dispatch_with_session_spooling(
+                route_id,
+                kreq,
+                kbody,
+                server_limits,
+                shard_id,
+                spool_root,
+                meta.conn_id.raw(),
+                meta.request_id,
+            )
+        }
         apply_cors_to_outcome(kreq, move dispatched, Security.cors_config())
     }
     let http.Request {
@@ -651,7 +682,7 @@ pub layer HttpExchange.ShardSpooling(shard_id: u64, limits: ServerLimits, spool_
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
-        exchange_handle_inline_spooling(meta, mut req, body, limits, shard_id, spool_root)
+        exchange_handle_inline_spooling(meta, mut req, body, limits, shard_id, spool_root, empty_asset_server())
     }
 
     fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
@@ -703,7 +734,7 @@ pub layer HttpExchange.ConfiguredSpooling(limits: ServerLimits, spool_root: str)
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
-        exchange_handle_inline_spooling(meta, mut req, body, limits, 0u64, spool_root)
+        exchange_handle_inline_spooling(meta, mut req, body, limits, 0u64, spool_root, empty_asset_server())
     }
 
     fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
@@ -712,6 +743,61 @@ pub layer HttpExchange.ConfiguredSpooling(limits: ServerLimits, spool_root: str)
 
     fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
         cleanup_spool_for_request(spool_root, 0u64, meta.conn_id.raw(), meta.request_id)
+        exchange_on_close(meta, reason)
+    }
+}
+
+/// Spooling + manifest static asset exchange used by `Http.Memory.Assets`
+/// tests (no shard scope / request-scope registry).
+pub layer HttpExchange.ConfiguredSpoolingAssets(limits: ServerLimits, spool_root: str, assets: AssetServer): http.Exchange needs { Routes, Security, Telemetry, Crypto, Health, SessionStore, std.sys.Clock, std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        exchange_register_routes_full(mut b, limits, assets)?
+    }
+
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        exchange_check_head(meta, req)
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        exchange_handle_inline_spooling(meta, mut req, body, limits, 0u64, spool_root, assets)
+    }
+
+    fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
+        exchange_on_send(meta, mut head)
+    }
+
+    fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
+        cleanup_spool_for_request(spool_root, 0u64, meta.conn_id.raw(), meta.request_id)
+        exchange_on_close(meta, reason)
+    }
+}
+
+/// Runtime per-shard exchange with spooling, request scopes and manifest
+/// static asset routes (loaded once at startup by `Http.run`).
+pub layer HttpExchange.ShardSpoolingAssets(shard_id: u64, limits: ServerLimits, spool_root: str, assets: AssetServer): http.Exchange needs { Routes, RequestScopes, Security, Telemetry, Crypto, Health, SessionStore, std.sys.Clock, std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        exchange_register_routes_full(mut b, limits, assets)?
+    }
+
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        let _ = shard_id
+        exchange_check_head(meta, req)
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        exchange_handle_inline_spooling(meta, mut req, body, limits, shard_id, spool_root, assets)
+    }
+
+    fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
+        exchange_on_send(meta, mut head)
+        let key: RequestKey = RequestKey.for_request(shard_id, meta.conn_id, meta)
+        let _ = RequestScopes.remove(key)
+    }
+
+    fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
+        let key: RequestKey = RequestKey.for_request(shard_id, meta.conn_id, meta)
+        let _ = RequestScopes.cancel(key)
+        cleanup_spool_for_request(spool_root, shard_id, meta.conn_id.raw(), meta.request_id)
         exchange_on_close(meta, reason)
     }
 }

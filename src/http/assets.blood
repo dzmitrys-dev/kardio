@@ -1,0 +1,719 @@
+namespace kardio
+
+/// Version-1 asset manifest contract (`schemas/assets.schema.json`).
+pub const ASSET_MANIFEST_SCHEMA_VERSION: str = "1"
+pub const ASSET_MANIFEST_PATH: str = ".kardio/assets.json"
+pub const ASSET_IMMUTABLE_CACHE_CONTROL: str = "public, max-age=31536000, immutable"
+pub const ASSET_INVALID_MANIFEST_CODE: str = "kardio::assets::invalid_manifest"
+pub const ASSET_INVALID_SRI_CODE: str = "kardio::assets::invalid_sri"
+pub const ASSET_MAX_ENTRIES: u64 = 4_096
+pub const ASSET_DEFAULT_MAX_BUFFERED_BYTES: u64 = 16_777_216
+
+/// Reserved route-id range for manifest-driven static asset routes
+/// (`ASSET_ROUTE_ID_BASE + sorted manifest index`), kept apart from generated
+/// application route ids and built-in health route ids.
+pub const ASSET_ROUTE_ID_BASE: u64 = 3_000_000_000u64
+pub const ASSET_ROUTE_ID_LIMIT: u64 = 3_100_000_000u64
+
+/// Typed asset manifest configuration/validation error. Messages never echo
+/// raw manifest content or filesystem paths.
+@derive(Show, Eq)
+pub struct AssetError {
+    pub code: str,
+    pub message: str,
+}
+
+priv fn asset_error(code: str, message: str) -> AssetError {
+    AssetError { code: code.clone(), message: message.clone() }
+}
+
+/// One precompressed variant entry (`br`/`gzip`/`zstd`).
+@derive(Show, Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PrecompressedVariant {
+    pub url: str,
+    pub content_hash: str,
+    pub size: u64,
+}
+
+/// Optional precompressed variant map for one asset.
+@derive(Show, Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PrecompressedVariants {
+    @std.Json(omit_empty) pub br: Option<PrecompressedVariant> = .None,
+    @std.Json(omit_empty) pub gzip: Option<PrecompressedVariant> = .None,
+    @std.Json(omit_empty) pub zstd: Option<PrecompressedVariant> = .None,
+}
+
+/// One manifest asset entry matching `schemas/assets.schema.json`.
+@derive(Show, Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct AssetEntry {
+    pub url: str,
+    pub content_hash: str,
+    pub size: u64,
+    pub mime: str,
+    pub sri: str,
+    @std.Json(omit_empty) pub precompressed: Option<PrecompressedVariants> = .None,
+}
+
+/// Parsed version-1 asset manifest: logical path -> entry, stored sorted by
+/// logical path for deterministic inspection/output. Loaded once and treated
+/// as immutable; serving never scans directories.
+@derive(Show, Eq)
+pub struct AssetManifest {
+    pub schema_version: str,
+    pub assets: Vec<(str, AssetEntry)>,
+}
+
+/// Empty version-1 manifest (absent manifest behavior).
+pub fn empty_asset_manifest() -> AssetManifest {
+    AssetManifest { schema_version: ASSET_MANIFEST_SCHEMA_VERSION.clone(), assets: [] }
+}
+
+/// Look up an entry by its logical path key.
+pub fn asset_lookup(manifest: AssetManifest, logical: str) -> Option<AssetEntry> {
+    for pair in manifest.assets {
+        if pair.0 == logical {
+            return .Some(pair.1.clone())
+        }
+    }
+    .None
+}
+
+/// Look up `(logical, entry)` by its exact fingerprinted delivery URL.
+pub fn asset_lookup_url(manifest: AssetManifest, url: str) -> Option<(str, AssetEntry)> {
+    for pair in manifest.assets {
+        if pair.1.url == url {
+            return .Some((pair.0.clone(), pair.1.clone()))
+        }
+    }
+    .None
+}
+
+/// SRI metadata for a logical asset path (manifest `sri`, default SHA-384).
+pub fn asset_sri(manifest: AssetManifest, logical: str) -> Option<str> {
+    match asset_lookup(manifest, logical) {
+        .Some(entry) => .Some(entry.sri.clone()),
+        .None => .None,
+    }
+}
+
+/// Lowercase hex validation matching the schema's content-hash format
+/// (`sha256:`/`sha384:`/`sha512:` followed by lowercase hex digits).
+pub fn asset_content_hash_valid(hash: str) -> bool {
+    let colon: u64 = try {
+        hash.find(":")?
+    } catch {
+        std.NotFound { .. } => 999999999u64,
+    }
+    if colon >= hash.len() {
+        return false
+    }
+    let alg: str = hash[0..colon].clone()
+    if alg != "sha256" && alg != "sha384" && alg != "sha512" {
+        return false
+    }
+    let hex: str = hash[colon + 1u64..].clone()
+    if hex.len() == 0u64 || hex.len() > 256u64 {
+        return false
+    }
+    std.enc.is_lower_hex(hex)
+}
+
+priv fn sri_alg_bytes(alg: str) -> Option<u64> {
+    if alg == "sha256" {
+        .Some(32u64)
+    } else if alg == "sha384" {
+        .Some(48u64)
+    } else if alg == "sha512" {
+        .Some(64u64)
+    } else {
+        .None
+    }
+}
+
+/// Validates an SRI value (`<algorithm>-<base64>` with algorithm sha256,
+/// sha384 or sha512 and base64 that strictly decodes to the digest length).
+pub fn asset_sri_valid(sri: str) -> bool {
+    let dash: u64 = try {
+        sri.find("-")?
+    } catch {
+        std.NotFound { .. } => 999999999u64,
+    }
+    if dash >= sri.len() || dash == 0u64 || dash + 1u64 >= sri.len() {
+        return false
+    }
+    let alg: str = sri[0..dash].clone()
+    let digest_len: u64 = match sri_alg_bytes(alg) {
+        .Some(n) => n,
+        .None => return false,
+    }
+    let b64: str = sri[dash + 1u64..].clone()
+    if b64.len() > 256u64 {
+        return false
+    }
+    let decoded: Vec<u8> = try {
+        std.enc.base64_decode_vec_with(std.bytes.of_str(b64), std.enc.Base64.Standard, std.enc.Base64Mode.Strict)?
+    } catch {
+        std.Malformed { .. } => return false,
+    }
+    decoded.len() == digest_len
+}
+
+/// Default SRI (`sha384-<base64>`, or the matching algorithm when the hash is
+/// sha256/sha512) derived from a manifest content hash. Used by the asset
+/// pipeline/views to forward Vite-compatible SRI attributes; returns `None`
+/// for unsupported algorithms, malformed hashes or wrong digest lengths.
+pub fn sri_for_content_hash(content_hash: str) -> Option<str> {
+    let colon: u64 = try {
+        content_hash.find(":")?
+    } catch {
+        std.NotFound { .. } => 999999999u64,
+    }
+    if colon >= content_hash.len() {
+        return .None
+    }
+    let alg: str = content_hash[0..colon].clone()
+    let expected: u64 = match sri_alg_bytes(alg) {
+        .Some(n) => n,
+        .None => return .None,
+    }
+    let hex: str = content_hash[colon + 1u64..].clone()
+    if hex.len() == 0u64 || !std.enc.is_lower_hex(hex) {
+        return .None
+    }
+    let bytes: Vec<u8> = try {
+        std.enc.hex_decode_vec(hex)?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    if bytes.len() != expected {
+        return .None
+    }
+    let out: str = alg
+    out.push("-")
+    out.push(std.enc.base64_str(bytes, std.enc.Base64.Standard))
+    .Some(out)
+}
+
+/// Strong manifest ETag quoted for HTTP (`"<content_hash>"`).
+pub fn asset_etag(content_hash: str) -> str {
+    let out: str = "\""
+    out.push(content_hash)
+    out.push("\"")
+    out
+}
+
+priv fn asset_url_valid(url: str) -> bool {
+    let n: u64 = url.len()
+    if n == 0u64 || n > 2_048u64 || !url.starts_with("/") {
+        return false
+    }
+    let i: u64 = 0
+    while i < n {
+        let b: u8 = url.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 || b == '?' || b == '#' || b == '\\' {
+            return false
+        }
+        i += 1u64
+    }
+    let parts: Vec<str> = url.split("/")
+    for part in parts {
+        if part.is_empty() {
+            continue
+        }
+        if part == "." || part == ".." {
+            return false
+        }
+        let j: u64 = 0
+        while j < part.len() {
+            let b: u8 = part.byte(j)
+            let allowed: bool = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+                || b == '-' || b == '_' || b == '.' || b == '~'
+            if !allowed {
+                return false
+            }
+            j += 1u64
+        }
+        let decoded: str = ""
+        try {
+            std.url.decode_segment(part, mut decoded)?
+        } catch {
+            std.Malformed { .. } => return false,
+        }
+        if decoded == "." || decoded == ".." || decoded.contains("/") || decoded.contains("\\")
+            || decoded.len() == 0u64 {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates a request path before manifest lookup: must be an absolute URL
+/// path with no control bytes, query/fragment, dot-segments or encoded slash.
+/// Exact manifest lookup still requires a registered delivery URL.
+pub fn asset_request_path_safe(path: str) -> bool {
+    asset_url_valid(path)
+}
+
+priv fn asset_mime_valid(mime: str) -> bool {
+    let n: u64 = mime.len()
+    if n == 0u64 || n > 128u64 {
+        return false
+    }
+    let mut_slash: u64 = 0u64
+    let i: u64 = 0
+    while i < n {
+        let b: u8 = mime.byte(i)
+        if b < 0x20u8 || b >= 0x7fu8 || b == ';' {
+            return false
+        }
+        if b == '/' {
+            mut_slash += 1u64
+        }
+        i += 1u64
+    }
+    mut_slash == 1u64
+}
+
+priv fn asset_validate_variant(v: PrecompressedVariant) -> Option<AssetError> {
+    if !asset_url_valid(v.url) {
+        return .Some(asset_error(ASSET_INVALID_MANIFEST_CODE.clone(), "invalid precompressed variant url"))
+    }
+    if !asset_content_hash_valid(v.content_hash) {
+        return .Some(asset_error(ASSET_INVALID_MANIFEST_CODE.clone(), "invalid precompressed content_hash"))
+    }
+    .None
+}
+
+priv fn asset_validate_entry(entry: AssetEntry) -> Option<AssetError> {
+    if !asset_url_valid(entry.url) {
+        return .Some(asset_error(ASSET_INVALID_MANIFEST_CODE.clone(), "invalid asset url"))
+    }
+    if !asset_content_hash_valid(entry.content_hash) {
+        return .Some(asset_error(ASSET_INVALID_MANIFEST_CODE.clone(), "invalid asset content_hash"))
+    }
+    if !asset_mime_valid(entry.mime) {
+        return .Some(asset_error(ASSET_INVALID_MANIFEST_CODE.clone(), "invalid asset mime"))
+    }
+    if !asset_sri_valid(entry.sri) {
+        return .Some(asset_error(ASSET_INVALID_SRI_CODE.clone(), "invalid asset sri"))
+    }
+    match entry.precompressed {
+        .Some(pc) => {
+            match pc.br {
+                .Some(v) => match asset_validate_variant(v) {
+                    .Some(err) => return .Some(err),
+                    .None => (),
+                },
+                .None => (),
+            }
+            match pc.gzip {
+                .Some(v) => match asset_validate_variant(v) {
+                    .Some(err) => return .Some(err),
+                    .None => (),
+                },
+                .None => (),
+            }
+            match pc.zstd {
+                .Some(v) => match asset_validate_variant(v) {
+                    .Some(err) => return .Some(err),
+                    .None => (),
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    .None
+}
+
+priv fn asset_bad_json(_size: u64) -> AssetError {
+    asset_error(ASSET_INVALID_MANIFEST_CODE.clone(), "invalid asset manifest JSON")
+}
+
+priv fn asset_parse_cursor(source: str) -> AssetManifest fails { std.json.Bad, AssetError } {
+    let cur: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(source))
+    let kind: std.json.Kind = std.json.Cursor.kind(cur)?
+    if !(kind is .Object) {
+        fail asset_error(ASSET_INVALID_MANIFEST_CODE.clone(), "asset manifest must be a JSON object")
+    }
+    let schema_opt: Option<str> = .None
+    let assets_cursor: Option<std.json.Cursor> = .None
+    let seen_top: Vec<str> = []
+    let iter: std.json.Cursor = cur
+    loop {
+        let f_opt: Option<std.json.Field> = std.json.Cursor.next_field(mut iter)?
+        match f_opt {
+            .None => break,
+            .Some(f) => {
+                let key: str = std.json.Field.key_str(f)?
+                if !seen_top.contains(key.clone()) {
+                    seen_top.push(key.clone())
+                } else {
+                    fail asset_error(ASSET_INVALID_MANIFEST_CODE.clone(), "duplicate asset manifest field")
+                }
+                if key == "schema_version" {
+                    let s: str = std.json.Cursor.as_str(f.value)?
+                    schema_opt = .Some(s)
+                } else if key == "assets" {
+                    assets_cursor = .Some(f.value)
+                } else {
+                    fail asset_error(ASSET_INVALID_MANIFEST_CODE.clone(), "unknown asset manifest field")
+                }
+            },
+        }
+    }
+    if !std.json.Cursor.at_end(iter) {
+        fail asset_error(ASSET_INVALID_MANIFEST_CODE.clone(), "trailing content after asset manifest")
+    }
+    let schema: str = match schema_opt {
+        .Some(s) => s,
+        .None => fail asset_error(ASSET_INVALID_MANIFEST_CODE.clone(), "missing asset manifest schema_version"),
+    }
+    if schema != ASSET_MANIFEST_SCHEMA_VERSION {
+        fail asset_error(ASSET_INVALID_MANIFEST_CODE.clone(), "unsupported asset manifest schema_version")
+    }
+    let assets_cur: std.json.Cursor = match assets_cursor {
+        .Some(c) => c,
+        .None => fail asset_error(ASSET_INVALID_MANIFEST_CODE.clone(), "missing asset manifest assets"),
+    }
+    let akind: std.json.Kind = std.json.Cursor.kind(assets_cur)?
+    if !(akind is .Object) {
+        fail asset_error(ASSET_INVALID_MANIFEST_CODE.clone(), "asset manifest assets must be an object")
+    }
+    let out: Vec<(str, AssetEntry)> = []
+    let seen: Vec<str> = []
+    let aiter: std.json.Cursor = assets_cur
+    loop {
+        let f_opt: Option<std.json.Field> = std.json.Cursor.next_field(mut aiter)?
+        match f_opt {
+            .None => break,
+            .Some(f) => {
+                let logical: str = std.json.Field.key_str(f)?
+                if logical.len() == 0u64 || logical.len() > 512u64 {
+                    fail asset_error(ASSET_INVALID_MANIFEST_CODE.clone(), "invalid asset logical path")
+                }
+                for i in 0..logical.len() {
+                    let b: u8 = logical.byte(i)
+                    if b < 0x20u8 || b == 0x7fu8 || b == 0u8 {
+                        fail asset_error(ASSET_INVALID_MANIFEST_CODE.clone(), "invalid asset logical path")
+                    }
+                }
+                if seen.contains(logical.clone()) {
+                    fail asset_error(ASSET_INVALID_MANIFEST_CODE.clone(), "duplicate asset logical path")
+                }
+                seen.push(logical.clone())
+                let entry: AssetEntry = std.json.Cursor.decode<AssetEntry>(f.value)?
+                match asset_validate_entry(entry) {
+                    .Some(err) => fail err,
+                    .None => (),
+                }
+                out.push((logical, entry))
+                if out.len() > ASSET_MAX_ENTRIES {
+                    fail asset_error(ASSET_INVALID_MANIFEST_CODE.clone(), "too many asset manifest entries")
+                }
+            },
+        }
+    }
+    out.sort_by { a, b => a.0.cmp(b.0) }
+    AssetManifest { schema_version: ASSET_MANIFEST_SCHEMA_VERSION.clone(), assets: out }
+}
+
+priv fn asset_load_impl(source: str) -> AssetManifest fails { AssetError } {
+    if source.trim().len() == 0u64 {
+        return empty_asset_manifest()
+    }
+    let parsed: Result<AssetManifest, AssetError> = try {
+        Result.Ok(asset_parse_cursor(source)?)
+    } catch {
+        std.json.Bad { .. } => Result.Err(asset_bad_json(source.len())),
+        AssetError { code, message } => Result.Err(AssetError { code, message }),
+    }
+    match parsed {
+        .Ok(manifest) => manifest,
+        .Err(err) => fail err,
+    }
+}
+
+/// Parses an embedded or provided `.kardio/assets.json` manifest text.
+/// An absent/empty source returns an empty version-1 manifest; malformed
+/// JSON, wrong `schema_version`, missing/invalid fields, invalid URLs,
+/// hashes, MIME types or SRI values fail with typed `AssetError`.
+pub fn load_asset_manifest(source: str) -> AssetManifest fails { AssetError } {
+    asset_load_impl(source)?
+}
+
+/// Loads `.kardio/assets.json` under `root`. An absent file returns an empty
+/// version-1 manifest; unreadable/malformed/invalid manifests fail typed.
+pub fn load_asset_manifest_file(root: str) -> AssetManifest needs { std.sys.Fs } fails { AssetError } {
+    let path: str = std.path.join(root, ASSET_MANIFEST_PATH)
+    let exists: bool = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => fail asset_error(ASSET_INVALID_MANIFEST_CODE.clone(), "cannot access asset manifest"),
+    }
+    if !exists {
+        return empty_asset_manifest()
+    }
+    let text: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail asset_error(ASSET_INVALID_MANIFEST_CODE.clone(), "cannot read asset manifest"),
+        std.Malformed { .. } => fail asset_error(ASSET_INVALID_MANIFEST_CODE.clone(), "asset manifest is not valid UTF-8"),
+    }
+    asset_load_impl(text)?
+}
+
+/// Manifest-injected static asset server: root directory for files resolved
+/// from manifest URLs, loaded manifest (treated as immutable), and buffered
+/// response byte cap.
+@derive(Show, Eq)
+pub struct AssetServer {
+    pub root: str,
+    pub manifest: AssetManifest,
+    pub max_buffered_bytes: u64,
+}
+
+/// Empty asset server (no assets, no root) used when no manifest is injected.
+pub fn empty_asset_server() -> AssetServer {
+    AssetServer {
+        root: "",
+        manifest: empty_asset_manifest(),
+        max_buffered_bytes: ASSET_DEFAULT_MAX_BUFFERED_BYTES,
+    }
+}
+
+/// Builds an asset server from a root directory and loaded manifest.
+pub fn asset_server(root: str, manifest: AssetManifest) -> AssetServer {
+    AssetServer {
+        root: root.clone(),
+        manifest: manifest.clone(),
+        max_buffered_bytes: ASSET_DEFAULT_MAX_BUFFERED_BYTES,
+    }
+}
+
+/// Whether `route_id` falls in the reserved static-asset route range.
+pub fn is_asset_route_id(route_id: u64) -> bool {
+    route_id >= ASSET_ROUTE_ID_BASE && route_id < ASSET_ROUTE_ID_LIMIT
+}
+
+/// Route id for sorted manifest asset `index` (0-based).
+pub fn asset_route_id_for(index: u64) -> u64 {
+    ASSET_ROUTE_ID_BASE + index
+}
+
+/// Resolves a reserved asset route id back to `(logical, entry)` using the
+/// manifest's deterministic sorted order.
+pub fn asset_for_route_id(manifest: AssetManifest, route_id: u64) -> Option<(str, AssetEntry)> {
+    if !is_asset_route_id(route_id) {
+        return .None
+    }
+    let index: u64 = route_id - ASSET_ROUTE_ID_BASE
+    if index >= manifest.assets.len() {
+        return .None
+    }
+    match manifest.assets.get_cloned(index) {
+        .Some(pair) => .Some(pair),
+        .None => .None,
+    }
+}
+
+priv fn asset_not_found() -> Response {
+    Response.problem(404u16, "asset_not_found", "Not Found", "asset not found")
+}
+
+priv fn asset_accepts_encoding(accept_encoding: str, coding: str) -> bool {
+    let i: u64 = 0
+    let parts: Vec<str> = accept_encoding.split(",")
+    while i < parts.len() {
+        let token: str = (parts.get_cloned(i) ?? "").trim().clone()
+        if token.len() > 0u64 {
+            let segs: Vec<str> = token.split(";")
+            let name: str = std.text.ascii_lower_str((segs.get_cloned(0u64) ?? "").trim())
+            let mut_q: u64 = 1_000u64
+            let j: u64 = 1u64
+            while j < segs.len() {
+                let p: str = (segs.get_cloned(j) ?? "").trim().clone()
+                if p.starts_with("q=") || p.starts_with("Q=") {
+                    let raw: str = p[2..].trim().clone()
+                    let parsed: f64 = try {
+                        std.num.parse_f64(raw)?
+                    } catch {
+                        std.Malformed { .. } => -1.0,
+                    }
+                    if parsed >= 0.0 && parsed <= 1.0 {
+                        mut_q = (parsed * 1000.0).to_i64().to_u64()
+                    } else {
+                        mut_q = 0u64
+                    }
+                }
+                j += 1u64
+            }
+            if (name == coding || name == "*") && mut_q > 0u64 {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn asset_has_precompressed(entry: AssetEntry) -> bool {
+    match entry.precompressed {
+        .Some(pc) => pc.br is .Some(_) || pc.gzip is .Some(_) || pc.zstd is .Some(_),
+        .None => false,
+    }
+}
+
+priv fn asset_pick_variant(entry: AssetEntry, accept_encoding: str) -> Option<(str, PrecompressedVariant)> {
+    let pc: PrecompressedVariants = match entry.precompressed {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    // Deterministic preference: br, zstd, gzip.
+    if asset_accepts_encoding(accept_encoding, "br") {
+        if pc.br is .Some(v) {
+            return .Some(("br", v.clone()))
+        }
+    }
+    if asset_accepts_encoding(accept_encoding, "zstd") {
+        if pc.zstd is .Some(v) {
+            return .Some(("zstd", v.clone()))
+        }
+    }
+    if asset_accepts_encoding(accept_encoding, "gzip") {
+        if pc.gzip is .Some(v) {
+            return .Some(("gzip", v.clone()))
+        }
+    }
+    .None
+}
+
+pub fn serve_asset(server: AssetServer, req: Request) -> Response needs { std.sys.Fs } {
+    let method: str = Request.method(req)
+    let is_get: bool = method == "GET"
+    let is_head: bool = method == "HEAD"
+    if !is_get && !is_head {
+        let res: Response = Response.problem(405u16, "method_not_allowed", "Method Not Allowed", "only GET and HEAD are allowed")
+        return Response.with_header(res, "Allow", "GET, HEAD")
+    }
+    let path: str = match Request.path_text(req) {
+        .Some(p) => p,
+        .None => return asset_not_found(),
+    }
+    if !asset_request_path_safe(path) {
+        return asset_not_found()
+    }
+    let pair: (str, AssetEntry) = match asset_lookup_url(server.manifest, path) {
+        .Some(v) => v,
+        .None => return asset_not_found(),
+    }
+    let entry: AssetEntry = pair.1
+    let full_get: bool = is_get && req.header("Range") is .None
+    let has_variants: bool = asset_has_precompressed(entry)
+    let mut_encoding: str = ""
+    let mut_hash: str = entry.content_hash.clone()
+    let mut_size: u64 = entry.size
+    let mut_path: str = entry.url.clone()
+    let mut_vary: bool = false
+    if full_get && has_variants {
+        mut_vary = true
+        let accept_encoding: str = match req.header("Accept-Encoding") {
+            .Some(v) => v,
+            .None => "",
+        }
+        match asset_pick_variant(entry, accept_encoding) {
+            .Some(sel) => {
+                mut_encoding = sel.0
+                mut_hash = sel.1.content_hash.clone()
+                mut_size = sel.1.size
+                mut_path = sel.1.url.clone()
+            },
+            .None => (),
+        }
+    }
+    let etag: str = asset_etag(mut_hash)
+    let cache_control: str = ASSET_IMMUTABLE_CACHE_CONTROL.clone()
+    let precondition: http.Precondition = http.check_conditions(
+        Request.wire(req),
+        Request.rx_view(req),
+        Option.None,
+        Option.Some(etag.clone()),
+    )
+    match precondition {
+        http.Precondition.PreconditionFailed => {
+            let res: Response = Response.problem(412u16, "precondition_failed", "Precondition Failed", "precondition failed")
+            return Response.with_header(res, "ETag", etag)
+        },
+        http.Precondition.NotModified => {
+            let res: Response = Response.empty(304u16)
+            res = Response.with_header(res, "ETag", etag)
+            res = Response.with_header(res, "Cache-Control", cache_control)
+            res = Response.with_header(res, "X-Content-Type-Options", "nosniff")
+            if mut_vary {
+                res = Response.with_header(res, "Vary", "Accept-Encoding")
+            }
+            return res
+        },
+        http.Precondition.Proceed => (),
+    }
+    if mut_path.len() == 0u64 {
+        return asset_not_found()
+    }
+    let http_req: http.Request = Request.http_clone(req)
+    let options: http.FileOptions = http.FileOptions {
+        index: Option.None,
+        cache_control: Option.Some(cache_control.clone()),
+        symlinks: http.SymlinkPolicy.Forbid,
+        redirect_trailing_slash: false,
+        max_buffered_bytes: server.max_buffered_bytes,
+        nosniff: true,
+        sniff_content_type: false,
+    }
+    let root_os: std.path.OsPath = std.path.OsPath.from_str(server.root)
+    let reply: http.StaticReply = http.open_static_file(root_os, mut_path, http_req, options)
+    let raw_res: http.Response = http.StaticReply.into_response(move reply, server.max_buffered_bytes)
+    let raw_status: u16 = raw_res.status
+    if raw_status == 404u16 {
+        return asset_not_found()
+    }
+    let mut_res: Response = response_from_http(move raw_res)
+    if raw_status == 304u16 {
+        mut_res = Response.with_header(mut_res, "ETag", etag)
+        mut_res = Response.with_header(mut_res, "Cache-Control", cache_control)
+        mut_res = Response.with_header(mut_res, "X-Content-Type-Options", "nosniff")
+        if mut_vary {
+            mut_res = Response.with_header(mut_res, "Vary", "Accept-Encoding")
+        }
+        return mut_res
+    }
+    mut_res = Response.with_content_type(mut_res, entry.mime)
+    mut_res = Response.with_header(mut_res, "ETag", etag)
+    mut_res = Response.with_header(mut_res, "Cache-Control", cache_control)
+    mut_res = Response.with_header(mut_res, "X-Content-Type-Options", "nosniff")
+    mut_res = Response.with_header(mut_res, "Accept-Ranges", "bytes")
+    mut_res = Response.with_header(mut_res, "Integrity", entry.sri)
+    if mut_vary {
+        mut_res = Response.with_header(mut_res, "Vary", "Accept-Encoding")
+    }
+    if mut_encoding.len() > 0u64 {
+        mut_res = Response.with_header(mut_res, "Content-Encoding", mut_encoding)
+    }
+    let _ = is_head
+    let _ = mut_size
+    mut_res
+}
+
+priv fn u64_text(n: u64) -> str {
+    let out: str = ""
+    std.text.push_u64(mut out, n)
+    out
+}
+
+/// Outcome wrapper for exchange dispatch (static asset responses are normal
+/// reply outcomes).
+pub fn serve_asset_outcome(server: AssetServer, req: Request) -> HttpOutcome needs { std.sys.Fs } {
+    HttpOutcome.Reply(serve_asset(server, req))
+}

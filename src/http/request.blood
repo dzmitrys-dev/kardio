@@ -4,6 +4,7 @@ namespace kardio
 @derive(Show, Eq)
 pub enum ResponseBody {
     Empty,
+    SizedEmpty(u64),
     Text(str),
     Bytes(Vec<u8>),
 }
@@ -311,6 +312,37 @@ pub fn Request.path_bytes(req: Request) -> [u8] from { req } {
     req.inner.path()
 }
 
+/// Request path as an owned UTF-8 string, or `None` when the path bytes are
+/// not valid UTF-8. Used by static asset lookup and routing helpers.
+pub fn Request.path_text(req: Request) -> Option<str> {
+    let bytes: [u8] = req.path_bytes()
+    let parsed: Option<str> = try {
+        Option.Some(std.bytes.to_str(bytes)?)
+    } catch {
+        std.Malformed { .. } => Option.None,
+    }
+    parsed
+}
+
+/// Reconstructs an owned `pkg/http.Request` clone for helpers that require
+/// an owned request (static file serving). Borrows nothing from `req`; used
+/// only at the exchange boundary.
+pub fn Request.http_clone(req: Request) -> http.Request {
+    let r: view http.Request = req.inner
+    http.Request {
+        head: r.head,
+        body_span: r.body_span,
+        trailers: r.trailers,
+        params: r.params,
+        param_count: r.param_count,
+        route_id: r.route_id,
+        match_status: r.match_status,
+        allow: r.allow.clone(),
+        pattern: r.pattern.clone(),
+        rx: r.rx.clone(),
+    }
+}
+
 /// Raw query bytes borrowed from the request buffer (no copy, no `?`).
 pub fn Request.query_bytes(req: Request) -> [u8] from { req } {
     req.inner.query()
@@ -488,6 +520,7 @@ pub fn response_to_http(move r: Response) -> http.Response {
         headers: "",
         body: match move body {
             ResponseBody.Empty => http.Body.Empty,
+            ResponseBody.SizedEmpty(n) => http.Body.SizedEmpty(n),
             ResponseBody.Text(s) => http.Body.Text(move s),
             ResponseBody.Bytes(b) => http.Body.Bytes(move b),
         },
@@ -552,7 +585,7 @@ pub fn response_from_http(move r: http.Response) -> Response {
     }
     let kbody: ResponseBody = match move body {
         http.Body.Empty => ResponseBody.Empty,
-        http.Body.SizedEmpty(_) => ResponseBody.Empty,
+        http.Body.SizedEmpty(n) => ResponseBody.SizedEmpty(n),
         http.Body.Text(text) => ResponseBody.Text(move text),
         http.Body.Bytes(bytes) => ResponseBody.Bytes(move bytes),
     }

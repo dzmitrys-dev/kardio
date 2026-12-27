@@ -442,13 +442,14 @@ priv fn memory_call_on_spooling(
     body: [u8],
     limits: ServerLimits,
     spool_root: str,
+    assets: AssetServer,
 ) -> TestResponse needs { Routes, Security, Telemetry, Crypto, Health, SessionStore, std.sys.Clock, std.sys.Fs } {
     let prepared = memory_prepare_call(state, client, method, path, headers, body)
     let pair: (http.TestReq, u64) = match prepared {
         .Ok(v) => v,
         .Err(err_resp) => return err_resp,
     }
-    let res: http.TestRes = provide { HttpExchange.ConfiguredSpooling(limits, spool_root.clone()) } {
+    let res: http.TestRes = provide { HttpExchange.ConfiguredSpoolingAssets(limits, spool_root.clone(), assets.clone()) } {
         http.call_exchange(pair.0)
     }
     memory_finish_call(state, client.id, res, pair.1)
@@ -497,7 +498,7 @@ pub layer Http.Memory.Spooling(limits: ServerLimits, spool_root: str): Http need
     let state: std.sync.Mutex<MemoryState> = new_memory_state()
 
     fn call(method: str, path: str, headers: Vec<(str, str)>, body: [u8]) -> TestResponse {
-        memory_call_on_spooling(state, TestClient { id: MEMORY_DEFAULT_CLIENT_ID }, method, path, headers, body, limits, spool_root)
+        memory_call_on_spooling(state, TestClient { id: MEMORY_DEFAULT_CLIENT_ID }, method, path, headers, body, limits, spool_root, empty_asset_server())
     }
 
     fn client(host: str, https: bool) -> TestClient {
@@ -517,6 +518,39 @@ pub layer Http.Memory.Spooling(limits: ServerLimits, spool_root: str): Http need
     }
 
     fn call_client(client: TestClient, method: str, path: str, headers: Vec<(str, str)>, body: [u8]) -> TestResponse {
-        memory_call_on_spooling(state, client, method, path, headers, body, limits, spool_root)
+        memory_call_on_spooling(state, client, method, path, headers, body, limits, spool_root, empty_asset_server())
+    }
+}
+
+/// Manifest-driven in-memory `Http` layer: same pipeline as `Http.Memory`
+/// plus static asset routes loaded from a provided manifest (no sockets or
+/// ports). Use `Http.Memory.Assets(manifest, root)` in deterministic tests.
+pub layer Http.Memory.Assets(manifest: AssetManifest, root: str): Http needs { Routes, Security, Telemetry, Crypto, Health, SessionStore, std.sys.Clock, std.sys.Fs } {
+    let state: std.sync.Mutex<MemoryState> = new_memory_state()
+
+    fn call(method: str, path: str, headers: Vec<(str, str)>, body: [u8]) -> TestResponse {
+        let assets: AssetServer = asset_server(root, manifest)
+        memory_call_on_spooling(state, TestClient { id: MEMORY_DEFAULT_CLIENT_ID }, method, path, headers, body, default_server_limits(), BODY_SPOOL_ROOT_DEFAULT, assets)
+    }
+
+    fn client(host: str, https: bool) -> TestClient {
+        state.with { mut s =>
+            if s.clients.len() >= MEMORY_MAX_CLIENTS {
+                return TestClient { id: MEMORY_DEFAULT_CLIENT_ID }
+            }
+            let id: u64 = s.clients.len()
+            s.clients.push(MemoryClient {
+                id,
+                host: host.trim().clone(),
+                https,
+                cookies: [],
+            })
+            TestClient { id }
+        }
+    }
+
+    fn call_client(client: TestClient, method: str, path: str, headers: Vec<(str, str)>, body: [u8]) -> TestResponse {
+        let assets: AssetServer = asset_server(root, manifest)
+        memory_call_on_spooling(state, client, method, path, headers, body, default_server_limits(), BODY_SPOOL_ROOT_DEFAULT, assets)
     }
 }
