@@ -157,7 +157,7 @@ The ideology in `PROJECT.md`, as testable requirements. Research: `docs/research
 
 ### Observability, Health & Operations
 
-- [ ] **OBS-01**: Structured logging/event contract (`kardio.Telemetry` core) with request/trace IDs, redaction of secrets/cookies, typed spans/counters, and JSON/pretty sinks; no secret values in errors/logs
+- [x] **OBS-01**: Structured logging/event contract (`kardio.Telemetry` core) with request/trace IDs, redaction of secrets/cookies, typed spans/counters, and JSON/pretty sinks; no secret values in errors/logs
 - [ ] **OBS-02**: Optional OTel-compatible export (OTLP) and trace propagation across HTTP requests, jobs, mail, and hub events; semantic metric names (e.g. `http.server.request.duration`), with no mandatory OTel dependency
 - [ ] **OBS-03**: Development observability panel (`kardio.Debug` ring buffer + admin cards) shows recent requests, exceptions, job/mail failures, hub metrics, and slow queries with redaction; production defaults stay off unless configured
 - [ ] **HEALTH-01**: `kardio.Http` exposes `/health/live` (no dependencies) and `/health/ready` (200/503, `no-store`, protected details) and readiness turns false while draining; both work in memory tests
@@ -203,7 +203,7 @@ The ideology in `PROJECT.md`, as testable requirements. Research: `docs/research
 - [ ] **AR-02**: In `active_record` style, generated typed model operations over Blood `pkg/sql` (`sql.Table`, `sql.Row`, query builder) provide `find`, `where`, `order`, `limit`/`offset`, `insert`, `save`, `update`, `delete`, typed comparisons, explicit joins/preloads, and transactions; there is no lazy loading, implicit callbacks/observers, or dynamic finder syntax, and DB access stays declared in `needs { kardio.Db }` and `fails`
 - [ ] **AR-03**: The query layer compiles typed filters, ordering, pagination, aggregates, preloads, joins, upsert, and `RETURNING` to SQL at check/build time with diagnostics; a raw-SQL escape hatch is explicit and cannot be reached by default generated operations
 - [ ] **AR-04**: `kardio.Db.Memory` implements a documented deterministic subset of both styles (CRUD, documented filters/ordering/limit, transactions); a shared conformance suite runs the same operations across SQLite, PostgreSQL, and memory, and tests needing full SQL semantics may use `sql.sqlite.Memory`
-- [ ] **AR-05**: Typed query composition reuses the separate Blood `linq` package (optional but recommended dependency, https://github.com/dzmitrys-dev/linq-blood-lang) over `pkg/sql` as the single query DSL once its API is pinned: `kardio.Table` models lower to `sql.Table`/`sql.Row` so model columns/rows work with `linq`; generated model wrappers delegate filters/order/joins/aggregates to `linq`; a `kardio.Db`/`sql.Db` bridge keeps handler effects declared as `needs { kardio.Db }`; explicit preloads/joins stay Kardio-generated, the integration has pinned conformance tests, there is no second custom query DSL, and `linq`'s eager/lazy collection ops may serve domain logic but do not replace `Db.Memory` relational parity
+- [ ] **AR-05**: Typed query composition reuses the separate Blood `linq` package (optional but recommended dependency, https://github.com/dzmitrys-dev/linq-blood-lang; `v0.4.1` is the pin candidate, not yet in `package.blood`) over `pkg/sql` as the single query DSL once its API is pinned: `kardio.Table` models lower to `sql.Table`/`sql.Row` so model columns/rows work with `linq`; generated model wrappers delegate filters/order/joins/aggregates to `linq`; a `kardio.Db`/`sql.Db` bridge keeps handler effects declared as `needs { kardio.Db }`; explicit preloads/joins stay Kardio-generated, the integration has pinned conformance tests, there is no second custom query DSL, and `linq`'s eager/lazy collection ops may serve domain logic but do not replace `Db.Memory` relational parity
 - [ ] **AR-06**: Active-record queries integrate `Page<T>`/`PageParams` pagination/cursors and `kardio.Db.transaction`/outbox helpers with typed filters/ordering and the same conformance subset as mapper
 
 ### Database & Migrations
@@ -421,7 +421,7 @@ Which phases cover which requirements. Updated during roadmap creation.
 | CACHE-02 | Phase 5.2 | Pending |
 | RATE-01 | Phase 5.2 | Pending |
 | RATE-02 | Phase 5.2 | Pending |
-| OBS-01 | Phase 2 | Pending |
+| OBS-01 | Phase 2 | Complete |
 | OBS-02 | Phase 7 | Pending |
 | OBS-03 | Phase 10 | Pending |
 | HEALTH-01 | Phase 2 | Pending |

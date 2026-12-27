@@ -8,6 +8,12 @@ Every phase follows the project ideology in `PROJECT.md`: app authors, human or 
 
 Optional but recommended modules (`linq`, login, access rules, Redis, brokers, microservices) add no code, tables or background work to an app that does not use them.
 
+Every phase ends with one cross-cutting Success Criterion: the `## Phase Gate` in
+`.planning/phases/<NN>-<slug>/<NN>-VERIFICATION.md` proves the 10-class path matrix, fail-first
+`verify.breaks`, down-layer outages, dialect parity where databases apply, cancellation and drain
+where the runtime applies, readability/Clean Architecture/SOLID of `src/` and generated `app/`, and
+the `AGENT-G1..G9` agent surface on the evolving `site/demo/shop`.
+
 ## Phases
 
 **Phase Numbering:**
@@ -92,7 +98,7 @@ Plans:
   12. Contract docs are reconciled before later generators multiply drift: admin appears in SPEC/CLI/README/templates/root ROADMAP; `kardio.Mail`/`kardio.MailError` are defined; SPEC §4.3 fixes `fails`; `kardio sync` browser-client scope/paths, `[app] base_url`, `[admin]`, capability/profile keys, prod channels adapter, TLS override, and WASM flag naming are consistent; `kardio check` phase/scope behavior is documented.
   13. A route in `app/routes.blood` names only its method, path and handler; parameters, result, `needs` and `fails` are written once, in the handler function. The same holds for channels and streams. `kardio check`, `routes` and `map` read the contract from the handler, and `kardio gen` writes no second copy.
   14. The repository, templates and docs target Blood 0.0.24 before Phase 3 starts; this may be a separate first step of this phase.
-**Plans:** 9/20 plans executed
+**Plans:** 10/20 plans executed
 
 Plans:
 **Wave 1**
@@ -119,7 +125,7 @@ Plans:
 - [x] 02-09-PLAN.md — Middleware groups/kardio.Next and security baseline (CSP/CORS/Host/Origin/proxy)
 
 **Wave 8** *(blocked on Wave 7 completion)*
-- [ ] 02-10-PLAN.md — Telemetry, request/trace IDs, redaction
+- [x] 02-10-PLAN.md — Telemetry, request/trace IDs, redaction
 
 **Wave 9** *(blocked on Wave 8 completion)*
 - [ ] 02-11-PLAN.md — Sessions, flash, CSRF primitives
@@ -231,10 +237,10 @@ Plans:
 **UI hint**: no
 
 ### Phase 4: Optional ActiveRecord-Style Query Layer
-**Status of `linq`**: optional but recommended dependency, adopted when `https://github.com/dzmitrys-dev/linq-blood-lang` ships its SQL builder.
+**Status of `linq`**: optional but recommended dependency; `v0.4.1` (2026-12-27, Blood 0.0.24) is released with the SQL builder, a frozen 592-name API (v0.3.0 baseline) and fail-closed `KeysetQ.where_required` ([linq#1](https://github.com/dzmitrys-dev/linq-blood-lang/issues/1)). `v0.4.1` is the pin candidate, not yet added to `package.blood` and not integrated.
 **Goal**: Apps can opt into `[db] style = "active_record"` for model-centric typed queries over `pkg/sql` and the separate `linq` package as the single typed query DSL once pinned, with explicit joins/preloads/transactions, while `mapper` remains the default and both styles share `kardio.Table` metadata and `kardio db` migrations.
-**Depends on**: Phase 3; `linq` with its Phases 11 (rows and relations) and 12 (paging and safe writes) released and pinned
-**Upstream check before planning**: verify [linq#1](https://github.com/dzmitrys-dev/linq-blood-lang/issues/1) is implemented (`KeysetQ.where_required` / fail-closed scope guard preserved through `SelectQ.keyset()`); required for tenant/authz scoping on keyset pages and `each_batch` (`AR-02`, `AR-06`).
+**Depends on**: Phase 3; owner approval of the `linq` v0.4.1 pin (upstream release condition already met: rows/relations, keyset paging, safe writes and fail-closed `KeysetQ.where_required` are in v0.4.1) plus the `kardio.Db`/`sql.Db` bridge prototype from Phase 3
+**Upstream check before planning (resolved)**: [linq#1](https://github.com/dzmitrys-dev/linq-blood-lang/issues/1) is fixed in `linq` `v0.4.1` (`KeysetQ.where_required`, guard preserved through `SelectQ.where_required(...).keyset()`; 592 public names, 0 removals). Pin `v0.4.1` before Phase 4 and cover fail-closed `query_as`/`each_batch` in Kardio's conformance suite (`AR-02`, `AR-06`); the Kardio integration itself is not implemented yet.
 **Requirements**: AR-01, AR-02, AR-03, AR-04, AR-05, AR-06
 **Research inputs**: AR pagination/cursor and transaction/outbox parity with mapper.
 **Success Criteria** (what must be TRUE):
@@ -442,7 +448,7 @@ Phases execute in numeric order: 1 → 2 → 2.1 → 2.2 → 3 → 3.1 → 4 →
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
 | 1. CLI and Agent Contract | 7/7 | Complete    | 2026-12-26 |
-| 2. HTTP, Routing, and Channels | 9/20 | In Progress | - |
+| 2. HTTP, Routing, and Channels | 10/20 | In Progress | - |
 | 2.1. CLI Output and Questions | 0/0 | Not started | - |
 | 2.2. Releases and Upgrades | 0/0 | Not started | - |
 | 3. Models, Migrations, and Database | 0/0 | Not started | - |

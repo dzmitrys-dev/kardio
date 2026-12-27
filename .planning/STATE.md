@@ -4,16 +4,16 @@ milestone: v0.4.1
 current_phase: 02
 current_phase_name: HTTP, Routing, and Channels
 status: executing
-stopped_at: Completed 02-09-PLAN.md
-last_updated: "2026-12-27T09:11:01.831Z"
+stopped_at: Completed 02-10-PLAN.md
+last_updated: "2026-12-27T09:46:52.618Z"
 last_activity: 2026-12-27
 last_activity_desc: Phase 02 execution started
-state_head: dec9b4a6be0d250181a82f2cfda4d3baf7b4ef22
+state_head: 10396ba790934c770e1d819b5a9c72e0c97e6d21
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 27
-  completed_plans: 16
+  completed_plans: 17
 ---
 
 # Project State
@@ -28,7 +28,7 @@ See: .planning/PROJECT.md (updated 2026-12-26)
 ## Current Position
 
 Phase: 02 (HTTP, Routing, and Channels) — EXECUTING
-Plan: 10 of 20
+Plan: 11 of 20
 Status: Ready to execute
 Last activity: 2026-12-27 — Phase 02 execution started
 
@@ -66,6 +66,7 @@ Progress: [█░░░░░░░░░] 6%
 | Phase 02 P07 | 53 min | 3 tasks | 7 files |
 | Phase 02 P08 | 15 min | 3 tasks | 21 files |
 | Phase 02 P09 | 36 min | 3 tasks | 24 files |
+| Phase 02 P10 | 10 min | 2 tasks | 13 files |
 
 ## Accumulated Context
 
@@ -110,6 +111,9 @@ Recent decisions affecting current work:
 - [Phase 02]: Middleware fails are mapped at the chain boundary through resolved MiddlewareSig.fails catch arms (problem_for_fail) with sanitized middleware_unexpected_outcome fallback
 - [Phase 02]: Security baseline: Security service with CSPRNG per-response CSP nonce, strict security headers (no overwrite, HSTS https-only), fail-closed pkg/http CORS with exact allowlists, Host/Origin allowlists per profile (400 invalid_host / 403 invalid_origin)
 - [Phase 02]: Trusted proxy CIDR derivation (right-most untrusted X-Forwarded-For hop) is pure/tested; Exchange passes peer_ip=None fail-closed because pkg/http 0.0.24 exposes no peer address; built-in order request_id->host/origin/proxy->security_headers->session_csrf->rate_limit->user middleware->handler
+- [Phase 02]: Telemetry in-flight request contexts live on kardio.Telemetry (put/take/peek) and are stored by every layer including Telemetry.None so X-Request-ID echo and cleanup work regardless of sink
+- [Phase 02]: Inbound X-Request-ID/traceparent are trusted only via SecuritySettings.trust_inbound_ids or peer_is_trusted_proxy with peer_ip=None fail-closed in Exchange today; IDs require [A-Za-z0-9._-]{1,128} and duplicate traceparent is ignored
+- [Phase 02]: Deterministic telemetry: Memory/MemoryBounded ring sinks (drop-oldest + dropped count), JSON-lines and ANSI-free pretty sinks, profile mapping test=Memory dev=Pretty prod=JsonLines, injected std.sys.Clock timestamps
 
 ### Roadmap Evolution
 
@@ -141,8 +145,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-27T09:11:01.746Z
-Stopped at: Completed 02-09-PLAN.md
+Last session: 2026-12-27T09:46:22.853Z
+Stopped at: Completed 02-10-PLAN.md
 Resume file: None
 
 ## Rebuild Log
