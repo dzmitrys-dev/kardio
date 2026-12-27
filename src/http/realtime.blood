@@ -3062,12 +3062,52 @@ priv enum RtPollAction {
     Deregister(i32),
 }
 
-/// Pure poller bookkeeping diff (WR-12): closed fds deregister, changed
-/// write-interest modifies, new fds register. Stub returns no actions.
+/// Pure poller bookkeeping diff (WR-12): closed fds deregister exactly once,
+/// changed write-interest modifies (grow or shrink), new fds register.
+/// Registration identity is fd + interest only; fd reuse after a deregister
+/// therefore yields a fresh Register with the new connection's interest.
 priv fn rt_poll_reconcile(registered: Vec<RtRegisteredFd>, targets: Vec<RtPollTarget>) -> Vec<RtPollAction> {
-    let _ = registered
-    let _ = targets
-    []
+    let actions: Vec<RtPollAction> = []
+    for i in 0..registered.len() {
+        let r: RtRegisteredFd = registered[i]
+        let wanted: bool = false
+        for j in 0..targets.len() {
+            if targets[j].fd == r.fd {
+                wanted = true
+            }
+        }
+        if !wanted {
+            actions.push(RtPollAction.Deregister(r.fd))
+        }
+    }
+    for i in 0..targets.len() {
+        let t: RtPollTarget = targets[i]
+        let found: bool = false
+        let differs: bool = false
+        for j in 0..registered.len() {
+            if registered[j].fd == t.fd {
+                found = true
+                if registered[j].want_write != t.want_write {
+                    differs = true
+                }
+            }
+        }
+        if !found {
+            actions.push(RtPollAction.Register(t))
+        } else if differs {
+            actions.push(RtPollAction.Modify(t))
+        }
+    }
+    actions
+}
+
+/// Poll interest for a target: always readable, writable only when wanted.
+priv fn rt_poll_interest(want_write: bool) -> std.sys.Interest {
+    if want_write {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
 }
 
 priv fn rt_poll_snapshot(inner: std.sync.Shared<RealtimeInner>) -> Vec<RtPollTarget> {
@@ -3181,28 +3221,74 @@ priv fn rt_live_poll_loop(inner: std.sync.Shared<RealtimeInner>) needs { Request
         }
         let _ = closed_ok
     }
-    let registered: Vec<i32> = []
+    let registered: Vec<RtRegisteredFd> = []
     while !rt_read_flag(inner, 1u8) {
         let now_ns: u64 = std.sys.Clock.now()
         let now_ms: u64 = now_ns / 1_000_000u64
         rt_close_pending_fds(inner)
         let targets: Vec<RtPollTarget> = rt_poll_snapshot(inner)
-        for i in 0..targets.len() {
-            let t: RtPollTarget = targets[i]
-            if !registered.contains(t.fd) {
-                let interest: std.sys.Interest = if t.want_write {
-                    std.sys.Interest.of(.Readable).with(.Writable)
-                } else {
-                    std.sys.Interest.of(.Readable)
-                }
-                let reg_ok: bool = try {
-                    std.sys.Poll.register(mut poller, t.fd, std.sys.Token { raw: t.fd.to_u64() }, interest)?
-                    true
-                } catch {
-                    std.sys.IoError { .. } => false,
-                }
-                let _ = reg_ok
-                registered.push(t.fd)
+        // Reconcile registrations against the current snapshot (WR-12):
+        // deregister closed fds, modify on write-interest change, register
+        // new fds. Blood 0.0.24 std.sys.Poll provides register/modify/
+        // deregister (std.sig: `fn std.sys.Poll.modify/deregister`), so no
+        // deregister+register fallback is needed. Failed calls leave the
+        // bookkeeping unchanged so the next iteration retries the action.
+        let actions: Vec<RtPollAction> = rt_poll_reconcile(registered, targets)
+        for act in actions {
+            match act {
+                RtPollAction.Register(t) => {
+                    let reg_ok: bool = try {
+                        std.sys.Poll.register(mut poller, t.fd, std.sys.Token { raw: t.fd.to_u64() }, rt_poll_interest(t.want_write))?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                    if reg_ok {
+                        registered.push(RtRegisteredFd { fd: t.fd, want_write: t.want_write })
+                    }
+                },
+                RtPollAction.Modify(t) => {
+                    let mod_ok: bool = try {
+                        std.sys.Poll.modify(mut poller, t.fd, std.sys.Token { raw: t.fd.to_u64() }, rt_poll_interest(t.want_write))?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                    if mod_ok {
+                        for j in 0..registered.len() {
+                            if registered[j].fd == t.fd {
+                                registered[j].want_write = t.want_write
+                            }
+                        }
+                    } else {
+                        let keep: Vec<RtRegisteredFd> = []
+                        for j in 0..registered.len() {
+                            let r: RtRegisteredFd = registered[j]
+                            if r.fd != t.fd {
+                                keep.push(r)
+                            }
+                        }
+                        registered = keep
+                    }
+                },
+                RtPollAction.Deregister(fd) => {
+                    let del_ok: bool = try {
+                        std.sys.Poll.deregister(mut poller, fd)?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                    if del_ok {
+                        let keep: Vec<RtRegisteredFd> = []
+                        for j in 0..registered.len() {
+                            let r: RtRegisteredFd = registered[j]
+                            if r.fd != fd {
+                                keep.push(r)
+                            }
+                        }
+                        registered = keep
+                    }
+                },
             }
         }
         for i in 0..targets.len() {
