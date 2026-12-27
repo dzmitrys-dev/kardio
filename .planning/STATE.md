@@ -4,16 +4,16 @@ milestone: v0.4.1
 current_phase: "02.1"
 current_phase_name: CLI Output and Questions
 status: executing
-stopped_at: Completed 02.1-02-PLAN.md
-last_updated: "2026-12-27T19:49:17.472Z"
+stopped_at: Completed 02.1-03-PLAN.md
+last_updated: "2026-12-27T20:05:13.306Z"
 last_activity: 2026-12-27
 last_activity_desc: Phase 02.1 execution started
-state_head: 86a30208082afc754959497721b5348e4e36edaf
+state_head: 6d3c14208eb2cf8e147dc5c1c0dc151d4e737078
 progress:
   total_phases: 17
   completed_phases: 2
   total_plans: 51
-  completed_plans: 39
+  completed_plans: 40
 ---
 
 # Project State
@@ -28,7 +28,7 @@ See: .planning/PROJECT.md (updated 2026-12-27)
 ## Current Position
 
 Phase: 02.1 (CLI Output and Questions) — EXECUTING
-Plan: 3 of 8
+Plan: 4 of 8
 Status: Ready to execute
 Last activity: 2026-12-27 — Phase 02.1 execution started
 
@@ -90,6 +90,7 @@ Also planned: Phase 3 (Models, Migrations, and Database) — 6 plans
 | Phase 02 P30 | checkpointed multi-session | 3 tasks | 6 files |
 | Phase 02.1 P01 | 11 min | 3 tasks | 8 files |
 | Phase 02.1 P02 | 8 min | 3 tasks | 17 files |
+| Phase 02.1 P03 | 15m | 3 tasks | 21 files |
 
 ## Accumulated Context
 
@@ -203,6 +204,9 @@ Recent decisions affecting current work:
 - [Phase 02.1]: Worker handlers peek shard 0 only (pkg/http handle carries no shard): sharded worker_offload telemetry is dropped rather than misattributed; residual in IMPLEMENTATION-NOTES
 - [Phase 02.1]: Placeholder substring containment limited to distinctive tokens (change-me/changeme/change_me/placeholder); test/secret match exactly or repeated-token only
 - [Phase 02.1]: New-app smoke passed against existing KARDIO_GIT_REV pin f0a31a9 (no shift this branch; shift requires a pushed commit per templates.blood, re-run smoke after shift at push)
+- [Phase 02.1]: WR-15 needed no lower.blood change; static GENERATED_ROUTES template carried the str arm
+- [Phase 02.1]: IN-04 classified no-break refactor: signatures unchanged, sse_tests green pre/post, no disclosure entry
+- [Phase 02.1]: New-app smoke passed against existing KARDIO_GIT_REV pin; no pin shift (02.1-03)
 
 ### Roadmap Evolution
 
@@ -235,8 +239,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-27T19:49:17.219Z
-Stopped at: Completed 02.1-02-PLAN.md
+Last session: 2026-12-27T20:05:13.075Z
+Stopped at: Completed 02.1-03-PLAN.md
 Resume file: None
 
 ## Rebuild Log
