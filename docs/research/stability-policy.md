@@ -2,6 +2,7 @@
 
 Research note, 2026-12-27. **[I]** marks inference or a proposal. The table of breaking changes was compiled
 with Blood 0.0.24. The policy that follows from this note is in [STABILITY.md](../../STABILITY.md).
+The owner approved its periods, immutable releases and signed tags on 2026-12-27.
 
 ## Short answer
 
