@@ -94,15 +94,44 @@ Scope behavior:
   (`@kardio.<verb>("...") fn ...`, `@kardio.channel(...) fn ...`, `@kardio.stream(...) fn ...`) are
   a stable error `kardio::route::legacy_signature` (exit `1`) with a verified unified-diff patch
   rewriting the entry to the DX-01 arrow form.
-- **`kardio check --deploy`** evaluates the effective production profile (base tables plus
-  `[profiles.prod]` nested overrides) and fails closed with `severity: "error"` (exit `1`) on
-  insecure production/security/limits defaults — placeholder/missing/unresolved production secrets
-  (the template prod profile references `env:KARDIO_SECRET_KEY`, which must be set to a
-  non-placeholder value of 32+ bytes; pristine/unconfigured prod fails closed with
-  `kardio::security::secret_missing`), `[security] crypto = "memory"` (test-only layer rejected for
-  prod), insecure cookie/CSP/CSRF/CORS/Host/Origin/trusted-proxy settings, zero/disabled
-  security-relevant `[server.limits]` caps or timeouts, and direct TLS without the explicit
-  override. Each finding carries a stable code and a verified `kardio.toml` patch.
+- **`kardio check --deploy`** forces the effective production profile (base tables plus
+  `[profiles.prod]` nested overrides for `server`, `server.limits`, `security`, `channels` and
+  `app.base_url`) regardless of `[app] profile`, and fails closed with `severity: "error"`
+  (exit `1`) on insecure production/security/limits defaults. Each deploy diagnostic carries a
+  stable code, a `.tls` or `.route` contract diff, a `kardio.toml` (or `app/routes.blood`) line,
+  a hint and, when the edit is deterministic, a verified unified-diff patch that
+  `diff.apply_unified` reproduces exactly and that clears the finding on recheck. Secret values
+  are never printed in messages, hints or patches. Stable code areas:
+  - `kardio::security::secret_missing` — empty/unresolved production `[security] secret_refs`
+    (the template prod profile references `env:KARDIO_SECRET_KEY`, which must be set to a
+    non-placeholder value; pristine/unconfigured prod fails closed),
+  - `kardio::security::secret_placeholder` — resolved secret is empty, shorter than 32 bytes or
+    a placeholder (`change-me`, `changeme`, `example`, `test`),
+  - `kardio::config::invalid_secret_ref` — literal or malformed ref, shared with normal check,
+  - `kardio::security::crypto_memory_in_prod` — `[security] crypto = "memory"` test layer
+    rejected for prod; patch sets `crypto = "live"`,
+  - `kardio::security::cookie_insecure`, `kardio::security::csp_disabled`,
+    `kardio::security::csrf_weak` — insecure cookie/CSP/CSRF settings,
+  - `kardio::security::cors_wildcard`, `kardio::security::host_origin_missing` — wildcard,
+    empty or invalid `allowed_hosts`/`allowed_origins`, missing or invalid `[app] base_url`,
+  - `kardio::security::trusted_proxy_invalid` — malformed CIDR or overly broad
+    `0.0.0.0/0`/`::/0`,
+  - `kardio::tls::direct_in_prod`, `kardio::tls::nonloopback_bind` — warnings in normal `check`,
+    escalated to errors with the same patch hints under `--deploy`,
+  - `kardio::limits::weakened` — zero/disabled/oversized `[server.limits]` caps or timeouts
+    (zero-meaning contract), and weakened `routes.blood` route/group `limits` overrides
+    (`max_body` above the effective server cap, zero timeouts/caps, Spool without a positive
+    bound) with a `.route` contract and removal patch when exact bytes are reproducible,
+  - `kardio::route::invalid_limits` — unknown/invalid route/group limits keys (also reported
+    by normal check, with a verified removal patch when mechanical).
+
+  A configured template prod profile whose required `KARDIO_SECRET_KEY` is a non-placeholder
+  32+ byte value and whose other prod defaults are intact passes `check --deploy` (exit `0`);
+  the same pristine profile with the secret unset or placeholder exits `1` with
+  `secret_missing` or `secret_placeholder`. Scope boundary: `--deploy` is a static
+  config/security/limits preflight with no network, ports or database access; connectivity,
+  migration, storage and runtime health validation belongs to the later `kardio doctor`
+  command (Phase 5).
 - **Scope-aware results**: diagnostics carry the scope they apply to (layout, routes, contracts,
   mode, security, TLS, deploy) and commands analyse only the files reachable from the requested
   `PATH` or project root, keeping output deterministic and sorted by `(file, line, column, code)`.
@@ -469,17 +498,12 @@ and build, Phase 9 Hub and browser client, Phase 10 admin, Phase 12 hardening, A
 
 ### `kardio check [--deploy] [--json]`
 
-Adds security/scope diagnostics: sharing/worker-reachable effects, auth/authz guards, CSRF/security
-headers, rate limits on auth routes, worker scope checks, and docs/schema contract checks. The
-effective production profile (`[profiles.prod]` nested overrides over the base tables) is evaluated
-in `--deploy` mode: warnings stay exit `0` on normal `check`, while `--deploy` emits `severity:
-"error"` (exit `1`) diagnostics with stable codes and verified `kardio.toml` patches for insecure
-production defaults — placeholder/missing/unresolved secrets (`env:VAR`/`file:/path` references
-only; the template prod profile references `env:KARDIO_SECRET_KEY`, which must be set to a
-non-placeholder value; pristine prod fails closed with `kardio::security::secret_missing`),
-`[security] crypto = "memory"` (test-only layer rejected for prod), insecure cookie/CSP/CSRF/CORS/
-Host/Origin/trusted-proxy settings, zero/disabled security-relevant `[server.limits]` caps or
-timeouts, and missing CSP/rate limits or weak crypto config.
+The Phase 2 deploy preflight subset is implemented above: effective production profile
+evaluation, fail-closed production secrets, crypto-layer selection (`crypto = "memory"` rejected
+for prod), cookie/CSP/CSRF, Host/Origin/CORS allowlists, trusted proxies, TLS escalation and
+limits checks. Planned extensions in later phases add sharing/worker-reachable policy beyond the
+Phase 2 `needs` checks, auth/authz guards, rate limits on auth routes, worker scope checks and
+docs/schema contract checks; `kardio doctor` adds runtime connectivity and migration validation.
 
 ### `kardio gen auth` / `kardio gen client ts`
 

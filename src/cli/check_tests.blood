@@ -1380,6 +1380,15 @@ test "deploy check rejects zero and oversized server limits with patches" {
         assert od.message.contains("65536")
         let od_applied = ct_apply(over, ct_patch_diff(od))
         assert od_applied.contains("max_head = 8192")
+        let safe_body = original.replace("\nmax_body = 1048576", "\nmax_body = 1073741824")
+        ct_write(root, "kardio.toml", safe_body)?
+        assert ct_count(deploy_checks_with(root, cfg, ct_lookups_with_env(ct_deploy_secret()))?, CODE_LIMITS_WEAKENED) == 0
+        let over_body = original.replace("\nmax_body = 1048576", "\nmax_body = 1073741825")
+        ct_write(root, "kardio.toml", over_body)?
+        let over_body_diags = deploy_checks_with(root, cfg, ct_lookups_with_env(ct_deploy_secret()))?
+        assert ct_count(over_body_diags, CODE_LIMITS_WEAKENED) == 1
+        let obd = ct_find(over_body_diags, CODE_LIMITS_WEAKENED)
+        assert obd.message.contains("1073741825")
         // temp dir cleaned by the deferred close above
     }
 }
@@ -1501,4 +1510,159 @@ test "effective prod profile merges nested overrides and isolates profiles" {
     assert dev_eff.limits.idle_ms == 60000u64
     assert dev_eff.limits.max_body == 1048576u64
     assert dev_eff.security.cookie_secure
+}
+
+priv fn ct_deploy_code_segment_ok(seg: str) -> bool {
+    if seg.is_empty() {
+        return false
+    }
+    for c in seg.chars() {
+        if !((c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ct_deploy_code_ok(code: str) -> bool {
+    if !code.starts_with("kardio::") {
+        return false
+    }
+    let parts = code.split("::")
+    if parts.len() != 3u64 {
+        return false
+    }
+    let area = parts.get_cloned(1u64) ?? ""
+    let slug = parts.get_cloned(2u64) ?? ""
+    ct_deploy_code_segment_ok(area) && ct_deploy_code_segment_ok(slug)
+}
+
+test "deploy diagnostics have stable codes contracts and verified patches that clear" {
+    provide { ToolRunner.Live, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-deploy")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = ct_new_app(t.path(), .Fullstack)?
+        let cfg = load_config(root)?
+        let original = ct_deploy_text(root)?
+        let weakened = original.replace("base_url = \"http://127.0.0.1:4000\"", "base_url = \"not-a-url\"")
+            .replace("crypto = \"live\"", "crypto = \"memory\"")
+            .replace("cookie_secure = true", "cookie_secure = false")
+            .replace("csp = \"nonce\"", "csp = \"off\"")
+            .replace("csrf = \"token_origin\"", "csrf = \"off\"")
+            .replace("allowed_hosts = []", "allowed_hosts = [\"*\"]")
+            .replace("allowed_origins = []", "allowed_origins = [\"*\"]")
+            .replace("trusted_proxy_cidrs = []", "trusted_proxy_cidrs = [\"0.0.0.0/0\"]")
+            .replace("\nidle_ms = 60000", "\nidle_ms = 0")
+            .replace("\nmax_head = 8192", "\nmax_head = 65537")
+        assert weakened != original
+        ct_write(root, "kardio.toml", weakened)?
+        let routes = ct_read(root, "app/routes.blood")?
+        let bad_routes = routes.clone()
+        bad_routes.push("\nlimits { max_body = 2097152 }\n")
+        ct_write(root, "app/routes.blood", bad_routes)?
+        let result = run_check_with_lookups(root, cfg, .None, true, ct_lookups_with_env(ct_deploy_secret()))?
+        assert !result.ok
+        assert ct_conforms(result)
+        assert result.summary.checked_contracts == 9u64
+        assert ct_count(result.diagnostics, CODE_SECURITY_HOST_ORIGIN_MISSING) >= 1
+        assert ct_count(result.diagnostics, CODE_SECURITY_CRYPTO_MEMORY_IN_PROD) == 1
+        assert ct_count(result.diagnostics, CODE_SECURITY_COOKIE_INSECURE) == 1
+        assert ct_count(result.diagnostics, CODE_SECURITY_CSP_DISABLED) == 1
+        assert ct_count(result.diagnostics, CODE_SECURITY_CSRF_WEAK) == 1
+        assert ct_count(result.diagnostics, CODE_SECURITY_CORS_WILDCARD) == 2
+        assert ct_count(result.diagnostics, CODE_SECURITY_TRUSTED_PROXY_INVALID) == 1
+        assert ct_count(result.diagnostics, CODE_LIMITS_WEAKENED) >= 3
+        let i: u64 = 1u64
+        while i < result.diagnostics.len() {
+            let prev = result.diagnostics.get_cloned(i - 1u64) ?? ct_dummy_diag()
+            let cur = result.diagnostics.get_cloned(i) ?? ct_dummy_diag()
+            assert ct_diag_before(prev, cur)
+            i += 1u64
+        }
+        for d in result.diagnostics.clone() {
+            assert ct_deploy_code_ok(d.code)
+            assert d.severity == .Error
+            assert d.column == 1u64
+            assert d.line >= 1u64
+            assert d.hint.is_some()
+            assert d.patch.is_some()
+            assert d.file == "kardio.toml" || d.file == "app/routes.blood"
+            let contract = ct_contract(d)
+            assert contract.kind == .Tls || contract.kind == .Route
+        }
+        let enc = std.json.encode(result)
+        assert !enc.contains(ct_deploy_secret())
+
+        let kardio_text = weakened.clone()
+        let routes_text = bad_routes.clone()
+        let step: u64 = 0u64
+        while step < 40u64 {
+            ct_write(root, "kardio.toml", kardio_text)?
+            ct_write(root, "app/routes.blood", routes_text)?
+            let diags = deploy_checks_with(root, cfg, ct_lookups_with_env(ct_deploy_secret()))?
+            if diags.is_empty() {
+                break
+            }
+            let picked = ct_dummy_diag()
+            let found_patch = false
+            for d in diags.clone() {
+                if d.patch.is_some() && !found_patch {
+                    picked = d.clone()
+                    found_patch = true
+                }
+            }
+            assert found_patch
+            let diff_text = ct_patch_diff(picked)
+            if picked.file == "app/routes.blood" {
+                routes_text = ct_apply(routes_text, diff_text)
+            } else {
+                kardio_text = ct_apply(kardio_text, diff_text)
+            }
+            step += 1u64
+        }
+        assert step < 40u64
+        ct_write(root, "kardio.toml", kardio_text)?
+        ct_write(root, "app/routes.blood", routes_text)?
+        let final_policy = deploy_checks_with(root, cfg, ct_lookups_with_env(ct_deploy_secret()))?
+        assert final_policy.is_empty()
+        let e2e_final = run_check_with_lookups(root, cfg, .None, true, ct_lookups_with_env(ct_deploy_secret()))?
+        assert e2e_final.ok
+        assert e2e_final.summary.errors == 0
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "deploy errors never echo secrets and normal check keeps tls warnings exit 0" {
+    provide { ToolRunner.Live, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-deploy")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = ct_new_app(t.path(), .Fullstack)?
+        let cfg = load_config(root)?
+        let original = ct_deploy_text(root)?
+        let prod_tls = original.replace("profile = \"dev\"", "profile = \"prod\"").replace("bind = \"127.0.0.1:4000\"\ntls = \"proxy\"", "bind = \"127.0.0.1:4000\"\ntls = \"direct-dev\"")
+        assert prod_tls != original
+        ct_write(root, "kardio.toml", prod_tls)?
+        let cfg_prod = load_config(root)?
+        let normal = run_check(root, cfg_prod, .None, false)?
+        assert normal.ok
+        assert normal.summary.errors == 0
+        assert normal.summary.warnings >= 1u64
+        let nd = ct_find(normal.diagnostics, CODE_TLS_DIRECT_IN_PROD)
+        assert nd.severity == .Warning
+        let deploy = run_check_with_lookups(root, cfg_prod, .None, true, ct_lookups_with_env(ct_deploy_secret()))?
+        assert !deploy.ok
+        let dd = ct_find(deploy.diagnostics, CODE_TLS_DIRECT_IN_PROD)
+        assert dd.severity == .Error
+        let deploy_enc = std.json.encode(deploy)
+        assert !deploy_enc.contains(ct_deploy_secret())
+
+        ct_write(root, "kardio.toml", original)?
+        let sentinel = "LIVE-SECRET-SENTINEL-42"
+        let ph = run_check_with_lookups(root, cfg, .None, true, ct_lookups_with_env(sentinel))?
+        assert !ph.ok
+        assert ct_count(ph.diagnostics, CODE_SECURITY_SECRET_PLACEHOLDER) == 1
+        let ph_enc = std.json.encode(ph)
+        assert !ph_enc.contains(sentinel)
+        // temp dir cleaned by the deferred close above
+    }
 }

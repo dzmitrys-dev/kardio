@@ -161,7 +161,8 @@ environment error envelope with exit `2`.
   `[profiles.<active>]`, read from raw `kardio.toml`) drives production warnings: in `prod`,
   effective `tls != "proxy"` warns (`kardio::tls::direct_in_prod`) and a non-loopback,
   non-Unix-socket bind without a proxy warns (`kardio::tls::nonloopback_bind`), each with a
-  verified `kardio.toml` patch. Dev/test profiles are silent; warnings never fail `check`.
+  verified `kardio.toml` patch. Dev/test profiles are silent; warnings never fail normal
+  `check` (Plan 02-18 `check --deploy` escalates the same codes/copy/patches to errors).
 - **Frozen schema policy (Phase 2, D-34/AGENTS).** `schemas/check.schema.json` and
   `schemas/map.schema.json` stay at `"schema_version": "1"` with their existing strict shapes
   (`additionalProperties: false`, code pattern `^kardio::[a-z0-9_]+::[a-z0-9_]+$`). Phase 2
@@ -810,7 +811,86 @@ All three must pass before a commit.
     for `app/channels/`, `app/middleware/`, `app/startup.blood` and generated
     edits; channel model spec changes map deterministically to themselves.
   - **Remaining checks:** SQL fragment/data-access-style/schema-vs-migrations
-    analysis stays with Phases 3/5; route-level authz/CSRF/rate-limit policy and
-    deploy-only security/limits refusals stay with Plans 02-18/02-20 and later
-    phases. `docs/CLI.md` documents the same `check` scope, D-19 limits block
-    semantics, `routes --json` shape and `map --json` strictness.
+    analysis stays with Phases 3/5; route-level authz/CSRF/rate-limit policy stays
+    with later phases. Deploy-only security/limits refusals are implemented in
+    Plan 02-18 below; end-to-end acceptance/docs refresh closes with Plan 02-20.
+    `docs/CLI.md` documents the same `check` scope, D-19 limits block semantics,
+    `routes --json` shape and `map --json` strictness.
+
+- **Phase 2 deploy preflight (`kardio check --deploy`, Plan 02-18, HTTP-10/HTTP-12;
+  D-19/D-20/D-29/D-30).** `kardio check --deploy` is wired from `ParsedCommand.deploy`
+  (`kardio check [PATH] [--deploy] [--json]`; `--deploy` is accepted only for `check`,
+  rejected as `kardio::usage::unknown_flag` exit 2 elsewhere) through `bin/kardio.blood`
+  into `run_check(root, config, path_arg, deploy)`. Normal `kardio check` keeps its
+  existing warning exit-0 contract and `checked_contracts: 8`; deploy mode evaluates the
+  effective prod profile via the Plan 02-13 shared resolver (`parse_prod_effective_config`,
+  forcing `[profiles.prod]` over base including nested `[profiles.prod.server]`,
+  `[profiles.prod.server.limits]`, `[profiles.prod.security]`, `[profiles.prod.channels]`
+  and `[profiles.prod]`/`[app]` `base_url`), merges deploy diagnostics with normal check
+  diagnostics deterministically sorted by `(file, line, column, code)`, sets
+  `ok = errors == 0`, and reports `checked_contracts: 9`. JSON output remains one
+  schema_version `"1"` object per `schemas/check.schema.json`; deploy diagnostics reuse
+  existing `contract.kind` values (`.tls` for TLS/security/secrets/crypto/cookie/CSP/CSRF/
+  CORS/Host/Origin/proxy/server-limits; `.route` for `app/routes.blood` route/group limits
+  overrides) and add no fields or schema-version bump. Every diagnostic points at
+  `kardio.toml` (or `app/routes.blood`) with a 1-based line, a contract diff and a hint;
+  patches are built with the existing `toml` helpers (`set_string_with` -> `set_value`
+  fallback; raw setter for numbers/booleans/arrays; section insertion for missing keys)
+  and attached only through `make_verified_patch`, which applies `diff.apply_unified` and
+  requires exact edited-byte equality. Secret values are never echoed in messages, hints
+  or patches.
+
+  **Deploy diagnostic table (stable codes):**
+
+  | Code | Contract | Trigger | Patch |
+  |---|---|---|---|
+  | `kardio::security::secret_missing` | `tls` | Empty effective prod `secret_refs` (patch adds `[profiles.prod.security] secret_refs = ["env:KARDIO_SECRET_KEY"]`); or a ref whose env/file source is missing/unresolved (hint only; no secret value) | verified ref-array patch only for the empty-list case |
+  | `kardio::security::secret_placeholder` | `tls` | Resolved secret is empty, shorter than 32 bytes, or a placeholder (`change-me`, `changeme`, `change_me`, `example`, `test`, `placeholder`, `secret`) | none (user must change the source) |
+  | `kardio::config::invalid_secret_ref` | `tls` | Literal/malformed `secret_refs` entry (same validation as normal check; redacted, never echoes the literal) | none for literals; empty-entry removal patch from normal check |
+  | `kardio::security::crypto_memory_in_prod` | `tls` | Effective prod/dev `[security] crypto = "memory"` (`Crypto.Memory` is test-only, D-30) | sets `crypto = "live"` at the winning key |
+  | `kardio::security::cookie_insecure` | `tls` | `cookie_secure = false` in prod | sets `cookie_secure = true` |
+  | `kardio::security::csp_disabled` | `tls` | `csp` is not `"nonce"` (`"off"`) | sets `csp = "nonce"` |
+  | `kardio::security::csrf_weak` | `tls` | `csrf` is not `"token_origin"` or `csrf_allow_same_site = true` | sets `csrf = "token_origin"` / `csrf_allow_same_site = false` |
+  | `kardio::security::cors_wildcard` | `tls` | Wildcard (`*`) entry in `[server] allowed_hosts` or `allowed_origins` | sanitizes the array, keeping valid entries (may become `[]`, deny-by-default) |
+  | `kardio::security::host_origin_missing` | `tls` | Missing/invalid `[app] base_url` (requires absolute `http(s)://` URL), or empty/invalid host/origin allowlist entry | sets deterministic `https://127.0.0.1:4000` base_url (hint says replace) or removes invalid entries |
+  | `kardio::security::trusted_proxy_invalid` | `tls` | Invalid CIDR entry or overly broad prefix 0 (`0.0.0.0/0`, `::/0`); valid ranges like `10.0.0.0/8`, `192.168.1.7/32`, `::1/128` pass | removes invalid/broad entries, keeping valid CIDRs |
+  | `kardio::tls::direct_in_prod` | `tls` | Effective prod `tls != "proxy"`; normal `check` emits warning, `--deploy` emits error | set `tls = "proxy"` at winning server/profile key |
+  | `kardio::tls::nonloopback_bind` | `tls` | Effective prod plaintext bind is non-loopback/non-Unix without proxy; warning normal, error deploy | set `bind = "127.0.0.1:<port>"` at winning key |
+  | `kardio::limits::weakened` | `tls` | `[server.limits]` key is `0` (explicitly disabled/unbounded) or above the safe maximum below | sets the template default value at the winning key |
+  | `kardio::limits::weakened` | `route` | `app/routes.blood` route/group `limits` override has `max_body` above effective server/safe cap or `0`, `max_chunked_wire` above cap or `0`, `read_progress_ms = 0`, or `write_ms = 0` | verified removal of the override block when exact bytes reproduce |
+  | `kardio::route::invalid_limits` | `route` | Route/group `limits` unknown keys, invalid values/`body_plan`, or `body_plan = "spool"` without a positive `body_spool_bytes` (normal check too) | verified line/block removal patch where mechanical (spool and unknown-key diagnostics included) |
+
+  The secret-policy helper also returns the stable dev-only warning
+  `kardio::security::ephemeral_key_dev` for a dev effective config with an empty
+  `secret_refs` list; normal `kardio check` keeps its clean generated-app result unchanged
+  and deploy mode always forces prod (empty prod refs fail `secret_missing`). Plan 02-19
+  bootstrap uses the same code for the runtime dev ephemeral-key warning. Secret
+  resolution mirrors the startup seam: `parse_secret_ref` -> `resolve_secret_ref_with`
+  with env/file maps built once at the CLI boundary (`deploy_checks`) or injected
+  deterministically for tests (`deploy_checks_with` / `run_check_with_lookups`); literal
+  refs reuse `validate_secret_refs_list`, and missing/placeholder values fail closed with
+  the same codes as bootstrap.
+
+  **`[server.limits]` safe maxima for prod deploy checks** (template defaults shown in
+  parentheses; zero/disabled or above-max fails `kardio::limits::weakened`):
+
+  | Key | Safe range | Key | Safe range |
+  |---|---|---|---|
+  | `max_head` | `1..=65536` (8192) | `max_headers` | `1..=256` (32) |
+  | `max_body` | `1..=1073741824` (1048576) | `max_chunked_wire` | `1..=16777216` (16384) |
+  | `idle_ms` | `1..=600000` (60000) | `read_progress_ms` | `1..=600000` (30000) |
+  | `write_ms` | `1..=600000` (30000) | `compress_max_ratio` | `1..=1000` (100) |
+  | `ws_max_frame_bytes` | `1..=16777216` (1048576) | `ws_max_message_bytes` | `1..=67108864` (4194304) |
+  | `ws_max_queue_bytes` | `1..=16777216` (262144) | `sse_max_queue_bytes` | `1..=16777216` (262144) |
+  | `sse_heartbeat_ms` | `1..=600000` (15000) | `h2_max_streams` | `1..=4096` (256) |
+  | `h2_max_body` | `1..=1073741824` (1048576) | `h2_max_buffered` | `1..=1073741824` (8388608) |
+
+  `linger_ms`, `body_buffer_bytes` and `body_spool_bytes` keep the template's positive
+  defaults but are not zero-rejected as security caps; `body_plan = "spool"` always requires
+  a positive `body_spool_bytes` bound. Deploy route/group cap comparisons use the effective
+  prod server cap (falling back to the safe maximum when the server value is zero), so a
+  route override equal to the cap passes and one step over fails. The secure-template prod
+  profile (02-02 defaults plus a resolvable non-placeholder `env:KARDIO_SECRET_KEY`) passes
+  `check --deploy` with exit 0; pristine/unconfigured prod fails `secret_missing`/
+  `secret_placeholder`, and prod `crypto = "memory"` fails `crypto_memory_in_prod` with a
+  patch that clears on recheck.
