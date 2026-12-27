@@ -60,6 +60,16 @@ created: "2026-12-27"
 | 02-15-01 | 15 | 8 | RT-01 | T-02-17 | Channel modules/state/events/lifecycle; realtime gate requires verify model spec | unit/check/codegen | `blood test src/cli/channel_tests.blood src/cli/gen_tests.blood src/cli/check_tests.blood` | ✅ | ✅ green |
 | 02-16-02 | 16 | 10 | RT-02 | T-02-18 | Channel disconnect cancels in-flight work; drain closes realtime cleanly | deterministic concurrency | `blood test --engine vm src/http/realtime_scope_tests.blood` | ✅ | ✅ green |
 | 02-14-02 | 14 | 9 | RT-03 | T-02-19 | SSE descriptor/hub fan-out/backpressure; WS upgrade/limits; idle no worker | unit/integration | `blood test src/http/sse_tests.blood src/http/hub_tests.blood src/http/realtime_tests.blood` | ✅ | ✅ green |
+| 02-21-01 | 21 | 1 | HTTP-09 | T-02-99, T-02-100 | Gap CR-02/WR-14: rotate-then-revoke invalidates old id (both stores); revoke applied on 5xx/Abort; denylist fail-closed eviction | unit | `blood test src/http/session_tests.blood src/http/csrf_tests.blood` | ✅ | ✅ green |
+| 02-22-01 | 22 | 1 | RT-02, RT-03, HTTP-10 | T-02-101, T-02-102 | Gap CR-01/WR-12: WS flush preserves unsent suffix, WouldBlock waits; poll deregister/modify; WS zero caps unbounded | unit/integration | `blood test src/http/realtime_tests.blood` | ✅ | ✅ green |
+| 02-23-01 | 23 | 1 | RT-01, RT-02 | T-02-103 | Gap WR-05: generated handle_event failure restores state; disconnect(final state) runs exactly once | unit/codegen | `blood test src/cli/lower_tests.blood src/http/realtime_tests.blood` | ✅ | ✅ green |
+| 02-24-01 | 24 | 1 | HEALTH-01 | T-02-104, T-02-105 | Gap WR-09: health_details_token wired config→generated Health.Custom; Http.run unshadowed; generated-composition e2e test | integration | `blood test src/http/health_tests.blood src/http/runtime_tests.blood src/cli/templates_tests.blood src/cli/workspace_tests.blood` | ✅ | ✅ green |
+| 02-25-01 | 25 | 1 | DX-01, HTTP-02 | T-02-106 | Gap WR-17: group-root and trailing-slash normalization single rule; quickstart binary repro exit 0 | unit | `blood test src/cli/parse_tests.blood src/cli/routes_tests.blood src/cli/map_tests.blood` | ✅ | ✅ green |
+| 02-26-01 | 26 | 2 | HTTP-02, DX-01 | T-02-107 | Gap WR-10: duplicate keys by effective method (channel/stream=GET, HEAD→GET) incl. group-prefixed collisions | unit | `blood test src/cli/check_tests.blood src/cli/checks_phase2_tests.blood` | ✅ | ✅ green |
+| 02-27-01 | 27 | 1 | RT-03, HTTP-10 | T-02-108, T-02-109 | Gap CR-03/WR-13: shard-qualified SSE stream keys, replacement ordering, staged discard+cap; SSE zero queue unbounded | unit/integration | `blood test src/http/sse_tests.blood src/http/hub_tests.blood` | ✅ | ✅ green |
+| 02-28-01 | 28 | 2 | HTTP-10, HTTP-13 | T-02-110, T-02-111 | Gap WR-02/WR-03: zero caps unbounded per layer, zero timeouts rejected by name, buffer cap enforced, single spool_cap rule at both layers | unit/config | `blood test src/http/limits_tests.blood src/http/upload_tests.blood` | ✅ | ✅ green |
+| 02-29-01 | 29 | 3 | HTTP-13, HTTP-10 | T-02-112 | Gap WR-04: process-unique spool token for shard-less layers; own-file cleanup isolation | unit/integration | `blood test src/http/upload_tests.blood src/http/runtime_tests.blood src/http/runtime_host_tests.blood` | ✅ | ✅ green |
+| 02-30-01 + fix e547a6d | 30 | 4 | HTTP-01, HTTP-02, HTTP-07, HTTP-09, HTTP-10, HTTP-13, HEALTH-01, RT-01, RT-02, RT-03, DX-01, DOCS-01 | T-02-113 | Final gate + docs/presentation; live-smoke manual evidence (see Manual-Only); post-execution drain fix: listeners shut down only after in-flight drains, ready-503 observable live (regression test `runtime_host_tests.blood` drain-deferral) | integration/manual | `blood test src/http/runtime_host_tests.blood` + full suite `blood check && blood test && blood lint` | ✅ | ✅ green |
 
 *Status: ⬜ pending · ✅ green · ❌ red · ⚠️ flaky*
 
@@ -85,7 +95,7 @@ created: "2026-12-27"
 
 | Behavior | Requirement | Why Manual | Test Instructions |
 |----------|-------------|------------|-------------------|
-| Real socket/SO_REUSEPORT multi-shard smoke and SIGTERM drain under OS signals | HTTP-07 / HTTP-06 | Deterministic unit tests run without ports/network; final OS-level binding and signal behavior needs a local smoke probe | Build generated app; run with a temp Unix loopback port; verify `/health/live` and `/health/ready`, send SIGTERM during an in-flight request, confirm 503 + drain deadline, no orphaned processes |
+| Real socket/SO_REUSEPORT multi-shard smoke and SIGTERM drain under OS signals | HTTP-07 / HTTP-06 | Deterministic unit tests run without ports/network; final OS-level binding and signal behavior needs a local smoke probe | Executed 2026-12-27 (02-30 live smoke + post-fix re-smoke `e547a6d`): loopback 200/no-store, 20 SO_REUSEPORT listeners == nproc, Unix socket 200, PoolTasks auto=44 vs workers=2=26 threads, SIGTERM with slow in-flight → ready 503 ×660 during drain, in-flight completes, drain deadline enforced, port freed. Evidence: `02-30-SUMMARY.md` live-smoke section + post-execution addendum |
 | Production proxy/TLS boundary preflight against real proxy config | HTTP-12 / TLS-01 | `check --deploy` tests validate rules; real Caddy/nginx deployment config is operational | Run `kardio check --deploy --json` on generated prod profile and inspect patch hints; verify direct TLS refused without override and proxy bind warning behavior |
 
 ---
@@ -109,4 +119,12 @@ created: "2026-12-27"
 |--------|-------|
 | Gaps found | 0 |
 | Resolved | 0 |
+| Escalated | 0 |
+
+## Validation Audit 2026-12-27
+
+| Metric | Count |
+|---|---|
+| Gaps found | 10 |
+| Resolved | 10 |
 | Escalated | 0 |
