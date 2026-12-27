@@ -9,7 +9,7 @@ Kardio is pre-alpha and has no HTTP server yet. Do not use it in production.
 
 ## Report a problem
 
-Do not put details of a vulnerability into a public issue. Open an issue with the title "Security contact"
-and no details. The maintainer will answer with a private way to continue.
+Do not open a public issue for a vulnerability. Send a
+[private report](https://github.com/dzmitrys-dev/kardio/security/advisories/new). Only the maintainer sees it.
 
 Only the newest commit on `main` gets fixes. There are no releases yet.
