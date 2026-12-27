@@ -3,16 +3,16 @@ gsd_state_version: "1.0"
 current_phase: 02
 current_phase_name: HTTP, Routing, and Channels
 status: executing
-stopped_at: Completed 02-04-PLAN.md
-last_updated: "2026-12-27T06:43:08.852Z"
+stopped_at: Completed 02-05-PLAN.md
+last_updated: "2026-12-27T07:11:48.993Z"
 last_activity: 2026-12-27
 last_activity_desc: Phase 02 execution started
-state_head: 6b0314dfe9cab8b9f37fd40207923d470df95cf7
+state_head: 4e14400a17de1f0728f67e91e0ed75fa4d5cd277
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 27
-  completed_plans: 12
+  completed_plans: 13
   percent: 6
 ---
 
@@ -28,7 +28,7 @@ See: .planning/PROJECT.md (updated 2026-12-26)
 ## Current Position
 
 Phase: 02 (HTTP, Routing, and Channels) — EXECUTING
-Plan: 6 of 20
+Plan: 7 of 20
 Status: Ready to execute
 Last activity: 2026-12-27 — Phase 02 execution started
 
@@ -62,6 +62,7 @@ Progress: [█░░░░░░░░░] 6%
 | Phase 02 P03 | 18min | 3 tasks | 19 files |
 | Phase 02 P06 | 13 min | 3 tasks | 8 files |
 | Phase 02 P04 | 4 min | 3 tasks | 8 files |
+| Phase 02 P05 | 22min | 3 tasks | 21 files |
 
 ## Accumulated Context
 
@@ -93,6 +94,10 @@ Recent decisions affecting current work:
 - [Phase 02]: CRYPTO-01: [security] secret_refs accepts only env:VAR/file:path (literal/invalid rejected with redacted kardio::config::invalid_secret_ref); resolve_secret_ref_with/resolve_secret_sources pure startup seam preserves reference order (index 0 active) and fails typed kardio::security::secret_missing
 - [Phase 02]: DX-01 templates: GENERATED_ROUTES/GENERATED_ROUTES_API mirror lower_routes (GeneratedLimits, route_table) so fresh apps are check-clean; gen resource arrow markers use get_<name>(id: u64) handlers and gen channel writes app/channels/<name>.blood modules.
 - [Phase 02]: Gen channel establishes app/channels/<name>.blood with State/ClientEvent/ServerEvent and connect/handle_event/disconnect needs/fails plus arrow channel marker; Plan 02-15 wires kardio.ChannelOutcome and companion verify model spec.
+- [Phase 02]: kardio.Request wraps a read-only pkg/http Request view for one exchange call; HttpExchange swaps and restores allow/pattern/rx so pkg/http receive-buffer reuse is preserved
+- [Phase 02]: Typed Query/Headers/Cookies decode @derive(std.Json) structs from string pairs via bounded std.json.Bad-guided scalar coercion; duplicates last-wins, unknown fields ignored unless deny_unknown_fields, headers normalized snake_case
+- [Phase 02]: DX-01 lowering emits GeneratedRoute summary plus a monomorphic kardio.Routes layer with deterministic 1..N ids, normalized pkg/http patterns, Reply/Sse/Upgrade kinds, RouteLimits and match-route-id extractor dispatch; HandlerSig carries ordered params
+- [Phase 02]: Generated handler return mapping is Created<T> 201 JSON, Html 200 HTML, () 204, str 200 text, other typed 200 JSON; handler fails catch sanitized 500 until Plan 02-08; PKG_BLOOD temporarily unloads app/generated/routes.blood until kardio dependency lands in 02-19/02-20
 
 ### Roadmap Evolution
 
@@ -124,8 +129,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-27T06:43:08.754Z
-Stopped at: Completed 02-04-PLAN.md
+Last session: 2026-12-27T07:11:48.897Z
+Stopped at: Completed 02-05-PLAN.md
 Resume file: None
 
 ## Rebuild Log

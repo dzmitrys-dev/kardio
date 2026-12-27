@@ -74,8 +74,8 @@ The ideology in `PROJECT.md`, as testable requirements. Research: `docs/research
 
 - [ ] **HTTP-01**: `kardio.Http` is the default server layer over Blood's `pkg/http`, binding `127.0.0.1` or a Unix socket by default; `kardio.Http.Memory` exercises the same routes in memory with no Docker, ports, or network
 - [ ] **HTTP-02**: `app/routes.blood` is the only route table for HTTP routes, middleware, and channels; `kardio check` rejects duplicate routes, unreferenced actions, handlers without routes, and routes pointing at undeclared actions
-- [ ] **HTTP-03**: `kardio check` lowers the route table into plain compile-time dispatch tables with no runtime route parser; headers, path params, and body slices reach handlers as borrowed `view str` / `view [u8]` without extra allocation
-- [ ] **HTTP-04**: Handlers accept typed request bodies via `kardio.Json<T>` and return 201 responses via `kardio.Created<T>`; decode failures go through the validation boundary returning `kardio.ValidationError` instead of trapping
+- [x] **HTTP-03**: `kardio check` lowers the route table into plain compile-time dispatch tables with no runtime route parser; headers, path params, and body slices reach handlers as borrowed `view str` / `view [u8]` without extra allocation
+- [x] **HTTP-04**: Handlers accept typed request bodies via `kardio.Json<T>` and return 201 responses via `kardio.Created<T>`; decode failures go through the validation boundary returning `kardio.ValidationError` instead of trapping
 - [ ] **HTTP-05**: Middleware is declared in `app/routes.blood` around route groups and applies to the group's routes, never ad hoc inside handlers
 - [ ] **HTTP-06**: HTTP requests execute in structured scopes; dropping the client connection cancels the request scope and its child tasks, including in-flight `needs` calls
 - [ ] **HTTP-07**: The default `kardio.Http` runtime runs one process with sharded non-blocking `pkg/http` reactors (SO_REUSEPORT) and a bounded `std.tasks.PoolTasks` worker pool configured by `[server] workers` (`auto` = logical cores), `max_conns`, `max_in_flight`, and `drain_ms`; the generated app starts it with no user bootstrap code, handlers stay synchronous `needs`/`fails` functions in request scopes, overload returns `503` with `Retry-After`, SIGTERM/SIGINT drains in-flight work within `drain_ms`, and the same routes run in memory through `kardio.Http.Memory`
@@ -370,8 +370,8 @@ Which phases cover which requirements. Updated during roadmap creation.
 | TEST-01 | Phase 1 | Complete |
 | HTTP-01 | Phase 2 | Pending |
 | HTTP-02 | Phase 2 | Pending |
-| HTTP-03 | Phase 2 | Pending |
-| HTTP-04 | Phase 2 | Pending |
+| HTTP-03 | Phase 2 | Complete |
+| HTTP-04 | Phase 2 | Complete |
 | HTTP-05 | Phase 2 | Pending |
 | HTTP-06 | Phase 2 | Pending |
 | HTTP-07 | Phase 2 | Pending |
