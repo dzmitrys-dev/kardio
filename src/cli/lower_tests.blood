@@ -1,0 +1,136 @@
+namespace kardio.cli
+
+// Channel upgrade adapter lowering tests (Plan 02-16 Task 1):
+// `channel` routes lower to handshake-wrapped `RouteKind.Upgrade` dispatch that
+// extracts typed string params and returns `kardio.realtime_upgrade_request`;
+// generated `Routes.realtime_connect`/`realtime_handle_event`/`realtime_disconnect`
+// adapters decode/encode typed events and map declared channel failures.
+
+priv fn lt_write(root: str, rel: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_atomic_text(std.path.join(root, rel), text)?
+}
+
+priv fn lt_channel_module(name: str, fail_type: str) -> str {
+    let out = "namespace app.channels."
+    out.push(name)
+    out.push("\n\n@derive(Eq, Hash)\npub struct State {\n    pub connection_id: str,\n    pub count: u64,\n}\n\n@derive(std.Json)\npub enum ClientEvent {\n    Ping,\n}\n\n@derive(std.Json)\npub enum ServerEvent {\n    Pong,\n}\n\npub fn connect(params: kardio.ChannelParams, ctx: kardio.ChannelCtx) -> State\n    needs { kardio.Hub }\n    fails { ")
+    out.push(fail_type)
+    out.push(" }\n{\n    let _ = ctx\n    State { connection_id: params.connection_id.clone(), count: 0 }\n}\n\npub fn handle_event(move state: State, event: ClientEvent, ctx: kardio.ChannelCtx) -> kardio.ChannelOutcome<State, ServerEvent>\n    needs { kardio.Hub }\n    fails { ")
+    out.push(fail_type)
+    out.push(" }\n{\n    let _ = ctx\n    match event {\n        .Ping => kardio.ChannelOutcome { state: State { connection_id: state.connection_id.clone(), count: state.count + 1u64 }, replies: [ServerEvent.Pong], close: .None },\n    }\n}\n\npub fn disconnect(move state: State, ctx: kardio.ChannelCtx) -> ()\n    needs { kardio.Hub }\n    fails { ")
+    out.push(fail_type)
+    out.push(" }\n{\n    let _ = state\n    let _ = ctx\n}\n")
+    out
+}
+
+priv fn lt_fixture(tpath: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = std.path.join(tpath, "proj")
+    std.sys.Fs.make_dir_all(root)?
+    lt_write(root, "kardio.toml", "[app]\nname = \"fixture\"\nmode = \"fullstack\"\nprofile = \"dev\"\n")?
+    lt_write(root, "app/routes.blood", "channel \"/rooms/:room_id\" => room\nchannel \"/alerts\" => alerts\n")?
+    lt_write(root, "app/channels/room.blood", lt_channel_module("room", "kardio.ChannelError"))?
+    lt_write(root, "app/channels/alerts.blood", lt_channel_module("alerts", "kardio.ValidationError"))?
+    root
+}
+
+priv fn lt_lower_full(root: str) -> str needs { std.sys.Fs } fails { CliError, std.sys.IoError, std.Malformed } {
+    let routes_text: str = std.sys.Fs.read_text(std.path.join(root, "app/routes.blood"))?
+    let scan = parse_route_file_lenient("app/routes.blood", routes_text)?
+    let handlers = resolve_action_handlers(root, scan.routes, scan.channels, scan.streams)?
+    let sigs = resolve_middleware_sigs(root, scan.routes, scan.channels, scan.streams)?
+    let modules = resolve_channel_modules(root, scan.channels)?
+    lower_routes_with_channel_modules(
+        scan.routes,
+        scan.channels,
+        scan.streams,
+        scan.blocks,
+        scan.error_maps,
+        handlers,
+        sigs,
+        modules,
+    )
+}
+
+test "lowering emits channel upgrade handshake dispatch with typed path params" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-lower-realtime")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = lt_fixture(t.path())?
+        let lowered: str = lt_lower_full(root)?
+        // Routes stay sorted by path; /alerts is id 1, /rooms/:room_id is id 2.
+        assert lowered.contains("kardio.RouteSpec { id: 1u64, method: \"GET\", kind: kardio.RouteKind.Upgrade, path: \"/alerts\"")
+        assert lowered.contains("kardio.RouteSpec { id: 2u64, method: \"GET\", kind: kardio.RouteKind.Upgrade, path: \"/rooms/:room_id\"")
+        // Handshake wrapper runs the generated middleware chain once.
+        assert lowered.contains("kardio.run_handshake_middleware(req, chain)")
+        // /alerts has no path params and hands the upgrade intent to the exchange.
+        assert lowered.contains("kardio.realtime_upgrade_request(1u64, \"/alerts\", move upgrade_params)")
+        // /rooms/:room_id extracts the typed string param and builds ChannelParam.
+        assert lowered.contains("let p0: str = match try kardio.extract_path_str(req, \"room_id\")")
+        assert lowered.contains("kardio.ChannelParam { name: \"room_id\", value: p0.clone() }")
+        assert lowered.contains("kardio.realtime_upgrade_request(2u64, \"/rooms/:room_id\", move upgrade_params)")
+        // No placeholder 501 dispatch remains for channel routes.
+        assert !lowered.contains("channel dispatch is planned")
+    }
+}
+
+test "lowering emits typed channel lifecycle adapters state storage and fail mapping" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-lower-adapters")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = lt_fixture(t.path())?
+        let lowered: str = lt_lower_full(root)?
+        // Generated layer declares the union of channel lifecycle needs.
+        assert lowered.contains("pub layer Routes: kardio.Routes needs { kardio.Hub } {")
+        // Per-channel state storage helpers and layer-owned mutexes.
+        assert lowered.contains("priv fn ch_alerts_states_new() -> std.sync.Mutex<Vec<(str, app.channels.alerts.State)>>")
+        assert lowered.contains("priv fn ch_room_state_put(slot: std.sync.Mutex<Vec<(str, app.channels.room.State)>>")
+        assert lowered.contains("let ch_alerts_states: std.sync.Mutex<Vec<(str, app.channels.alerts.State)>> = ch_alerts_states_new()")
+        assert lowered.contains("defer ch_room_states_close(move ch_room_states)")
+        // Connect adapter calls the module lifecycle and stores returned state.
+        assert lowered.contains("fn realtime_connect(route_id: u64, params: kardio.ChannelParams, ctx: kardio.ChannelCtx) -> kardio.RealtimeConnectResult")
+        assert lowered.contains("app.channels.room.connect(params, ctx)")
+        assert lowered.contains("ch_room_state_put(ch_room_states, key, move connect_state)")
+        assert lowered.contains("kardio.realtime_connect_ok()")
+        // ChannelError fails map through the typed kind mapping.
+        assert lowered.contains("kardio.ChannelError { kind, message } => return kardio.realtime_connect_failed(kardio.channel_failure_from_kind(kind, message))")
+        // ValidationError fails map through the fail-type mapping.
+        assert lowered.contains("kardio.ValidationError { field: _, message } => return kardio.realtime_connect_failed(kardio.channel_failure_from_fail_type(\"kardio.ValidationError\", message))")
+        // Handle_event decodes ClientEvent from JSON, calls the module once with
+        // state + event, encodes ServerEvent replies and stores the next state.
+        assert lowered.contains("fn realtime_handle_event(route_id: u64, connection_id: str, event_json: str, ctx: kardio.ChannelCtx) -> kardio.RealtimeEventResult")
+        assert lowered.contains("std.json.decode<app.channels.room.ClientEvent>(event_json)?")
+        assert lowered.contains("app.channels.room.handle_event(move state, event, ctx)")
+        assert lowered.contains("for reply in move reply_events {")
+        assert lowered.contains("encoded.push(std.json.encode(reply))")
+        assert lowered.contains("kardio.realtime_event_ok(move encoded, close)")
+        assert lowered.contains("kardio.realtime_event_decode_failed()")
+        // Disconnect adapter takes the stored final state and is idempotent.
+        assert lowered.contains("fn realtime_disconnect(route_id: u64, connection_id: str, ctx: kardio.ChannelCtx) -> kardio.RealtimeDisconnectResult")
+        assert lowered.contains("app.channels.room.disconnect(move st, ctx)")
+        assert lowered.contains("kardio.realtime_disconnect_ok()")
+        assert lowered.contains(".None => kardio.realtime_disconnect_ok(),")
+        // Match arms are emitted in route-id order; fallbacks never panic.
+        let alerts_at: u64 = lowered.find("app.channels.alerts.connect(params, ctx)") ?? 0u64
+        let room_at: u64 = lowered.find("app.channels.room.connect(params, ctx)") ?? 0u64
+        assert alerts_at > 0u64 && room_at > alerts_at
+        assert lowered.contains("_ => kardio.realtime_connect_missing(),")
+        assert lowered.contains("_ => kardio.realtime_event_not_handled(),")
+    }
+}
+
+test "lower_routes without parsed modules keeps upgrade intent but emits no adapters" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-lower-nomodules")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = lt_fixture(t.path())?
+        let text: str = std.sys.Fs.read_text(std.path.join(root, "app/routes.blood"))?
+        let scan = parse_route_file_lenient("app/routes.blood", text)?
+        let lowered: str = lower_routes(scan.routes, scan.channels, scan.streams, scan.blocks, scan.error_maps, [], [])
+        assert lowered.contains("kind: kardio.RouteKind.Upgrade")
+        assert lowered.contains("kardio.realtime_upgrade_request(1u64, \"/alerts\", move upgrade_params)")
+        // Without module contracts the generated layer falls back to the
+        // service default ops (no typed adapters, no state helpers).
+        assert !lowered.contains("realtime_connect(route_id")
+        assert !lowered.contains("ch_room_states_new")
+    }
+}

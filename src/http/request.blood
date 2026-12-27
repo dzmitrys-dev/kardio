@@ -504,10 +504,35 @@ pub fn Request.route_id(req: Request) -> u64 {
     req.inner.route_id.to_u64()
 }
 
+/// Validated-or-pending WebSocket upgrade intent carried from generated
+/// channel route dispatch through the Exchange boundary to `outcome_to_http`.
+/// `accept_key` is empty until the Exchange validates the handshake;
+/// `extra_headers` carry session cookie/CORS additions for the 101 head.
+@derive(Show, Eq)
+pub struct UpgradePending {
+    pub route_id: u64,
+    pub path: str,
+    pub params: Vec<ChannelParam>,
+    pub accept_key: str,
+    pub extra_headers: Vec<(str, str)>,
+}
+
+/// Builds an unvalidated WebSocket upgrade outcome for a matched channel route.
+pub fn realtime_upgrade_request(route_id: u64, path: str, move params: Vec<ChannelParam>) -> HttpOutcome {
+    HttpOutcome.Upgrade(UpgradePending {
+        route_id,
+        path: path.clone(),
+        params: move params,
+        accept_key: "",
+        extra_headers: [],
+    })
+}
+
 /// Typed handler outcome before translation to `http.Outcome`.
 pub enum HttpOutcome {
     Reply(Response),
     Sse(SseDescriptor),
+    Upgrade(UpgradePending),
     Abort,
 }
 
@@ -547,6 +572,21 @@ pub fn outcome_to_http_with_limits(move outcome: HttpOutcome, limits: ServerLimi
     match move outcome {
         HttpOutcome.Reply(res) => http.Outcome.Reply(response_to_http(move res)),
         HttpOutcome.Sse(desc) => sse_outcome_to_http(move desc, limits),
+        HttpOutcome.Upgrade(pending) => {
+            let UpgradePending { route_id: _, path: _, params: _, accept_key, extra_headers } = move pending
+            if accept_key.len() == 0u64 {
+                // Unvalidated upgrades never reach 101: fail closed on exchanges
+                // that do not run the realtime handshake validation.
+                return http.Outcome.Reply(response_to_http(Response.problem(
+                    501u16,
+                    "not_implemented",
+                    "Not Implemented",
+                    "WebSocket upgrades require the realtime exchange",
+                )))
+            }
+            let head: http.ResponseHead = realtime_upgrade_head(accept_key, extra_headers)
+            http.Outcome.Upgrade { head, flight: http.FlightId.new(0u64) }
+        },
         HttpOutcome.Abort => http.Outcome.Abort,
     }
 }

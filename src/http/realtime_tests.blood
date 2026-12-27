@@ -1,0 +1,1254 @@
+namespace kardio
+
+// ---------------------------------------------------------------------------
+// Realtime WebSocket runtime tests (Plan 02-16; RT-02, RT-03).
+// Deterministic in-memory tests: no sockets, ports, wall-clock or Docker.
+// ---------------------------------------------------------------------------
+
+priv fn rtp_parse_request(raw: str, route_id: u32) -> http.Request {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    rx.push_str(raw)
+    let scan: u64 = 0u64
+    match http.next_request(rx.view_of(), mut scan, rx.len()) {
+        http.Parsed.Whole { req } => {
+            let parsed: http.Request = http.Request.from_wire(req, move rx)
+            parsed.route_id = route_id
+            parsed.match_status = 200u16
+            parsed
+        },
+        _ => {
+            assert false
+            let empty: std.bytes.Bytes = std.bytes.Bytes.new()
+            let sp: std.bytes.Span = std.bytes.Span { off: 0u32, len: 0u32 }
+            let head: http.RequestHead = http.RequestHead {
+                method: http.Method.Get,
+                target: sp,
+                path_len: 0u32,
+                minor: 1u8,
+                headers: sp,
+                header_count: 0u32,
+                content_length: 0u64,
+                chunked: false,
+                keep_alive: false,
+            }
+            http.Request.from_wire(http.WireRequest { head, body: sp, trailers: sp }, move empty)
+        },
+    }
+}
+
+priv fn rtp_meta(slot: u32, request_id: u64) -> http.RequestMeta {
+    http.RequestMeta {
+        request_id,
+        start_ns: 0u64,
+        conn_id: http.ConnId { slot, gen: 1u32 },
+        route_id: 1u32,
+        match_status: 200u16,
+        body_plan: http.BodyPlan.Buffer { max_bytes: Option.Some(0u64) },
+        trace: Option.None,
+        cancelled: false,
+    }
+}
+
+priv fn rtp_settings() -> SecuritySettings {
+    SecuritySettings {
+        allowed_origins: ["http://localhost:3000"],
+        base_url: "http://localhost:4000",
+        memory_host: "localhost",
+        tls: "proxy",
+        profile: SecurityProfile.Test,
+    }
+}
+
+priv fn rtp_valid_request_raw() -> str {
+    "GET /rooms/42 HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+}
+
+priv fn rtp_check(raw: str, settings: SecuritySettings, draining: bool) -> Result<UpgradeHandshake, UpgradeRejectKind> {
+    let hreq: http.Request = rtp_parse_request(raw, 1u32)
+    let kreq: Request = request_from_http(hreq)
+    realtime_check_handshake(kreq, settings, draining)
+}
+
+priv fn rtp_plan() -> RealtimeUpgradePlan {
+    RealtimeUpgradePlan {
+        route_id: 1u64,
+        path: "/rooms/:room_id",
+        params: [ChannelParam { name: "room_id", value: "42" }],
+    }
+}
+
+priv fn rtp_mask_key(raw: u64) -> [u8; 4] {
+    memory_ws_mask_key(raw)
+}
+
+priv fn rtp_client_text(conn_raw: u64, text: str) -> Vec<u8> {
+    realtime_client_frame(true, http.WS_OPCODE_TEXT, text, rtp_mask_key(conn_raw))
+}
+
+// --- Handshake validation --------------------------------------------------
+
+test "handshake accepts canonical key upgrade headers and computes accept key" {
+    let settings: SecuritySettings = rtp_settings()
+    match rtp_check(rtp_valid_request_raw(), settings, false) {
+        Result.Ok(hs) => {
+            assert hs.accept_key == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+            assert http.websocket_accept_key("dGhlIHNhbXBsZSBub25jZQ==") == hs.accept_key
+        },
+        Result.Err(_) => assert false,
+    }
+    // Origin present must match the allowlist.
+    let raw_origin: str = "GET /rooms/42 HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost:3000\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    match rtp_check(raw_origin, settings, false) {
+        Result.Ok(_) => (),
+        Result.Err(_) => assert false,
+    }
+}
+
+test "handshake rejects wrong method version key origin host and tls" {
+    let settings: SecuritySettings = rtp_settings()
+    // Wrong method.
+    let post_raw: str = "POST /rooms/42 HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    match rtp_check(post_raw, settings, false) {
+        Result.Err(kind) => {
+            assert kind is UpgradeRejectKind.MethodNotAllowed
+            assert realtime_reject_status(kind) == 405u16
+        },
+        Result.Ok(_) => assert false,
+    }
+    // Missing Upgrade header.
+    let no_upgrade: str = "GET /rooms/42 HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    match rtp_check(no_upgrade, settings, false) {
+        Result.Err(kind) => assert kind is UpgradeRejectKind.MissingUpgrade,
+        Result.Ok(_) => assert false,
+    }
+    // Missing Connection: Upgrade token.
+    let no_conn: str = "GET /rooms/42 HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    match rtp_check(no_conn, settings, false) {
+        Result.Err(kind) => assert kind is UpgradeRejectKind.MissingConnection,
+        Result.Ok(_) => assert false,
+    }
+    // Unsupported version maps to 426 and advertises version 13.
+    let bad_ver: str = "GET /rooms/42 HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 8\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    match rtp_check(bad_ver, settings, false) {
+        Result.Err(kind) => {
+            assert kind is UpgradeRejectKind.UnsupportedVersion
+            assert realtime_reject_status(kind) == 426u16
+            let res: Response = realtime_reject_response(kind, ProblemProfile.Test)
+            assert res.status == 426u16
+            assert Response.header(res, "Sec-WebSocket-Version") == Option.Some("13")
+        },
+        Result.Ok(_) => assert false,
+    }
+    // Invalid (non-canonical/non-24-char) key.
+    let bad_key: str = "GET /rooms/42 HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: short-key\r\n\r\n"
+    match rtp_check(bad_key, settings, false) {
+        Result.Err(kind) => assert kind is UpgradeRejectKind.InvalidKey,
+        Result.Ok(_) => assert false,
+    }
+    // Origin not in allowlist.
+    let bad_origin: str = "GET /rooms/42 HTTP/1.1\r\nHost: localhost\r\nOrigin: http://evil.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    match rtp_check(bad_origin, settings, false) {
+        Result.Err(kind) => {
+            assert kind is UpgradeRejectKind.OriginRejected
+            assert realtime_reject_status(kind) == 403u16
+        },
+        Result.Ok(_) => assert false,
+    }
+    // Host not in allowlist.
+    let bad_host: str = "GET /rooms/42 HTTP/1.1\r\nHost: evil.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    match rtp_check(bad_host, settings, false) {
+        Result.Err(kind) => assert kind is UpgradeRejectKind.HostRejected,
+        Result.Ok(_) => assert false,
+    }
+    // Direct-dev TLS detached upgrades are unsupported in pkg/http 0.0.24.
+    let tls_settings: SecuritySettings = rtp_settings()
+    tls_settings.tls = "direct-dev"
+    match rtp_check(rtp_valid_request_raw(), tls_settings, false) {
+        Result.Err(kind) => {
+            assert kind is UpgradeRejectKind.TlsUnsupported
+            assert realtime_reject_status(kind) == 501u16
+        },
+        Result.Ok(_) => assert false,
+    }
+    // Draining upgrades reject with 503.
+    match rtp_check(rtp_valid_request_raw(), settings, true) {
+        Result.Err(kind) => {
+            assert kind is UpgradeRejectKind.Draining
+            assert realtime_reject_status(kind) == 503u16
+        },
+        Result.Ok(_) => assert false,
+    }
+}
+
+// --- Frame codec and limits ------------------------------------------------
+
+test "frames enforce masking fragmentation utf8 control and caps" {
+    let cfg: RealtimeConfig = RealtimeConfig {
+        max_frame_bytes: 16u64,
+        max_message_bytes: 24u64,
+    }
+    // Masked text frame at cap accepted; one over frame cap rejected.
+    let ok_text: Vec<u8> = realtime_client_frame(true, http.WS_OPCODE_TEXT, "hello", [1u8, 2u8, 3u8, 4u8])
+    let dec: RealtimeFrameDecoder = realtime_frame_decoder_new(cfg)
+    let batch: FrameDecodeBatch = realtime_decoder_feed(mut dec, ok_text.view_of())
+    assert batch.violation is Option.None
+    assert batch.messages.len() == 1u64
+    match batch.messages[0] {
+        RealtimeMessage.Text { data } => assert data == "hello",
+        _ => assert false,
+    }
+    // Unmasked client frame is a protocol violation (1002).
+    let unmasked: Vec<u8> = realtime_server_frame(true, http.WS_OPCODE_TEXT, "hello")
+    let batch_unmasked: FrameDecodeBatch = realtime_decoder_feed(mut dec, unmasked.view_of())
+    match batch_unmasked.violation {
+        Option.Some(v) => assert v is FrameViolation.UnmaskedClientFrame && frame_violation_close_code(v) == 1002u16,
+        Option.None => assert false,
+    }
+    // Payload exactly at frame cap accepted; +1 rejected with 1009.
+    let at_cap: [u8; 16] = [0u8; 16]
+    let ok_cap: Vec<u8> = realtime_client_frame(true, http.WS_OPCODE_BINARY, at_cap, [4u8, 3u8, 2u8, 1u8])
+    let dec2: RealtimeFrameDecoder = realtime_frame_decoder_new(cfg)
+    let b2: FrameDecodeBatch = realtime_decoder_feed(mut dec2, ok_cap.view_of())
+    assert b2.violation is Option.None
+    let over_cap: [u8; 17] = [0u8; 17]
+    let bad_cap: Vec<u8> = realtime_client_frame(true, http.WS_OPCODE_BINARY, over_cap, [4u8, 3u8, 2u8, 1u8])
+    let b3: FrameDecodeBatch = realtime_decoder_feed(mut dec2, bad_cap.view_of())
+    match b3.violation {
+        Option.Some(v) => assert v is FrameViolation.FrameTooLarge && frame_violation_close_code(v) == 1009u16,
+        Option.None => assert false,
+    }
+    // Fragmented text at message cap (24 bytes) accepted; +1 rejected 1009.
+    let first: Vec<u8> = realtime_client_frame(false, http.WS_OPCODE_TEXT, "123456789012", [1u8, 1u8, 1u8, 1u8])
+    let cont_at: Vec<u8> = realtime_client_frame(true, http.WS_OPCODE_CONTINUATION, "123456789012", [2u8, 2u8, 2u8, 2u8])
+    let dec3: RealtimeFrameDecoder = realtime_frame_decoder_new(cfg)
+    let f1: FrameDecodeBatch = realtime_decoder_feed(mut dec3, first.view_of())
+    assert f1.messages.len() == 0u64
+    let f2: FrameDecodeBatch = realtime_decoder_feed(mut dec3, cont_at.view_of())
+    assert f2.violation is Option.None
+    assert f2.messages.len() == 1u64
+    match f2.messages[0] {
+        RealtimeMessage.Text { data } => assert data.len() == 24u64,
+        _ => assert false,
+    }
+    let first_over: Vec<u8> = realtime_client_frame(false, http.WS_OPCODE_TEXT, "123456789012", [1u8, 1u8, 1u8, 1u8])
+    let cont_over: Vec<u8> = realtime_client_frame(true, http.WS_OPCODE_CONTINUATION, "1234567890123", [2u8, 2u8, 2u8, 2u8])
+    let dec4: RealtimeFrameDecoder = realtime_frame_decoder_new(cfg)
+    let _ = realtime_decoder_feed(mut dec4, first_over.view_of())
+    let b_over: FrameDecodeBatch = realtime_decoder_feed(mut dec4, cont_over.view_of())
+    match b_over.violation {
+        Option.Some(v) => assert v is FrameViolation.MessageTooLarge && frame_violation_close_code(v) == 1009u16,
+        Option.None => assert false,
+    }
+    // Continuation without a started message and interleaved new text frame.
+    let lone_cont: Vec<u8> = realtime_client_frame(true, http.WS_OPCODE_CONTINUATION, "x", [1u8, 1u8, 1u8, 1u8])
+    let dec5: RealtimeFrameDecoder = realtime_frame_decoder_new(cfg)
+    let lc: FrameDecodeBatch = realtime_decoder_feed(mut dec5, lone_cont.view_of())
+    match lc.violation {
+        Option.Some(v) => assert v is FrameViolation.UnexpectedContinuation,
+        Option.None => assert false,
+    }
+    let start_frag: Vec<u8> = realtime_client_frame(false, http.WS_OPCODE_TEXT, "ab", [1u8, 1u8, 1u8, 1u8])
+    let interleave: Vec<u8> = realtime_client_frame(true, http.WS_OPCODE_TEXT, "cd", [2u8, 2u8, 2u8, 2u8])
+    let dec6: RealtimeFrameDecoder = realtime_frame_decoder_new(cfg)
+    let _ = realtime_decoder_feed(mut dec6, start_frag.view_of())
+    let il: FrameDecodeBatch = realtime_decoder_feed(mut dec6, interleave.view_of())
+    match il.violation {
+        Option.Some(v) => assert v is FrameViolation.InterleavedFragment,
+        Option.None => assert false,
+    }
+    // Invalid UTF-8 text across fragments is rejected with 1007.
+    let bad_utf8_a: Vec<u8> = realtime_client_frame(false, http.WS_OPCODE_TEXT, [0xf0u8, 0x28u8], [3u8, 3u8, 3u8, 3u8])
+    let bad_utf8_b: Vec<u8> = realtime_client_frame(true, http.WS_OPCODE_CONTINUATION, [0x8cu8], [4u8, 4u8, 4u8, 4u8])
+    let dec7: RealtimeFrameDecoder = realtime_frame_decoder_new(cfg)
+    let _ = realtime_decoder_feed(mut dec7, bad_utf8_a.view_of())
+    let utf8_batch: FrameDecodeBatch = realtime_decoder_feed(mut dec7, bad_utf8_b.view_of())
+    match utf8_batch.violation {
+        Option.Some(v) => assert v is FrameViolation.InvalidUtf8 && frame_violation_close_code(v) == 1007u16,
+        Option.None => assert false,
+    }
+    // Control frames may interleave fragments; ping decodes and pong encodes.
+    let control_ping: Vec<u8> = realtime_client_frame(true, http.WS_OPCODE_PING, "p", [5u8, 5u8, 5u8, 5u8])
+    let dec8: RealtimeFrameDecoder = realtime_frame_decoder_new(cfg)
+    let _ = realtime_decoder_feed(mut dec8, start_frag.view_of())
+    let ping_batch: FrameDecodeBatch = realtime_decoder_feed(mut dec8, control_ping.view_of())
+    assert ping_batch.violation is Option.None
+    assert ping_batch.messages.len() == 1u64
+    match ping_batch.messages[0] {
+        RealtimeMessage.Ping { payload } => {
+            let pong: Vec<u8> = realtime_pong_frame(payload.view_of())
+            let frames: Vec<DecodedWsFrame> = realtime_decode_server_frames(pong.view_of())
+            assert frames.len() == 1u64
+            assert frames[0].opcode == http.WS_OPCODE_PONG && !frames[0].masked
+            assert (std.bytes.to_str(frames[0].payload.view_of()) ?? "") == "p"
+        },
+        _ => assert false,
+    }
+    // Server frames are always unmasked.
+    let text_frame: Vec<u8> = realtime_text_frame("server")
+    let decoded: Vec<DecodedWsFrame> = realtime_decode_server_frames(text_frame.view_of())
+    assert decoded.len() == 1u64
+    assert !decoded[0].masked && decoded[0].opcode == http.WS_OPCODE_TEXT
+    // Close frame decodes status and reason; invalid close code is malformed.
+    let close_frame: Vec<u8> = realtime_client_frame(true, http.WS_OPCODE_CLOSE, [0x03u8, 0xe9u8, 98u8, 121u8, 101u8], [6u8, 6u8, 6u8, 6u8])
+    let dec9: RealtimeFrameDecoder = realtime_frame_decoder_new(cfg)
+    let cb: FrameDecodeBatch = realtime_decoder_feed(mut dec9, close_frame.view_of())
+    assert cb.violation is Option.None
+    match cb.messages[0] {
+        RealtimeMessage.Close { code, reason } => {
+            assert code == 1001u16
+            assert reason == "bye"
+        },
+        _ => assert false,
+    }
+    let bad_close: Vec<u8> = realtime_client_frame(true, http.WS_OPCODE_CLOSE, [0x03u8, 0xedu8], [6u8, 6u8, 6u8, 6u8])
+    let dec10: RealtimeFrameDecoder = realtime_frame_decoder_new(cfg)
+    let bc: FrameDecodeBatch = realtime_decoder_feed(mut dec10, bad_close.view_of())
+    match bc.violation {
+        Option.Some(v) => assert v is FrameViolation.Malformed && frame_violation_close_code(v) == 1002u16,
+        Option.None => assert false,
+    }
+}
+
+// --- Runtime lifecycle harness --------------------------------------------
+
+@derive(Copy, Show, Eq)
+priv struct RtTestState {
+    pub count: u64,
+}
+
+priv struct RtProbeData {
+    pub connect_calls: u64,
+    pub event_calls: u64,
+    pub disconnect_calls: u64,
+    pub states: Vec<(str, RtTestState)>,
+}
+
+priv fn rtp_probe_close(move state: std.sync.Mutex<RtProbeData>) {
+    let d: RtProbeData = std.sync.Mutex.into_inner<RtProbeData>(move state)
+    let _ = d
+}
+
+priv shareable service RtTestProbe {
+    fn record_connect(connection_id: str)
+    fn record_event(connection_id: str) -> u64
+    fn record_disconnect(connection_id: str)
+    fn connect_calls() -> u64
+    fn event_calls() -> u64
+    fn disconnect_calls() -> u64
+    fn state_count() -> u64
+    fn event_count(connection_id: str) -> u64
+    fn mark_slow_started()
+    fn wait_slow_started(timeout_ns: u64) -> bool
+    fn mark_slow_cancelled()
+    fn wait_slow_cancelled(timeout_ns: u64) -> bool
+}
+
+priv layer RtTestProbe.Memory: RtTestProbe {
+    let state: std.sync.Mutex<RtProbeData> = std.sync.Mutex.new(RtProbeData {
+        connect_calls: 0u64,
+        event_calls: 0u64,
+        disconnect_calls: 0u64,
+        states: [],
+    })
+    defer rtp_probe_close(move state)
+    let slow_started: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    let slow_cancelled: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move slow_started)
+    defer std.sync.WaitFlag.close(move slow_cancelled)
+
+    fn record_connect(connection_id: str) {
+        state.with { mut d =>
+            d.connect_calls += 1u64
+            let old: Vec<(str, RtTestState)> = std.mem.replace<Vec<(str, RtTestState)>>(mut d.states, [])
+            let kept: Vec<(str, RtTestState)> = []
+            for item in move old {
+                if item.0 != connection_id {
+                    kept.push(move item)
+                }
+            }
+            kept.push((connection_id.clone(), RtTestState { count: 0u64 }))
+            d.states = move kept
+        }
+    }
+
+    fn record_event(connection_id: str) -> u64 {
+        state.with { mut d =>
+            d.event_calls += 1u64
+            for i in 0..d.states.len() {
+                if d.states[i].0 == connection_id {
+                    let next: u64 = d.states[i].1.count + 1u64
+                    d.states[i].1.count = next
+                    return next
+                }
+            }
+            0u64
+        }
+    }
+
+    fn record_disconnect(connection_id: str) {
+        state.with { mut d =>
+            d.disconnect_calls += 1u64
+            let old: Vec<(str, RtTestState)> = std.mem.replace<Vec<(str, RtTestState)>>(mut d.states, [])
+            let kept: Vec<(str, RtTestState)> = []
+            for item in move old {
+                if item.0 != connection_id {
+                    kept.push(move item)
+                }
+            }
+            d.states = move kept
+        }
+    }
+
+    fn connect_calls() -> u64 {
+        state.with { d => d.connect_calls }
+    }
+
+    fn event_calls() -> u64 {
+        state.with { d => d.event_calls }
+    }
+
+    fn disconnect_calls() -> u64 {
+        state.with { d => d.disconnect_calls }
+    }
+
+    fn state_count() -> u64 {
+        state.with { d => d.states.len() }
+    }
+
+    fn event_count(connection_id: str) -> u64 {
+        state.with { d =>
+            for i in 0..d.states.len() {
+                if d.states[i].0 == connection_id {
+                    return d.states[i].1.count
+                }
+            }
+            0u64
+        }
+    }
+
+    fn mark_slow_started() {
+        slow_started.notify_all()
+    }
+
+    fn wait_slow_started(timeout_ns: u64) -> bool {
+        if slow_started.is_set() {
+            return true
+        }
+        slow_started.wait_timeout(timeout_ns)
+    }
+
+    fn mark_slow_cancelled() {
+        slow_cancelled.notify_all()
+    }
+
+    fn wait_slow_cancelled(timeout_ns: u64) -> bool {
+        if slow_cancelled.is_set() {
+            return true
+        }
+        slow_cancelled.wait_timeout(timeout_ns)
+    }
+}
+
+priv fn rtp_json_pong(count: u64) -> str {
+    let out = "{\"Pong\":"
+    std.text.push_u64(mut out, count)
+    out.push("}")
+    out
+}
+
+priv layer RtTestRoutes: Routes needs { RtTestProbe, std.tasks.Tasks } {
+    fn route_specs() -> Vec<RouteSpec> {
+        [
+            RouteSpec {
+                id: 1u64,
+                method: "GET",
+                kind: .Upgrade,
+                path: "/rooms/:room_id",
+                pattern: "/rooms/{room_id}",
+                handler: "room",
+                middleware: [],
+                limits: empty_route_limits(),
+            },
+        ]
+    }
+
+    fn dispatch(route_id: u64, _req: Request, _body: BodyState) -> HttpOutcome {
+        let _ = route_id
+        HttpOutcome.Reply(Response.problem(404u16, "not_found", "Not Found", "not found"))
+    }
+
+    fn realtime_connect(route_id: u64, params: ChannelParams, ctx: ChannelCtx) -> RealtimeConnectResult {
+        let _ = route_id
+        let _ = params
+        RtTestProbe.record_connect(ctx.connection_id)
+        realtime_connect_ok()
+    }
+
+    fn realtime_handle_event(route_id: u64, connection_id: str, event_json: str, _ctx: ChannelCtx) -> RealtimeEventResult {
+        let _ = route_id
+        let payload: str = event_json
+        if payload == "bad" {
+            return realtime_event_decode_failed()
+        }
+        if payload == "close" {
+            return realtime_event_ok([], Option.Some(ChannelClose { code: 4001u16, reason: "bye" }))
+        }
+        if payload == "fatal" {
+            return realtime_event_failed(channel_failure_from_kind(ChannelErrorKind.Auth, "auth\n denied"))
+        }
+        if payload == "validate" {
+            return realtime_event_failed(channel_failure_from_fail_type("kardio.ValidationError", "bad field"))
+        }
+        if payload == "internal" {
+            return realtime_event_failed(channel_failure_from_kind(ChannelErrorKind.Internal, "boom"))
+        }
+        if payload == "slow" {
+            RtTestProbe.mark_slow_started()
+            let was_cancelled: bool = try {
+                std.tasks.sleep(std.time.millis(5_000i64))?
+                false
+            } catch {
+                std.tasks.Cancelled { .. } => true,
+            }
+            if was_cancelled {
+                RtTestProbe.mark_slow_cancelled()
+            }
+            return realtime_event_not_handled()
+        }
+        let count: u64 = RtTestProbe.record_event(connection_id)
+        if payload == "many" {
+            let replies: Vec<str> = []
+            for _i in 0..8u64 {
+                replies.push("{\"Pong\":12345678901234567890}")
+            }
+            return realtime_event_ok(move replies, Option.None)
+        }
+        let reply: str = rtp_json_pong(count)
+        realtime_event_ok([reply], Option.None)
+    }
+
+    fn realtime_disconnect(route_id: u64, connection_id: str, _ctx: ChannelCtx) -> RealtimeDisconnectResult {
+        let _ = route_id
+        RtTestProbe.record_disconnect(connection_id)
+        realtime_disconnect_ok()
+    }
+}
+
+priv fn rtp_runtime_config() -> RealtimeConfig {
+    RealtimeConfig {
+        max_frame_bytes: 256u64,
+        max_message_bytes: 1024u64,
+        max_queue_bytes: 4096u64,
+        heartbeat_ms: 1_000u64,
+        max_connections: 16u32,
+        max_queued_events: 8u32,
+        max_jobs_per_connection: 4u32,
+        max_jobs: 64u32,
+        drain_reconnect_ms: 500u32,
+        handshake_timeout_ms: 5_000u32,
+    }
+}
+
+priv fn rtp_open_conn(slot: u32, request_id: u64, move buffered: Vec<u8>) -> (u64, bool) needs { RealtimeRuntime } {
+    let meta: http.RequestMeta = rtp_meta(slot, request_id)
+    let raw: u64 = meta.conn_id.raw()
+    let staged: bool = RealtimeRuntime.stage_upgrade(0u64, meta, rtp_plan())
+    let adopted: bool = RealtimeRuntime.adopt_buffered(0u64, meta, -1i32, move buffered)
+    (raw, staged && adopted)
+}
+
+// --- Accepted handshake through the Exchange ------------------------------
+
+priv layer RtHandshakeRoutes: Routes {
+    fn route_specs() -> Vec<RouteSpec> {
+        [
+            RouteSpec {
+                id: 1u64,
+                method: "GET",
+                kind: .Upgrade,
+                path: "/ws",
+                pattern: "/ws",
+                handler: "ws",
+                middleware: [],
+                limits: empty_route_limits(),
+            },
+        ]
+    }
+
+    fn dispatch(route_id: u64, _req: Request, _body: BodyState) -> HttpOutcome {
+        let _ = route_id
+        realtime_upgrade_request(1u64, "/ws", [])
+    }
+}
+
+priv fn rtp_http_settings() -> SecuritySettings {
+    SecuritySettings {
+        allowed_origins: ["http://localhost:3000"],
+        base_url: "http://localhost:4000",
+        memory_host: "localhost",
+        tls: "proxy",
+        profile: SecurityProfile.Test,
+    }
+}
+
+test "handshake exchange accepts upgrade with 101 accept header and rejects without 101" {
+    provide {
+        RtHandshakeRoutes,
+        SessionStore.Memory,
+        Crypto.Memory,
+        Security.Custom(rtp_http_settings()),
+        Telemetry.Memory,
+        Health.Memory,
+        Http.Memory,
+        std.sys.Clock.Fixed,
+    } {
+        let headers: Vec<(str, str)> = [
+            ("Upgrade", "websocket"),
+            ("Connection", "Upgrade"),
+            ("Sec-WebSocket-Version", "13"),
+            ("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="),
+            ("Origin", "http://localhost:3000"),
+        ]
+        let res: TestResponse = Http.call("GET", "/ws", headers, b"")
+        assert res.status == 101u16
+        assert TestResponse.header(res, "Sec-WebSocket-Accept") == Option.Some("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+        assert TestResponse.header(res, "Upgrade") == Option.Some("websocket")
+        // Security headers and request ID attach to the 101 head via on_send.
+        assert TestResponse.header(res, "X-Content-Type-Options") == Option.Some("nosniff")
+        assert TestResponse.header(res, "X-Frame-Options") == Option.Some("DENY")
+        assert TestResponse.header(res, "X-Request-ID") is Option.Some(_)
+
+        // Bad method: 405, no accept header.
+        let bad_method: TestResponse = Http.call("POST", "/ws", [], b"")
+        assert bad_method.status == 405u16
+        assert TestResponse.header(bad_method, "Sec-WebSocket-Accept") is Option.None
+        assert TestResponse.header(bad_method, "X-Content-Type-Options") == Option.Some("nosniff")
+        // Handshake request/end telemetry emitted for accepted and rejected upgrades.
+        let events: Vec<TelemetryEvent> = Telemetry.events()
+        let saw_start: bool = false
+        let saw_end: bool = false
+        for ev in events {
+            if ev.name == "request_start" {
+                saw_start = true
+            }
+            if ev.name == "request_end" {
+                saw_end = true
+            }
+        }
+        assert saw_start && saw_end
+        // Bad version: 426 + Sec-WebSocket-Version 13, no accept.
+        let bad_ver: TestResponse = Http.call("GET", "/ws", [
+            ("Upgrade", "websocket"),
+            ("Connection", "Upgrade"),
+            ("Sec-WebSocket-Version", "9"),
+            ("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="),
+        ], b"")
+        assert bad_ver.status == 426u16
+        assert TestResponse.header(bad_ver, "Sec-WebSocket-Version") == Option.Some("13")
+        assert TestResponse.header(bad_ver, "Sec-WebSocket-Accept") is Option.None
+        // Bad key: 400.
+        let bad_key: TestResponse = Http.call("GET", "/ws", [
+            ("Upgrade", "websocket"),
+            ("Connection", "Upgrade"),
+            ("Sec-WebSocket-Version", "13"),
+            ("Sec-WebSocket-Key", "nope"),
+        ], b"")
+        assert bad_key.status == 400u16
+        // Missing upgrade headers: 400.
+        let missing: TestResponse = Http.call("GET", "/ws", [], b"")
+        assert missing.status == 400u16
+        // Disallowed Origin: 403.
+        let bad_origin: TestResponse = Http.call("GET", "/ws", [
+            ("Upgrade", "websocket"),
+            ("Connection", "Upgrade"),
+            ("Sec-WebSocket-Version", "13"),
+            ("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="),
+            ("Origin", "http://evil.example"),
+        ], b"")
+        assert bad_origin.status == 403u16
+        assert TestResponse.header(bad_origin, "Sec-WebSocket-Accept") is Option.None
+    }
+}
+
+// --- Runtime lifecycle, buffered bytes, Hub fan-out -----------------------
+
+test "runtime adopts buffered first frames threads state and dispatches direct replies" {
+    provide {
+        RtTestRoutes,
+        RtTestProbe.Memory,
+        RealtimeRuntime.Memory(rtp_runtime_config()),
+        RequestScopes.Memory,
+        Hub.Memory,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let initial: Vec<u8> = rtp_client_text(7u64, "ping")
+        let opened: (u64, bool) = rtp_open_conn(7u32, 1u64, initial)
+        let raw: u64 = opened.0
+        assert opened.1
+        assert RealtimeRuntime.has_connection(0u64, raw)
+        assert RealtimeRuntime.pending_jobs() == 1u64
+        assert RealtimeRuntime.jobs_in_flight() == 0u64
+        assert RealtimeRuntime.connection_phase(0u64, raw) == Option.Some(RealtimePhase.Connecting)
+
+        // Connect runs on the bounded worker queue, subscribes the route topic
+        // and decodes the trailing HTTP bytes as the first client frame.
+        assert RealtimeRuntime.run_job_once()
+        assert RtTestProbe.connect_calls() == 1u64
+        assert RealtimeRuntime.connection_phase(0u64, raw) == Option.Some(RealtimePhase.Open)
+        assert RealtimeRuntime.hub_subscribed(0u64, raw)
+        let topic: Topic = realtime_topic_for("/rooms/:room_id", [ChannelParam { name: "room_id", value: "42" }])
+        assert Hub.subscription_count(topic) == 1u64
+        assert RealtimeRuntime.jobs_in_flight() == 0u64
+        // The buffered frame queued one handle_event job.
+        assert RealtimeRuntime.pending_jobs() == 1u64
+        assert RealtimeRuntime.run_job_once()
+        assert RtTestProbe.event_calls() == 1u64
+        assert RealtimeRuntime.pending_jobs() == 0u64
+        assert RealtimeRuntime.jobs_in_flight() == 0u64
+        let out: Vec<u8> = RealtimeRuntime.take_outbound(0u64, raw)
+        assert realtime_first_text_frame(out.view_of()) == Option.Some("{\"Pong\":1}")
+        assert !realtime_any_masked(out.view_of())
+
+        // Idle connection holds no worker/job; heartbeat ping does not dispatch a worker job.
+        assert RealtimeRuntime.heartbeat_tick(0u64, raw, 1_500u64).closed == false
+        assert RealtimeRuntime.pending_jobs() == 0u64
+        assert RealtimeRuntime.jobs_in_flight() == 0u64
+        let ping_out: Vec<u8> = RealtimeRuntime.take_outbound(0u64, raw)
+        let ping_frames: Vec<DecodedWsFrame> = realtime_decode_server_frames(ping_out.view_of())
+        assert ping_frames.len() == 1u64 && ping_frames[0].opcode == http.WS_OPCODE_PING && !ping_frames[0].masked
+        // A pong clears the outstanding ping without worker dispatch.
+        let pong_bytes: Vec<u8> = realtime_client_frame(true, http.WS_OPCODE_PONG, b"", rtp_mask_key(raw))
+        let _ = RealtimeRuntime.feed_inbound(0u64, raw, pong_bytes.view_of(), 1_600u64)
+        assert RealtimeRuntime.pending_jobs() == 0u64
+
+        // Frame-driven event dispatches through the worker and returns.
+        let next_frame: Vec<u8> = rtp_client_text(raw, "ping")
+        let _ = RealtimeRuntime.feed_inbound(0u64, raw, next_frame.view_of(), 1_700u64)
+        assert RealtimeRuntime.pending_jobs() == 1u64
+        assert RealtimeRuntime.run_job_once()
+        assert RealtimeRuntime.pending_jobs() == 0u64
+        assert RealtimeRuntime.jobs_in_flight() == 0u64
+        assert RtTestProbe.event_calls() == 2u64
+        let out2: Vec<u8> = RealtimeRuntime.take_outbound(0u64, raw)
+        assert realtime_first_text_frame(out2.view_of()) == Option.Some("{\"Pong\":2}")
+    }
+}
+
+test "runtime direct replies stay on the caller socket while hub broadcast fans out" {
+    provide {
+        RtTestRoutes,
+        RtTestProbe.Memory,
+        RealtimeRuntime.Memory(rtp_runtime_config()),
+        RequestScopes.Memory,
+        Hub.Memory,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let open1: (u64, bool) = rtp_open_conn(11u32, 1u64, [])
+        let raw1: u64 = open1.0
+        let open2: (u64, bool) = rtp_open_conn(12u32, 2u64, [])
+        let raw2: u64 = open2.0
+        assert open1.1 && open2.1
+        // Run both connect jobs.
+        assert RealtimeRuntime.run_job_once()
+        assert RealtimeRuntime.run_job_once()
+        assert RtTestProbe.connect_calls() == 2u64
+        // Drain connect output (none).
+        let out1: Vec<u8> = RealtimeRuntime.take_outbound(0u64, raw1)
+        let out2: Vec<u8> = RealtimeRuntime.take_outbound(0u64, raw2)
+        assert out1.len() == 0u64 && out2.len() == 0u64
+
+        // Direct reply on connection 1 only.
+        let frame1: Vec<u8> = rtp_client_text(raw1, "ping")
+        let _ = RealtimeRuntime.feed_inbound(0u64, raw1, frame1.view_of(), 10u64)
+        assert RealtimeRuntime.run_job_once()
+        let direct1: Vec<u8> = RealtimeRuntime.take_outbound(0u64, raw1)
+        assert realtime_first_text_frame(direct1.view_of()) == Option.Some("{\"Pong\":1}")
+        let direct2: Vec<u8> = RealtimeRuntime.take_outbound(0u64, raw2)
+        assert direct2.len() == 0u64
+
+        // Explicit Hub broadcast delivers to both subscribed connections.
+        let topic: Topic = realtime_topic_for("/rooms/:room_id", [ChannelParam { name: "room_id", value: "42" }])
+        let msg: HubMessage = hub_message_event("tick", std.bytes.of_str("{\"Tick\":1}"))
+        assert Hub.broadcast_message(topic, msg)? == 2u64
+        let drained1: RealtimeStepReport = RealtimeRuntime.drain_hub(0u64, raw1, 20u64)
+        let drained2: RealtimeStepReport = RealtimeRuntime.drain_hub(0u64, raw2, 20u64)
+        assert drained1.messages == 1u64 && drained2.messages == 1u64
+        let bcast1: Vec<u8> = RealtimeRuntime.take_outbound(0u64, raw1)
+        let bcast2: Vec<u8> = RealtimeRuntime.take_outbound(0u64, raw2)
+        assert realtime_first_text_frame(bcast1.view_of()) == Option.Some("{\"Tick\":1}")
+        assert realtime_first_text_frame(bcast2.view_of()) == Option.Some("{\"Tick\":1}")
+    }
+}
+
+test "runtime close codes error events cleanup and idempotent disconnect" {
+    provide {
+        RtTestRoutes,
+        RtTestProbe.Memory,
+        RealtimeRuntime.Memory(rtp_runtime_config()),
+        RequestScopes.Memory,
+        Hub.Memory,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        // 1) Channel outcome close: sends typed close frame, runs disconnect once,
+        // removes registry/Hub entries and archives outbound frames.
+        let opened: (u64, bool) = rtp_open_conn(21u32, 1u64, [])
+        let raw: u64 = opened.0
+        assert opened.1
+        assert RealtimeRuntime.run_job_once()
+        let _ = RealtimeRuntime.take_outbound(0u64, raw)
+        let close_event: Vec<u8> = rtp_client_text(raw, "close")
+        let _ = RealtimeRuntime.feed_inbound(0u64, raw, close_event.view_of(), 5u64)
+        assert RealtimeRuntime.run_job_once()
+        // Event job enqueued close frame; disconnect job queued.
+        assert RealtimeRuntime.pending_jobs() == 1u64
+        assert RealtimeRuntime.run_job_once()
+        assert RtTestProbe.disconnect_calls() == 1u64
+        assert RealtimeRuntime.has_connection(0u64, raw) == false
+        assert RealtimeRuntime.active_count() == 0u64
+        let topic: Topic = realtime_topic_for("/rooms/:room_id", [ChannelParam { name: "room_id", value: "42" }])
+        assert Hub.subscription_count(topic) == 0u64
+        assert RequestScopes.active_count() == 0u64
+        let archived: Vec<u8> = RealtimeRuntime.take_outbound(0u64, raw)
+        assert realtime_first_close_code(archived.view_of()) == Option.Some(4001u16)
+        let info_opt: Option<RealtimeCloseInfo> = RealtimeRuntime.close_info(0u64, raw)
+        match info_opt {
+            .Some(info) => {
+                assert info.disconnect_calls == 1u64
+                assert info.cleanup_done
+                assert info.close_code == Option.Some(4001u16)
+            },
+            .None => assert false,
+        }
+        // Repeated close/disconnect is idempotent: no second disconnect call.
+        assert !RealtimeRuntime.close_connection(0u64, raw, RealtimeCloseReason.PeerClosed, 6u64)
+        assert !RealtimeRuntime.run_job_once()
+        assert RtTestProbe.disconnect_calls() == 1u64
+
+        // 2) Decode failure emits typed error event then closes 4400.
+        let opened2: (u64, bool) = rtp_open_conn(22u32, 2u64, [])
+        let raw2: u64 = opened2.0
+        assert opened2.1
+        assert RealtimeRuntime.run_job_once()
+        let _ = RealtimeRuntime.take_outbound(0u64, raw2)
+        let bad: Vec<u8> = rtp_client_text(raw2, "bad")
+        let _ = RealtimeRuntime.feed_inbound(0u64, raw2, bad.view_of(), 7u64)
+        assert RealtimeRuntime.run_job_once()
+        assert RealtimeRuntime.run_job_once()
+        let out2: Vec<u8> = RealtimeRuntime.take_outbound(0u64, raw2)
+        let err_text: Option<str> = realtime_first_text_frame(out2.view_of())
+        match err_text {
+            .Some(text) => {
+                assert text.contains("kardio.channel_error")
+                assert text.contains("validation_error")
+                assert !text.contains("\n")
+            },
+            .None => assert false,
+        }
+        assert realtime_first_close_code(out2.view_of()) == Option.Some(4400u16)
+        assert RtTestProbe.disconnect_calls() == 2u64
+
+        // 3) Fatal auth failure maps to 1008; message sanitized in error event.
+        let opened3: (u64, bool) = rtp_open_conn(23u32, 3u64, [])
+        let raw3: u64 = opened3.0
+        assert opened3.1
+        assert RealtimeRuntime.run_job_once()
+        let _ = RealtimeRuntime.take_outbound(0u64, raw3)
+        let fatal: Vec<u8> = rtp_client_text(raw3, "fatal")
+        let _ = RealtimeRuntime.feed_inbound(0u64, raw3, fatal.view_of(), 8u64)
+        assert RealtimeRuntime.run_job_once()
+        assert RealtimeRuntime.run_job_once()
+        let out3: Vec<u8> = RealtimeRuntime.take_outbound(0u64, raw3)
+        match realtime_first_text_frame(out3.view_of()) {
+            .Some(text) => {
+                assert text.contains("channel_auth")
+                assert text.contains("\"fatal\":true")
+                assert !text.contains("\n")
+                assert !text.contains("stack")
+            },
+            .None => assert false,
+        }
+        let close3: Vec<DecodedWsFrame> = realtime_decode_server_frames(out3.view_of())
+        let found_close: bool = false
+        for frame in close3 {
+            if frame.opcode == http.WS_OPCODE_CLOSE {
+                assert frame.payload.len() >= 2u64
+                let code: u16 = (frame.payload[0].to_u16() << 8) | frame.payload[1].to_u16()
+                assert code == 1008u16
+                let reason: [u8] = frame.payload[2..frame.payload.len()]
+                let reason_text: str = std.bytes.to_str(reason) ?? ""
+                assert !reason_text.contains("\n")
+                assert reason_text.len() <= 123u64
+                found_close = true
+            }
+        }
+        assert found_close
+
+        // 4) Internal failure maps to 1011.
+        let opened4: (u64, bool) = rtp_open_conn(24u32, 4u64, [])
+        let raw4: u64 = opened4.0
+        assert opened4.1
+        assert RealtimeRuntime.run_job_once()
+        let _ = RealtimeRuntime.take_outbound(0u64, raw4)
+        let internal: Vec<u8> = rtp_client_text(raw4, "internal")
+        let _ = RealtimeRuntime.feed_inbound(0u64, raw4, internal.view_of(), 9u64)
+        assert RealtimeRuntime.run_job_once()
+        assert RealtimeRuntime.run_job_once()
+        let out4: Vec<u8> = RealtimeRuntime.take_outbound(0u64, raw4)
+        assert realtime_first_close_code(out4.view_of()) == Option.Some(1011u16)
+    }
+}
+
+test "runtime recoverable validation failure keeps connection and reinitializes state" {
+    provide {
+        RtTestRoutes,
+        RtTestProbe.Memory,
+        RealtimeRuntime.Memory(rtp_runtime_config()),
+        RequestScopes.Memory,
+        Hub.Memory,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let opened: (u64, bool) = rtp_open_conn(31u32, 1u64, [])
+        let raw: u64 = opened.0
+        assert opened.1
+        assert RealtimeRuntime.run_job_once()
+        let _ = RealtimeRuntime.take_outbound(0u64, raw)
+        let validate: Vec<u8> = rtp_client_text(raw, "validate")
+        let _ = RealtimeRuntime.feed_inbound(0u64, raw, validate.view_of(), 10u64)
+        assert RealtimeRuntime.run_job_once()
+        // Error event emitted, connection kept open, connect job queued to reinitialize state.
+        assert RealtimeRuntime.has_connection(0u64, raw)
+        assert RealtimeRuntime.connection_phase(0u64, raw) == Option.Some(RealtimePhase.Open)
+        let err_out: Vec<u8> = RealtimeRuntime.take_outbound(0u64, raw)
+        match realtime_first_text_frame(err_out.view_of()) {
+            .Some(text) => {
+                assert text.contains("channel_validation")
+                assert text.contains("\"fatal\":false")
+            },
+            .None => assert false,
+        }
+        assert realtime_has_close_frame(err_out.view_of()) == false
+        assert RealtimeRuntime.pending_jobs() == 1u64
+        assert RealtimeRuntime.run_job_once()
+        assert RtTestProbe.connect_calls() == 2u64
+        // Subsequent event works with re-initialized state (count restarts at 1).
+        let ping: Vec<u8> = rtp_client_text(raw, "ping")
+        let _ = RealtimeRuntime.feed_inbound(0u64, raw, ping.view_of(), 11u64)
+        assert RealtimeRuntime.run_job_once()
+        let out: Vec<u8> = RealtimeRuntime.take_outbound(0u64, raw)
+        assert realtime_first_text_frame(out.view_of()) == Option.Some("{\"Pong\":1}")
+        assert RtTestProbe.disconnect_calls() == 0u64
+    }
+}
+
+test "runtime outbound queue cap closes slow consumer with overloaded code" {
+    let small: RealtimeConfig = rtp_runtime_config()
+    small.max_queue_bytes = 32u64
+    provide {
+        RtTestRoutes,
+        RtTestProbe.Memory,
+        RealtimeRuntime.Memory(small),
+        RequestScopes.Memory,
+        Hub.Memory,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let opened: (u64, bool) = rtp_open_conn(41u32, 1u64, [])
+        let raw: u64 = opened.0
+        assert opened.1
+        assert RealtimeRuntime.run_job_once()
+        let many: Vec<u8> = rtp_client_text(raw, "many")
+        let _ = RealtimeRuntime.feed_inbound(0u64, raw, many.view_of(), 12u64)
+        assert RealtimeRuntime.run_job_once()
+        // Overflow triggered close (1013) and queued disconnect cleanup.
+        assert RealtimeRuntime.run_job_once()
+        match RealtimeRuntime.close_info(0u64, raw) {
+            .Some(info) => {
+                assert info.close_code == Option.Some(1013u16)
+                assert info.cleanup_done
+            },
+            .None => assert false,
+        }
+        assert RealtimeRuntime.has_connection(0u64, raw) == false
+    }
+}
+
+test "runtime peer ping gets pong and peer close echoes close frame" {
+    provide {
+        RtTestRoutes,
+        RtTestProbe.Memory,
+        RealtimeRuntime.Memory(rtp_runtime_config()),
+        RequestScopes.Memory,
+        Hub.Memory,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let opened: (u64, bool) = rtp_open_conn(51u32, 1u64, [])
+        let raw: u64 = opened.0
+        assert opened.1
+        assert RealtimeRuntime.run_job_once()
+        let _ = RealtimeRuntime.take_outbound(0u64, raw)
+        let ping: Vec<u8> = realtime_client_frame(true, http.WS_OPCODE_PING, "hi", rtp_mask_key(raw))
+        let report: RealtimeStepReport = RealtimeRuntime.feed_inbound(0u64, raw, ping.view_of(), 100u64)
+        assert report.pongs == 1u64
+        let out: Vec<u8> = RealtimeRuntime.take_outbound(0u64, raw)
+        let frames: Vec<DecodedWsFrame> = realtime_decode_server_frames(out.view_of())
+        assert frames.len() == 1u64 && frames[0].opcode == http.WS_OPCODE_PONG && !frames[0].masked
+        assert (std.bytes.to_str(frames[0].payload.view_of()) ?? "") == "hi"
+        // Peer close echoes a close frame and schedules disconnect cleanup.
+        let close_payload: Vec<u8> = [0x03u8, 0xe8u8, 98u8, 121u8, 101u8]
+        let close_frame: Vec<u8> = realtime_client_frame(true, http.WS_OPCODE_CLOSE, close_payload.view_of(), rtp_mask_key(raw))
+        let close_report: RealtimeStepReport = RealtimeRuntime.feed_inbound(0u64, raw, close_frame.view_of(), 110u64)
+        assert close_report.closed
+        assert close_report.close_code == Option.Some(1000u16)
+        assert RealtimeRuntime.run_job_once()
+        assert RealtimeRuntime.has_connection(0u64, raw) == false
+        let out2: Vec<u8> = RealtimeRuntime.take_outbound(0u64, raw)
+        assert realtime_first_close_code(out2.view_of()) == Option.Some(1000u16)
+    }
+}
+
+test "connection scope registers under shard connection key and close skips queued events" {
+    provide {
+        RtTestRoutes,
+        RtTestProbe.Memory,
+        RealtimeRuntime.Memory(rtp_runtime_config()),
+        RequestScopes.Memory,
+        Hub.Memory,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let opened: (u64, bool) = rtp_open_conn(61u32, 1u64, [])
+        let raw: u64 = opened.0
+        assert opened.1
+        let scope_key: RequestKey = RequestKey.for_connection(0u64, raw)
+        assert RequestScopes.is_active(scope_key)
+        assert RequestScopes.active_count() == 1u64
+        assert RealtimeRuntime.run_job_once()
+        // First event dispatches immediately; second stays queued.
+        let e1: Vec<u8> = rtp_client_text(raw, "ping")
+        let _ = RealtimeRuntime.feed_inbound(0u64, raw, e1.view_of(), 10u64)
+        let e2: Vec<u8> = rtp_client_text(raw, "ping")
+        let _ = RealtimeRuntime.feed_inbound(0u64, raw, e2.view_of(), 11u64)
+        assert RealtimeRuntime.pending_jobs() == 1u64
+        assert RealtimeRuntime.queued_events(0u64, raw) == 1u64
+        // Peer close cancels scope, drops queued work, and schedules disconnect.
+        assert RealtimeRuntime.close_connection(0u64, raw, RealtimeCloseReason.PeerClosed, 12u64)
+        assert RealtimeRuntime.pending_jobs() == 1u64
+        assert RealtimeRuntime.queued_events(0u64, raw) == 0u64
+        assert RealtimeRuntime.run_job_once()
+        // No queued channel event ran after close; disconnect ran once.
+        assert RtTestProbe.event_calls() == 0u64
+        assert RtTestProbe.disconnect_calls() == 1u64
+        assert !RealtimeRuntime.has_connection(0u64, raw)
+        assert !RequestScopes.is_active(scope_key)
+        assert RequestScopes.active_count() == 0u64
+        match RealtimeRuntime.close_info(0u64, raw) {
+            .Some(info) => {
+                assert info.cleanup_done && info.disconnect_calls == 1u64
+                assert info.skipped_events >= 2u64
+            },
+            .None => assert false,
+        }
+        assert !RealtimeRuntime.run_job_once()
+    }
+}
+
+test "connection limit rejects excess staged upgrades" {
+    let small: RealtimeConfig = rtp_runtime_config()
+    small.max_connections = 1u32
+    provide {
+        RtTestRoutes,
+        RtTestProbe.Memory,
+        RealtimeRuntime.Memory(small),
+        RequestScopes.Memory,
+        Hub.Memory,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let first: (u64, bool) = rtp_open_conn(71u32, 1u64, [])
+        assert first.1
+        assert RealtimeRuntime.active_count() == 1u64
+        let meta2: http.RequestMeta = rtp_meta(72u32, 2u64)
+        assert !RealtimeRuntime.stage_upgrade(0u64, meta2, rtp_plan())
+        assert !RealtimeRuntime.adopt_buffered(0u64, meta2, -1i32, [])
+        assert RealtimeRuntime.stage_upgrade(0u64, rtp_meta(71u32, 1u64), rtp_plan()) == false
+    }
+}
+
+test "slow handle_event is cancelled on peer close and disconnect runs once" {
+    provide {
+        RtTestRoutes,
+        RtTestProbe.Memory,
+        RealtimeRuntime.Memory(rtp_runtime_config()),
+        RequestScopes.Memory,
+        Hub.Memory,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let opened: (u64, bool) = rtp_open_conn(81u32, 1u64, [])
+        let raw: u64 = opened.0
+        assert opened.1
+        assert RealtimeRuntime.run_job_once()
+        let _ = RealtimeRuntime.take_outbound(0u64, raw)
+        let slow: Vec<u8> = rtp_client_text(raw, "slow")
+        let _ = RealtimeRuntime.feed_inbound(0u64, raw, slow.view_of(), 20u64)
+        assert RealtimeRuntime.pending_jobs() == 1u64
+        scope {
+            let job_task: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                RealtimeRuntime.run_job_once()
+            }
+            assert RtTestProbe.wait_slow_started(2_000_000_000u64)
+            // Close while the handler is in flight: cancels the active job scope.
+            assert RealtimeRuntime.close_connection(0u64, raw, RealtimeCloseReason.PeerClosed, 21u64)
+            assert RtTestProbe.wait_slow_cancelled(2_000_000_000u64)
+            match std.tasks.Task.join<bool, std.tasks.NoError>(move job_task) {
+                .Ok(ran) => assert ran,
+                .Err(_) => assert false,
+            }
+        }
+        // Cancelled handler did not relay replies; disconnect is queued once.
+        assert RealtimeRuntime.pending_jobs() == 1u64
+        assert RealtimeRuntime.run_job_once()
+        assert RtTestProbe.disconnect_calls() == 1u64
+        assert RtTestProbe.event_calls() == 0u64
+        assert !RealtimeRuntime.has_connection(0u64, raw)
+        assert !RealtimeRuntime.run_job_once()
+        match RealtimeRuntime.close_info(0u64, raw) {
+            .Some(info) => {
+                assert info.cleanup_done && info.disconnect_calls == 1u64
+                assert info.cancelled
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "drain sends typed drain frame rejects upgrades and force closes at deadline" {
+    provide {
+        RtTestRoutes,
+        RtTestProbe.Memory,
+        RealtimeRuntime.Memory(rtp_runtime_config()),
+        RequestScopes.Memory,
+        Hub.Memory,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let opened: (u64, bool) = rtp_open_conn(91u32, 1u64, [])
+        let raw: u64 = opened.0
+        assert opened.1
+        assert RealtimeRuntime.run_job_once()
+        let _ = RealtimeRuntime.take_outbound(0u64, raw)
+        let notified: u64 = RealtimeRuntime.begin_drain()
+        assert notified == 1u64
+        assert RealtimeRuntime.is_draining()
+        // Typed server-draining close/reconnect event sent to existing conns.
+        let drain_out: Vec<u8> = RealtimeRuntime.take_outbound(0u64, raw)
+        match realtime_first_text_frame(drain_out.view_of()) {
+            .Some(text) => {
+                assert text.contains("kardio.server_draining")
+                assert text.contains("server_draining")
+                assert text.contains("\"reconnect\":true")
+            },
+            .None => assert false,
+        }
+        assert !realtime_has_close_frame(drain_out.view_of())
+        // New upgrades rejected while draining; no 101/staging.
+        let meta2: http.RequestMeta = rtp_meta(92u32, 2u64)
+        assert !RealtimeRuntime.stage_upgrade(0u64, meta2, rtp_plan())
+        assert !RealtimeRuntime.adopt_buffered(0u64, meta2, -1i32, [])
+        // Force close at deadline: cancels scopes, sends 1012, cleans up and
+        // flushes disconnect cleanup without retaining a worker.
+        let forced: u64 = RealtimeRuntime.force_close()
+        assert forced == 1u64
+        assert RealtimeRuntime.active_count() == 0u64
+        assert !RealtimeRuntime.has_connection(0u64, raw)
+        assert RealtimeRuntime.pending_jobs() == 0u64
+        assert RealtimeRuntime.jobs_in_flight() == 0u64
+        assert RtTestProbe.disconnect_calls() == 1u64
+        let topic: Topic = realtime_topic_for("/rooms/:room_id", [ChannelParam { name: "room_id", value: "42" }])
+        assert Hub.subscription_count(topic) == 0u64
+        assert RequestScopes.active_count() == 0u64
+        match RealtimeRuntime.close_info(0u64, raw) {
+            .Some(info) => {
+                assert info.cleanup_done
+                assert info.forced
+                assert info.close_code == Option.Some(1012u16)
+                assert info.disconnect_calls == 1u64
+            },
+            .None => assert false,
+        }
+        let archived: Vec<u8> = RealtimeRuntime.take_outbound(0u64, raw)
+        assert realtime_first_close_code(archived.view_of()) == Option.Some(1012u16)
+    }
+}
+
+test "drain force_close cancels in-flight slow handler and flushes cleanup" {
+    provide {
+        RtTestRoutes,
+        RtTestProbe.Memory,
+        RealtimeRuntime.Memory(rtp_runtime_config()),
+        RequestScopes.Memory,
+        Hub.Memory,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let opened: (u64, bool) = rtp_open_conn(101u32, 1u64, [])
+        let raw: u64 = opened.0
+        assert opened.1
+        assert RealtimeRuntime.run_job_once()
+        let _ = RealtimeRuntime.take_outbound(0u64, raw)
+        let slow: Vec<u8> = rtp_client_text(raw, "slow")
+        let _ = RealtimeRuntime.feed_inbound(0u64, raw, slow.view_of(), 30u64)
+        scope {
+            let job_task: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                RealtimeRuntime.run_job_once()
+            }
+            assert RtTestProbe.wait_slow_started(2_000_000_000u64)
+            // Drain starts (queues the typed event) then force-close at deadline
+            // cancels the in-flight handler and cleans up without holding workers.
+            let _ = RealtimeRuntime.begin_drain()
+            let forced: u64 = RealtimeRuntime.force_close()
+            assert forced >= 1u64
+            assert RtTestProbe.wait_slow_cancelled(2_000_000_000u64)
+            match std.tasks.Task.join<bool, std.tasks.NoError>(move job_task) {
+                .Ok(ran) => assert ran,
+                .Err(_) => assert false,
+            }
+            assert RealtimeRuntime.active_count() == 0u64
+            assert RealtimeRuntime.pending_jobs() == 0u64
+            assert RealtimeRuntime.jobs_in_flight() == 0u64
+            assert RtTestProbe.event_calls() == 0u64
+            let info = RealtimeRuntime.close_info(0u64, raw) ?? RealtimeCloseInfo {
+                close_code: Option.None,
+                disconnect_calls: 0u64,
+                cleanup_done: false,
+                skipped_events: 0u64,
+                cancelled: false,
+                forced: false,
+            }
+            assert info.cleanup_done
+            assert info.forced
+            assert info.close_code == Option.Some(1012u16)
+            assert info.disconnect_calls == 1u64
+        }
+    }
+}
+
+test "runtime drain hooks signal sse and realtime runtimes together" {
+    provide {
+        RtHandshakeRoutes,
+        SessionStore.Memory,
+        Crypto.Memory,
+        Security.Default,
+        Telemetry.None,
+        Health.Memory,
+        RequestScopes.Memory,
+        Hub.Memory,
+        SseRuntime.Memory(default_sse_runtime_config()),
+        RealtimeRuntime.Memory(rtp_runtime_config()),
+        RuntimeDrainHooks,
+        std.sys.Clock.Fixed,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        assert !SseRuntime.is_draining()
+        assert !RealtimeRuntime.is_draining()
+        DrainHooks.on_drain()
+        assert SseRuntime.is_draining()
+        assert RealtimeRuntime.is_draining()
+        DrainHooks.on_force_close()
+        assert RealtimeRuntime.active_count() == 0u64
+    }
+}

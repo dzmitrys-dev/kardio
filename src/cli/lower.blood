@@ -537,9 +537,42 @@ priv fn lower_entries_have_session(entries: Vec<LowerRouteEntry>, handlers: Vec<
     false
 }
 
-priv fn lower_arm(e: LowerRouteEntry, handlers: Vec<HandlerSig>, error_maps: Vec<ErrorMapBlock>, mut out: str) {
+priv fn lower_arm(e: LowerRouteEntry, rid: u64, handlers: Vec<HandlerSig>, error_maps: Vec<ErrorMapBlock>, mut out: str) {
     if e.kind_name == "Upgrade" {
-        out.push("                kardio.HttpOutcome.Reply(kardio.Response.problem(501u16, \"not_implemented\", \"Not Implemented\", \"channel dispatch is planned\"))\n")
+        // Channel route: extract path parameters as strings and hand the
+        // upgrade intent to the Exchange, which validates the RFC 6455
+        // handshake and produces `http.Outcome.Upgrade` (never from a worker).
+        let params: Vec<str> = route_pattern_params(e.path)
+        let pidx: u64 = 0
+        for p in params.clone() {
+            let vname: str = lower_pname(pidx)
+            out.push("                let ")
+            out.push(vname)
+            out.push(": str = match try kardio.extract_path_str(req, \"")
+            out.push(lower_escape(p))
+            out.push("\") {\n                    .Ok(v) => v,\n                    .Err(err) => return kardio.HttpOutcome.Reply(kardio.validation_problem(err)),\n                }\n")
+            pidx += 1u64
+        }
+        out.push("                let upgrade_params: Vec<kardio.ChannelParam> = [")
+        let first: bool = true
+        pidx = 0
+        for p in params.clone() {
+            if !first {
+                out.push(", ")
+            }
+            first = false
+            out.push("kardio.ChannelParam { name: \"")
+            out.push(lower_escape(p))
+            out.push("\", value: ")
+            out.push(lower_pname(pidx))
+            out.push(".clone() }")
+            pidx += 1u64
+        }
+        out.push("]\n                kardio.realtime_upgrade_request(")
+        out.push(lower_u64_text(rid))
+        out.push("u64, \"")
+        out.push(lower_escape(e.path))
+        out.push("\", move upgrade_params)\n")
         return
     }
     match find_handler_sig(handlers, e.handler) {
@@ -737,6 +770,368 @@ priv fn lower_chain_entry(id: u64, mw_count: u64) -> str {
     out
 }
 
+@derive(Show, Eq)
+priv struct LowerChannelAdapter {
+    route_id: u64,
+    handler: str,
+    state_type: str,
+    client_type: str,
+    server_type: str,
+    connect_fails: Vec<str>,
+    event_fails: Vec<str>,
+    disconnect_fails: Vec<str>,
+}
+
+priv fn lower_find_channel_module(modules: Vec<ChannelModuleInfo>, handler: str) -> Option<ChannelModuleInfo> {
+    let rel = "app/channels/"
+    rel.push(handler)
+    rel.push(".blood")
+    for m in modules {
+        if m.file == rel {
+            return .Some(m.clone())
+        }
+    }
+    .None
+}
+
+priv fn lower_channel_fail_result(kind: str, failure_expr: str) -> str {
+    let out = "kardio.realtime_"
+    if kind == "connect" {
+        out.push("connect_failed(")
+    } else if kind == "event" {
+        out.push("event_failed(")
+    } else {
+        out.push("disconnect_failed(")
+    }
+    out.push(failure_expr)
+    out.push(")")
+    out
+}
+
+priv fn lower_channel_failure_from_type_expr(t: str, msg_expr: str) -> str {
+    let out = "kardio.channel_failure_from_fail_type(\""
+    out.push(lower_escape(t))
+    out.push("\", ")
+    out.push(msg_expr)
+    out.push(")")
+    out
+}
+
+priv fn lower_channel_catch_arms(kind: str, fails: Vec<str>, indent: str, mut out: str) {
+    let unique: Vec<str> = []
+    for ft in fails {
+        if !unique.contains(ft.clone()) {
+            unique.push(ft.clone())
+        }
+    }
+    for ft in unique {
+        let t: str = ft.trim()
+        let last: str = lower_fail_last_segment(t)
+        out.push(indent)
+        out.push(t)
+        if last == "ChannelError" && lower_fail_exact_canonical(t, "ChannelError") {
+            out.push(" { kind, message } => return ")
+            out.push(lower_channel_fail_result(kind, "kardio.channel_failure_from_kind(kind, message)"))
+        } else if last == "ValidationError" && lower_fail_exact_canonical(t, "ValidationError") {
+            out.push(" { field: _, message } => return ")
+            out.push(lower_channel_fail_result(kind, lower_channel_failure_from_type_expr(t, "message")))
+        } else if (last == "Unauthorized" || last == "Forbidden" || last == "Conflict") && lower_fail_exact_canonical(t, last) {
+            out.push(" { message } => return ")
+            out.push(lower_channel_fail_result(kind, lower_channel_failure_from_type_expr(t, "message")))
+        } else if last == "RateLimited" && lower_fail_exact_canonical(t, "RateLimited") {
+            out.push(" { retry_after_secs: _ } => return ")
+            out.push(lower_channel_fail_result(kind, lower_channel_failure_from_type_expr(t, "\"rate limit exceeded\"")))
+        } else {
+            out.push(" { .. } => return ")
+            out.push(lower_channel_fail_result(kind, lower_channel_failure_from_type_expr(t, "\"channel lifecycle failed\"")))
+        }
+        out.push(",\n")
+    }
+    out.push(indent)
+    out.push("_ => return ")
+    out.push(lower_channel_fail_result(kind, "kardio.channel_failure_internal()"))
+    out.push(",\n")
+}
+
+priv fn lower_channel_call(
+    kind: str,
+    fails: Vec<str>,
+    ret_type: str,
+    call: str,
+    var_name: str,
+    indent: str,
+    mut out: str,
+) {
+    if ret_type == "()" {
+        if fails.is_empty() {
+            out.push(indent)
+            out.push(call)
+            out.push("\n")
+            return
+        }
+        out.push(indent)
+        out.push("let _ = try {\n")
+        out.push(indent)
+        out.push("    ")
+        out.push(call)
+        out.push("\n")
+        out.push(indent)
+        out.push("} catch {\n")
+        let arm_indent = indent.clone()
+        arm_indent.push("    ")
+        lower_channel_catch_arms(kind, fails, arm_indent, mut out)
+        out.push(indent)
+        out.push("}\n")
+        return
+    }
+    if fails.is_empty() {
+        out.push(indent)
+        out.push("let ")
+        out.push(var_name)
+        out.push(": ")
+        out.push(ret_type)
+        out.push(" = ")
+        out.push(call)
+        out.push("\n")
+        return
+    }
+    out.push(indent)
+    out.push("let ")
+    out.push(var_name)
+    out.push(": ")
+    out.push(ret_type)
+    out.push(" = try {\n")
+    out.push(indent)
+    out.push("    ")
+    out.push(call)
+    out.push("\n")
+    out.push(indent)
+    out.push("} catch {\n")
+    let arm_indent = indent.clone()
+    arm_indent.push("    ")
+    lower_channel_catch_arms(kind, fails, arm_indent, mut out)
+    out.push(indent)
+    out.push("}\n")
+}
+
+priv fn lower_ch_states_var(handler: str) -> str {
+    let out = "ch_"
+    out.push(handler)
+    out.push("_states")
+    out
+}
+
+priv fn lower_ch_prefix(handler: str) -> str {
+    let out = "ch_"
+    out.push(handler)
+    out.push("_")
+    out
+}
+
+priv fn lower_channel_state_helpers(a: LowerChannelAdapter, mut out: str) {
+    let h: str = a.handler.clone()
+    let st: str = a.state_type
+    let vec_ty = "Vec<(str, "
+    vec_ty.push(st)
+    vec_ty.push(")>")
+    let slot_ty = "std.sync.Mutex<"
+    slot_ty.push(vec_ty)
+    slot_ty.push(">")
+    let pfx: str = lower_ch_prefix(h)
+
+    out.push("\npriv fn ")
+    out.push(pfx)
+    out.push("states_new() -> ")
+    out.push(slot_ty)
+    out.push(" {\n    std.sync.Mutex.new<")
+    out.push(vec_ty)
+    out.push(">([])\n}\n")
+
+    out.push("\npriv fn ")
+    out.push(pfx)
+    out.push("states_close(move slot: ")
+    out.push(slot_ty)
+    out.push(") {\n    let items: ")
+    out.push(vec_ty)
+    out.push(" = std.sync.Mutex.into_inner<")
+    out.push(vec_ty)
+    out.push(">(move slot)\n    let _ = items\n}\n")
+
+    out.push("\npriv fn ")
+    out.push(pfx)
+    out.push("state_put(slot: ")
+    out.push(slot_ty)
+    out.push(", key: str, move value: ")
+    out.push(st)
+    out.push(") {\n    slot.with { mut items =>\n        let old: ")
+    out.push(vec_ty)
+    out.push(" = std.mem.replace<")
+    out.push(vec_ty)
+    out.push(">(mut items, [])\n        let rest: ")
+    out.push(vec_ty)
+    out.push(" = []\n        for item in move old {\n            let (item_key, item_val) = item\n            if item_key == key {\n                continue\n            }\n            rest.push((item_key, move item_val))\n        }\n        rest.push((key.clone(), move value))\n        items = move rest\n    }\n}\n")
+
+    out.push("\npriv fn ")
+    out.push(pfx)
+    out.push("state_take(slot: ")
+    out.push(slot_ty)
+    out.push(", key: str) -> Option<")
+    out.push(st)
+    out.push("> {\n    let found: Option<")
+    out.push(st)
+    out.push("> = Option.None\n    slot.with { mut items =>\n        let old: ")
+    out.push(vec_ty)
+    out.push(" = std.mem.replace<")
+    out.push(vec_ty)
+    out.push(">(mut items, [])\n        let rest: ")
+    out.push(vec_ty)
+    out.push(" = []\n        for item in move old {\n            let (item_key, item_val) = item\n            if item_key == key && found is .None {\n                found = Option.Some(move item_val)\n                continue\n            }\n            rest.push((item_key, move item_val))\n        }\n        items = move rest\n    }\n    found\n}\n")
+}
+
+priv fn lower_channel_layer_state_vars(adapters: Vec<LowerChannelAdapter>, mut out: str) {
+    let seen: Vec<str> = []
+    for a in adapters {
+        if seen.contains(a.handler) {
+            continue
+        }
+        seen.push(a.handler.clone())
+        let var: str = lower_ch_states_var(a.handler)
+        let pfx: str = lower_ch_prefix(a.handler)
+        let slot_ty = "std.sync.Mutex<Vec<(str, "
+        slot_ty.push(a.state_type)
+        slot_ty.push(")>>")
+        out.push("    let ")
+        out.push(var)
+        out.push(": ")
+        out.push(slot_ty)
+        out.push(" = ")
+        out.push(pfx)
+        out.push("states_new()\n    defer ")
+        out.push(pfx)
+        out.push("states_close(move ")
+        out.push(var)
+        out.push(")\n")
+    }
+}
+
+priv fn lower_channel_connect_arms(adapters: Vec<LowerChannelAdapter>, mut out: str) {
+    for a in adapters {
+        let h: str = a.handler.clone()
+        let var: str = lower_ch_states_var(h)
+        let pfx: str = lower_ch_prefix(h)
+        out.push("            ")
+        out.push(lower_u64_text(a.route_id))
+        out.push("u64 => {\n                let key: str = ctx.connection_id.clone()\n")
+        let call = "app.channels."
+        call.push(h)
+        call.push(".connect(params, ctx)")
+        lower_channel_call(
+            "connect",
+            a.connect_fails,
+            a.state_type,
+            call,
+            "connect_state",
+            "                ",
+            mut out,
+        )
+        out.push("                ")
+        out.push(pfx)
+        out.push("state_put(")
+        out.push(var)
+        out.push(", key, move connect_state)\n                kardio.realtime_connect_ok()\n            },\n")
+    }
+}
+
+priv fn lower_channel_event_arms(adapters: Vec<LowerChannelAdapter>, mut out: str) {
+    for a in adapters {
+        let h: str = a.handler.clone()
+        let var: str = lower_ch_states_var(h)
+        let pfx: str = lower_ch_prefix(h)
+        out.push("            ")
+        out.push(lower_u64_text(a.route_id))
+        out.push("u64 => {\n                let event: ")
+        out.push(a.client_type)
+        out.push(" = match try {\n                    std.json.decode<")
+        out.push(a.client_type)
+        out.push(">(event_json)?\n                } catch {\n                    std.json.Bad { .. } => return kardio.realtime_event_decode_failed(),\n                }\n                let state_opt: Option<")
+        out.push(a.state_type)
+        out.push("> = ")
+        out.push(pfx)
+        out.push("state_take(")
+        out.push(var)
+        out.push(", connection_id)\n                let state: ")
+        out.push(a.state_type)
+        out.push(" = match move state_opt {\n                    .Some(v) => move v,\n                    .None => return kardio.realtime_event_not_handled(),\n                }\n")
+        let call = "app.channels."
+        call.push(h)
+        call.push(".handle_event(move state, event, ctx)")
+        let ret = "kardio.ChannelOutcome<"
+        ret.push(a.state_type)
+        ret.push(", ")
+        ret.push(a.server_type)
+        ret.push(">")
+        lower_channel_call(
+            "event",
+            a.event_fails,
+            ret,
+            call,
+            "event_outcome",
+            "                ",
+            mut out,
+        )
+        out.push("                let kardio.ChannelOutcome { state: next_state, replies: reply_events, close } = move event_outcome\n                let encoded: Vec<str> = []\n                for reply in move reply_events {\n                    encoded.push(std.json.encode(reply))\n                }\n                ")
+        out.push(pfx)
+        out.push("state_put(")
+        out.push(var)
+        out.push(", connection_id.clone(), move next_state)\n                kardio.realtime_event_ok(move encoded, close)\n            },\n")
+    }
+}
+
+priv fn lower_channel_disconnect_arms(adapters: Vec<LowerChannelAdapter>, mut out: str) {
+    for a in adapters {
+        let h: str = a.handler.clone()
+        let var: str = lower_ch_states_var(h)
+        let pfx: str = lower_ch_prefix(h)
+        out.push("            ")
+        out.push(lower_u64_text(a.route_id))
+        out.push("u64 => {\n                let state_opt: Option<")
+        out.push(a.state_type)
+        out.push("> = ")
+        out.push(pfx)
+        out.push("state_take(")
+        out.push(var)
+        out.push(", connection_id)\n                match move state_opt {\n                    .None => kardio.realtime_disconnect_ok(),\n                    .Some(st) => {\n")
+        let call = "app.channels."
+        call.push(h)
+        call.push(".disconnect(move st, ctx)")
+        lower_channel_call(
+            "disconnect",
+            a.disconnect_fails,
+            "()",
+            call,
+            "disconnect_result",
+            "                        ",
+            mut out,
+        )
+        out.push("                        kardio.realtime_disconnect_ok()\n                    },\n                }\n            },\n")
+    }
+}
+
+priv fn lower_channel_adapter_ops(adapters: Vec<LowerChannelAdapter>, mut out: str) {
+    if adapters.is_empty() {
+        return
+    }
+    out.push("\n    fn realtime_connect(route_id: u64, params: kardio.ChannelParams, ctx: kardio.ChannelCtx) -> kardio.RealtimeConnectResult {\n        match route_id {\n")
+    lower_channel_connect_arms(adapters, mut out)
+    out.push("            _ => kardio.realtime_connect_missing(),\n        }\n    }\n")
+    out.push("\n    fn realtime_handle_event(route_id: u64, connection_id: str, event_json: str, ctx: kardio.ChannelCtx) -> kardio.RealtimeEventResult {\n        match route_id {\n")
+    lower_channel_event_arms(adapters, mut out)
+    out.push("            _ => kardio.realtime_event_not_handled(),\n        }\n    }\n")
+    out.push("\n    fn realtime_disconnect(route_id: u64, connection_id: str, ctx: kardio.ChannelCtx) -> kardio.RealtimeDisconnectResult {\n        match route_id {\n")
+    lower_channel_disconnect_arms(adapters, mut out)
+    out.push("            _ => kardio.realtime_disconnect_ok(),\n        }\n    }\n")
+}
+
 /// Lower route/channel/stream declarations into plain Blood 0.0.24 for
 /// `app/generated/routes.blood`: a deterministic `GeneratedRoute` summary
 /// plus the compile-time `kardio.Routes` layer (route specs, per-route static
@@ -752,6 +1147,32 @@ pub fn lower_routes(
     error_maps: Vec<ErrorMapBlock>,
     handlers: Vec<HandlerSig>,
     middleware_sigs: Vec<MiddlewareSig>,
+) -> str {
+    lower_routes_with_channel_modules(
+        routes,
+        channels,
+        streams,
+        blocks,
+        error_maps,
+        handlers,
+        middleware_sigs,
+        [],
+    )
+}
+
+/// Full lowering with parsed channel module contracts (`app/channels/<name>.blood`):
+/// emits generated `Routes.realtime_connect`/`realtime_handle_event`/
+/// `realtime_disconnect` adapters (typed JSON decode/encode, catch arms for
+/// declared fails, per-connection state storage) in addition to the route table.
+pub fn lower_routes_with_channel_modules(
+    routes: Vec<RouteDecl>,
+    channels: Vec<ChannelDecl>,
+    streams: Vec<StreamDecl>,
+    blocks: Vec<LimitBlock>,
+    error_maps: Vec<ErrorMapBlock>,
+    handlers: Vec<HandlerSig>,
+    middleware_sigs: Vec<MiddlewareSig>,
+    channel_modules: Vec<ChannelModuleInfo>,
 ) -> str {
     let entries: Vec<LowerRouteEntry> = []
     for r in routes {
@@ -832,9 +1253,51 @@ pub fn lower_routes(
         out.push(lower_topic_constructor(ts, streams, handlers))
     }
     let any_session: bool = lower_entries_have_session(entries, handlers)
+    let adapters: Vec<LowerChannelAdapter> = []
+    let channel_needs: Vec<str> = []
     let rid: u64 = 0
     for e in entries.clone() {
         rid += 1u64
+        if e.kind_name == "Upgrade" {
+            match lower_find_channel_module(channel_modules, e.handler) {
+                .Some(m) => {
+                    let base = "app.channels."
+                    base.push(e.handler)
+                    let state_type = base.clone()
+                    state_type.push(".State")
+                    let client_type = base.clone()
+                    client_type.push(".ClientEvent")
+                    let server_type = base.clone()
+                    server_type.push(".ServerEvent")
+                    adapters.push(LowerChannelAdapter {
+                        route_id: rid,
+                        handler: e.handler.clone(),
+                        state_type,
+                        client_type,
+                        server_type,
+                        connect_fails: m.connect.fails.clone(),
+                        event_fails: m.handle_event.fails.clone(),
+                        disconnect_fails: m.disconnect.fails.clone(),
+                    })
+                    for n in m.connect.needs.clone() {
+                        if !channel_needs.contains(n.clone()) {
+                            channel_needs.push(n.clone())
+                        }
+                    }
+                    for n in m.handle_event.needs.clone() {
+                        if !channel_needs.contains(n.clone()) {
+                            channel_needs.push(n.clone())
+                        }
+                    }
+                    for n in m.disconnect.needs.clone() {
+                        if !channel_needs.contains(n.clone()) {
+                            channel_needs.push(n.clone())
+                        }
+                    }
+                },
+                .None => (),
+            }
+        }
         out.push("\npriv fn route_")
         out.push(lower_u64_text(rid))
         out.push("_dispatch(req: kardio.Request) -> kardio.HttpOutcome")
@@ -842,7 +1305,7 @@ pub fn lower_routes(
             out.push(" needs { kardio.SessionStore }")
         }
         out.push(" {\n")
-        lower_arm(e, handlers, error_maps, mut out)
+        lower_arm(e, rid, handlers, error_maps, mut out)
         out.push("}\n")
         out.push("\npriv fn route_")
         out.push(lower_u64_text(rid))
@@ -884,11 +1347,42 @@ pub fn lower_routes(
             out.push("}\n")
         }
     }
-    out.push("\npub layer Routes: kardio.Routes")
-    if any_session {
-        out.push(" needs { kardio.SessionStore }")
+    let state_helpers: str = ""
+    let state_seen: Vec<str> = []
+    for a in adapters.clone() {
+        if state_seen.contains(a.handler.clone()) {
+            continue
+        }
+        state_seen.push(a.handler.clone())
+        lower_channel_state_helpers(a, mut state_helpers)
     }
-    out.push(" {\n    fn route_specs() -> Vec<kardio.RouteSpec> {\n        [\n")
+    out.push(state_helpers)
+    out.push("\npub layer Routes: kardio.Routes")
+    let needs_parts: Vec<str> = []
+    if any_session {
+        needs_parts.push("kardio.SessionStore")
+    }
+    let sorted_channel_needs: Vec<str> = lower_sorted_names(channel_needs)
+    for n in sorted_channel_needs {
+        if !needs_parts.contains(n.clone()) {
+            needs_parts.push(n.clone())
+        }
+    }
+    if !needs_parts.is_empty() {
+        out.push(" needs { ")
+        let first_need: bool = true
+        for n in needs_parts {
+            if !first_need {
+                out.push(", ")
+            }
+            first_need = false
+            out.push(n)
+        }
+        out.push(" }")
+    }
+    out.push(" {\n")
+    lower_channel_layer_state_vars(adapters, mut out)
+    out.push("    fn route_specs() -> Vec<kardio.RouteSpec> {\n        [\n")
     let idx: u64 = 0
     for e in entries.clone() {
         idx += 1u64
@@ -914,7 +1408,9 @@ pub fn lower_routes(
             out.push("_dispatch(req),\n")
         }
     }
-    out.push("            _ => kardio.HttpOutcome.Reply(kardio.Response.problem(404u16, \"not_found\", \"Not Found\", \"route not found\")),\n        }\n    }\n}\n")
+    out.push("            _ => kardio.HttpOutcome.Reply(kardio.Response.problem(404u16, \"not_found\", \"Not Found\", \"route not found\")),\n        }\n    }\n")
+    lower_channel_adapter_ops(adapters, mut out)
+    out.push("}\n")
     out
 }
 

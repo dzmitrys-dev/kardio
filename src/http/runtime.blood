@@ -1486,6 +1486,7 @@ priv fn runtime_start_server(shard_id: u64, settings: ServerSettings, target: Bi
         SessionStore,
         Hub,
         SseRuntime,
+        RealtimeRuntime,
         WorkerBroker,
         RequestScopes,
         StartupCoord,
@@ -1593,6 +1594,7 @@ pub layer RuntimeDrain.Live: RuntimeDrain needs {
     WorkerBroker,
     RequestScopes,
     DrainHooks,
+    RealtimeRuntime,
     Telemetry,
     std.sys.Clock,
 } {
@@ -1607,6 +1609,7 @@ pub layer RuntimeDrain.Live: RuntimeDrain needs {
             Health.set_draining(true)
             WorkerBroker.stop_admission()
             DrainHooks.on_drain()
+            let _ = RealtimeRuntime.begin_drain()
         }
         first
     }
@@ -1619,6 +1622,7 @@ pub layer RuntimeDrain.Live: RuntimeDrain needs {
         if first {
             WorkerBroker.stop_admission()
             DrainHooks.on_drain()
+            let _ = RealtimeRuntime.begin_drain()
         }
         // Idempotent: even when `begin_drain` already ran (or a retry enters
         // here), readiness is draining before `ServerHandle.shutdown`.
@@ -1628,7 +1632,7 @@ pub layer RuntimeDrain.Live: RuntimeDrain needs {
         Telemetry.emit(runtime_drain_event("drain_start", start_ns, 0u64, false))
         let deadline_ns: u64 = drain_deadline_ns(start_ns, drain_ms)
         loop {
-            if WorkerBroker.in_flight() == 0u64 && ListenerSet.all_done() {
+            if WorkerBroker.in_flight() == 0u64 && ListenerSet.all_done() && RealtimeRuntime.active_count() == 0u64 {
                 break
             }
             let now_ns: u64 = std.sys.Clock.now()
@@ -1639,12 +1643,16 @@ pub layer RuntimeDrain.Live: RuntimeDrain needs {
             let slice_ns: u64 = std.num.min<u64>(remaining_ns, 1_000_000u64)
             std.sys.Clock.sleep(std.time.Duration { ns: slice_ns.to_i64() })
         }
-        let timed_out: bool = WorkerBroker.in_flight() > 0u64 || !ListenerSet.all_done()
+        let timed_out: bool = WorkerBroker.in_flight() > 0u64 || !ListenerSet.all_done() || RealtimeRuntime.active_count() > 0u64
         RuntimeState.mark_scopes_cancelled()
         let _ = RequestScopes.cancel_all()
         if timed_out {
             DrainHooks.on_force_close()
         }
+        if RealtimeRuntime.active_count() > 0u64 {
+            let _ = RealtimeRuntime.force_close()
+        }
+        RealtimeRuntime.close()
         let end_ns: u64 = std.sys.Clock.now()
         let elapsed_ns: u64 = if end_ns >= start_ns { end_ns - start_ns } else { 0u64 }
         Telemetry.emit(runtime_drain_event("drain_stop", end_ns, elapsed_ns, timed_out))
@@ -1738,7 +1746,8 @@ pub fn Http.run(settings: ServerSettings) -> u8
     let exit_code: u8 = provide {
         RuntimeState.Memory,
         SseRuntime.Memory(sse_runtime_config(settings.limits)),
-        SseDrainHooks,
+        RealtimeRuntime.Live(realtime_config_from_limits(settings.limits)),
+        RuntimeDrainHooks,
         RuntimeDrain.Live,
         Health.Memory,
         HttpWorkerHandler.SpoolingSse(settings.limits, BODY_SPOOL_ROOT_DEFAULT),
@@ -1754,6 +1763,10 @@ pub fn Http.run(settings: ServerSettings) -> u8
                 let t: std.tasks.Task<(), std.tasks.NoError> = fork { WorkerBroker.worker_loop() }
                 worker_tasks.push_linear(move t)
             }
+            let realtime_worker: std.tasks.Task<(), std.tasks.NoError> = fork { RealtimeRuntime.worker_loop() }
+            worker_tasks.push_linear(move realtime_worker)
+            let realtime_loop: std.tasks.Task<(), std.tasks.NoError> = fork { RealtimeRuntime.run_loop() }
+            worker_tasks.push_linear(move realtime_loop)
             let shard_tasks: Vec<std.tasks.Task<u8, std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<u8, std.tasks.NoError>>()
             for i in 0..shard_count {
                 let sid: u64 = i

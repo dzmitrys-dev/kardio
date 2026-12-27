@@ -183,7 +183,38 @@ priv fn exchange_dispatch_prepared(
         default_pipeline_hooks(),
         { r => exchange_route_dispatch(route_id, r, kbody.clone()) },
     )
-    session_apply_boundary(handle, move dispatched)
+    let validated: HttpOutcome = exchange_validate_upgrade(bound, move dispatched)
+    session_apply_boundary(handle, move validated)
+}
+
+/// Validates a WebSocket upgrade intent returned by generated channel dispatch
+/// (RFC 6455 handshake headers/key, Host/Origin allowlists, TLS proxy boundary)
+/// after middleware processed it. A rejection becomes a normal HTTP problem
+/// reply (never 101); an accepted upgrade carries the computed accept key for
+/// `Exchange.on_send`/`outcome_to_http`.
+priv fn exchange_validate_upgrade(req: Request, move outcome: HttpOutcome) -> HttpOutcome needs { Security } {
+    match move outcome {
+        HttpOutcome.Upgrade(pending) => {
+            let settings: SecuritySettings = Security.settings()
+            match realtime_check_handshake(req, settings, false) {
+                .Ok(handshake) => {
+                    let UpgradePending { route_id, path, params, accept_key: _, extra_headers } = move pending
+                    HttpOutcome.Upgrade(UpgradePending {
+                        route_id,
+                        path,
+                        params,
+                        accept_key: handshake.accept_key,
+                        extra_headers,
+                    })
+                },
+                .Err(kind) => HttpOutcome.Reply(realtime_reject_response(
+                    kind,
+                    settings.profile.problem_profile(),
+                )),
+            }
+        },
+        other => other,
+    }
 }
 
 /// Resolves effective route limits for `route_id` by merging the route's
@@ -543,6 +574,46 @@ priv fn exchange_stage_sse(meta: http.RequestMeta, move outcome: HttpOutcome) ->
             SseRuntime.stage(sse_stream_key(meta), desc)
             HttpOutcome.Sse(move desc)
         },
+        HttpOutcome.Upgrade(pending) => HttpOutcome.Upgrade(move pending),
+        other => other,
+    }
+}
+
+/// Stages a validated WebSocket upgrade intent with the realtime runtime
+/// (draining/capacity rejection stays a normal HTTP problem, never 101).
+priv fn exchange_stage_realtime(
+    meta: http.RequestMeta,
+    shard_id: u64,
+    move outcome: HttpOutcome,
+) -> HttpOutcome needs { RealtimeRuntime } {
+    match move outcome {
+        HttpOutcome.Upgrade(pending) => {
+            let UpgradePending { route_id, path, params, accept_key, extra_headers } = move pending
+            if RealtimeRuntime.is_draining() {
+                return HttpOutcome.Reply(
+                    Response.problem(503u16, "server_draining", "Service Unavailable", "server is draining")
+                        .with_header("Retry-After", "5"),
+                )
+            }
+            let plan: RealtimeUpgradePlan = RealtimeUpgradePlan {
+                route_id,
+                path: path.clone(),
+                params,
+            }
+            if !RealtimeRuntime.stage_upgrade(shard_id, meta, plan) {
+                return HttpOutcome.Reply(
+                    Response.problem(503u16, "overloaded", "Service Unavailable", "realtime capacity reached")
+                        .with_header("Retry-After", "1"),
+                )
+            }
+            HttpOutcome.Upgrade(UpgradePending {
+                route_id,
+                path: "",
+                params: [],
+                accept_key,
+                extra_headers,
+            })
+        },
         other => other,
     }
 }
@@ -620,7 +691,7 @@ priv fn exchange_handle_inline_spooling_sse(
     shard_id: u64,
     spool_root: str,
     assets: AssetServer,
-) -> http.Outcome needs { Routes, Security, Health, SessionStore, SseRuntime, std.sys.Fs } {
+) -> http.Outcome needs { Routes, Security, Health, SessionStore, SseRuntime, RealtimeRuntime, std.sys.Fs } {
     if meta.match_status == 405u16 {
         let allow: str = req.allow.clone()
         let kreq_early: Request = request_from_http(req)
@@ -685,7 +756,8 @@ priv fn exchange_handle_inline_spooling_sse(
     req.pattern = move pattern
     req.rx = move rx
     let staged: HttpOutcome = exchange_stage_sse(meta, move secured)
-    outcome_to_http_with_limits(move staged, server_limits)
+    let staged_realtime: HttpOutcome = exchange_stage_realtime(meta, shard_id, move staged)
+    outcome_to_http_with_limits(move staged_realtime, server_limits)
 }
 
 /// SSE-aware configured exchange used by `Http.Memory.Sse` deterministic
@@ -748,7 +820,7 @@ pub layer HttpWorkerHandler.SpoolingSse(limits: ServerLimits, spool_root: str): 
 /// SSE-aware per-shard runtime exchange: spooling, request scopes, manifest
 /// assets, Hub-backed SSE activation in `on_send`, unsubscribe/cleanup in
 /// `on_close` and stream-close telemetry.
-pub layer HttpExchange.ShardSpoolingAssetsSse(shard_id: u64, limits: ServerLimits, spool_root: str, assets: AssetServer): http.Exchange needs { Routes, RequestScopes, Security, Telemetry, Crypto, Health, SessionStore, SseRuntime, std.sys.Clock, std.sys.Fs } {
+pub layer HttpExchange.ShardSpoolingAssetsSse(shard_id: u64, limits: ServerLimits, spool_root: str, assets: AssetServer): http.Exchange needs { Routes, RequestScopes, Security, Telemetry, Crypto, Health, SessionStore, SseRuntime, RealtimeRuntime, std.sys.Clock, std.sys.Fs } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         exchange_register_routes_full(mut b, limits, assets)?
     }
@@ -767,6 +839,11 @@ pub layer HttpExchange.ShardSpoolingAssetsSse(shard_id: u64, limits: ServerLimit
         exchange_on_send(meta, mut head)
         let key: RequestKey = RequestKey.for_request(shard_id, meta.conn_id, meta)
         let _ = RequestScopes.remove(key)
+    }
+
+    fn on_upgrade(meta: http.RequestMeta, flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
+        let _ = flight
+        RealtimeRuntime.adopt_upgrade(shard_id, meta, move detached)
     }
 
     fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {

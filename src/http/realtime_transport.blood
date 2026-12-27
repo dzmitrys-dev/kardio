@@ -1,0 +1,218 @@
+namespace kardio
+
+// ---------------------------------------------------------------------------
+// Deterministic in-memory WebSocket transport / detached connection driver for
+// realtime tests (no sockets, ports, timers or wall clock). Tests encode masked
+// client frames into a `MemoryWsConn`, mark it ready, feed it through
+// `RealtimeRuntime.feed_inbound` and decode the unmasked server frames from
+// `take_outbound`/`MemoryWsConn.output`.
+// ---------------------------------------------------------------------------
+
+/// One in-memory connection endpoint: client->server input queue and
+/// server->client output capture with simulated poll readiness flags.
+@derive(Show, Eq)
+pub struct MemoryWsConn {
+    pub shard_id: u64,
+    pub conn_raw: u64,
+    pub mask_key: [u8; 4],
+    pub input: Vec<u8>,
+    pub output: Vec<u8>,
+    pub read_ready: bool,
+    pub write_ready: bool,
+    pub peer_closed: bool,
+}
+
+/// Deterministic in-memory transport holding multiple connections.
+@derive(Show, Eq)
+pub struct MemoryWsTransport {
+    pub conns: Vec<MemoryWsConn>,
+    pub fed: u64,
+    pub captured: u64,
+}
+
+/// Fixed 4-byte masking key for `conn_raw` (deterministic, never secret).
+pub fn memory_ws_mask_key(conn_raw: u64) -> [u8; 4] {
+    let b0: u8 = (conn_raw & 0xffu64).to_u8()
+    let b1: u8 = ((conn_raw >> 8u64) & 0xffu64).to_u8()
+    [0x11u8, 0x22u8, 0x33u8, b0 ^ b1]
+}
+
+/// Creates a new empty in-memory transport.
+pub fn memory_ws_transport_new() -> MemoryWsTransport {
+    MemoryWsTransport { conns: [], fed: 0u64, captured: 0u64 }
+}
+
+/// Creates one in-memory connection endpoint for `(shard_id, conn_raw)`.
+pub fn memory_ws_conn_new(shard_id: u64, conn_raw: u64) -> MemoryWsConn {
+    MemoryWsConn {
+        shard_id,
+        conn_raw,
+        mask_key: memory_ws_mask_key(conn_raw),
+        input: [],
+        output: [],
+        read_ready: false,
+        write_ready: false,
+        peer_closed: false,
+    }
+}
+
+/// Adds a connection endpoint to `t` and returns its index.
+pub fn memory_ws_transport_add(mut t: MemoryWsTransport, shard_id: u64, conn_raw: u64) -> u64 {
+    let idx: u64 = t.conns.len()
+    t.conns.push(memory_ws_conn_new(shard_id, conn_raw))
+    idx
+}
+
+/// Encodes bytes into `conn.input` as a masked client frame and marks read-ready.
+pub fn memory_ws_send_frame(mut conn: MemoryWsConn, fin: bool, opcode: u8, payload: [u8]) {
+    let frame: Vec<u8> = realtime_client_frame(fin, opcode, payload, conn.mask_key)
+    for b in frame {
+        conn.input.push(b)
+    }
+    conn.read_ready = true
+}
+
+/// Queues a masked client text frame.
+pub fn memory_ws_send_text(mut conn: MemoryWsConn, text: str) {
+    memory_ws_send_frame(mut conn, true, http.WS_OPCODE_TEXT, text)
+}
+
+/// Queues a masked client binary frame.
+pub fn memory_ws_send_binary(mut conn: MemoryWsConn, bytes: [u8]) {
+    memory_ws_send_frame(mut conn, true, http.WS_OPCODE_BINARY, bytes)
+}
+
+/// Queues a masked client ping frame.
+pub fn memory_ws_send_ping(mut conn: MemoryWsConn, payload: [u8]) {
+    memory_ws_send_frame(mut conn, true, http.WS_OPCODE_PING, payload)
+}
+
+/// Queues a masked client pong frame.
+pub fn memory_ws_send_pong(mut conn: MemoryWsConn, payload: [u8]) {
+    memory_ws_send_frame(mut conn, true, http.WS_OPCODE_PONG, payload)
+}
+
+/// Queues a masked client close frame with `code` and sanitized `reason`.
+pub fn memory_ws_send_close(mut conn: MemoryWsConn, code: u16, reason: str) {
+    let sanitized: str = channel_sanitize_reason(reason)
+    let payload: Vec<u8> = []
+    payload.push((code >> 8u16).to_u8())
+    payload.push((code & 0xffu16).to_u8())
+    for i in 0..sanitized.len() {
+        payload.push(sanitized.byte(i))
+    }
+    memory_ws_send_frame(mut conn, true, http.WS_OPCODE_CLOSE, payload.view_of())
+}
+
+/// Queues raw bytes into `conn.input` (unmasked/malformed frame tests).
+pub fn memory_ws_send_raw(mut conn: MemoryWsConn, bytes: [u8]) {
+    for b in bytes {
+        conn.input.push(b)
+    }
+    conn.read_ready = true
+}
+
+/// Feeds every read-ready connection of `t` into `RealtimeRuntime.feed_inbound`
+/// (simulated poll turn) and captures outbound bytes into `conn.output`.
+pub fn memory_ws_transport_poll(mut t: MemoryWsTransport, now_ms: u64) -> u64 needs { RealtimeRuntime } {
+    let processed: u64 = 0u64
+    for i in 0..t.conns.len() {
+        if t.conns[i].read_ready && t.conns[i].input.len() > 0u64 {
+            let bytes: Vec<u8> = []
+            let old: Vec<u8> = std.mem.replace<Vec<u8>>(mut t.conns[i].input, [])
+            for j in 0..old.len() {
+                bytes.push(old[j])
+            }
+            t.conns[i].read_ready = false
+            let _ = RealtimeRuntime.feed_inbound(t.conns[i].shard_id, t.conns[i].conn_raw, bytes.view_of(), now_ms)
+            processed += 1u64
+            t.fed += 1u64
+        }
+        let out: Vec<u8> = RealtimeRuntime.take_outbound(t.conns[i].shard_id, t.conns[i].conn_raw)
+        if out.len() > 0u64 {
+            for j in 0..out.len() {
+                t.conns[i].output.push(out[j])
+            }
+            t.captured += 1u64
+        }
+    }
+    processed
+}
+
+/// Decoded server frame captured from outbound bytes.
+@derive(Show, Eq)
+pub struct DecodedWsFrame {
+    pub fin: bool,
+    pub opcode: u8,
+    pub masked: bool,
+    pub payload: Vec<u8>,
+}
+
+/// Decodes every complete RFC 6455 frame in `bytes` (server->client). The
+/// captured `masked` flag lets tests assert server frames are never masked.
+pub fn realtime_decode_server_frames(bytes: [u8]) -> Vec<DecodedWsFrame> {
+    let out: Vec<DecodedWsFrame> = []
+    let at: u64 = 0u64
+    let total: u64 = bytes.len()
+    let done: bool = false
+    while !done {
+        if at >= total {
+            break
+        }
+        let rest: [u8] = bytes[at..total]
+        match http.ws_decode_frame(rest, u64.MAX) {
+            http.WsDecoded.Frame { frame, consumed } => {
+                let http.WsFrame { fin, opcode, payload, masked } = frame
+                out.push(DecodedWsFrame { fin, opcode, masked, payload })
+                at += consumed
+            },
+            _ => {
+                done = true
+            },
+        }
+    }
+    out
+}
+
+/// Decodes and returns the JSON text payload of the first text frame, or `None`.
+pub fn realtime_first_text_frame(bytes: [u8]) -> Option<str> {
+    for frame in realtime_decode_server_frames(bytes) {
+        if frame.opcode == http.WS_OPCODE_TEXT && !frame.masked {
+            return try { Option.Some(std.bytes.to_str(frame.payload.view_of())?) } catch {
+                std.Malformed { .. } => Option.None,
+            }
+        }
+    }
+    Option.None
+}
+
+/// Decodes the close code of the first close frame, or `None`.
+pub fn realtime_first_close_code(bytes: [u8]) -> Option<u16> {
+    for frame in realtime_decode_server_frames(bytes) {
+        if frame.opcode == http.WS_OPCODE_CLOSE && frame.payload.len() >= 2u64 {
+            let code: u16 = (frame.payload[0].to_u16() << 8) | frame.payload[1].to_u16()
+            return Option.Some(code)
+        }
+    }
+    Option.None
+}
+
+/// Whether outbound bytes contain a server close frame.
+pub fn realtime_has_close_frame(bytes: [u8]) -> bool {
+    for frame in realtime_decode_server_frames(bytes) {
+        if frame.opcode == http.WS_OPCODE_CLOSE {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether any captured server frame was masked (must always be false).
+pub fn realtime_any_masked(bytes: [u8]) -> bool {
+    for frame in realtime_decode_server_frames(bytes) {
+        if frame.masked {
+            return true
+        }
+    }
+    false
+}
