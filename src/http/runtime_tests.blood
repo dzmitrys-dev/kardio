@@ -125,6 +125,134 @@ test "runtime bind error path reports a non-zero exit code" {
     assert startup_exit_code(ServerSettings { bind: "127.0.0.1:4000" }) == 0u8
 }
 
+priv fn rt_test_request() -> http.Request {
+    let empty: std.bytes.Bytes = std.bytes.Bytes.new()
+    let sp: std.bytes.Span = std.bytes.Span { off: 0u32, len: 0u32 }
+    let head: http.RequestHead = http.RequestHead {
+        method: http.Method.Get,
+        target: sp,
+        path_len: 0u32,
+        minor: 1u8,
+        headers: sp,
+        header_count: 0u32,
+        content_length: 0u64,
+        chunked: false,
+        keep_alive: false,
+    }
+    http.Request.from_wire(http.WireRequest { head, body: sp, trailers: sp }, move empty)
+}
+
+priv fn rt_dispatch_ok(req: Request) -> HttpOutcome {
+    let _ = req
+    HttpOutcome.Reply(Response.text(200u16, "dispatched"))
+}
+
+priv fn rt_hook_stop(req: Request) -> Option<HttpOutcome> {
+    let _ = req
+    Option.Some(HttpOutcome.Reply(Response.text(418u16, "stopped")))
+}
+
+priv fn rt_hook_pass(req: Request) -> Option<HttpOutcome> {
+    let _ = req
+    Option.None
+}
+
+test "built-in pipeline order is fixed across http and handshake boundaries" {
+    let expected: Vec<str> = [
+        "request_id",
+        "host_origin_proxy",
+        "security_headers",
+        "session_csrf",
+        "rate_limit",
+        "user_middleware",
+        "handler",
+    ]
+    let order = builtin_pipeline_order()
+    assert order.len() == expected.len()
+    for i in 0..order.len() {
+        assert pipeline_stage_name(order[i]) == expected[i]
+    }
+    let hooks: PipelineHooks = PipelineHooks {
+        request_id: rt_hook_pass,
+        host_origin_proxy: rt_hook_pass,
+        security_headers: rt_hook_pass,
+        session_csrf: rt_hook_pass,
+        rate_limit: rt_hook_stop,
+    }
+    let hreq: http.Request = rt_test_request()
+    let req: Request = request_from_http(hreq)
+    match run_builtin_pipeline(req, hooks, rt_dispatch_ok) {
+        HttpOutcome.Reply(res) => {
+            assert res.status == 418u16
+            match res.body {
+                ResponseBody.Text(text) => assert text == "stopped",
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+    let hreq2: http.Request = rt_test_request()
+    let req2: Request = request_from_http(hreq2)
+    match run_builtin_pipeline(req2, default_pipeline_hooks(), rt_dispatch_ok) {
+        HttpOutcome.Reply(res) => {
+            assert res.status == 200u16
+            match res.body {
+                ResponseBody.Text(text) => assert text == "dispatched",
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+}
+
+priv fn rt_handshake_open_advance(req: view Request, mut slot: HttpOutcome) {
+    let _ = req
+    slot = HttpOutcome.Reply(Response.text(200u16, "opened"))
+}
+
+priv fn rt_handshake_deny_advance(req: view Request, mut slot: HttpOutcome) {
+    let _ = req
+    slot = short_circuit_problem(403u16, "forbidden", "Forbidden", "denied")
+}
+
+priv fn rt_handshake_guard(req: Request, next: Next) -> HttpOutcome {
+    outcome_with_header(next.run(req), "X-Handshake", "approved")
+}
+
+priv fn rt_handshake_guard_advance(req: view Request, mut slot: HttpOutcome) {
+    let outcome: HttpOutcome = rt_handshake_guard(req, Next.from_advance(rt_handshake_open_advance))
+    slot = move outcome
+}
+
+test "handshake wrapper runs middleware chain once before open and can reject" {
+    let hreq: http.Request = rt_test_request()
+    let req: Request = request_from_http(hreq)
+    match run_handshake_middleware(req, Next.from_advance(rt_handshake_guard_advance)) {
+        HttpOutcome.Reply(res) => {
+            assert res.status == 200u16
+            assert Response.header(res, "X-Handshake") == .Some("approved")
+            match res.body {
+                ResponseBody.Text(text) => assert text == "opened",
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+    let hreq2: http.Request = rt_test_request()
+    let req2: Request = request_from_http(hreq2)
+    match run_handshake_middleware(req2, Next.from_advance(rt_handshake_deny_advance)) {
+        HttpOutcome.Reply(res) => {
+            assert res.status == 403u16
+            assert Response.header(res, "X-Handshake") is .None
+            match res.body {
+                ResponseBody.Text(text) => assert text.contains("forbidden"),
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+}
+
 // Manual verification for the real socket/SO_REUSEPORT/SIGTERM smoke that is
 // intentionally not automated (02-VALIDATION.md): build a generated app,
 // start it on a temporary loopback port (or `unix:<path>`), confirm
