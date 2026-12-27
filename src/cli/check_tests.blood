@@ -249,7 +249,7 @@ test "handler defined only in views yields handler outside actions" {
         defer std.r#test.TempDir.close_quiet(move t)
         let root = ct_new_app(t.path(), .Fullstack)?
         ct_write(root, "app/views/custom.blood", "namespace app.views\n\npub fn custom() -> str {\n    \"custom\"\n}\n")?
-        ct_append(root, "app/routes.blood", "\n@kardio.get(\"/custom\")\nfn custom() -> str\n")?
+        ct_append(root, "app/routes.blood", "\nget \"/custom\" => custom\n")?
         let cfg = load_config(root)?
         let result = run_check(root, cfg, .None)?
         assert !result.ok
@@ -306,7 +306,7 @@ test "duplicate route and unknown action are reported" {
         let t = std.r#test.TempDir.with_prefix("kardio-check")?
         defer std.r#test.TempDir.close_quiet(move t)
         let root = ct_new_app(t.path(), .Fullstack)?
-        ct_append(root, "app/routes.blood", "\n@kardio.get(\"/health\")\nfn health_again() -> app.Health\n\n@kardio.get(\"/ghost\")\nfn ghost() -> str\n")?
+        ct_append(root, "app/routes.blood", "\nget \"/health\" => health_again\n\nget \"/ghost\" => ghost\n")?
         let cfg = load_config(root)?
         let result = run_check(root, cfg, .None)?
         assert !result.ok
@@ -407,6 +407,7 @@ test "unhandled fails patch applies and clears on recheck" {
         let root = ct_new_app(t.path(), .Fullstack)?
         let rel = "app/actions/extra.blood"
         ct_write(root, rel, "namespace app.actions\n\n@derive(Show, Eq)\npub struct ExtraError {\n    pub message: str,\n}\n\nfn boom() -> u64 fails { ExtraError } {\n    fail ExtraError { message: \"boom\" }\n}\n\npub fn extra() -> u64 {\n    boom()?\n}\n")?
+        ct_append(root, "app/routes.blood", "\nget \"/extra\" => extra\n")?
         let cfg = load_config(root)?
         let first = run_check(root, cfg, .None)?
         assert !first.ok
@@ -488,7 +489,8 @@ test "job fails diagnostic maps to declaration and round-trips" {
         let t = std.r#test.TempDir.with_prefix("kardio-check")?
         defer std.r#test.TempDir.close_quiet(move t)
         let root = ct_new_app(t.path(), .Fullstack)?
-        ct_write(root, "app/actions/extra.blood", "namespace app.actions\n\n@derive(Show, Eq)\npub struct BoomError {\n    pub message: str,\n}\n\npub fn boom() -> u64 fails { BoomError } {\n    fail BoomError { message: \"boom\" }\n}\n")?
+        ct_write(root, "app/actions/boom.blood", "namespace app.actions\n\n@derive(Show, Eq)\npub struct BoomError {\n    pub message: str,\n}\n\npub fn boom() -> u64 fails { BoomError } {\n    fail BoomError { message: \"boom\" }\n}\n")?
+        ct_append(root, "app/routes.blood", "\nget \"/boom\" => boom\n")?
         let rel = "app/jobs/send_boom.blood"
         ct_write(root, rel, "@kardio.job(queue: \"default\", retries: 3)\nfn send_boom() -> ()\n{\n    let _ = app.actions.boom()?\n}\n")?
         let cfg = load_config(root)?
@@ -540,7 +542,7 @@ test "mixed diagnostics sort by file line column code across sources" {
         defer std.r#test.TempDir.close_quiet(move t)
         let root = ct_new_app(t.path(), .Fullstack)?
         ct_write(root, "app/actions/extra.blood", "namespace app.actions\n\npub fn extra() -> u64 {\n    \"text\"\n}\n")?
-        ct_append(root, "app/routes.blood", "\n@kardio.get(\"/ghost\")\nfn ghost() -> str\n")?
+        ct_append(root, "app/routes.blood", "\nget \"/extra\" => extra\n\nget \"/ghost\" => ghost\n")?
         ct_write_prod_toml(root)?
         let cfg = load_config(root)?
         assert cfg.profile == "prod"
@@ -584,6 +586,258 @@ test "warnings only human summary keeps ok counts" {
         let human = render_check_human(result, OutputStyle { width: 80, use_ansi: false })
         assert human.contains("warning [kardio::tls::direct_in_prod]")
         assert human.contains(", 0 errors, 1 warning,")
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+priv fn ct_line_of(text: str, needle: str) -> u64 {
+    let n: u64 = 0
+    for line in text.lines() {
+        n += 1
+        if line.contains(needle) {
+            return n
+        }
+    }
+    0
+}
+
+priv fn ct_queue_blood_ok(root: str) needs { ToolScript } {
+    ToolScript.queue(root, "blood", ["check", "--json"], ToolOutput {
+        code: 0,
+        stdout: "{\"ok\":true,\"diagnostics\":[]}",
+        stderr: "",
+    })
+}
+
+test "legacy route emits verified patch that applies and rechecks clean" {
+    provide { ToolRunner.Live, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-check")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = ct_new_app(t.path(), .Fullstack)?
+        ct_write(root, "app/actions/legacy_user.blood", "namespace app.actions\n\npub fn legacy_user() -> str {\n    \"legacy\"\n}\n")?
+        ct_append(root, "app/routes.blood", "\ngroup \"/api\" {\n    @kardio.get(\"/legacy\")\n    fn legacy_user() -> str\n}\n")?
+        let cfg = load_config(root)?
+        let first = run_check(root, cfg, .None)?
+        assert !first.ok
+        let diag = ct_find(first.diagnostics, CODE_ROUTE_LEGACY_SIGNATURE)
+        let routes_text = ct_read(root, "app/routes.blood")?
+        assert diag.line == ct_line_of(routes_text, "@kardio.get(\"/legacy\")")
+        let contract = ct_contract(diag)
+        assert contract.kind == .Route
+        assert contract.expected == ["get \"/legacy\" => legacy_user"]
+        assert contract.missing == ["get \"/legacy\" => legacy_user"]
+        assert contract.found.contains("@kardio.get(\"/legacy\")")
+        assert contract.unexpected.contains("fn legacy_user() -> str")
+        let hint = match diag.hint.clone() {
+            .Some(h) => h,
+            .None => "",
+        }
+        assert hint.contains("app/actions/legacy_user.blood")
+        let patch_text = ct_patch_diff(diag)
+        assert patch_text.contains("a/app/routes.blood")
+        assert patch_text.contains("+    get \"/legacy\" => legacy_user")
+        let applied = ct_apply(routes_text, patch_text)
+        assert applied.contains("group \"/api\" {\n    get \"/legacy\" => legacy_user\n}")
+        assert !applied.contains("@kardio.get(\"/legacy\")")
+        assert !applied.contains("fn legacy_user")
+        ct_write(root, "app/routes.blood", applied)?
+        let second = run_check(root, cfg, .None)?
+        assert ct_count(second.diagnostics, CODE_ROUTE_LEGACY_SIGNATURE) == 0
+        assert second.ok
+        let generated = ct_read(root, "app/generated/routes.blood")?
+        assert generated.contains("path: \"/api/legacy\"")
+        assert generated.contains("handler: \"legacy_user\"")
+        assert generated.contains("GeneratedLimits")
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "legacy declaration with missing handler keeps unknown action and no patch" {
+    provide { ToolRunner.Fake, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-check")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = ct_new_app(t.path(), .Fullstack)?
+        ct_append(root, "app/routes.blood", "\n@kardio.get(\"/missing\")\nfn missing_handler() -> str\n")?
+        ct_queue_blood_ok(root)
+        let cfg = load_config(root)?
+        let result = run_check(root, cfg, .None)?
+        assert !result.ok
+        let legacy = ct_find(result.diagnostics, CODE_ROUTE_LEGACY_SIGNATURE)
+        assert legacy.patch.is_none()
+        assert legacy.contract.is_some()
+        let unknown = ct_find(result.diagnostics, CODE_ROUTE_UNKNOWN_ACTION)
+        assert unknown.message.contains("missing_handler")
+        assert unknown.contract.is_some()
+        let contract = ct_contract(unknown)
+        assert contract.kind == .Route
+        assert contract.missing == ["app/actions/missing_handler.blood"]
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "legacy channel and stream emit legacy signature diagnostics with patches" {
+    provide { ToolRunner.Fake, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-check")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = ct_new_app(t.path(), .Fullstack)?
+        ct_write(root, "app/channels/room.blood", "namespace app.channels\n\npub fn room(id: str) -> app.RoomEvent {\n    app.RoomEvent { message: id }\n}\n")?
+        ct_write(root, "app/actions/events.blood", "namespace app.actions\n\npub fn events() -> app.Event {\n    app.Event { message: \"\" }\n}\n")?
+        ct_append(root, "app/routes.blood", "\n@kardio.channel(\"/rooms/:id\")\nfn room(id: str) -> app.RoomEvent\n\n@kardio.stream(\"/events\")\nfn events() -> app.Event\n")?
+        ct_queue_blood_ok(root)
+        let cfg = load_config(root)?
+        let result = run_check(root, cfg, .None)?
+        assert !result.ok
+        assert ct_count(result.diagnostics, CODE_ROUTE_LEGACY_SIGNATURE) == 2
+        let seen_channel = false
+        let seen_stream = false
+        for d in result.diagnostics.clone() {
+            if d.code == CODE_ROUTE_LEGACY_SIGNATURE {
+                let c = ct_contract(d)
+                assert c.kind == .Route
+                assert d.patch.is_some()
+                if c.expected == ["channel \"/rooms/:id\" => room"] {
+                    seen_channel = true
+                }
+                if c.expected == ["stream \"/events\" => events"] {
+                    seen_stream = true
+                }
+            }
+        }
+        assert seen_channel
+        assert seen_stream
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "invalid route patterns and duplicate routes across groups are reported" {
+    provide { ToolRunner.Fake, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-check")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = ct_new_app(t.path(), .Fullstack)?
+        ct_append(root, "app/routes.blood", "\nget \"/bad/:id:extra\" => health\nget \"/dup/:id/orders/:id\" => health\ngroup \"/v1\" {\n    get \"/items\" => health\n}\nget \"/v1/items\" => index\n")?
+        ct_queue_blood_ok(root)
+        let cfg = load_config(root)?
+        let result = run_check(root, cfg, .None)?
+        assert !result.ok
+        assert ct_count(result.diagnostics, CODE_ROUTE_INVALID_PATTERN) == 2
+        let invalid = ct_find(result.diagnostics, CODE_ROUTE_INVALID_PATTERN)
+        assert ct_contract(invalid).kind == .Route
+        assert invalid.message.contains("invalid route pattern")
+        let dup = ct_find(result.diagnostics, CODE_ROUTE_DUPLICATE)
+        let dup_contract = ct_contract(dup)
+        assert dup_contract.kind == .Route
+        assert dup_contract.found == ["GET /v1/items"]
+        assert dup_contract.expected == ["unique method+path"]
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "orphan handler and route without handler produce stable diagnostics" {
+    provide { ToolRunner.Fake, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-check")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = ct_new_app(t.path(), .Fullstack)?
+        ct_write(root, "app/actions/orphan.blood", "namespace app.actions\n\npub fn orphan() -> str {\n    \"orphan\"\n}\n")?
+        ct_append(root, "app/routes.blood", "\nget \"/ghost\" => ghost\n")?
+        ct_queue_blood_ok(root)
+        let cfg = load_config(root)?
+        let result = run_check(root, cfg, .None)?
+        assert !result.ok
+        let orphan = ct_find(result.diagnostics, CODE_ROUTE_HANDLER_WITHOUT_ROUTE)
+        assert orphan.file == "app/actions/orphan.blood"
+        assert orphan.line == 3
+        assert orphan.message == "handler orphan in app/actions/orphan.blood has no route in app/routes.blood"
+        assert orphan.hint == .Some("Add a route for orphan to app/routes.blood or remove app/actions/orphan.blood.")
+        assert ct_contract(orphan).kind == .Route
+        let unknown = ct_find(result.diagnostics, CODE_ROUTE_UNKNOWN_ACTION)
+        assert unknown.message.contains("ghost")
+        assert ct_contract(unknown).missing == ["app/actions/ghost.blood"]
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "route path params match handler params or emit param mismatch" {
+    provide { ToolRunner.Fake, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-check")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = ct_new_app(t.path(), .Fullstack)?
+        ct_write(root, "app/actions/get_user.blood", "namespace app.actions\n\npub fn get_user(id: u64) -> str {\n    \"ok\"\n}\n")?
+        ct_append(root, "app/routes.blood", "\nget \"/users/:slug\" => get_user\n")?
+        ct_queue_blood_ok(root)
+        let cfg = load_config(root)?
+        let result = run_check(root, cfg, .None)?
+        assert !result.ok
+        let mismatch = ct_find(result.diagnostics, CODE_ROUTE_PARAM_MISMATCH)
+        let contract = ct_contract(mismatch)
+        assert contract.kind == .Route
+        assert contract.expected == ["slug"]
+        assert contract.found == ["id"]
+        assert contract.missing == ["slug"]
+        let routes_text = ct_read(root, "app/routes.blood")?
+        let fixed = routes_text.replace("/users/:slug", "/users/:id")
+        ct_write(root, "app/routes.blood", fixed)?
+        let clean = own_checks(root, cfg)?
+        assert ct_count(clean, CODE_ROUTE_PARAM_MISMATCH) == 0
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "valid group and targeted limits overrides check clean" {
+    provide { ToolRunner.Fake, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-check")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = ct_new_app(t.path(), .Fullstack)?
+        ct_append(root, "app/routes.blood", "\ngroup \"/uploads\" {\n    limits { body_plan = \"spool\"; body_spool_bytes = 2097152; max_body = 16777216 }\n    post \"/files\" => health\n}\nlimits post \"/uploads/files\" { body_plan = \"worker\"; max_body = 33554432 }\n")?
+        ct_queue_blood_ok(root)
+        let cfg = load_config(root)?
+        let result = run_check(root, cfg, .None)?
+        assert result.ok
+        assert ct_count(result.diagnostics, CODE_ROUTE_INVALID_LIMITS) == 0
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "invalid limits overrides emit deterministic route diagnostics" {
+    provide { ToolRunner.Fake, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-check")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = ct_new_app(t.path(), .Fullstack)?
+        ct_append(root, "app/routes.blood", "\nlimits { unknown_key = 1 }\nlimits { max_body = -5 }\nlimits { max_body = abc }\nlimits { body_plan = \"bogus\" }\ngroup \"/s\" {\n    limits { body_plan = \"spool\"; body_spool_bytes = 0 }\n    post \"/spool\" => health\n}\nlimits post \"/nope\" { max_body = 1024 }\n")?
+        ct_queue_blood_ok(root)
+        let cfg = load_config(root)?
+        let result = run_check(root, cfg, .None)?
+        assert !result.ok
+        let n = ct_count(result.diagnostics, CODE_ROUTE_INVALID_LIMITS)
+        assert n >= 6
+        let saw_unknown = false
+        let saw_spool = false
+        let saw_target = false
+        let i: u64 = 0
+        while i < result.diagnostics.len() {
+            let d = result.diagnostics.get_cloned(i) ?? ct_dummy_diag()
+            if d.code == CODE_ROUTE_INVALID_LIMITS {
+                assert d.file == "app/routes.blood"
+                assert d.hint.is_some()
+                assert ct_contract(d).kind == .Route
+                if d.message.contains("unknown limits key") {
+                    saw_unknown = true
+                }
+                if d.message.contains("requires a positive body_spool_bytes") {
+                    saw_spool = true
+                }
+                if d.message.contains("matches 0 declarations") {
+                    saw_target = true
+                }
+            }
+            if i > 0 {
+                let prev = result.diagnostics.get_cloned(i - 1) ?? ct_dummy_diag()
+                assert ct_diag_before(prev, d)
+            }
+            i += 1
+        }
+        assert saw_unknown
+        assert saw_spool
+        assert saw_target
         // temp dir cleaned by the deferred close above
     }
 }

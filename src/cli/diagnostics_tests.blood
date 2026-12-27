@@ -268,3 +268,79 @@ test "human renderer wraps diagnostic blocks without truncation" {
     assert styled.contains("\x1b[31merror\x1b[0m")
     assert styled.contains("\x1b[1mpatch:")
 }
+
+priv fn dt_queue_blood_ok(root: str) needs { ToolScript } {
+    ToolScript.queue(root, "blood", ["check", "--json"], ToolOutput {
+        code: 0,
+        stdout: "{\"ok\":true,\"diagnostics\":[]}",
+        stderr: "",
+    })
+}
+
+test "legacy declarations skip lowering refresh until the patch is applied" {
+    provide { ToolRunner.Fake, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-diag")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = std.path.join(t.path(), "proj")
+        let routes_rel = "app/routes.blood"
+        let original = "@kardio.get(\"/legacy\")\nfn legacy() -> str\n"
+        dt_write(root, "kardio.toml", "[app]\nname = \"legacyproj\"\nmode = \"api\"\nprofile = \"dev\"\n")?
+        dt_write(root, routes_rel, original)?
+        dt_write(root, "app/actions/legacy.blood", "namespace app.actions\n\npub fn legacy() -> str {\n    \"ok\"\n}\n")?
+        let sentinel = "namespace app\n\n// untouched sentinel\n"
+        dt_write(root, "app/generated/routes.blood", sentinel)?
+        let seed_manifest = load_manifest(root)?
+        save_manifest(root, manifest_upsert(seed_manifest, "app/generated/routes.blood", sentinel))?
+        let cfg = load_config(root)?
+        dt_queue_blood_ok(root)
+        let first = run_check(root, cfg, .None)?
+        assert !first.ok
+        let legacy = dt_find_code(first.diagnostics, CODE_ROUTE_LEGACY_SIGNATURE)
+        assert legacy.severity == .Error
+        assert legacy.file == routes_rel
+        assert legacy.line == 1
+        let contract = dt_contract(legacy)
+        assert contract.kind == .Route
+        assert contract.expected == ["get \"/legacy\" => legacy"]
+        let patch = match legacy.patch.clone() {
+            .Some(p) => p,
+            .None => Patch { format: "", diff: "" },
+        }
+        assert patch.format == "unified_diff"
+        let encoded = std.json.encode(legacy.clone())
+        assert encoded.contains("\"kind\":\"route\"")
+        assert encoded.contains("\"format\":\"unified_diff\"")
+        assert std.sys.Fs.read_text(std.path.join(root, "app/generated/routes.blood"))? == sentinel
+        assert dt_count(first.diagnostics, CODE_GENERATED_USER_EDITED) == 0
+        let applied = dt_apply(original, patch.diff)
+        assert applied == "get \"/legacy\" => legacy\n"
+        dt_write(root, routes_rel, applied)?
+        dt_queue_blood_ok(root)
+        let second = run_check(root, cfg, .None)?
+        assert second.ok
+        assert dt_count(second.diagnostics, CODE_ROUTE_LEGACY_SIGNATURE) == 0
+        let generated = std.sys.Fs.read_text(std.path.join(root, "app/generated/routes.blood"))?
+        assert generated.contains("path: \"/legacy\"")
+        assert generated.contains("GeneratedLimits")
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+priv fn dt_find_code(diags: Vec<Diagnostic>, code: str) -> Diagnostic {
+    for d in diags {
+        if d.code == code {
+            return d.clone()
+        }
+    }
+    dt_sample_diag()
+}
+
+priv fn dt_count(diags: Vec<Diagnostic>, code: str) -> u64 {
+    let n: u64 = 0
+    for d in diags {
+        if d.code == code {
+            n += 1
+        }
+    }
+    n
+}
