@@ -3,17 +3,17 @@ gsd_state_version: "1.0"
 milestone: v0.4.1
 current_phase: 2
 current_phase_name: HTTP, Routing, and Channels
-status: executing
-stopped_at: Completed 02-29-PLAN.md
-last_updated: "2026-12-27T17:46:17.688Z"
+status: verifying
+stopped_at: Completed 02-30-PLAN.md
+last_updated: "2026-12-27T18:00:16.365Z"
 last_activity: 2026-12-27
 last_activity_desc: Phase 2 execution started
-state_head: 9f1eb6596a895c9589d8ccec6d61d62823095eb6
+state_head: 3a8b8f66cadcd982fa424a12d81a95f31a900017
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 43
-  completed_plans: 36
+  completed_plans: 37
 ---
 
 # Project State
@@ -29,7 +29,7 @@ See: .planning/PROJECT.md (updated 2026-12-26)
 
 Phase: 2 (HTTP, Routing, and Channels) — EXECUTING
 Plan: 30 of 30
-Status: Ready to execute
+Status: Phase complete — ready for verification
 Last activity: 2026-12-27 — Phase 2 execution started
 
 Progress: [█░░░░░░░░░] 6%
@@ -87,6 +87,7 @@ Also planned: Phase 3 (Models, Migrations, and Database) — 6 plans
 | Phase 02 P26 | 3 min | 2 tasks | 2 files |
 | Phase 02 P28 | 6 min | 3 tasks | 8 files |
 | Phase 02 P29 | 6 min | 2 tasks | 2 files |
+| Phase 02 P30 | checkpointed multi-session | 3 tasks | 6 files |
 
 ## Accumulated Context
 
@@ -188,6 +189,8 @@ Recent decisions affecting current work:
 - [Phase 02]: Zero timeouts rejected at effective-config parse; deploy-only prod parse stays lenient so check --deploy flags them with patches (02-28)
 - [Phase 02]: Spool single rule: spool_cap shared by route_policy_for registration and select_body_plan dispatch; spool-zero fails boot as RouteConflict.InvalidPattern (02-28)
 - [Phase 02]: Worker spool token: shard-less spooling layers pass a Crypto-seeded monotonic counter token in the spool_file_name shard slot (lazy-once seed on first draw); configured exchanges remember it in an in-flight map so on_close removes only its own file (02-29, WR-04)
+- [Phase 02]: 02-07 T1 disposition: live bind/SO_REUSEPORT/Unix/PoolTasks/drain-deadline verified live by manual smoke; externally-visible /health/ready 503 flip during SIGTERM drain NOT observed (listeners close at drain start) - recorded as deviation for verifier/human follow-up, not passed (02-30 Task 3)
+- [Phase 02]: Assumption-delta scan detected:true on word second (DX-01 no second copy sentence) is a false positive; no contract change, no assumption_delta_decision block (02-30)
 
 ### Roadmap Evolution
 
@@ -219,8 +222,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-27T17:46:17.466Z
-Stopped at: Completed 02-29-PLAN.md
+Last session: 2026-12-27T18:00:12.581Z
+Stopped at: Completed 02-30-PLAN.md
 Resume file: None
 
 ## Rebuild Log
