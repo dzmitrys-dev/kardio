@@ -1,19 +1,19 @@
 ---
 gsd_state_version: "1.0"
+milestone: v0.4.1
 current_phase: 02
 current_phase_name: HTTP, Routing, and Channels
 status: executing
-stopped_at: Completed 02-08-PLAN.md
-last_updated: "2026-12-27T08:32:31.840Z"
+stopped_at: Completed 02-09-PLAN.md
+last_updated: "2026-12-27T09:11:01.831Z"
 last_activity: 2026-12-27
 last_activity_desc: Phase 02 execution started
-state_head: 0223c145b847d828d6e396149b7ea5e0de15620c
+state_head: dec9b4a6be0d250181a82f2cfda4d3baf7b4ef22
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 27
-  completed_plans: 15
-  percent: 6
+  completed_plans: 16
 ---
 
 # Project State
@@ -28,7 +28,7 @@ See: .planning/PROJECT.md (updated 2026-12-26)
 ## Current Position
 
 Phase: 02 (HTTP, Routing, and Channels) — EXECUTING
-Plan: 9 of 20
+Plan: 10 of 20
 Status: Ready to execute
 Last activity: 2026-12-27 — Phase 02 execution started
 
@@ -65,6 +65,7 @@ Progress: [█░░░░░░░░░] 6%
 | Phase 02 P05 | 22min | 3 tasks | 21 files |
 | Phase 02 P07 | 53 min | 3 tasks | 7 files |
 | Phase 02 P08 | 15 min | 3 tasks | 21 files |
+| Phase 02 P09 | 36 min | 3 tasks | 24 files |
 
 ## Accumulated Context
 
@@ -105,6 +106,10 @@ Recent decisions affecting current work:
 - [Phase 02]: RuntimeDrain ordered idempotent lifecycle (draining flag before listener shutdown, bounded drain_ms wait, deadline scope cancel, force-close hook, handle release); signal_action maps Int/Term to drain and Hup to reload
 - [Phase 02]: Unix bind targets use one reactor shard because pkg/http BoundServer.bind_unix has no SO_REUSEPORT; TCP uses one reuseport reactor per logical core
 - [Phase 02]: Canonical fails mapping matches final type-name segment; prod/test problem bodies omit detail/error_type/location/hint while dev sanitizes and redacts cookie/secret markers; group errors blocks override outer→inner and lower to sanitized catch arms
+- [Phase 02]: kardio.Next is a Copy handle wrapping a single advance fn(view Request, mut HttpOutcome) -> () (no closures/ambient state); lowering emits per-route/per-index static advance continuations and run_handshake_middleware for Sse/Upgrade
+- [Phase 02]: Middleware fails are mapped at the chain boundary through resolved MiddlewareSig.fails catch arms (problem_for_fail) with sanitized middleware_unexpected_outcome fallback
+- [Phase 02]: Security baseline: Security service with CSPRNG per-response CSP nonce, strict security headers (no overwrite, HSTS https-only), fail-closed pkg/http CORS with exact allowlists, Host/Origin allowlists per profile (400 invalid_host / 403 invalid_origin)
+- [Phase 02]: Trusted proxy CIDR derivation (right-most untrusted X-Forwarded-For hop) is pure/tested; Exchange passes peer_ip=None fail-closed because pkg/http 0.0.24 exposes no peer address; built-in order request_id->host/origin/proxy->security_headers->session_csrf->rate_limit->user middleware->handler
 
 ### Roadmap Evolution
 
@@ -136,8 +141,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-27T08:32:31.757Z
-Stopped at: Completed 02-08-PLAN.md
+Last session: 2026-12-27T09:11:01.746Z
+Stopped at: Completed 02-09-PLAN.md
 Resume file: None
 
 ## Rebuild Log
