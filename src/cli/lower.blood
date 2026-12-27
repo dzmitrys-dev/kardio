@@ -490,12 +490,88 @@ priv fn lower_arm(e: LowerRouteEntry, handlers: Vec<HandlerSig>, error_maps: Vec
     }
 }
 
+priv fn lower_middleware_sig(sigs: Vec<MiddlewareSig>, name: str) -> Option<MiddlewareSig> {
+    for s in sigs {
+        if s.name == name {
+            return .Some(s.clone())
+        }
+    }
+    .None
+}
+
+/// Emits one static continuation step for `app.middleware.<name>.run`.
+/// Declared middleware `fails` types are caught at the chain boundary and
+/// mapped through the canonical negotiation table into sanitized responses.
+priv fn lower_middleware_wrapper(
+    id: u64,
+    index: u64,
+    name: str,
+    sig_opt: Option<MiddlewareSig>,
+    mapping: kardio.FailsMapping,
+    next_advance: str,
+) -> str {
+    let out: str = "priv fn route_"
+    out.push(lower_u64_text(id))
+    out.push("_after_")
+    out.push(lower_u64_text(index))
+    out.push("(req: view kardio.Request, mut slot: kardio.HttpOutcome) {\n")
+    out.push("    let next: kardio.Next = kardio.Next.from_advance(")
+    out.push(next_advance)
+    out.push(")\n")
+    let has_fails: bool = match sig_opt.clone() {
+        .Some(sig) => !sig.fails.is_empty(),
+        .None => false,
+    }
+    if has_fails {
+        let sig: MiddlewareSig = match sig_opt {
+            .Some(s) => s,
+            .None => MiddlewareSig { name: name.clone(), file: "", needs: [], fails: [] },
+        }
+        out.push("    let outcome: kardio.HttpOutcome = try {\n        app.middleware.")
+        out.push(name)
+        out.push(".run(req, next)\n    } catch {\n")
+        let unique: Vec<str> = []
+        for fail_type in sig.fails.clone() {
+            if !unique.contains(fail_type) {
+                unique.push(fail_type.clone())
+            }
+        }
+        for fail_type in unique {
+            out.push(lower_catch_arm(fail_type, mapping, sig.file))
+            out.push(",\n")
+        }
+        out.push("        _ => kardio.middleware_unexpected_outcome(kardio.default_problem_profile(), .Some(\"")
+        out.push(lower_escape(sig.file))
+        out.push("\")),\n    }\n    slot = outcome\n")
+    } else {
+        out.push("    slot = app.middleware.")
+        out.push(name)
+        out.push(".run(req, next)\n")
+    }
+    out.push("}\n")
+    out
+}
+
+/// Builds the per-route chain entry name: the outermost middleware wrapper
+/// (`route_<id>_after_0`) when middleware exists, else the dispatch adapter.
+priv fn lower_chain_entry(id: u64, mw_count: u64) -> str {
+    let out: str = "route_"
+    out.push(lower_u64_text(id))
+    if mw_count > 0u64 {
+        out.push("_after_0")
+    } else {
+        out.push("_dispatch_advance")
+    }
+    out
+}
+
 /// Lower route/channel/stream declarations into plain Blood 0.0.24 for
 /// `app/generated/routes.blood`: a deterministic `GeneratedRoute` summary
-/// plus the compile-time `kardio.Routes` layer (route specs and route-id
-/// dispatch with typed extractor calls). Handler parameters and return
-/// contracts come from `handlers` (resolved from handler files), never from
-/// `app/routes.blood`. Invalid patterns are omitted (already a check error).
+/// plus the compile-time `kardio.Routes` layer (route specs, per-route static
+/// continuation functions and route-id dispatch with typed extractor calls).
+/// Handler parameters and return contracts come from `handlers` (resolved
+/// from handler files), never from `app/routes.blood`. Invalid patterns are
+/// omitted (already a check error).
 pub fn lower_routes(
     routes: Vec<RouteDecl>,
     channels: Vec<ChannelDecl>,
@@ -503,6 +579,7 @@ pub fn lower_routes(
     blocks: Vec<LimitBlock>,
     error_maps: Vec<ErrorMapBlock>,
     handlers: Vec<HandlerSig>,
+    middleware_sigs: Vec<MiddlewareSig>,
 ) -> str {
     let entries: Vec<LowerRouteEntry> = []
     for r in routes {
@@ -570,6 +647,54 @@ pub fn lower_routes(
         out.push(",\n")
     }
     out.push("    ]\n}\n")
+    let rid: u64 = 0
+    for e in entries.clone() {
+        rid += 1u64
+        out.push("\npriv fn route_")
+        out.push(lower_u64_text(rid))
+        out.push("_dispatch(req: kardio.Request) -> kardio.HttpOutcome {\n")
+        lower_arm(e, handlers, error_maps, mut out)
+        out.push("}\n")
+        out.push("\npriv fn route_")
+        out.push(lower_u64_text(rid))
+        out.push("_dispatch_advance(req: view kardio.Request, mut slot: kardio.HttpOutcome) {\n    slot = route_")
+        out.push(lower_u64_text(rid))
+        out.push("_dispatch(req)\n}\n")
+        let is_handshake: bool = e.kind_name == "Upgrade" || e.kind_name == "Sse"
+        let mw_count: u64 = e.middleware.len()
+        if is_handshake || mw_count > 0u64 {
+            let mapping: kardio.FailsMapping = resolve_error_mappings(error_maps, e.line)
+            for i in 0..mw_count {
+                let mw_name: str = e.middleware.get_cloned(i) ?? ""
+                let sig_opt = lower_middleware_sig(middleware_sigs, mw_name)
+                let next_adv: str = if i + 1u64 < mw_count {
+                    let nm: str = "route_"
+                    nm.push(lower_u64_text(rid))
+                    nm.push("_after_")
+                    nm.push(lower_u64_text(i + 1u64))
+                    nm
+                } else {
+                    let nm: str = "route_"
+                    nm.push(lower_u64_text(rid))
+                    nm.push("_dispatch_advance")
+                    nm
+                }
+                out.push("\n")
+                out.push(lower_middleware_wrapper(rid, i, mw_name, sig_opt, mapping, next_adv))
+            }
+            out.push("\npriv fn route_")
+            out.push(lower_u64_text(rid))
+            out.push("_chain(req: view kardio.Request) -> kardio.HttpOutcome {\n    let chain: kardio.Next = kardio.Next.from_advance(")
+            out.push(lower_chain_entry(rid, mw_count))
+            out.push(")\n")
+            if is_handshake {
+                out.push("    kardio.run_handshake_middleware(req, chain)\n")
+            } else {
+                out.push("    kardio.Next.run(chain, req)\n")
+            }
+            out.push("}\n")
+        }
+    }
     out.push("\npub layer Routes: kardio.Routes {\n    fn route_specs() -> Vec<kardio.RouteSpec> {\n        [\n")
     let idx: u64 = 0
     for e in entries.clone() {
@@ -584,9 +709,17 @@ pub fn lower_routes(
         idx += 1u64
         out.push("            ")
         out.push(lower_u64_text(idx))
-        out.push("u64 => {\n")
-        lower_arm(e, handlers, error_maps, mut out)
-        out.push("            },\n")
+        out.push("u64 => ")
+        let is_handshake: bool = e.kind_name == "Upgrade" || e.kind_name == "Sse"
+        if is_handshake || !e.middleware.is_empty() {
+            out.push("route_")
+            out.push(lower_u64_text(idx))
+            out.push("_chain(req),\n")
+        } else {
+            out.push("route_")
+            out.push(lower_u64_text(idx))
+            out.push("_dispatch(req),\n")
+        }
     }
     out.push("            _ => kardio.HttpOutcome.Reply(kardio.Response.problem(404u16, \"not_found\", \"Not Found\", \"route not found\")),\n        }\n    }\n}\n")
     out

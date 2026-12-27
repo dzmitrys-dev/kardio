@@ -462,7 +462,7 @@ test "handler params resolve in order and lower into typed dispatch" {
             .None => HandlerSig { name: "", file: "", input_type: .None, output_type: "", needs: [], fails: [], params: [] },
         }
         assert search_sig.params[0].type_name == "kardio.Query<app.SearchQuery>"
-        let lowered = lower_routes(scan.routes, scan.channels, scan.streams, scan.blocks, scan.error_maps, handlers)
+        let lowered = lower_routes(scan.routes, scan.channels, scan.streams, scan.blocks, scan.error_maps, handlers, [])
         assert lowered.contains("pub layer Routes: kardio.Routes {")
         assert lowered.contains("pattern: \"/orders/{id}\"")
         assert lowered.contains("kardio.extract_path_u64(req, \"id\")")
@@ -476,6 +476,50 @@ test "handler params resolve in order and lower into typed dispatch" {
         assert lowered.contains("kardio.ValidationError { field, message }")
         assert lowered.contains("422u16, \"validation_error\"")
         assert lowered.contains("kardio.problem_for_unknown(kardio.default_problem_profile()")
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "fixture middleware resolves in declaration order and lowers ordered chains" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-routes")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = rt_make_fixture(t.path())?
+        rt_write(root, "app/middleware/auth.blood", "namespace app.middleware.auth\n\npub fn run(req: kardio.Request, next: kardio.Next) -> kardio.HttpOutcome\n    fails { kardio.ValidationError }\n{\n    next.run(req)\n}\n")?
+        rt_write(root, "app/middleware/zeta.blood", "namespace app.middleware.zeta\n\npub fn run(req: kardio.Request, next: kardio.Next) -> kardio.HttpOutcome {\n    next.run(req)\n}\n")?
+        let routes_text: str = std.sys.Fs.read_text(std.path.join(root, "app/routes.blood"))?
+        let scan = parse_route_file_lenient("app/routes.blood", routes_text)?
+        let sigs: Vec<MiddlewareSig> = resolve_middleware_sigs(
+            root,
+            scan.routes,
+            scan.channels,
+            scan.streams,
+        )?
+        assert sigs.len() == 2u64
+        assert sigs[0].name == "auth"
+        assert sigs[0].fails == ["kardio.ValidationError"]
+        assert sigs[1].name == "zeta"
+        let lowered = lower_routes(scan.routes, scan.channels, scan.streams, scan.blocks, scan.error_maps, [], sigs)
+        assert lowered.contains("app.middleware.auth.run(req, next)")
+        assert lowered.contains("slot = app.middleware.zeta.run(req, next)")
+        // Sorted route ids: / (1), /alerts (2), /chat (3), /feed (4),
+        // /health (5), /invoices (6), /public (7).
+        // /alerts (id 2) has auth only and is an Upgrade route (handshake wrapper).
+        assert lowered.contains("let next: kardio.Next = kardio.Next.from_advance(route_2_dispatch_advance)")
+        assert lowered.contains("let chain: kardio.Next = kardio.Next.from_advance(route_2_after_0)")
+        assert lowered.contains("route_2_after_0(req: view kardio.Request, mut slot: kardio.HttpOutcome)")
+        // /chat (id 3) keeps auth -> zeta declaration order.
+        assert lowered.contains("let next: kardio.Next = kardio.Next.from_advance(route_3_after_1)")
+        assert lowered.contains("let next: kardio.Next = kardio.Next.from_advance(route_3_dispatch_advance)")
+        assert lowered.contains("priv fn route_3_chain(req: view kardio.Request) -> kardio.HttpOutcome {")
+        assert lowered.contains("let chain: kardio.Next = kardio.Next.from_advance(route_3_after_0)")
+        assert lowered.contains("kardio.run_handshake_middleware(req, chain)")
+        // /invoices (id 6) is a Reply route with auth; /public (id 7) has no chain wrapper.
+        assert lowered.contains("6u64 => route_6_chain(req),")
+        assert lowered.contains("let chain: kardio.Next = kardio.Next.from_advance(route_6_after_0)")
+        assert lowered.contains("kardio.Next.run(chain, req)")
+        assert lowered.contains("let chain: kardio.Next = kardio.Next.from_advance(route_7_dispatch_advance)")
+        assert !lowered.contains("route_7_after_0")
         // temp dir cleaned by the deferred close above
     }
 }

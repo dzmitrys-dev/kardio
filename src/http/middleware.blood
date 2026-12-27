@@ -1,0 +1,220 @@
+namespace kardio
+
+/// Stage identifiers of the deterministic built-in pipeline, in
+/// execution order (outermost first). After-steps unwind in reverse.
+@derive(Copy, Show, Eq)
+pub enum PipelineStage {
+    RequestId,
+    HostOriginProxy,
+    SecurityHeaders,
+    SessionCsrf,
+    RateLimit,
+    UserMiddleware,
+    Handler,
+}
+
+/// Fixed built-in pipeline order shared by plain HTTP dispatch and
+/// channel/SSE handshake/open boundaries:
+/// request-id/trace -> host/origin/trusted-proxy -> security headers/CSP
+/// -> session/CSRF -> rate-limit -> user middleware -> handler.
+pub fn builtin_pipeline_order() -> Vec<PipelineStage> {
+    [
+        PipelineStage.RequestId,
+        PipelineStage.HostOriginProxy,
+        PipelineStage.SecurityHeaders,
+        PipelineStage.SessionCsrf,
+        PipelineStage.RateLimit,
+        PipelineStage.UserMiddleware,
+        PipelineStage.Handler,
+    ]
+}
+
+/// Stable human-readable name for one pipeline stage.
+pub fn pipeline_stage_name(stage: PipelineStage) -> str {
+    match stage {
+        PipelineStage.RequestId => "request_id",
+        PipelineStage.HostOriginProxy => "host_origin_proxy",
+        PipelineStage.SecurityHeaders => "security_headers",
+        PipelineStage.SessionCsrf => "session_csrf",
+        PipelineStage.RateLimit => "rate_limit",
+        PipelineStage.UserMiddleware => "user_middleware",
+        PipelineStage.Handler => "handler",
+    }
+}
+
+/// Statically generated continuation handle. `advance` is a plain Blood
+/// function pointer `fn(view Request, mut HttpOutcome) -> ()` that runs the
+/// remaining chain (or the terminal route dispatch) once and writes its
+/// outcome into the out-slot. It stores no capturing closures or ambient
+/// state: generated code emits one static continuation function per
+/// `(route, middleware index)` and passes the next continuation by value.
+@derive(Copy)
+pub struct Next {
+    priv advance: fn(view Request, mut HttpOutcome) -> (),
+}
+
+/// Builds a continuation handle from a generated advance function.
+pub fn Next.from_advance(advance: fn(view Request, mut HttpOutcome) -> ()) -> Next {
+    Next { advance }
+}
+
+/// Builds a terminal continuation handle (generated dispatch adapter or
+/// handshake/open continuation).
+pub fn Next.dispatch(advance: fn(view Request, mut HttpOutcome) -> ()) -> Next {
+    Next { advance }
+}
+
+/// Runs the next continuation for `req` synchronously inside the caller's
+/// request scope and returns its outcome. `next` is a small `Copy` handle.
+pub fn Next.run(next: Next, req: Request) -> HttpOutcome {
+    let adv: fn(view Request, mut HttpOutcome) -> () = next_advance_of(next)
+    let slot: HttpOutcome = HttpOutcome.Abort
+    adv(req, mut slot)
+    slot
+}
+
+priv fn next_advance_of(next: Next) -> fn(view Request, mut HttpOutcome) -> () {
+    next.advance
+}
+
+/// Pre-dispatch built-in stage hook used by `run_builtin_pipeline`: return
+/// `Some(outcome)` to short-circuit before the handler dispatch, or `None` to
+/// continue.
+pub struct PipelineHooks {
+    pub request_id: fn(Request) -> Option<HttpOutcome>,
+    pub host_origin_proxy: fn(Request) -> Option<HttpOutcome>,
+    pub security_headers: fn(Request) -> Option<HttpOutcome>,
+    pub session_csrf: fn(Request) -> Option<HttpOutcome>,
+    pub rate_limit: fn(Request) -> Option<HttpOutcome>,
+}
+
+/// Pass-through pre-dispatch hook.
+pub fn pipeline_pass_hook(req: Request) -> Option<HttpOutcome> {
+    let _ = req
+    Option.None
+}
+
+/// Default pre-dispatch hooks: every stage passes through. The Exchange
+/// performs Host/Origin/trusted-proxy validation in `check_head` and security
+/// headers/CSP/request-ID in `on_send`; session/CSRF (Plan 02-11) and
+/// rate-limit (Phase 5) replace individual slots without changing order.
+pub fn default_pipeline_hooks() -> PipelineHooks {
+    PipelineHooks {
+        request_id: pipeline_pass_hook,
+        host_origin_proxy: pipeline_pass_hook,
+        security_headers: pipeline_pass_hook,
+        session_csrf: pipeline_pass_hook,
+        rate_limit: pipeline_pass_hook,
+    }
+}
+
+/// Runs the deterministic built-in pipeline around `dispatch` (the generated
+/// declaration-order user middleware continuation ending in handler dispatch,
+/// or the channel/SSE handshake/open continuation). Order is fixed:
+/// request-id/trace -> host/origin/trusted-proxy -> security headers/CSP ->
+/// session/CSRF -> rate-limit -> user middleware -> handler; after-steps
+/// unwind in reverse inside `dispatch`.
+pub fn run_builtin_pipeline(
+    req: Request,
+    hooks: PipelineHooks,
+    dispatch: Request -> HttpOutcome,
+) -> HttpOutcome {
+    let h_id: fn(Request) -> Option<HttpOutcome> = hooks.request_id
+    let r1: Option<HttpOutcome> = h_id(req)
+    match move r1 {
+        .Some(out) => return out.clone(),
+        .None => (),
+    }
+    let h_host: fn(Request) -> Option<HttpOutcome> = hooks.host_origin_proxy
+    let r2: Option<HttpOutcome> = h_host(req)
+    match move r2 {
+        .Some(out) => return out.clone(),
+        .None => (),
+    }
+    let h_sec: fn(Request) -> Option<HttpOutcome> = hooks.security_headers
+    let r3: Option<HttpOutcome> = h_sec(req)
+    match move r3 {
+        .Some(out) => return out.clone(),
+        .None => (),
+    }
+    let h_sess: fn(Request) -> Option<HttpOutcome> = hooks.session_csrf
+    let r4: Option<HttpOutcome> = h_sess(req)
+    match move r4 {
+        .Some(out) => return out.clone(),
+        .None => (),
+    }
+    let h_rate: fn(Request) -> Option<HttpOutcome> = hooks.rate_limit
+    let r5: Option<HttpOutcome> = h_rate(req)
+    match move r5 {
+        .Some(out) => return out.clone(),
+        .None => (),
+    }
+    dispatch(req)
+}
+
+/// Runs a generated handshake/open continuation through the shared
+/// declaration-order middleware chain exactly once before upgrade/SSE open.
+/// A short-circuiting middleware returns a normal HTTP outcome and never
+/// reaches the open continuation; middleware is not rerun per socket event.
+pub fn run_handshake_middleware(req: Request, handshake_chain: Next) -> HttpOutcome {
+    handshake_chain.run(req)
+}
+
+/// Adds or replaces header `name` on a reply outcome (Abort is unchanged).
+pub fn outcome_with_header(move outcome: HttpOutcome, name: str, value: str) -> HttpOutcome {
+    match move outcome {
+        HttpOutcome.Reply(res) => HttpOutcome.Reply(res.with_header(name, value)),
+        HttpOutcome.Abort => HttpOutcome.Abort,
+    }
+}
+
+/// Replaces the status of a reply outcome (Abort is unchanged).
+pub fn outcome_with_status(move outcome: HttpOutcome, status: u16) -> HttpOutcome {
+    match move outcome {
+        HttpOutcome.Reply(res) => HttpOutcome.Reply(res.with_status(status)),
+        HttpOutcome.Abort => HttpOutcome.Abort,
+    }
+}
+
+/// Whether `outcome` carries a reply response.
+pub fn outcome_is_reply(outcome: HttpOutcome) -> bool {
+    outcome is HttpOutcome.Reply(_)
+}
+
+/// Short-circuit outcome carrying a problem response.
+pub fn short_circuit_problem(status: u16, code: str, title: str, detail: str) -> HttpOutcome {
+    HttpOutcome.Reply(Response.problem(status, code, title, detail))
+}
+
+/// Short-circuit outcome wrapping an existing response.
+pub fn short_circuit_response(move res: Response) -> HttpOutcome {
+    HttpOutcome.Reply(move res)
+}
+
+/// Maps a middleware `fails` type through the canonical error table (or a
+/// custom `FailsMapping`) into a sanitized problem outcome. The chain boundary
+/// uses this so middleware failures never leak internals or stack traces.
+pub fn middleware_fail_outcome(
+    profile: ProblemProfile,
+    mapping: FailsMapping,
+    type_name: str,
+    message: str,
+    location: Option<str>,
+) -> HttpOutcome {
+    HttpOutcome.Reply(problem_for_fail(
+        profile,
+        mapping,
+        type_name,
+        message,
+        .None,
+        .None,
+        .None,
+        location,
+        .None,
+    ))
+}
+
+/// Sanitized 500 outcome for an unexpected middleware failure.
+pub fn middleware_unexpected_outcome(profile: ProblemProfile, location: Option<str>) -> HttpOutcome {
+    HttpOutcome.Reply(problem_for_unknown(profile, .None, location))
+}

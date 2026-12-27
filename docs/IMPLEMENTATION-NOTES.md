@@ -264,6 +264,128 @@ environment error envelope with exit `2`.
     `PKG_BLOOD` lists `app/generated/routes.blood` as `unloaded` so stdlib-only generated apps
     still pass `blood check`.
 
+- **Phase 2 middleware continuation (`kardio.Next`, Plan 02-09).**
+  `src/http/middleware.blood` defines the static continuation contract:
+  - `kardio.Next` is a `Copy` handle wrapping a plain Blood function pointer
+    `fn(view Request, mut HttpOutcome) -> ()` (an *advance* function). There are
+    no capturing closures or ambient state. `Next.run(next, req)` invokes the
+    continuation synchronously in the caller's request scope and returns the
+    outcome; `Next.from_advance(fn)` / `Next.dispatch(fn)` build handles.
+  - Middleware modules live at `app/middleware/<name>.blood` (validated
+    names: non-empty ASCII letters/digits/`_`/`-`; parse rejects empty/path-like
+    names) and declare `pub fn run(req: kardio.Request, next: kardio.Next) ->
+    kardio.HttpOutcome needs { .. } fails { .. }`. A middleware may short-circuit
+    (return a response without calling `next.run(req)`) or call
+    `next.run(req)` and inspect/modify the returned outcome afterwards.
+  - Lowering emits one static continuation function per route and middleware
+    index (`route_<id>_dispatch`, `route_<id>_dispatch_advance`,
+    `route_<id>_after_<i>(req: view Request, mut slot: HttpOutcome)`), with
+    `route_<id>_after_0` outermost in declaration order (never sorted;
+    duplicate names run once per declaration). The chain entry is
+    `route_<id>_after_0` or `route_<id>_dispatch_advance`. Reply routes with
+    middleware run `kardio.Next.run(chain, req)`; Sse/Upgrade routes always
+    run through `kardio.run_handshake_middleware(req, chain)` so the middleware
+    chain executes once before upgrade/open and is never rerun per socket
+    event. Reply routes with no middleware dispatch directly (no chain
+    wrapper). Middleware modules with a resolved `run` signature that declares
+    `fails` types get a generated `try { app.middleware.<name>.run(req, next) }
+    catch { .. }` boundary that maps every declared fail through
+    `kardio.problem_for_fail`/canonical negotiation with sanitized output
+    (`middleware_fail_outcome`/`middleware_unexpected_outcome`). Middleware
+    signatures are resolved from `app/middleware/<name>.blood` by
+    `resolve_middleware_sigs` (missing/invalid modules are reported by checks,
+    Plan 02-17; lowering falls back to a direct call).
+  - Built-in pipeline order is fixed and shared: `request_id` ->
+    `host_origin_proxy` -> `security_headers` -> `session_csrf` -> `rate_limit`
+    -> `user_middleware` -> `handler` (after-steps unwind in reverse as the
+    continuation stack returns). `builtin_pipeline_order()`/`pipeline_stage_name`
+    expose the order; `run_builtin_pipeline(req, hooks, dispatch)` runs the
+    built-in pre-dispatch hook slots (default pass-through; Exchange performs
+    Host/Origin/proxy checks in `check_head` and security headers/CSP/request
+    ID in `on_send`; Plans 02-11/Phase 5 fill session/CSRF and rate-limit).
+    `Exchange.handle` runs `run_builtin_pipeline` around `Routes.dispatch`
+    (which executes the generated declaration-order user middleware chain).
+  - Continuation capacity is bounded (`NEXT_MAX_STEPS = 32`; extra steps are
+    dropped fail-closed and nesting stays well below the cap).
+- **Phase 2 security baseline (Plan 02-09).** `src/http/security.blood`:
+  - `SecuritySettings` (safe defaults: `csp = Nonce`, `cookie_secure = true`,
+    `csrf = "token_origin"`, empty `allowed_hosts`/`allowed_origins`/
+    `trusted_proxy_cidrs`, `base_url = http://127.0.0.1:4000`, `bind =
+    127.0.0.1:4000`, `memory_host = "localhost"`, `tls = "proxy"`, profile
+    `Test`) is provided through the shareable `Security` service
+    (`Security.Default` for safe defaults; `Security.Custom(settings)` for
+    resolved config, stacked on `kardio.Crypto`). Plan 02-13 maps
+    `EffectiveConfig` into `Security.Custom`; `Http.run`/`runtime_start_server`
+    now `needs { Security }`.
+  - Host validation runs early in `Exchange.check_head` before body/worker:
+    dev/test derive the allowlist from `base_url`, `bind`, and the in-memory
+    test host (`memory_host`, plus loopback aliases when applicable); prod uses
+    `base_url` plus explicit `allowed_hosts` only. Hosts are case-insensitive,
+    host-only derived entries accept any port, explicit `host:port` entries
+    match the exact port; malformed/missing/spoofed Host is rejected with a
+    deterministic `400 application/problem+json` (`code: "invalid_host"`).
+  - Origin validation on unsafe methods (POST/PUT/PATCH/DELETE) in `check_head`:
+    the Origin must exactly match the normalized allowlist (`base_url` origin,
+    explicit `allowed_origins`, dev/test derived origins); missing Origin is
+    allowed for the baseline (CSRF token rules arrive Plan 02-11); safe methods
+    are exempt; `null`/malformed/mismatched origins are rejected with `403
+    application/problem+json` (`code: "invalid_origin"`). `allowed_origins`
+    entries are exact origins; `*` is rejected/filtered (never wildcard).
+  - `on_send` applies security headers to every exchange-produced response
+    head (success, errors, 404/405, `check_head` rejections, SSE/101 heads):
+    deterministic order `Content-Security-Policy` (when `csp = "nonce"`),
+    `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
+    `Referrer-Policy: strict-origin-when-cross-origin`, `Permissions-Policy:
+    camera=(), microphone=(), geolocation=(), payment=()`, and
+    `Strict-Transport-Security: max-age=31536000; includeSubDomains` only when
+    the configured transport is HTTPS (`base_url` scheme `https`; plaintext
+    loopback never gets HSTS). Existing handler-set headers are never
+    overwritten (security headers are added only when absent; documented
+    precedence). `csp = "off"` omits CSP (dev only; Plan 02-18 rejects in
+    prod). The default CSP is `default-src 'self'; script-src 'self'
+    'nonce-<nonce>'; style-src 'self' 'nonce-<nonce>'; object-src 'none';
+    base-uri 'self'; frame-ancestors 'none'`; if CSPRNG nonce generation fails
+    a strict self-only policy without nonce is emitted (fail closed). Nonces
+    are 16 bytes from `kardio.Crypto.random_token` (URL-safe base64; unique
+    per response, deterministic under `Crypto.Memory` sequences);
+    `csp_nonce_from_header` is the typed extraction hook for later views.
+  - CORS uses `http.CorsConfig`/`http.cors_preflight`/`http.apply_cors`
+    fail-closed: `cors_config_for` builds an exact `allowed_origins` list
+    (filtering `*`/invalid entries), `allow_credentials = true` only with that
+    explicit list (never `*` with credentials), `allow_methods` includes
+    standard verbs and `allow_headers` `Authorization, Content-Type,
+    X-CSRF-Token` (`max_age 600`). `check_head` answers `OPTIONS`+`Origin`
+    preflights via `http.cors_preflight` (204; no ACAO/ACAM/ACAH for denied
+    origins; `Vary: Origin` when an explicit allowlist is active). Responses
+    from `handle` (including 404/405 and handler replies, inline and worker)
+    receive `http.apply_cors` headers; `Vary: Origin` is preserved without
+    duplicating existing `Vary` tokens. Default allowlist is empty (no ACAO).
+  - Trusted proxy derivation (`peer_is_trusted_proxy`, `derive_client_info`,
+    `client_info_for_request`): `trusted_proxy_cidrs` is empty by default, so
+    `X-Forwarded-*` is ignored; CIDR matching supports IPv4/IPv6 and silently
+    ignores malformed entries; `X-Forwarded-For` is parsed bounded and, when
+    the immediate peer is trusted, selects the right-most untrusted hop (or
+    left-most when all hops are trusted); a malformed chain or proto is
+    ignored safely, falling back to the peer/base scheme. `pkg/http` 0.0.24
+    `Exchange.check_head` does not surface the socket peer address, so the
+    Exchange passes `peer_ip = None` today (all peers untrusted, fail closed);
+    Plan 02-10 uses the same helpers for trusted `X-Request-ID`/`traceparent`
+    acceptance and Plan 02-13/19 wire peer/config sources.
+  - `on_send` also sets `X-Request-ID: req-<u64>` when absent and
+    `meta.request_id > 0` (Plan 02-10 replaces this with CSPRNG
+    generation/sanitization and trusted-proxy acceptance).
+  - Exchange integration: `HttpExchange`/`HttpExchange.Shard` override
+    `check_head` (Host/Origin + CORS preflight) and `on_send` (security
+    headers + request-ID hook; shard also removes request scope);
+    `HttpWorkerHandler` applies CORS to worker replies. `Http.Memory` requires
+    `{ Routes, Security }` (tests provide `Crypto.Memory` and
+    `Security.Default`/`Security.Custom`). `templates.blood`'s
+    `GENERATED_ROUTES`/`GENERATED_ROUTES_API` mirror the new lowering output
+    (per-route dispatch/advance functions and direct dispatch arms).
+  - `src/http/runtime_tests.blood` stays VM-pure (order/handshake pure tests);
+    native middleware/security suites live in `middleware_tests.blood` and
+    `security_tests.blood`.
+
 ## Verification
 
 ```sh
