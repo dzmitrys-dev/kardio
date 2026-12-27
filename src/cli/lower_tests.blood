@@ -118,6 +118,46 @@ test "lowering emits typed channel lifecycle adapters state storage and fail map
     }
 }
 
+test "lowering restores state on fatal handle_event failure so disconnect runs exactly once" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-lower-disconnect-restore")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = lt_fixture(t.path())?
+        let lowered: str = lt_lower_full(root)?
+        // WR-05 (D-13/D-15): the generated handle_event adapter must clone
+        // before move so the original per-connection state survives the call
+        // and is restored on every failure catch arm. On a fatal failure the
+        // runtime queues disconnect, whose state_take then finds the restored
+        // final state and invokes disconnect(state) exactly once; a second
+        // disconnect still sees None and no-ops.
+        assert lowered.contains("let state_for_event: app.channels.room.State = state.clone()")
+        assert lowered.contains("app.channels.room.handle_event(move state_for_event, event, ctx)")
+        assert !lowered.contains("app.channels.room.handle_event(move state, event, ctx)")
+        // Restore runs inside the catch arm, before the mapped failure return.
+        let call_at: u64 = lowered.find("app.channels.room.handle_event(move state_for_event, event, ctx)?") ?? 0u64
+        let restore_at: u64 = lowered.find("ch_room_state_put(ch_room_states, connection_id, move state)") ?? 0u64
+        let failed_at: u64 = lowered.find("return kardio.realtime_event_failed(kardio.channel_failure_from_kind(kind, message))") ?? 0u64
+        assert call_at > 0u64 && restore_at > call_at && failed_at > restore_at
+        // Recoverable failures restore too (alerts fails with ValidationError,
+        // the recoverable class): the connection continues with pre-event state.
+        assert lowered.contains("let state_for_event: app.channels.alerts.State = state.clone()")
+        assert lowered.contains("app.channels.alerts.handle_event(move state_for_event, event, ctx)")
+        assert lowered.contains("ch_alerts_state_put(ch_alerts_states, connection_id, move state)")
+        let alerts_restore_at: u64 = lowered.find("ch_alerts_state_put(ch_alerts_states, connection_id, move state)") ?? 0u64
+        let alerts_failed_at: u64 = lowered.find("return kardio.realtime_event_failed(kardio.channel_failure_from_fail_type(\"kardio.ValidationError\", message))") ?? 0u64
+        assert alerts_restore_at > 0u64 && alerts_failed_at > alerts_restore_at
+        // Success path unchanged: next_state is put, original state discarded.
+        assert lowered.contains("ch_room_state_put(ch_room_states, connection_id, move next_state)")
+        assert lowered.contains("let _ = state")
+        // Disconnect adapter shape unchanged (peer-close runs exactly once).
+        assert lowered.contains("app.channels.room.disconnect(move st, ctx)")
+        assert lowered.contains(".None => kardio.realtime_disconnect_ok(),")
+        // Connect/disconnect catch arms keep single-expression returns (no restore).
+        assert lowered.contains("kardio.ChannelError { kind, message } => return kardio.realtime_connect_failed(kardio.channel_failure_from_kind(kind, message))")
+        assert lowered.contains("kardio.ChannelError { kind, message } => return kardio.realtime_disconnect_failed(kardio.channel_failure_from_kind(kind, message))")
+    }
+}
+
 test "lower_routes without parsed modules keeps upgrade intent but emits no adapters" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("kardio-lower-nomodules")?
