@@ -943,57 +943,11 @@ priv fn sse_subs_have_topic(subs: [SseSubEntry], topic_name: str) -> bool {
     false
 }
 
-/// Deterministic in-memory `SseRuntime` layer backed by the shareable
-/// `kardio.Hub` registry. Fresh state per `provide`.
-pub layer SseRuntime.Memory(config: SseRuntimeConfig): SseRuntime needs { Hub } {
-    let state: std.sync.Mutex<SseRuntimeState> = sse_new_mutex_state(config)
-
-    fn stage(key: SseStreamKey, descriptor: SseDescriptor) {
-        let snapshot: SseDescriptor = sse_copy_descriptor(descriptor)
-        state.with { mut s =>
-            let all: Vec<SseStaged> = std.mem.replace(mut s.staged, Vec.new<SseStaged>())
-            let keep: Vec<SseStaged> = []
-            for st in move all {
-                if sse_stream_key_eq(st.key, key) {
-                    continue
-                }
-                keep.push(st)
-            }
-            // Reject-new at the cap: entries already staged are never evicted
-            // (re-staging an existing key replaces it in place above).
-            if keep.len() < SSE_MAX_STAGED {
-                keep.push(SseStaged { key, descriptor: move snapshot })
-            }
-            s.staged = move keep
-        }
-    }
-
-    fn has_staged(key: SseStreamKey) -> bool {
-        state.with { s =>
-            for st in s.staged {
-                if sse_stream_key_eq(st.key, key) {
-                    return true
-                }
-            }
-            false
-        }
-    }
-
-    fn discard_staged(key: SseStreamKey) {
-        state.with { mut s =>
-            let all: Vec<SseStaged> = std.mem.replace(mut s.staged, Vec.new<SseStaged>())
-            let keep: Vec<SseStaged> = []
-            for st in move all {
-                if sse_stream_key_eq(st.key, key) {
-                    continue
-                }
-                keep.push(st)
-            }
-            s.staged = move keep
-        }
-    }
-
-    fn activate(key: SseStreamKey, connection: ConnectionKey) -> SseOpenResult {
+/// Shared post-staging SSE activation (IN-04): draining check, take the
+/// staged descriptor, collect initial frames, WR-13 replacement ordering,
+/// Hub subscribe, conn registration. `activate` calls it directly;
+/// `open_descriptor` stages first, then calls it.
+priv fn sse_activate_staged(state: std.sync.Mutex<SseRuntimeState>, key: SseStreamKey, connection: ConnectionKey) -> SseOpenResult needs { Hub } {
         let draining: bool = state.with { s => s.draining }
         if draining {
             state.with { mut s =>
@@ -1073,6 +1027,60 @@ pub layer SseRuntime.Memory(config: SseRuntimeConfig): SseRuntime needs { Hub } 
             })
         }
         SseOpenResult.Opened
+}
+
+/// Deterministic in-memory `SseRuntime` layer backed by the shareable
+/// `kardio.Hub` registry. Fresh state per `provide`.
+pub layer SseRuntime.Memory(config: SseRuntimeConfig): SseRuntime needs { Hub } {
+    let state: std.sync.Mutex<SseRuntimeState> = sse_new_mutex_state(config)
+
+    fn stage(key: SseStreamKey, descriptor: SseDescriptor) {
+        let snapshot: SseDescriptor = sse_copy_descriptor(descriptor)
+        state.with { mut s =>
+            let all: Vec<SseStaged> = std.mem.replace(mut s.staged, Vec.new<SseStaged>())
+            let keep: Vec<SseStaged> = []
+            for st in move all {
+                if sse_stream_key_eq(st.key, key) {
+                    continue
+                }
+                keep.push(st)
+            }
+            // Reject-new at the cap: entries already staged are never evicted
+            // (re-staging an existing key replaces it in place above).
+            if keep.len() < SSE_MAX_STAGED {
+                keep.push(SseStaged { key, descriptor: move snapshot })
+            }
+            s.staged = move keep
+        }
+    }
+
+    fn has_staged(key: SseStreamKey) -> bool {
+        state.with { s =>
+            for st in s.staged {
+                if sse_stream_key_eq(st.key, key) {
+                    return true
+                }
+            }
+            false
+        }
+    }
+
+    fn discard_staged(key: SseStreamKey) {
+        state.with { mut s =>
+            let all: Vec<SseStaged> = std.mem.replace(mut s.staged, Vec.new<SseStaged>())
+            let keep: Vec<SseStaged> = []
+            for st in move all {
+                if sse_stream_key_eq(st.key, key) {
+                    continue
+                }
+                keep.push(st)
+            }
+            s.staged = move keep
+        }
+    }
+
+    fn activate(key: SseStreamKey, connection: ConnectionKey) -> SseOpenResult {
+        sse_activate_staged(state, key, connection)
     }
 
     fn open_descriptor(key: SseStreamKey, connection: ConnectionKey, descriptor: SseDescriptor) -> SseOpenResult {
@@ -1091,84 +1099,7 @@ pub layer SseRuntime.Memory(config: SseRuntimeConfig): SseRuntime needs { Hub } 
             }
             s.staged = move keep
         }
-        let draining: bool = state.with { s => s.draining }
-        if draining {
-            state.with { mut s =>
-                let gone: Option<SseDescriptor> = sse_take_staged(mut s, key)
-                let _ = gone
-            }
-            return SseOpenResult.Draining
-        }
-        let desc_opt: Option<SseDescriptor> = state.with { mut s => sse_take_staged(mut s, key) }
-        let desc: SseDescriptor = match desc_opt {
-            .Some(d) => d,
-            .None => return SseOpenResult.NoDescriptor,
-        }
-        let topic_key: Option<str> = sse_opt_str_copy(desc.topic)
-        let topic_opt: Option<Topic> = Option.None
-        match topic_key {
-            .Some(raw_topic) => {
-                match topic_parse_key(raw_topic) {
-                    .Some(topic) => topic_opt = Option.Some(topic),
-                    .None => return SseOpenResult.TopicLimit,
-                }
-            },
-            .None => (),
-        }
-        let cfg: SseRuntimeConfig = state.with { s => s.config }
-        let frames: Vec<SseWireFrame> = desc.initial
-        let collected: (Vec<SseWireFrame>, u64, bool) = sse_collect_initial(move frames, cfg)
-        let direct: Vec<SseWireFrame> = collected.0
-        let direct_bytes: u64 = collected.1
-        let overflow: bool = collected.2
-        if overflow {
-            return SseOpenResult.QueueOverflow
-        }
-        // Replacement ordering (WR-13): clear the old connection's Hub
-        // subscriptions BEFORE subscribing/pushing the replacement (see activate).
-        let old: Option<SseConnState> = state.with { mut s => sse_take_conn(mut s, connection) }
-        match old {
-            .Some(conn) => {
-                let _ = Hub.clear_connection(conn.connection)
-            },
-            .None => (),
-        }
-        let handle_opt: Option<HubSubscription> = Option.None
-        match topic_opt {
-            .Some(topic) => {
-                match sse_hub_subscribe(topic, connection) {
-                    .Ok(sub) => handle_opt = Option.Some(sub),
-                    .Err(err) => return sse_open_result_for_hub(err.kind),
-                }
-            },
-            .None => (),
-        }
-        let subs: Vec<SseSubEntry> = []
-        match handle_opt {
-            .Some(handle) => {
-                let sub_topic: str = match topic_key {
-                    .Some(t) => t,
-                    .None => "",
-                }
-                subs.push(SseSubEntry { topic: sub_topic, handle, filter: sse_copy_filter(desc.filter) })
-            },
-            .None => (),
-        }
-        state.with { mut s =>
-            s.conns.push(SseConnState {
-                connection,
-                stream_key: Option.Some(key),
-                subs: move subs,
-                meta: sse_copy_meta(desc.meta),
-                direct: move direct,
-                direct_bytes,
-                overflowed: false,
-                overflow_kind: Option.None,
-                draining_notified: false,
-                closed: false,
-            })
-        }
-        SseOpenResult.Opened
+        sse_activate_staged(state, key, connection)
     }
 
     fn close_request(key: SseStreamKey) {

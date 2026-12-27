@@ -22,6 +22,15 @@ What changed for people who use Kardio. There is no release yet, and anything ca
   `text/html` instead of `text/plain`. The scaffolded index action returns
   `kardio.Html`. Return `str` from the handler to keep plain text.
   [kardio-cli-start-page-html](docs/upgrade/cli-output-env.md#kardio-cli-start-page-html)
+- **Breaking:** asset negotiation honours an explicit `q=0` over `*`.
+  `br;q=0, *` no longer serves Brotli.
+  [kardio-cli-encoding-wildcard](docs/upgrade/cli-output-env.md#kardio-cli-encoding-wildcard)
+- **Breaking:** asset conditionals are judged once against the advertised
+  etag. `If-Match` with it passes; `If-Range` with it yields 206.
+  [kardio-cli-conditional-etag](docs/upgrade/cli-output-env.md#kardio-cli-conditional-etag)
+- **Breaking:** a staged WebSocket upgrade is discarded when its connection
+  closes. Upgrades work again after 256 broken handshakes.
+  [kardio-cli-pending-upgrade-cleanup](docs/upgrade/cli-output-env.md#kardio-cli-pending-upgrade-cleanup)
 
 ### Works
 

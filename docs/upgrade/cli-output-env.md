@@ -1,6 +1,6 @@
 # Upgrade Kardio: CLI output environment hardening (Phase 2.1 batch A)
 
-Needs Blood 0.0.25. 4 breaks, 3 of them silent. Tested on this repository
+Needs Blood 0.0.25. 7 breaks, 6 of them silent. Tested on this repository
 (`blood check`, `blood test`, `blood lint` green; see the Phase 2.1 Plan 02
 summary for the recorded runs). Later Phase 2.1 plans extend this guide.
 
@@ -10,6 +10,9 @@ summary for the recorded runs). Later Phase 2.1 plans extend this guide.
 | [kardio-cli-fail-closed-profiles](#kardio-cli-fail-closed-profiles) | a profile name outside `dev`/`test`/`prod` (for example `staging` or `production`) | high | yes | manual |
 | [kardio-cli-placeholder-secret](#kardio-cli-placeholder-secret) | a `secret_refs` entry resolving to a padded or repeated placeholder of 32+ bytes | high | yes | manual |
 | [kardio-cli-start-page-html](#kardio-cli-start-page-html) | a fullstack app whose rendered start page is served at `/` | medium | yes | manual |
+| [kardio-cli-encoding-wildcard](#kardio-cli-encoding-wildcard) | an asset client that sends an explicit `q=0` coding plus `*` | medium | yes | none |
+| [kardio-cli-conditional-etag](#kardio-cli-conditional-etag) | an asset client that sends `If-Match` or `If-Range` with the advertised etag | medium | yes | none |
+| [kardio-cli-pending-upgrade-cleanup](#kardio-cli-pending-upgrade-cleanup) | a WebSocket client whose handshake stalls after staging | medium | yes | none |
 
 ## Order of work
 
@@ -156,6 +159,89 @@ so browsers received the wrong document type (WR-15).
 type of a `str` return without breaking the text contract — yes. 3. Change
 one signature and wrap the body — minutes — yes. 4. Tried on this
 repository's seed, its tests and a new-app smoke build — yes.
+
+## kardio-cli-encoding-wildcard
+
+**Changed:** In asset `Accept-Encoding` negotiation, an explicit coding
+entry now overrides `*`. `br;q=0, *` no longer serves the Brotli variant;
+`gzip;q=0, br;q=0, *` serves neither compressed variant. Plain `*` still
+negotiates.
+
+**Search:** nothing in your code. Clients send the header.
+
+**Before:** the first matching entry wins, so `*` accepts `br` despite
+`br;q=0`.
+
+**After:** all entries are read first; the explicit entry decides, and `*`
+applies only when the coding is absent.
+
+**Keep the old behavior:** not possible — serving a coding the client
+refused is the defect.
+
+**Verify:** `GET` an asset with `Accept-Encoding: br;q=0, *`; the response
+is not the Brotli variant.
+
+**Why:** Clients could be served a representation they explicitly refused
+(WR-11).
+
+**Decision:** 1. Correctness fix — yes. 2. No addition preserves the old
+first-match result — yes. 3. No edit needed — yes. 4. Tried on this
+repository's asset tests — yes.
+
+## kardio-cli-conditional-etag
+
+**Changed:** Asset conditional headers are judged once, against the
+advertised content-hash etag. `If-Match` carrying that etag now passes
+instead of failing with 412 from a second check. `If-Range` carrying it
+now yields 206 instead of a full 200.
+
+**Search:** nothing in your code. Clients send the headers, usually from a
+cache that stored our advertised etag.
+
+**Before:** the file-open check re-judged the same headers against the
+file's own etag, which clients never saw.
+
+**After:** the asset check is the only judgement; the clone handed to the
+file layer carries no conditional headers.
+
+**Keep the old behavior:** not possible — the second judgement contradicted
+the advertised etag.
+
+**Verify:** `GET` an asset with `If-Match` set to its advertised `ETag`;
+the status is 200, not 412. With `Range` and `If-Range` set to the same
+etag, the status is 206.
+
+**Why:** Two validators disagreed about one advertised etag (WR-18).
+
+**Decision:** 1. Correctness fix — yes. 2. No addition reconciles two
+judgements — yes. 3. No edit needed — yes. 4. Tried on this repository's
+asset tests — yes.
+
+## kardio-cli-pending-upgrade-cleanup
+
+**Changed:** When a connection closes, its staged WebSocket upgrade is
+discarded. Broken handshakes no longer fill the 256-entry pending registry
+forever; new upgrades are accepted again once dead entries are gone.
+
+**Search:** nothing in your code.
+
+**Before:** a staged upgrade stayed pending after its connection died, and
+the 256 cap then refused every later upgrade.
+
+**After:** the exchange close hook removes the staged entry for that
+connection.
+
+**Keep the old behavior:** not possible — a dead entry has no connection to
+adopt.
+
+**Verify:** stage an upgrade, close its connection without adopting, then
+stage again; the new upgrade is accepted.
+
+**Why:** Broken handshakes permanently exhausted upgrade capacity (WR-16).
+
+**Decision:** 1. Correctness fix — yes. 2. No addition frees dead entries —
+yes. 3. No edit needed — yes. 4. Tried on this repository's realtime tests
+— yes.
 
 ## Changed without a break
 
