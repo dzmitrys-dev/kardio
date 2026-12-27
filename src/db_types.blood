@@ -1,0 +1,364 @@
+namespace kardio
+
+// Typed wrapper types for UUID, timestamp, decimal and JSON model
+// fields (MOD-01 / D-05). Each wrapper is a refined `str`: direct
+// construction traps on invalid input, and every parse boundary
+// returns `ValidationError` with the exact field and a stable
+// `kardio::validation::*` code instead of trapping (MOD-02).
+//
+// SQL encoding fallback (probed 2026-12-27): `sql.Val`,
+// `sql.ToVal` and `sql.FromVal` are not bound in this package
+// (no `sql` dependency in `package.blood`; `blood check` rejects
+// `sql.Val` as unbound), so no custom `ToVal`/`FromVal` impls are
+// possible here. Encode/decode helpers instead produce and consume
+// the `Text` payload (`str`) and the `Ext` payload (`Vec<u8>`,
+// JSON) that a `sql.Val` would carry, via the local `DbVal`
+// mirror below. Dialect mapping is expressed only as this
+// encode/decode behaviour, never as two wrapper types.
+
+priv fn is_hex_digit(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8) || (b >= 65u8 && b <= 70u8)
+}
+
+priv fn is_uuid_format(s: str) -> bool {
+    if s.len() != 36u64 {
+        return false
+    }
+    for i in 0..36u64 {
+        let b: u8 = s.byte(i)
+        if i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64 {
+            if b != 45u8 {
+                return false
+            }
+        } else if !is_hex_digit(b) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn digit_at(s: str, i: u64) -> u64 {
+    (s.byte(i) - 48u8).to_u64()
+}
+
+priv fn days_in_month(year: u64, month: u64) -> u64 {
+    if month == 2u64 {
+        let leap: bool = year % 4u64 == 0u64 && (year % 100u64 != 0u64 || year % 400u64 == 0u64)
+        if leap { 29u64 } else { 28u64 }
+    } else if month == 4u64 || month == 6u64 || month == 9u64 || month == 11u64 {
+        30u64
+    } else {
+        31u64
+    }
+}
+
+/// `YYYY-MM-DDTHH:MM:SSZ` only: the canonical UTC form, so lexical
+/// order equals instant order.
+priv fn is_timestamp_format(s: str) -> bool {
+    if s.len() != 20u64 {
+        return false
+    }
+    if s.byte(4) != 45u8 || s.byte(7) != 45u8 || s.byte(10) != 84u8 || s.byte(13) != 58u8 || s.byte(16) != 58u8 || s.byte(19) != 90u8 {
+        return false
+    }
+    for i in 0..20u64 {
+        if i == 4u64 || i == 7u64 || i == 10u64 || i == 13u64 || i == 16u64 || i == 19u64 {
+            continue
+        }
+        let b: u8 = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+    }
+    let year: u64 = digit_at(s, 0) * 1000u64 + digit_at(s, 1) * 100u64 + digit_at(s, 2) * 10u64 + digit_at(s, 3)
+    let month: u64 = digit_at(s, 5) * 10u64 + digit_at(s, 6)
+    let day: u64 = digit_at(s, 8) * 10u64 + digit_at(s, 9)
+    let hour: u64 = digit_at(s, 11) * 10u64 + digit_at(s, 12)
+    let minute: u64 = digit_at(s, 14) * 10u64 + digit_at(s, 15)
+    let second: u64 = digit_at(s, 17) * 10u64 + digit_at(s, 18)
+    if year == 0u64 || month < 1u64 || month > 12u64 || day < 1u64 || day > days_in_month(year, month) || hour > 23u64 || minute > 59u64 || second > 59u64 {
+        return false
+    }
+    true
+}
+
+/// Decimal syntax: optional `-`, digits, optional `.` with digits.
+/// Rejects exponents, `+`, spaces, `1.`, `.` alone and `-` alone.
+priv fn is_decimal_format(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let start: u64 = if s.byte(0) == 45u8 { 1u64 } else { 0u64 }
+    if start >= s.len() {
+        return false
+    }
+    let seen_digit: bool = false
+    let seen_dot: bool = false
+    let after_dot_digit: bool = false
+    for i in start..s.len() {
+        let b: u8 = s.byte(i)
+        if b >= 48u8 && b <= 57u8 {
+            seen_digit = true
+            if seen_dot {
+                after_dot_digit = true
+            }
+        } else if b == 46u8 && !seen_dot {
+            seen_dot = true
+        } else {
+            return false
+        }
+    }
+    seen_digit && (!seen_dot || after_dot_digit)
+}
+
+priv fn normalize_decimal(s: str) -> str {
+    let negative: bool = s.byte(0) == 45u8
+    let start: u64 = if negative { 1u64 } else { 0u64 }
+    let dot: u64 = try {
+        s.find(".")?
+    } catch {
+        std.NotFound { .. } => s.len(),
+    }
+    let int_end: u64 = if dot < s.len() { dot } else { s.len() }
+    let int_part: str = s[start..int_end].clone()
+    while int_part.len() > 1u64 && int_part.byte(0) == 48u8 {
+        int_part = int_part[1u64..].clone()
+    }
+    if int_part.is_empty() {
+        int_part = "0"
+    }
+    let frac_part: str = ""
+    if dot < s.len() {
+        frac_part = s[dot + 1u64..].clone()
+        while !frac_part.is_empty() && frac_part.byte(frac_part.len() - 1u64) == 48u8 {
+            frac_part = frac_part[..frac_part.len() - 1u64].clone()
+        }
+    }
+    let out: str = ""
+    if negative && !(int_part == "0" && frac_part.is_empty()) {
+        out.push("-")
+    }
+    out.push(int_part)
+    if !frac_part.is_empty() {
+        out.push(".")
+        out.push(frac_part)
+    }
+    out
+}
+
+priv fn is_valid_json(s: str) -> bool {
+    let result: Result<std.json.Value, std.json.Bad> = try std.json.decode_value_bytes(std.bytes.of_str(s), std.json.MAX_DEPTH)
+    match result {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+// JSON validation needs `std.json.decode_value_bytes`, which fails
+// and is therefore not a total `where` predicate; `JsonValue` is a
+// checked struct whose only construction in this file is
+// `parse_json` (which validates through `is_valid_json`).
+@derive(Show, Eq)
+pub struct JsonValue {
+    pub text: str,
+}
+
+/// A UUID in the canonical 36-character hyphenated form.
+/// Direct construction traps on a non-canonical value.
+pub type Uuid = str where is_uuid_format(self)
+
+/// A timestamp in the canonical `YYYY-MM-DDTHH:MM:SSZ` UTC form.
+/// Direct construction traps on an invalid value.
+pub type Timestamp = str where is_timestamp_format(self)
+
+/// A decimal number in canonical form (no leading zeros, no
+/// trailing fraction zeros; `1.0` and `1.00` both encode as `1`).
+/// Direct construction traps on invalid syntax.
+pub type Decimal = str where is_decimal_format(self)
+
+pub fn parse_uuid(move raw: str) -> Uuid fails { ValidationError } {
+    if is_uuid_format(raw) {
+        Uuid(raw)
+    } else {
+        fail ValidationError {
+            field: "uuid",
+            code: "kardio::validation::invalid_uuid",
+            message: "must be a 36-character hyphenated UUID",
+        }
+    }
+}
+
+pub fn parse_timestamp(move raw: str) -> Timestamp fails { ValidationError } {
+    if is_timestamp_format(raw) {
+        Timestamp(raw)
+    } else {
+        fail ValidationError {
+            field: "timestamp",
+            code: "kardio::validation::invalid_timestamp",
+            message: "must be YYYY-MM-DDTHH:MM:SSZ",
+        }
+    }
+}
+
+pub fn parse_decimal(move raw: str) -> Decimal fails { ValidationError } {
+    if !is_decimal_format(raw) {
+        fail ValidationError {
+            field: "decimal",
+            code: "kardio::validation::invalid_decimal",
+            message: "must be a decimal number",
+        }
+    }
+    let normalized: str = normalize_decimal(raw)
+    let parsed: (f64, bool) = try {
+        (std.num.parse_f64(normalized)?, true)
+    } catch {
+        std.Malformed { .. } => (0.0, false),
+    }
+    if !parsed.1 || !std.f64.is_finite(parsed.0) {
+        fail ValidationError {
+            field: "decimal",
+            code: "kardio::validation::invalid_decimal",
+            message: "must be a finite decimal number",
+        }
+    }
+    Decimal(normalized)
+}
+
+pub fn parse_json(move raw: str) -> JsonValue fails { ValidationError } {
+    if is_valid_json(raw) {
+        JsonValue { text: raw }
+    } else {
+        fail ValidationError {
+            field: "json",
+            code: "kardio::validation::invalid_json",
+            message: "must be valid JSON",
+        }
+    }
+}
+
+/// Local mirror of `sql.Val`'s `Text`/`Ext` payloads, used because
+/// `sql.Val` is not bound in this package (see the module note).
+/// `Text` carries the canonical `str`; `Ext` carries raw bytes
+/// (JSON) with a tag and a `binary` flag.
+pub enum DbVal {
+    Text(str)
+    Ext { tag: u32, binary: bool, bytes: Vec<u8> }
+}
+
+pub fn uuid_encode(value: Uuid) -> str {
+    value.clone()
+}
+
+pub fn uuid_decode(move text: str) -> Uuid fails { ValidationError } {
+    parse_uuid(move text)?
+}
+
+pub fn timestamp_encode(value: Timestamp) -> str {
+    value.clone()
+}
+
+pub fn timestamp_decode(move text: str) -> Timestamp fails { ValidationError } {
+    parse_timestamp(move text)?
+}
+
+pub fn decimal_encode(value: Decimal) -> str {
+    value.clone()
+}
+
+pub fn decimal_decode(move text: str) -> Decimal fails { ValidationError } {
+    parse_decimal(move text)?
+}
+
+pub fn json_encode(value: JsonValue) -> str {
+    value.text.clone()
+}
+
+pub fn json_decode(move text: str) -> JsonValue fails { ValidationError } {
+    parse_json(move text)?
+}
+
+pub fn json_encode_bytes(value: JsonValue) -> Vec<u8> {
+    std.bytes.of_str(value.text)
+}
+
+pub fn json_decode_bytes(bytes: [u8]) -> JsonValue fails { ValidationError } {
+    let result: Result<std.json.Value, std.json.Bad> = try std.json.decode_value_bytes(bytes, std.json.MAX_DEPTH)
+    match result {
+        .Ok(_) => {
+            let text: (str, bool) = try {
+                (std.text.from_utf8_slice(bytes)?, true)
+            } catch {
+                std.Malformed { .. } => ("", false),
+            }
+            if !text.1 {
+                fail ValidationError {
+                    field: "json",
+                    code: "kardio::validation::invalid_json",
+                    message: "must be valid JSON",
+                }
+            }
+            JsonValue { text: text.0 }
+        },
+        .Err(_) => fail ValidationError {
+            field: "json",
+            code: "kardio::validation::invalid_json",
+            message: "must be valid JSON",
+        },
+    }
+}
+
+pub fn uuid_to_db_val(value: Uuid) -> DbVal {
+    .Text(value.clone())
+}
+
+pub fn uuid_from_db_val(move value: DbVal) -> Uuid fails { ValidationError } {
+    match value {
+        .Text(text) => parse_uuid(move text)?,
+        .Ext { .. } => fail ValidationError {
+            field: "uuid",
+            code: "kardio::validation::invalid_uuid",
+            message: "must be a 36-character hyphenated UUID",
+        },
+    }
+}
+
+pub fn timestamp_to_db_val(value: Timestamp) -> DbVal {
+    .Text(value.clone())
+}
+
+pub fn timestamp_from_db_val(move value: DbVal) -> Timestamp fails { ValidationError } {
+    match value {
+        .Text(text) => parse_timestamp(move text)?,
+        .Ext { .. } => fail ValidationError {
+            field: "timestamp",
+            code: "kardio::validation::invalid_timestamp",
+            message: "must be YYYY-MM-DDTHH:MM:SSZ",
+        },
+    }
+}
+
+pub fn decimal_to_db_val(value: Decimal) -> DbVal {
+    .Text(value.clone())
+}
+
+pub fn decimal_from_db_val(move value: DbVal) -> Decimal fails { ValidationError } {
+    match value {
+        .Text(text) => parse_decimal(move text)?,
+        .Ext { .. } => fail ValidationError {
+            field: "decimal",
+            code: "kardio::validation::invalid_decimal",
+            message: "must be a decimal number",
+        },
+    }
+}
+
+pub fn json_to_db_val(value: JsonValue) -> DbVal {
+    .Ext { tag: 1u32, binary: false, bytes: json_encode_bytes(value) }
+}
+
+pub fn json_from_db_val(move value: DbVal) -> JsonValue fails { ValidationError } {
+    match value {
+        .Text(text) => parse_json(move text)?,
+        .Ext { bytes, .. } => json_decode_bytes(bytes)?,
+    }
+}

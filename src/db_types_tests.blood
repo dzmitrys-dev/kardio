@@ -1,0 +1,120 @@
+namespace kardio
+
+test "parse_uuid accepts the canonical form" {
+    let id = parse_uuid(move "550e8400-e29b-41d4-a716-446655440000")?
+    assert id == "550e8400-e29b-41d4-a716-446655440000"
+    assert uuid_encode(id) == "550e8400-e29b-41d4-a716-446655440000"
+    assert uuid_decode(move uuid_encode(id))? == id
+    assert uuid_from_db_val(uuid_to_db_val(id))? == id
+}
+
+test "parse_uuid rejects empty, short and non-hex input with the exact field and code" {
+    let empty = try parse_uuid(move "")
+    match empty {
+        .Ok(_) => assert false,
+        .Err(err) => {
+            assert err.field == "uuid"
+            assert err.code == "kardio::validation::invalid_uuid"
+        },
+    }
+    assert (try parse_uuid(move "550e8400-e29b-41d4-a716")).is_err()
+    assert (try parse_uuid(move "550e8400-e29b-41d4-a716-44665544000g")).is_err()
+    assert (try parse_uuid(move "550e8400e29b41d4a716446655440000")).is_err()
+}
+
+test "parse_timestamp accepts the canonical UTC form" {
+    let ts = parse_timestamp(move "2026-12-27T10:30:00Z")?
+    assert ts == "2026-12-27T10:30:00Z"
+    assert timestamp_decode(move timestamp_encode(ts))? == ts
+    assert timestamp_from_db_val(timestamp_to_db_val(ts))? == ts
+    let earlier = parse_timestamp(move "2026-12-27T10:29:59Z")?
+    assert earlier < ts
+}
+
+test "parse_timestamp rejects bad months, days and empty input" {
+    assert (try parse_timestamp(move "")).is_err()
+    assert (try parse_timestamp(move "2026-13-01T10:00:00Z")).is_err()
+    assert (try parse_timestamp(move "2026-02-30T10:00:00Z")).is_err()
+    assert (try parse_timestamp(move "2026-12-27 10:00:00")).is_err()
+    assert (try parse_timestamp(move "2026-12-27T25:00:00Z")).is_err()
+    let rejected = try parse_timestamp(move "2026-02-30T10:00:00Z")
+    match rejected {
+        .Ok(_) => assert false,
+        .Err(err) => {
+            assert err.field == "timestamp"
+            assert err.code == "kardio::validation::invalid_timestamp"
+        },
+    }
+}
+
+test "parse_decimal accepts and canonicalizes numeric input" {
+    let d = parse_decimal(move "12.50")?
+    assert d == "12.5"
+    assert decimal_decode(move decimal_encode(d))? == d
+    assert decimal_from_db_val(decimal_to_db_val(d))? == d
+    assert parse_decimal(move "001.0")? == "1"
+    assert parse_decimal(move "-0.00")? == "0"
+    assert parse_decimal(move ".5")? == "0.5"
+    assert parse_decimal(move "1.0")? == parse_decimal(move "1.00")?
+    assert decimal_encode(parse_decimal(move "1.0")?) == decimal_encode(parse_decimal(move "1.00")?)
+}
+
+test "parse_decimal rejects empty, non-numeric and overflowing input" {
+    assert (try parse_decimal(move "")).is_err()
+    assert (try parse_decimal(move "abc")).is_err()
+    assert (try parse_decimal(move "1.")).is_err()
+    assert (try parse_decimal(move "1e999")).is_err()
+    assert (try parse_decimal(move "-")).is_err()
+    let rejected = try parse_decimal(move "abc")
+    match rejected {
+        .Ok(_) => assert false,
+        .Err(err) => {
+            assert err.field == "decimal"
+            assert err.code == "kardio::validation::invalid_decimal"
+        },
+    }
+}
+
+test "parse_json accepts objects, arrays and scalars" {
+    let j = parse_json(move "{\"id\": 1, \"tags\": [\"a\", true, null]}")?
+    assert j.text == "{\"id\": 1, \"tags\": [\"a\", true, null]}"
+    assert json_decode(move json_encode(j))?.text == j.text
+    assert json_from_db_val(json_to_db_val(j))?.text == j.text
+    assert json_decode_bytes(json_encode_bytes(j))?.text == j.text
+    assert parse_json(move "{}")?.text == "{}"
+    assert parse_json(move "42")?.text == "42"
+}
+
+test "parse_json rejects empty and malformed input" {
+    assert (try parse_json(move "")).is_err()
+    assert (try parse_json(move "{")).is_err()
+    assert (try parse_json(move "{\"a\": }")).is_err()
+    assert (try parse_json(move "not json")).is_err()
+    let rejected = try parse_json(move "{")
+    match rejected {
+        .Ok(_) => assert false,
+        .Err(err) => {
+            assert err.field == "json"
+            assert err.code == "kardio::validation::invalid_json"
+        },
+    }
+}
+
+test "db_val round-trips reject the wrong payload kind" {
+    let wrong = try uuid_from_db_val(.Ext { tag: 1u32, binary: false, bytes: [] })
+    match wrong {
+        .Ok(_) => assert false,
+        .Err(err) => {
+            assert err.field == "uuid"
+            assert err.code == "kardio::validation::invalid_uuid"
+        },
+    }
+}
+
+test "wrapper parse boundaries are pure and repeatable" {
+    let first = parse_decimal(move "2.50")?
+    let second = parse_decimal(move "2.50")?
+    assert first == second
+    assert (try parse_decimal(move "bad")).is_err()
+    assert parse_decimal(move "2.50")? == first
+}

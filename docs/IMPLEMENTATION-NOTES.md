@@ -49,6 +49,36 @@ how the seed works around gaps. Kardio, its templates, CI and fixtures target Bl
   `applied:false`, `files:[]`. `blood --frozen` now means `--locked` + `--offline` with caching;
   use `--read-only-store` for a read-only store.
 
+## Phase 3 Wave 0: multi-error validation and wrapper types (Plan 03-01)
+
+- **Decision (Task 1, `aggregate-struct`):** `ValidationError { field, code, message }`
+  stays the one-field error unit; `ValidationErrors { errors: Vec<ValidationError> }`
+  aggregates in declared field order. Parse boundaries return a single
+  `ValidationError`; generated operations fail with `ValidationErrors`;
+  Phase 2 catch arms iterate `errors` for the 422 problem body.
+  `ValidationError.code` defaults to `kardio::validation::unknown` and
+  `DbError.kind` defaults to `db_error` so existing literals keep compiling;
+  parse boundaries and constraint mapping set the exact code/kind.
+- **`ToVal`/`FromVal` probe (2026-12-27, `blood 0.0.25`):** not permitted
+  for Kardio wrappers in this package. `package.blood` has no `sql`
+  dependency, so `sql.Val`/`sql.ToVal`/`sql.FromVal` are unbound
+  (`blood check` rejects `sql.Val` as unbound). No custom `ToVal`/`FromVal`
+  impls are therefore possible here; `src/db_types.blood` implements the
+  fallback: encode/decode helpers producing and consuming the `Text`
+  payload (`str`) and the `Ext` payload (`Vec<u8>`, JSON) that a `sql.Val`
+  would carry, via the local `DbVal` mirror. `Uuid`, `Timestamp`,
+  `Decimal` and `JsonValue` are dialect-neutral; dialect mapping is
+  encode/decode behaviour only. Adding a `sql` dependency (and `ToVal`/
+  `FromVal` impls on top of it) is a later-plan decision, not done here.
+- **Wrapper parse boundaries:** `parse_uuid`/`parse_timestamp`/
+  `parse_decimal`/`parse_json` return the wrapper or fail `ValidationError`
+  with the exact field and a stable `kardio::validation::*` code.
+  `Uuid` is the canonical 36-character hyphenated form; `Timestamp` is
+  `YYYY-MM-DDTHH:MM:SSZ` (lexical order equals instant order); `Decimal`
+  canonicalises (`1.0` and `1.00` encode as `1`); `JsonValue` validates
+  through `std.json.decode_value_bytes`. Direct construction of the
+  refined wrappers traps on invalid input.
+
 ## Supported today (used by the seed)
 
 - **Refinement types** — `type Email = str where <pure total bool>`; construction traps on violation.
