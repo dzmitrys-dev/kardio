@@ -69,7 +69,9 @@ pub fn default_realtime_config() -> RealtimeConfig {
 }
 
 /// Maps `[server.limits]` WebSocket caps and heartbeat into realtime config.
-/// Explicit `0` values pass through literally (heartbeat `0` disables pings).
+/// Explicit `0` values pass through literally; the decoder/queue layer treats
+/// frame/message/queue cap `0` as unbounded (D-19 zero contract) and heartbeat
+/// `0` disables pings.
 pub fn realtime_config_from_limits(limits: ServerLimits) -> RealtimeConfig {
     RealtimeConfig {
         max_frame_bytes: limits.ws_max_frame_bytes,
@@ -431,6 +433,24 @@ pub fn realtime_frame_decoder_with_buffer(config: RealtimeConfig, move initial: 
     dec
 }
 
+/// Decoder cap check with the D-19 zero contract: cap `0` means
+/// unbounded/disabled, never an immediate-all-rejected literal cap (mirrors
+/// the `max_queue_bytes > 0u64 &&` guard in `rt_append_outbound`).
+priv fn rt_cap_exceeded(size: u64, cap: u64) -> bool {
+    cap > 0u64 && size > cap
+}
+
+/// Projected fragmented-message size check: the addition is only evaluated
+/// against a positive cap, so a zero (unbounded) cap cannot overflow-trap.
+priv fn rt_projected_exceeds(base: u64, add: u64, cap: u64) -> bool {
+    cap > 0u64 && base + add > cap
+}
+
+/// Frame cap handed to the `pkg/http` frame decoder: `0` maps to unbounded.
+priv fn rt_frame_cap(cap: u64) -> u64 {
+    if cap == 0u64 { std.u64.MAX } else { cap }
+}
+
 priv fn rt_consume_prefix(buf: Vec<u8>, consumed: u64) -> Vec<u8> {
     let out: Vec<u8> = []
     if consumed >= buf.len() {
@@ -460,10 +480,10 @@ pub fn realtime_decoder_feed(mut dec: RealtimeFrameDecoder, bytes: [u8]) -> Fram
             break
         }
         // Guard against an endless incomplete header/payload buffer.
-        let peek: http.WsDecoded = http.ws_decode_frame(dec.buffer.view_of(), dec.max_frame_bytes)
+        let peek: http.WsDecoded = http.ws_decode_frame(dec.buffer.view_of(), rt_frame_cap(dec.max_frame_bytes))
         match peek {
             http.WsDecoded.Incomplete => {
-                if dec.buffer.len() > dec.max_frame_bytes + 14u64 {
+                if dec.max_frame_bytes > 0u64 && dec.buffer.len() > dec.max_frame_bytes + 14u64 {
                     return FrameDecodeBatch {
                         messages,
                         violation: Option.Some(FrameViolation.FrameTooLarge),
@@ -518,8 +538,7 @@ pub fn realtime_decoder_feed(mut dec: RealtimeFrameDecoder, bytes: [u8]) -> Fram
                         },
                         .Some(_) => (),
                     }
-                    let projected: u64 = dec.fragments.len() + payload.len()
-                    if projected > dec.max_message_bytes {
+                    if rt_projected_exceeds(dec.fragments.len(), payload.len(), dec.max_message_bytes) {
                         return FrameDecodeBatch {
                             messages,
                             violation: Option.Some(FrameViolation.MessageTooLarge),
@@ -564,7 +583,7 @@ pub fn realtime_decoder_feed(mut dec: RealtimeFrameDecoder, bytes: [u8]) -> Fram
                         .None => (),
                     }
                     if fin {
-                        if payload.len() > dec.max_message_bytes {
+                        if rt_cap_exceeded(payload.len(), dec.max_message_bytes) {
                             return FrameDecodeBatch {
                                 messages,
                                 violation: Option.Some(FrameViolation.MessageTooLarge),
@@ -587,8 +606,7 @@ pub fn realtime_decoder_feed(mut dec: RealtimeFrameDecoder, bytes: [u8]) -> Fram
                             messages.push(RealtimeMessage.Binary { data: payload })
                         }
                     } else {
-                        let projected: u64 = payload.len()
-                        if projected > dec.max_message_bytes {
+                        if rt_cap_exceeded(payload.len(), dec.max_message_bytes) {
                             return FrameDecodeBatch {
                                 messages,
                                 violation: Option.Some(FrameViolation.MessageTooLarge),
