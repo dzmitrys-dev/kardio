@@ -900,6 +900,42 @@ test "worker spool cleanup isolation identical ids remove only own file" {
     }
 }
 
+test "configured exchange spool token cleanup removes only own file" {
+    provide { Crypto.Memory, std.sys.MemFs } {
+        // Exercises the exact helper the ConfiguredSpooling on_close hooks
+        // call: begin registers the token, cleanup removes only that path.
+        let tokens: std.sync.Mutex<SpoolTokenState> = new_spool_token_state()
+        let tok_own: u64 = spool_token_begin(tokens, 55u64, 9u64)
+        let tok_other: u64 = spool_token_begin(tokens, 55u64, 10u64)
+        let own_path: str = spool_path_for("spool", tok_own, 55u64, 9u64)
+        let other_path: str = spool_path_for("spool", tok_other, 55u64, 10u64)
+        assert own_path != other_path
+        let own_store: BodyStore = match ut_spool_store(BodyPlan.Spool { max_bytes: 64u64 }, std.bytes.of_str("own"), 64u64, "spool", spool_file_name(tok_own, 55u64, 9u64)) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; BodyStore.Memory { bytes: [] } }
+        }
+        let other_store: BodyStore = match ut_spool_store(BodyPlan.Spool { max_bytes: 64u64 }, std.bytes.of_str("other"), 64u64, "spool", spool_file_name(tok_other, 55u64, 10u64)) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; BodyStore.Memory { bytes: [] } }
+        }
+        assert ut_exists(own_path)
+        assert ut_exists(other_path)
+        spool_token_cleanup(tokens, "spool", 55u64, 9u64)
+        assert !ut_exists(own_path)
+        assert ut_exists(other_path)
+        let kept: Vec<u8> = match ut_read_store(other_store) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; [] }
+        }
+        assert kept == std.bytes.of_str("other")
+        spool_token_cleanup(tokens, "spool", 55u64, 10u64)
+        assert !ut_exists(other_path)
+        BodyStore.cleanup(own_store)
+        let inner: SpoolTokenState = std.sync.Mutex.into_inner(move tokens)
+        assert inner.last == tok_other
+    }
+}
+
 test "spool token counter seeded from crypto distinct and monotonic" {
     provide { Crypto.Memory } {
         let tokens: std.sync.Mutex<SpoolTokenState> = new_spool_token_state()
