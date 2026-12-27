@@ -424,6 +424,7 @@ priv layer StSseRoutes: Routes {
         [
             RouteSpec { id: 1u64, method: "GET", kind: RouteKind.Sse, path: "/orders/:id/events", pattern: "/orders/{id}/events", handler: "order_events", middleware: [], limits: RouteLimits {} },
             RouteSpec { id: 2u64, method: "GET", kind: RouteKind.Sse, path: "/empty/events", pattern: "/empty/events", handler: "empty_events", middleware: [], limits: RouteLimits {} },
+            RouteSpec { id: 3u64, method: "GET", kind: RouteKind.Sse, path: "/guarded/events", pattern: "/guarded/events", handler: "guarded_events", middleware: ["guard"], limits: RouteLimits {} },
         ]
     }
 
@@ -437,6 +438,10 @@ priv layer StSseRoutes: Routes {
             2u64 => {
                 let empty: Sse<StEvent> = Sse.empty()
                 sse_outcome(move empty)
+            },
+            3u64 => {
+                let next: Next = Next.from_advance(st_guarded_terminal)
+                st_guarded_mw(req, next)
             },
             _ => HttpOutcome.Reply(Response.problem(404u16, "not_found", "Not Found", "route not found")),
         }
@@ -477,6 +482,19 @@ priv fn st_allow_chain(req: view Request, mut slot: HttpOutcome) {
 priv fn st_deny_chain(req: view Request, mut slot: HttpOutcome) {
     let next: Next = Next.from_advance(st_allow_terminal)
     slot = st_deny_mw(req, next)
+}
+
+priv fn st_guarded_mw(req: Request, next: Next) -> HttpOutcome {
+    match req.header("X-Deny") {
+        .Some(_) => HttpOutcome.Reply(Response.problem(403u16, "forbidden", "Forbidden", "denied by middleware")),
+        .None => next.run(req),
+    }
+}
+
+priv fn st_guarded_terminal(req: view Request, mut slot: HttpOutcome) {
+    let _ = req
+    let base: Sse<StEvent> = Sse.subscribe(st_topic("guarded/events"), SseFilter.all())
+    slot = sse_outcome(move base)
 }
 
 test "sse handshake middleware runs once rejects before open and allows descriptor" {
@@ -578,5 +596,37 @@ test "sse empty descriptor route is valid and opens with no subscription" {
         let batch: SseDrainBatch = SseRuntime.adapter_drain(0u64)
         assert batch.deliveries.is_empty()
         assert Hub.subscription_total() == 0u64
+    }
+}
+
+test "sse guarded stream route rejects before open and delivers broadcast after middleware" {
+    provide {
+        StSseRoutes,
+        SessionStore.Memory,
+        Crypto.Memory,
+        Security.Default,
+        Telemetry.Memory,
+        Health.Memory,
+        Hub.Memory,
+        SseRuntime.Memory(default_sse_runtime_config()),
+        Http.Memory.Sse(default_server_limits()),
+        std.sys.Clock.Fixed,
+    } {
+        let denied: TestResponse = Http.call("GET", "/guarded/events", [("X-Deny", "1")], b"")
+        assert denied.status == 403u16
+        assert SseRuntime.active_count() == 0u64
+        assert Hub.subscription_total() == 0u64
+        let allowed: TestResponse = Http.call("GET", "/guarded/events", [], b"")
+        assert allowed.status == 200u16
+        assert SseRuntime.active_count() == 1u64
+        let topic: Topic = st_topic("guarded/events")
+        assert Hub.subscription_count(topic) == 1u64
+        assert Hub.broadcast_message(topic, hub_message_event("ping", st_bytes("ok")))? == 1u64
+        let batch: SseDrainBatch = SseRuntime.adapter_drain(0u64)
+        assert batch.deliveries.len() == 1u64
+        assert batch.deliveries[0].frame.event == "ping"
+        assert sse_encode_frame(batch.deliveries[0].frame) == "event: ping\ndata: ok\n\n"
+        assert SseRuntime.close_connection(batch.deliveries[0].connection)
+        assert Hub.subscription_count(topic) == 0u64
     }
 }
