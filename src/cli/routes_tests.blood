@@ -27,6 +27,8 @@ priv struct RtRoute {
     pub path: str,
     pub handler: str,
     pub file: str,
+    pub builtin: bool,
+    pub route_kind: str,
     pub input_type: Option<str>,
     pub output_type: Option<str>,
     pub needs: Vec<str>,
@@ -44,6 +46,9 @@ priv struct RtChannel {
     pub file: str,
     pub route_kind: str,
     pub event_type: Option<str>,
+    pub state_type: Option<str>,
+    pub client_event_type: Option<str>,
+    pub server_event_type: Option<str>,
     pub topic: Option<str>,
     pub needs: Vec<str>,
     pub fails: Vec<str>,
@@ -192,11 +197,13 @@ test "generated fullstack routes carry mode and exact shape" {
         assert result.app.profile == "dev"
         assert result.app.mode == "fullstack"
         assert rt_conforms(result)
-        assert result.routes.len() == 2
+        assert result.routes.len() == 4
         assert result.routes[0].method == "GET"
         assert result.routes[0].path == "/"
         assert result.routes[0].handler == "index"
         assert result.routes[0].file == "app/routes.blood"
+        assert !result.routes[0].builtin
+        assert result.routes[0].route_kind == "reply"
         assert result.routes[0].input_type.is_none()
         assert result.routes[0].output_type == .Some("str")
         assert result.routes[0].needs.is_empty()
@@ -207,6 +214,22 @@ test "generated fullstack routes carry mode and exact shape" {
         assert result.routes[1].handler == "health"
         assert result.routes[1].output_type == .Some("app.Health")
         assert result.routes[1].mode == "fullstack"
+        assert !result.routes[1].builtin
+        assert result.routes[1].route_kind == "reply"
+        assert result.routes[2].path == "/health/live"
+        assert result.routes[2].handler == "health_live"
+        assert result.routes[2].file == "kardio"
+        assert result.routes[2].builtin
+        assert result.routes[2].route_kind == "reply"
+        assert result.routes[2].needs.is_empty()
+        assert result.routes[2].fails.is_empty()
+        assert result.routes[2].middleware.is_empty()
+        assert result.routes[2].mode == "fullstack"
+        assert result.routes[3].path == "/health/ready"
+        assert result.routes[3].handler == "health_ready"
+        assert result.routes[3].builtin
+        assert result.routes[3].route_kind == "reply"
+        assert result.routes[3].mode == "fullstack"
         assert result.channels.is_empty()
         assert result.streams.is_empty()
         // temp dir cleaned by the deferred close above
@@ -223,9 +246,16 @@ test "api generated routes report api mode per route" {
         let cfg = load_config(root)?
         let result = build_routes_result(analyze_project(root, cfg)?)
         assert result.app.mode == "api"
-        assert result.routes.len() == 1
+        assert result.routes.len() == 3
         assert result.routes[0].path == "/health"
         assert result.routes[0].mode == "api"
+        assert !result.routes[0].builtin
+        assert result.routes[1].path == "/health/live"
+        assert result.routes[1].builtin
+        assert result.routes[1].route_kind == "reply"
+        assert result.routes[2].path == "/health/ready"
+        assert result.routes[2].builtin
+        assert result.routes[2].handler == "health_ready"
         assert result.channels.is_empty()
         assert result.streams.is_empty()
         assert rt_conforms(result)
@@ -242,17 +272,22 @@ test "fixture routes preserve nested declaration-order middleware and handler co
         let graph = analyze_project(root, cfg)?
         let result = build_routes_result(graph)
         assert rt_conforms(result)
-        assert result.routes.len() == 3
+        assert result.routes.len() == 5
         assert result.routes[0].path == "/"
         assert result.routes[1].path == "/health"
-        assert result.routes[2].path == "/invoices"
-        assert result.routes[2].method == "POST"
-        assert result.routes[2].middleware == ["auth"]
-        assert result.routes[2].input_type == .Some("app.Invoice")
-        assert result.routes[2].output_type == .Some("app.Invoice")
-        assert result.routes[2].needs == ["kardio.Db", "kardio.Queue"]
-        assert result.routes[2].fails == ["kardio.DbError", "kardio.QueueError"]
-        assert result.routes[2].mode == "fullstack"
+        assert result.routes[2].path == "/health/live"
+        assert result.routes[2].builtin
+        assert result.routes[3].path == "/health/ready"
+        assert result.routes[3].builtin
+        assert result.routes[4].path == "/invoices"
+        assert result.routes[4].method == "POST"
+        assert result.routes[4].middleware == ["auth"]
+        assert result.routes[4].input_type == .Some("app.Invoice")
+        assert result.routes[4].output_type == .Some("app.Invoice")
+        assert result.routes[4].needs == ["kardio.Db", "kardio.Queue"]
+        assert result.routes[4].fails == ["kardio.DbError", "kardio.QueueError"]
+        assert result.routes[4].mode == "fullstack"
+        assert result.routes[4].route_kind == "reply"
         let post = rt_route(graph.routes, "/invoices", "POST")
         assert post.middleware == ["auth"]
         assert result.channels.len() == 3
@@ -268,6 +303,9 @@ test "fixture routes preserve nested declaration-order middleware and handler co
         assert chat.client_event_type == .Some("app.channels.chat.ClientEvent")
         assert chat.needs == ["kardio.Hub"]
         assert result.channels[1].route_kind == "upgrade"
+        assert result.channels[1].state_type == .Some("app.channels.chat.State")
+        assert result.channels[1].client_event_type == .Some("app.channels.chat.ClientEvent")
+        assert result.channels[1].server_event_type == .Some("app.channels.chat.ServerEvent")
         assert result.channels[1].topic == .Some("chat_topic")
         assert result.channels[0].route_kind == "upgrade"
         assert result.channels[0].topic == .Some("alerts_topic")
@@ -444,15 +482,19 @@ test "routes json exposes group prefixes and resolved limits without route signa
         let cfg = load_config(root)?
         let result = build_routes_result(analyze_project(root, cfg)?)
         assert rt_conforms(result)
-        assert result.routes.len() == 1
-        assert result.routes[0].method == "POST"
-        assert result.routes[0].path == "/uploads/files"
-        assert result.routes[0].handler == "create_upload"
-        assert result.routes[0].input_type == .Some("app.Upload")
-        assert result.routes[0].output_type == .Some("app.Upload")
-        assert result.routes[0].limits.max_body == .Some(33554432)
-        assert result.routes[0].limits.body_plan == .Some("worker")
-        assert result.routes[0].limits.body_spool_bytes == .Some(2097152)
+        assert result.routes.len() == 3
+        assert result.routes[0].path == "/health/live"
+        assert result.routes[0].builtin
+        assert result.routes[1].path == "/health/ready"
+        assert result.routes[1].builtin
+        assert result.routes[2].method == "POST"
+        assert result.routes[2].path == "/uploads/files"
+        assert result.routes[2].handler == "create_upload"
+        assert result.routes[2].input_type == .Some("app.Upload")
+        assert result.routes[2].output_type == .Some("app.Upload")
+        assert result.routes[2].limits.max_body == .Some(33554432)
+        assert result.routes[2].limits.body_plan == .Some("worker")
+        assert result.routes[2].limits.body_spool_bytes == .Some(2097152)
         assert !routes_src.contains("fn create_upload")
         let encoded = std.json.encode(result)
         assert encoded.contains("\"body_plan\":\"worker\"")
@@ -475,7 +517,7 @@ test "handler params resolve in order and lower into typed dispatch" {
         rt_write(root, "app/actions/search.blood", "namespace app.actions\n\npub fn search(q: kardio.Query<app.SearchQuery>) -> app.SearchResult {\n    app.SearchResult { total: q.value.page }\n}\n")?
         let cfg = load_config(root)?
         let graph = analyze_project(root, cfg)?
-        assert graph.routes.len() == 3
+        assert graph.routes.len() == 5
         let scan = parse_route_file_lenient("app/routes.blood", routes_src)?
         let handlers = resolve_action_handlers(root, scan.routes, scan.channels, scan.streams)?
         assert handlers.len() == 3

@@ -54,8 +54,27 @@ Incremental, scope-aware check:
 
 - Blood type/ownership check (`blood check` under the hood);
 - route table validity (`app/routes.blood` is the only route table; DX-01 single-declaration entries,
-  `group`/`middleware` order, resolved handler contracts, built-in `/health/live`/`/health/ready`
-  reservation) and hub/channel stream declarations;
+  `group`/`middleware` order, route patterns, duplicates after group prefixing, resolved handler
+  contracts, route/group `limits` overrides (`kardio::route::invalid_limits`), built-in
+  `/health/live`/`/health/ready` reservation (`kardio::route::health_reserved`) and stream/channel
+  declarations);
+- middleware modules (`app/middleware/<name>.blood`) must resolve for every `middleware "<name>"`
+  block with `pub fn run(req: kardio.Request, next: kardio.Next) -> kardio.HttpOutcome` and explicit
+  `needs`/`fails` rows; missing or invalid modules and middleware blocks outside `app/routes.blood`
+  emit `kardio::middleware::missing` / `kardio::middleware::invalid_contract`;
+- channel modules (`app/channels/<name>.blood`) with `State`, `ClientEvent`/`ServerEvent` and
+  lifecycle functions; `[channels] mode = "realtime"` requires a bound
+  `tests/channels/<name>_model_tests.blood` companion (`kardio::channel::*` diagnostics);
+- typed Hub topics: literal keys passed to `kardio.topic_from_key` or `kardio.Hub` subscribe/broadcast
+  must match a declared channel/stream route-derived topic (`kardio::hub::unknown_topic`);
+  generated topic constructors and route-derived keys pass;
+- worker-reachable `needs`: handlers, streams, middleware and channel lifecycle functions may need
+  shareable services only — `kardio.Db`, `kardio.Queue`, `kardio.Hub`, `kardio.Crypto`,
+  `kardio.SessionStore`, `kardio.Telemetry`, `kardio.Health`, `std.sys.Clock`, `std.sys.Fs`,
+  `std.sys.Net`, `std.sys.Random`, `std.tasks.Tasks`, `shareable service` app declarations, or plain
+  app services whose layers use only `std.sync.Mutex`/`Shared`/`Atomic`/`Channel`/`Semaphore` state;
+  `std.sys.Env`, `std.sys.Process`, `sql.Db`, non-shareable or unknown services emit
+  `kardio::needs::not_shareable`;
 - SQL fragments, data-access style, and schema against `migrations/` (planned for Phases 3/5);
 - `needs` / `fails` contracts of handlers, jobs and models;
 - layout conventions (handlers in `app/actions/`, middleware in `app/middleware/`, channels in
@@ -138,8 +157,11 @@ Example:
 ### `kardio sync [--check] [--json]`
 
 Regenerates the machine-maintained sections of `SKILLS.md` from the project tree: mode, routes,
-models, services, views/channels, migration status, command cheatsheet. `--check` fails with exit `1`
-if the file would change. `kardio sync --json` output:
+models, services, views/channels, migration status, command cheatsheet. The `routes` block marks
+built-in health routes with `(builtin)` and lists channels/streams with their route kind and
+generated topic constructor; bytes outside `<!-- BEGIN/END GENERATED: ... -->` markers are
+preserved and blocks sort deterministically. `--check` fails with exit `1` if the file would
+change. `kardio sync --json` output:
 `{ schema_version, command: "sync", ok, updated: bool, path }`.
 On `--check` drift the result also carries optional `message` (`"SKILLS.md is out of date"`) and
 `hint` (`"Run kardio sync to regenerate the managed sections."`); both are omitted (`omit_empty`)
@@ -260,14 +282,45 @@ schema: [`../schemas/map.schema.json`](../schemas/map.schema.json). Human mode p
 The primary data is Kardio's own static analysis; `blood map --json` (outline/deps) is treated as
 optional supplementary compiler data and may be absent when `blood` fails.
 
+`map --json` is **schema-strict** against `schemas/map.schema.json` (version `"1"`, unchanged):
+it does not add `builtin`, `route_kind`, route `limits` or channel lifecycle fields. Routes and
+streams are sorted by `(path, method, handler)`; channels by `(path, handler)`; graph nodes by `id`
+and edges by `(from, to, kind)`; summary counts include the two built-in health routes
+(`GET /health/live` and `GET /health/ready`, listed as ordinary schema route objects with
+`file: "kardio"`), and `map` channels still omit `middleware`.
+
+Route/group `limits` override blocks (D-19) live in `app/routes.blood` next to route entries,
+never on route entries themselves:
+
+- `limits { key = value; ... }` applies to the enclosing root, `group` or `middleware` scope
+  (outer→inner, inner wins per key);
+- `limits <method> "<path>" { ... }`, `limits channel "<path>" { ... }` and
+  `limits stream "<path>" { ... }` target exactly one declaration and apply last in file order;
+- keys are `max_body`, `max_chunked_wire`, `body_buffer_bytes`, `body_spool_bytes`,
+  `body_plan` (`"buffer"` | `"spool"` | `"pipe"` | `"worker"`), `read_progress_ms` and `write_ms`
+  with non-negative integer values within their bounds; numeric `0` is passed through as explicitly
+  disabled; `body_plan = "spool"` requires a positive `body_spool_bytes` bound;
+- invalid keys/values, ambiguous or unmatched targeted blocks and missing Spool bounds emit
+  `kardio::route::invalid_limits` with a contract diff and a verified line-removal patch when
+  mechanical; valid overrides resolve into effective per-route metadata exposed by `routes --json`.
+
 ### `kardio routes [--json]`
 
 Lists routes, channels, and hub stream declarations as compiled: method/stream, path, handler,
-input/output type, `needs`, `fails`, mode metadata, and middleware. Under DX-01 every contract is
+input/output type, `needs`, `fails`, mode metadata, declaration-order middleware, resolved route
+kind, effective `limits` overrides and channel/stream topic metadata. Under DX-01 every contract is
 read once from the resolved handler module (`app/actions/<handler>.blood` or
 `app/channels/<handler>.blood`), never from a duplicated signature in `app/routes.blood`. Like
 `map` and `sync`, it is built from static analysis with `blood map --json` as optional
 supplementary data.
+
+Ordering is deterministic: routes (including built-in health routes and any user duplicates) sort
+by `(path, method, handler)`; channels/streams by `(path, handler)`. The formatted built-in health
+routes are always present as `GET /health/live` (`health_live`) and `GET /health/ready`
+(`health_ready`) with `builtin: true`, `route_kind: "reply"`, `file: "kardio"`, empty
+needs/fails/middleware and empty limits. A user declaration of either path is rejected by
+`kardio check` (`kardio::route::health_reserved`); analysis keeps both entries instead of silently
+merging them.
 
 `routes --json` shape (no JSON-schema file; documented here as the contract):
 
@@ -281,50 +334,110 @@ supplementary data.
     {
       "method": "GET",
       "path": "/health",
-      "handler": "app.health",
-      "file": "app/actions/health.blood",
-      "builtin": true,
+      "handler": "health",
+      "file": "app/routes.blood",
+      "builtin": false,
+      "route_kind": "reply",
       "input_type": null,
-      "output_type": "Health",
+      "output_type": "app.Health",
       "needs": [],
       "fails": [],
       "middleware": [],
+      "limits": {
+        "max_body": null,
+        "max_chunked_wire": null,
+        "body_buffer_bytes": null,
+        "body_spool_bytes": null,
+        "body_plan": null,
+        "read_progress_ms": null,
+        "write_ms": null
+      },
+      "mode": "fullstack"
+    },
+    {
+      "method": "GET",
+      "path": "/health/live",
+      "handler": "health_live",
+      "file": "kardio",
+      "builtin": true,
+      "route_kind": "reply",
+      "input_type": null,
+      "output_type": null,
+      "needs": [],
+      "fails": [],
+      "middleware": [],
+      "limits": {
+        "max_body": null,
+        "max_chunked_wire": null,
+        "body_buffer_bytes": null,
+        "body_spool_bytes": null,
+        "body_plan": null,
+        "read_progress_ms": null,
+        "write_ms": null
+      },
       "mode": "fullstack"
     }
   ],
   "channels": [
     {
       "path": "/chat",
-      "handler": "app.chat",
+      "handler": "chat",
       "file": "app/channels/chat.blood",
-      "event_type": null,
-      "needs": [],
-      "fails": [],
+      "route_kind": "upgrade",
+      "event_type": "app.channels.chat.ServerEvent",
+      "state_type": "app.channels.chat.State",
+      "client_event_type": "app.channels.chat.ClientEvent",
+      "server_event_type": "app.channels.chat.ServerEvent",
+      "topic": "chat_topic",
+      "needs": ["kardio.Hub"],
+      "fails": ["kardio.HubError"],
       "middleware": [],
+      "limits": {
+        "max_body": null,
+        "max_chunked_wire": null,
+        "body_buffer_bytes": null,
+        "body_spool_bytes": null,
+        "body_plan": null,
+        "read_progress_ms": null,
+        "write_ms": null
+      },
       "mode": "fullstack"
     }
   ],
   "streams": [
     {
       "path": "/chat/messages",
-      "handler": "app.chat_events",
-      "file": "app/actions/chat_events.blood",
-      "event_type": null,
-      "needs": [],
-      "fails": [],
+      "handler": "chat_events",
+      "file": "app/routes.blood",
+      "route_kind": "sse",
+      "event_type": "kardio.Sse<app.ChatEvent>",
+      "topic": "chat_messages_topic",
+      "needs": ["kardio.Hub"],
+      "fails": ["kardio.HubError"],
       "middleware": [],
+      "limits": {
+        "max_body": null,
+        "max_chunked_wire": null,
+        "body_buffer_bytes": null,
+        "body_spool_bytes": null,
+        "body_plan": null,
+        "read_progress_ms": null,
+        "write_ms": null
+      },
       "mode": "fullstack"
     }
   ]
 }
 ```
 
-Every route, channel, and stream item carries the selected app `mode`. `routes --json` always
-exposes the built-in `/health/live` and `/health/ready` routes with `"builtin": true` (user
-declarations of those paths are rejected by `kardio check`); it is a CLI-shape field only, so
-`schemas/map.schema.json` stays strict and unchanged. Channels keep their declaration-order
-`middleware` list, and streams include `needs`/`fails`/`middleware` read from the handler contract
-where implemented; `map --json` channels remain schema-strict without `middleware`.
+Every route, channel, and stream item carries the selected app `mode`. `route_kind` is `"reply"`,
+`"sse"` or `"upgrade"`; channels expose their resolved lifecycle types (`state_type`,
+`client_event_type`, `server_event_type`), declaration-order `middleware`, `needs`/`fails` and
+generated topic constructor; streams expose `needs`/`fails`, `middleware`, route kind and topic.
+`limits` is the effective merged override object from analysis (a field is `null` when no override
+applies; numeric `0` is explicit). `builtin: true` / route kind / channel lifecycle / numeric limits
+metadata are CLI-shape fields only: `map --json` stays strict against `schemas/map.schema.json`,
+and `map --json` channels remain schema-strict without `middleware`.
 
 ### `kardio dev [--port N] [--profile dev]`
 

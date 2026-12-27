@@ -614,3 +614,42 @@ test "channel module edits widen test changed to the full run and record fingerp
         // temp dir cleaned by the deferred close above
     }
 }
+
+test "channel model spec edits select that model test deterministically" {
+    provide { ToolRunner.Fake, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-test")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = provide { ToolRunner.Live } {
+            let built = te_new_repo(t.path())?
+            te_write(built, "tests/channels/room_model_tests.blood", "namespace app.tests.channels.room\n\ntest \"room model\" {\n    assert 1 == 1\n}\n")?
+            let _ = te_git(built, ["add", "-A"])?
+            let _ = te_git(built, ["commit", "-m", "add model spec"])?
+            built
+        }
+        let head = provide { ToolRunner.Live } {
+            te_head(root)?
+        }
+        te_seed_state(root, head)?
+        let edited = "namespace app.tests.channels.room\n\ntest \"room model\" {\n    assert 2 == 2\n}\n"
+        te_write(root, "tests/channels/room_model_tests.blood", edited)?
+        te_queue_standard(root, head, " M tests/channels/room_model_tests.blood\n")
+        te_queue_blood(root, ["test", "--json", "tests/channels/room_model_tests.blood"], 0, te_green_json(1, 1, 0))
+        let result = run_test(root, [], true)?
+        assert result.ok
+        assert te_blood_test_args() == ["test", "--json", "tests/channels/room_model_tests.blood"]
+        let state = match load_test_state(root)? {
+            .Some(s) => s,
+            .None => TestState {
+                schema_version: "",
+                green_commit: "",
+                dirty: [],
+                fingerprint: "",
+            },
+        }
+        assert state.green_commit == head
+        assert state.dirty.len() == 1u64
+        assert state.dirty[0].path == "tests/channels/room_model_tests.blood"
+        assert state.dirty[0].sha256 == sha256_hex(edited)
+        // temp dir cleaned by the deferred close above
+    }
+}
