@@ -4,16 +4,16 @@ milestone: v0.4.1
 current_phase: 2
 current_phase_name: HTTP, Routing, and Channels
 status: executing
-stopped_at: Completed 02-20-PLAN.md
-last_updated: "2026-12-27T16:24:27.704Z"
+stopped_at: Completed 02-21-PLAN.md
+last_updated: "2026-12-27T16:51:32.163Z"
 last_activity: 2026-12-27
-last_activity_desc: Phase 02 execution started
-state_head: fdb6c67837dd9a6a880ef3b143922d59f2cdce58
+last_activity_desc: Phase 2 execution started
+state_head: b52b3662f9de34941cb5de817f8493138ba56de3
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 43
-  completed_plans: 27
+  completed_plans: 28
 ---
 
 # Project State
@@ -23,14 +23,14 @@ progress:
 See: .planning/PROJECT.md (updated 2026-12-26)
 
 **Core value:** A developer or coding agent can scaffold, check, test, and ship a full-stack Blood web app through one canonical layout and a stable machine-readable CLI, with every effect and failure declared in the function signature.
-**Current focus:** Phase 02 — HTTP, Routing, and Channels
+**Current focus:** Phase 2 — HTTP, Routing, and Channels
 
 ## Current Position
 
-Phase: 2 (HTTP, Routing, and Channels) — READY TO EXECUTE
-Plan: 20 of 20
+Phase: 2 (HTTP, Routing, and Channels) — EXECUTING
+Plan: 22 of 30
 Status: Ready to execute
-Last activity: 2026-12-27 — Phase 02 execution started
+Last activity: 2026-12-27 — Phase 2 execution started
 
 Progress: [█░░░░░░░░░] 6%
 
@@ -77,6 +77,7 @@ Progress: [█░░░░░░░░░] 6%
 | Phase 02 P18 | 32 min | 3 tasks | 17 files |
 | Phase 02 P19 | 41 min | 3 tasks | 30 files |
 | Phase 02 P20 | 45 min | 3 tasks | 73 files |
+| Phase 02 P21 | 8 min | 3 tasks | 2 files |
 
 ## Accumulated Context
 
@@ -159,6 +160,9 @@ Recent decisions affecting current work:
 - [Phase 02]: Scaffolds include JSON create example (kardio.Json/Created 201, ValidationError 422) in both fullstack and API modes; 25/22 files
 - [Phase 02]: Phase 2 acceptance gate enforces routes/map/deploy/template/schema checks and 22 requirement-to-test mappings; docs/site/recordings refreshed
 - [Phase 02]: Open limitations: native Http.run build fork-capture ownership error/entry mismatch blocks socket smoke; middleware non-empty needs needs continuation redesign; std.crypto unaudited
+- [Phase 02]: Pending Session.revoke is applied on 5xx (clear-cookie attached) and Abort (server-side) via SessionStore.is_revoked; non-revoked 5xx/Abort discard unchanged (02-21)
+- [Phase 02]: cookie_deny is total: a full 1024-entry denylist evicts the smallest expires_ns entry (tie lowest index) instead of returning false (02-21)
+- [Phase 02]: Rotation retains the first superseded id within a request; stale loaded drafts whose entry/jti vanished cannot resurrect a revoked session at finish (02-21)
 
 ### Roadmap Evolution
 
@@ -190,8 +194,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-27T15:11:31.883Z
-Stopped at: Completed 02-20-PLAN.md
+Last session: 2026-12-27T16:51:31.955Z
+Stopped at: Completed 02-21-PLAN.md
 Resume file: None
 
 ## Rebuild Log
