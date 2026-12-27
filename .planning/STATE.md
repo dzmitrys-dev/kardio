@@ -4,16 +4,16 @@ milestone: v0.4.1
 current_phase: 2
 current_phase_name: HTTP, Routing, and Channels
 status: executing
-stopped_at: Completed 02-22-PLAN.md
-last_updated: "2026-12-27T16:57:20.581Z"
+stopped_at: Completed 02-23-PLAN.md
+last_updated: "2026-12-27T17:03:32.003Z"
 last_activity: 2026-12-27
 last_activity_desc: Phase 2 execution started
-state_head: 93dfde46afb484cdd20868bdae30589af19060c8
+state_head: 40e2616fd03d08e9813d886bc07a0e69c71db8fd
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 43
-  completed_plans: 29
+  completed_plans: 30
 ---
 
 # Project State
@@ -28,7 +28,7 @@ See: .planning/PROJECT.md (updated 2026-12-26)
 ## Current Position
 
 Phase: 2 (HTTP, Routing, and Channels) — EXECUTING
-Plan: 23 of 30
+Plan: 24 of 30
 Status: Ready to execute
 Last activity: 2026-12-27 — Phase 2 execution started
 
@@ -79,6 +79,7 @@ Progress: [█░░░░░░░░░] 6%
 | Phase 02 P20 | 45 min | 3 tasks | 73 files |
 | Phase 02 P21 | 8 min | 3 tasks | 2 files |
 | Phase 02 P22 | 4 min | 3 tasks | 2 files |
+| Phase 02 P23 | 6 min | 2 tasks | 4 files |
 
 ## Accumulated Context
 
@@ -167,6 +168,7 @@ Recent decisions affecting current work:
 - [Phase 02]: Realtime flush keeps per-connection outbound_offset: peek suffix, loop send_from from offset, WouldBlock/EINTR waits writable, only genuine errors close (02-22, CR-01)
 - [Phase 02]: Poller registration identity is fd + write-interest; rt_poll_reconcile deregisters closed fds and modifies on interest change via std.sys.Poll.modify (02-22, WR-12)
 - [Phase 02]: WS decoder cap 0 means unbounded (rt_cap_exceeded/rt_projected_exceeds/rt_frame_cap); positive-cap enforcement unchanged (02-22, WR-02 WS part)
+- [Phase 02]: Generated handle_event adapters clone-before-move and restore state via state_put in every event catch arm (scoped to fallible channels), so fatal failures run disconnect(state) exactly once with final state (WR-05 closed)
 
 ### Roadmap Evolution
 
@@ -198,8 +200,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-27T16:57:20.364Z
-Stopped at: Completed 02-22-PLAN.md
+Last session: 2026-12-27T17:03:31.791Z
+Stopped at: Completed 02-23-PLAN.md
 Resume file: None
 
 ## Rebuild Log
