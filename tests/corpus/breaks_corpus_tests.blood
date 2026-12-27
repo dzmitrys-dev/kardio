@@ -1,0 +1,91 @@
+namespace kardio.corpus
+
+// Standing `verify.breaks` corpus (Criterion 12, D-15/D-16), hermetic lane:
+// in-memory model specs only, no Docker, ports, network or wall-clock.
+//
+// PROVISIONAL pilot home (Task 1): `tests/corpus/` in the main package.
+// Task 3's spike item (e) confirms or relocates this home before the
+// standing corpus is committed; the pilot row in
+// `.planning/gate-evidence/02.1/corpus-log.md` says so too.
+//
+// Verdict-assertion surface: `verify.BreakVerdict.assert_caught()`
+// (the guide's `.assert_caught()` form), confirmed at Blood 0.0.25.
+// Each mutant is a model-spec `Proof` from `Spec.try_explore` run
+// against a mutant model; the sound variant is also explored and
+// asserted `Proved` so a vacuous invariant cannot pass as Caught.
+//
+// Shared encoding: state is a u64 bitfield per scenario (documented
+// per scenario), action is a u64 input code (documented per
+// scenario). `Model.actions` offers the scenario's inputs;
+// `Model.step` is the system under test (sound vs mutant);
+// `Model.check` is the specification invariant.
+
+/// Corpus model configuration: which seeded defect, and whether the
+/// mutant (defective) or sound transition rules apply.
+@derive(Copy)
+pub struct CorpusSpec {
+    pub scenario: u64,
+    pub mutant: bool,
+}
+
+/// Scenario 1 (pilot): negation of a boolean guard.
+///
+/// Bits: 1 = armed, 2 = fired, 4 = fired while unarmed (bad).
+/// Inputs: 0 = Arm, 1 = Fire. Init: 0.
+/// Sound Fire: only when armed and not yet fired; clears armed, sets fired.
+/// Mutant Fire: the guard is negated, so it fires when NOT armed
+/// (without Arm first) and records the bad bit.
+priv fn guard_step(s: u64, a: u64, mutant: bool) -> Option<u64> {
+    if a == 0u64 {
+        return .Some(s | 1u64)
+    }
+    if a == 1u64 {
+        let armed: bool = (s & 1u64) == 1u64
+        let fired: bool = (s & 2u64) == 2u64
+        if mutant {
+            if !armed && !fired {
+                return .Some(s | 2u64 | 4u64)
+            }
+            return .Some(s)
+        }
+        if armed && !fired {
+            return .Some((s | 2u64) ^ 1u64)
+        }
+        return .Some(s)
+    }
+    .None
+}
+
+impl verify.Model<u64, u64> for CorpusSpec {
+    fn init(_m: Self, mut out: Vec<u64>) {
+        out.push(0u64)
+    }
+    fn actions(_m: Self, _s: u64, mut out: Vec<u64>) {
+        out.push(0u64)
+        out.push(1u64)
+    }
+    fn step(m: Self, s: u64, a: u64) -> Option<u64> {
+        if m.scenario == 1u64 {
+            return guard_step(s, a, m.mutant)
+        }
+        .None
+    }
+    fn check(m: Self, s: u64, mut broken: Vec<verify.FailureId>) {
+        if m.scenario == 1u64 && (s & 4u64) == 4u64 {
+            broken.push(verify.FailureId.invariant("guard", verify.FailureKind.Custom("negated_guard")))
+        }
+    }
+}
+
+priv fn corpus_proof(scenario: u64, mutant: bool, name: str) -> verify.Proof<u64> {
+    verify.spec<CorpusSpec, u64, u64>(CorpusSpec { scenario: scenario, mutant: mutant }).try_explore(.{ name: name.clone() }).verdict
+}
+
+test "corpus pilot guard negation mutant is caught" {
+    let sound = corpus_proof(1u64, false, "corpus_guard_sound")
+    sound.assert_proved()
+    let mutant_proof = corpus_proof(1u64, true, "corpus_guard_mutant")
+    let verdict = verify.breaks("guard_negation", mutant_proof, op: Option.Some("guard"), kind: Option.Some(verify.FailureKind.Custom("negated_guard")))
+    verdict.assert_caught()
+    verify.assert_all_break([verdict])
+}
