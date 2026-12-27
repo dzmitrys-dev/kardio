@@ -1269,6 +1269,237 @@ pub fn load_prod_effective_config(root: str) -> EffectiveConfig needs { std.sys.
     load_effective_config(root, Option.Some("prod"))?
 }
 
+/// Location of an effective-config key inside `kardio.toml`: the winning
+/// TOML path (highest-priority present source, or the base fallback when the
+/// key is absent) and its 1-based line (`1` when absent).
+@derive(Show, Eq)
+pub struct TomlKeySite {
+    pub path: str,
+    pub line: u64,
+    pub found: bool,
+}
+
+priv fn pj_join_path(prefix: str, key: str) -> str {
+    let out = prefix.clone()
+    out.push(".")
+    out.push(key)
+    out
+}
+
+priv fn pj_split_path(path: str) -> (str, str) {
+    let at = try {
+        path.rfind(".")?
+    } catch {
+        NotFound { .. } => path.len(),
+    }
+    if at >= path.len() {
+        return ("", path.clone())
+    }
+    (path[0..at].clone(), path[at + 1u64..].clone())
+}
+
+/// Candidate TOML paths for a key read by the effective-config resolver,
+/// highest priority first. `area` is `security`, `server`, `limits` or `app`.
+/// Deploy checks use this to point diagnostics at `kardio.toml` and to patch
+/// the winning source so rechecking clears the finding.
+pub fn prod_key_paths(area: str, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if area == "security" {
+        out.push(pj_join_path("profiles.prod.security", key))
+        out.push(pj_join_path("security", key))
+    } else if area == "server" {
+        out.push(pj_join_path("profiles.prod.server", key))
+        out.push(pj_join_path("profiles.prod", key))
+        out.push(pj_join_path("server", key))
+    } else if area == "limits" {
+        out.push(pj_join_path("profiles.prod.server.limits", key))
+        out.push(pj_join_path("profiles.prod.limits", key))
+        out.push(pj_join_path("server.limits", key))
+    } else if area == "app" {
+        out.push(pj_join_path("profiles.prod", key))
+        out.push(pj_join_path("app", key))
+    }
+    out
+}
+
+priv fn pj_header_section(trimmed: str) -> Option<str> {
+    if !trimmed.starts_with("[") || trimmed.starts_with("[[") {
+        return .None
+    }
+    let close = try {
+        trimmed.find("]")?
+    } catch {
+        NotFound { .. } => 999999999,
+    }
+    if close >= trimmed.len() {
+        return .None
+    }
+    .Some(trimmed[1..close].trim().clone())
+}
+
+priv fn pj_line_has_key(trimmed: str, key: str) -> bool {
+    if !trimmed.starts_with(key) || trimmed.len() <= key.len() {
+        return false
+    }
+    let b = trimmed.byte(key.len())
+    b == '=' || b == ' ' || b == '\t'
+}
+
+priv fn pj_find_key_line(text: str, section: str, key: str) -> u64 {
+    let current = ""
+    let line_no: u64 = 0
+    for raw in text.lines() {
+        line_no += 1
+        let trimmed = raw.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") {
+            continue
+        }
+        match pj_header_section(trimmed) {
+            .Some(name) => {
+                current = name.clone()
+                continue
+            },
+            .None => {},
+        }
+        if current == section && pj_line_has_key(trimmed, key) {
+            return line_no
+        }
+    }
+    0
+}
+
+/// Resolve where a key comes from in the effective configuration: the first
+/// candidate path present in `kardio.toml`, with its line; when none exists,
+/// `found` is false and `path` is the base fallback.
+pub fn toml_key_site(text: str, candidates: Vec<str>) -> TomlKeySite {
+    for cand in candidates.clone() {
+        let pair = pj_split_path(cand)
+        let line = pj_find_key_line(text, pair.0, pair.1)
+        if line > 0u64 {
+            return TomlKeySite { path: cand.clone(), line, found: true }
+        }
+    }
+    let fallback = ""
+    if candidates.len() > 0u64 {
+        fallback = candidates.get_cloned(candidates.len() - 1u64) ?? ""
+    }
+    TomlKeySite { path: fallback, line: 1, found: false }
+}
+
+/// Set a TOML string value at `path`, preserving comments via
+/// `toml.set_string_with` and falling back to `toml.set_value`.
+pub fn toml_edit_string_value(text: str, path: str, value: str) -> Option<str> {
+    let first = try {
+        (toml.set_string_with(text, path, value, toml.Spec.V1_1)?, true)
+    } catch {
+        toml.EditError.Parse { .. } => ("", false),
+        toml.EditError.NotFound { .. } => ("", false),
+        toml.EditError.Conflict { .. } => ("", false),
+    }
+    if first.1 {
+        return .Some(first.0)
+    }
+    let quoted = "\""
+    let n = value.len()
+    let i: u64 = 0
+    while i < n {
+        let b = value.byte(i)
+        if b == '\\' || b == '"' {
+            quoted.push("\\")
+        }
+        quoted.push(value[i..i + 1u64].clone())
+        i += 1
+    }
+    quoted.push("\"")
+    let second = try {
+        (toml.set_value(text, path, quoted)?, true)
+    } catch {
+        toml.EditError.Parse { .. } => ("", false),
+        toml.EditError.NotFound { .. } => ("", false),
+        toml.EditError.Conflict { .. } => ("", false),
+    }
+    if second.1 {
+        .Some(second.0)
+    } else {
+        .None
+    }
+}
+
+/// Set a raw TOML value (number, boolean, array literal) at `path`.
+pub fn toml_edit_raw_value(text: str, path: str, raw: str) -> Option<str> {
+    let result = try {
+        (toml.set_value(text, path, raw)?, true)
+    } catch {
+        toml.EditError.Parse { .. } => ("", false),
+        toml.EditError.NotFound { .. } => ("", false),
+        toml.EditError.Conflict { .. } => ("", false),
+    }
+    if result.1 {
+        .Some(result.0)
+    } else {
+        .None
+    }
+}
+
+/// Insert `assignment` (for example `base_url = "https://example.test"`)
+/// into the section named by the dotted `path`, or append that section when
+/// it is absent. Returns `None` when `assignment` does not start with the
+/// path's key name.
+pub fn toml_insert_assignment(text: str, path: str, move assignment: str) -> Option<str> {
+    let pair = pj_split_path(path)
+    let section = pair.0.clone()
+    let key = pair.1.clone()
+    if !pj_line_has_key(assignment, key) {
+        return .None
+    }
+    let header = "["
+    header.push(section)
+    header.push("]")
+    let lines = text.split("\n")
+    let header_idx: u64 = 999999999
+    let i: u64 = 0
+    while i < lines.len() {
+        let raw = lines.get_cloned(i) ?? ""
+        let trimmed = raw.trim()
+        let is_header = match pj_header_section(trimmed) {
+            .Some(name) => name == section,
+            .None => false,
+        }
+        if is_header {
+            header_idx = i
+            break
+        }
+        i += 1u64
+    }
+    if header_idx < lines.len() {
+        let out: Vec<str> = []
+        let j: u64 = 0
+        while j <= header_idx {
+            out.push(lines.get_cloned(j) ?? "")
+            j += 1u64
+        }
+        out.push(assignment.clone())
+        j = header_idx + 1u64
+        while j < lines.len() {
+            out.push(lines.get_cloned(j) ?? "")
+            j += 1u64
+        }
+        return .Some(std.text.join(out, "\n"))
+    }
+    let out = text.clone()
+    if !out.is_empty() && !out.ends_with("\n") {
+        out.push("\n")
+    }
+    if !out.is_empty() {
+        out.push("\n")
+    }
+    out.push(header)
+    out.push("\n")
+    out.push(assignment)
+    out.push("\n")
+    .Some(out)
+}
+
 /// Maps the effective config onto runtime `ServerSettings` (no duplicate
 /// defaults; `limits` is passed through verbatim).
 pub fn effective_server_settings(eff: EffectiveConfig) -> kardio.ServerSettings {

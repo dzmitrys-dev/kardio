@@ -1392,7 +1392,20 @@ pub fn render_check_human(result: CheckResult, style: OutputStyle) -> str {
 /// refresh lowered generated files, run the Blood compiler check, run
 /// Kardio's own checks, merge and sort every diagnostic, and count the
 /// summary. `ok` is true exactly when no error diagnostic exists (D-13).
-pub fn run_check(root: str, config: ProjectConfig, path_arg: Option<str>) -> CheckResult needs { ToolRunner, std.sys.Fs } fails { CliError, std.sys.IoError } {
+pub fn run_check(root: str, config: ProjectConfig, path_arg: Option<str>, deploy: bool) -> CheckResult needs { ToolRunner, std.sys.Fs, std.sys.Env } fails { CliError, std.sys.IoError } {
+    run_check_dispatch(root, config, path_arg, deploy, Option.None)?
+}
+
+/// `kardio check --deploy` with injected secret lookups (deterministic tests).
+pub fn run_check_with_lookups(root: str, config: ProjectConfig, path_arg: Option<str>, deploy: bool, lookups: DeployLookups) -> CheckResult needs { ToolRunner, std.sys.Fs, std.sys.Env } fails { CliError, std.sys.IoError } {
+    run_check_dispatch(root, config, path_arg, deploy, Option.Some(lookups.clone()))?
+}
+
+priv fn dg_diag_key_matches(a: Diagnostic, b: Diagnostic) -> bool {
+    a.file == b.file && a.line == b.line && a.column == b.column && a.code == b.code && a.message == b.message
+}
+
+priv fn run_check_dispatch(root: str, config: ProjectConfig, path_arg: Option<str>, deploy: bool, fixed_lookups: Option<DeployLookups>) -> CheckResult needs { ToolRunner, std.sys.Fs, std.sys.Env } fails { CliError, std.sys.IoError } {
     let start_ns = std.perf.now_ns()
     let eff_root = match path_arg.clone() {
         .Some(p) => check_root_for(p)?,
@@ -1419,9 +1432,32 @@ pub fn run_check(root: str, config: ProjectConfig, path_arg: Option<str>) -> Che
     for d in own.clone() {
         diags.push(d.clone())
     }
-    let tls = tls_warnings(eff_root, config)?
-    for d in tls.clone() {
-        diags.push(d.clone())
+    if deploy {
+        let deploy_diags = match fixed_lookups {
+            .Some(lookups) => deploy_checks_with(eff_root, config, lookups)?,
+            .None => deploy_checks(eff_root, config)?,
+        }
+        for d in deploy_diags.clone() {
+            diags.push(d.clone())
+        }
+        let merged: Vec<Diagnostic> = []
+        for d in diags.clone() {
+            let duplicate = false
+            for seen in merged.clone() {
+                if dg_diag_key_matches(seen, d) {
+                    duplicate = true
+                }
+            }
+            if !duplicate {
+                merged.push(d.clone())
+            }
+        }
+        diags = merged
+    } else {
+        let tls = tls_warnings(eff_root, config)?
+        for d in tls.clone() {
+            diags.push(d.clone())
+        }
     }
     let sorted = dg_sorted_diagnostics(diags.clone())
     let files_count: u64 = 0
@@ -1454,7 +1490,7 @@ pub fn run_check(root: str, config: ProjectConfig, path_arg: Option<str>) -> Che
             files: files_count,
             errors,
             warnings,
-            checked_contracts: 8,
+            checked_contracts: if deploy { 9u64 } else { 8u64 },
         },
         diagnostics: sorted,
     }

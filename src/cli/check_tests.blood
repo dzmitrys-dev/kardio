@@ -140,9 +140,9 @@ priv fn ct_contract(diag: Diagnostic) -> Contract {
     }
 }
 
-priv fn ct_run_error(root: str, config: ProjectConfig) -> CliError needs { ToolRunner, std.sys.Fs } fails { std.sys.IoError } {
+priv fn ct_run_error(root: str, config: ProjectConfig) -> CliError needs { ToolRunner, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
     try {
-        run_check(root, config, .None)?
+        run_check(root, config, .None, false)?
         CliError { kind: .Internal, code: "", message: "", hint: "" }
     } catch {
         CliError { kind, code, message, hint } => CliError { kind, code, message, hint },
@@ -156,7 +156,7 @@ test "clean fullstack check is ok with empty diagnostics" {
         defer std.r#test.TempDir.close_quiet(move t)
         let root = ct_new_app(t.path(), .Fullstack)?
         let cfg = load_config(root)?
-        let result = run_check(root, cfg, .None)?
+        let result = run_check(root, cfg, .None, false)?
         assert result.schema_version == "1"
         assert result.command == "check"
         assert result.ok
@@ -173,13 +173,28 @@ test "clean fullstack check is ok with empty diagnostics" {
     }
 }
 
+priv fn ct_deploy_secret() -> str {
+    "prod-secret-value-0123456789abcdef"
+}
+
+priv fn ct_lookups_with_env(value: str) -> DeployLookups {
+    let env: Map<str, str> = Map.new()
+    env.insert("KARDIO_SECRET_KEY", value.clone())
+    let files: Map<str, Vec<u8>> = Map.new()
+    DeployLookups { env, files }
+}
+
+priv fn ct_deploy_text(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    ct_read(root, "kardio.toml")?
+}
+
 test "clean api check is ok" {
     provide { ToolRunner.Live, std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("kardio-check")?
         defer std.r#test.TempDir.close_quiet(move t)
         let root = ct_new_app(t.path(), .Api)?
         let cfg = load_config(root)?
-        let result = run_check(root, cfg, .None)?
+        let result = run_check(root, cfg, .None, false)?
         assert result.ok
         assert result.diagnostics.is_empty()
         assert ct_conforms(result)
@@ -195,14 +210,14 @@ test "path argument resolves relative directory and file against cwd" {
         let cfg = load_config(root)?
         let cwd = std.sys.Fs.resolve(".")?
         let rel_dir = std.path.relative(cwd, std.path.join(root, "app"))
-        let by_dir = run_check(root, cfg, .Some(rel_dir))?
+        let by_dir = run_check(root, cfg, .Some(rel_dir), false)?
         assert by_dir.ok
         assert by_dir.diagnostics.is_empty()
         let rel_file = std.path.relative(cwd, std.path.join(root, "app/actions/health.blood"))
-        let by_file = run_check(root, cfg, .Some(rel_file))?
+        let by_file = run_check(root, cfg, .Some(rel_file), false)?
         assert by_file.ok
         assert by_file.diagnostics.is_empty()
-        let abs_dir = run_check(root, cfg, .Some(root.clone()))?
+        let abs_dir = run_check(root, cfg, .Some(root.clone()), false)?
         assert abs_dir.ok
         // temp dir cleaned by the deferred close above
     }
@@ -251,7 +266,7 @@ test "handler defined only in views yields handler outside actions" {
         ct_write(root, "app/views/custom.blood", "namespace app.views\n\npub fn custom() -> str {\n    \"custom\"\n}\n")?
         ct_append(root, "app/routes.blood", "\nget \"/custom\" => custom\n")?
         let cfg = load_config(root)?
-        let result = run_check(root, cfg, .None)?
+        let result = run_check(root, cfg, .None, false)?
         assert !result.ok
         assert ct_count(result.diagnostics, CODE_LAYOUT_HANDLER_OUTSIDE_ACTIONS) >= 1
         let diag = ct_find(result.diagnostics, CODE_LAYOUT_HANDLER_OUTSIDE_ACTIONS)
@@ -271,7 +286,7 @@ test "actions file with two handlers yields handler outside actions" {
         let root = ct_new_app(t.path(), .Fullstack)?
         ct_write(root, "app/actions/pair.blood", "namespace app.actions\n\npub fn alpha() -> str {\n    \"a\"\n}\n\npub fn beta() -> str {\n    \"b\"\n}\n")?
         let cfg = load_config(root)?
-        let result = run_check(root, cfg, .None)?
+        let result = run_check(root, cfg, .None, false)?
         assert !result.ok
         let diag = ct_find(result.diagnostics, CODE_LAYOUT_HANDLER_OUTSIDE_ACTIONS)
         assert diag.file == "app/actions/pair.blood"
@@ -289,7 +304,7 @@ test "route declaration outside routes yields route outside routes" {
         let root = ct_new_app(t.path(), .Fullstack)?
         ct_write(root, "app/actions/sneaky.blood", "namespace app.actions\n\n@kardio.get(\"/sneaky\")\npub fn sneaky() -> str {\n    \"s\"\n}\n")?
         let cfg = load_config(root)?
-        let result = run_check(root, cfg, .None)?
+        let result = run_check(root, cfg, .None, false)?
         assert !result.ok
         let diag = ct_find(result.diagnostics, CODE_LAYOUT_ROUTE_OUTSIDE_ROUTES)
         assert diag.file == "app/actions/sneaky.blood"
@@ -308,7 +323,7 @@ test "duplicate route and unknown action are reported" {
         let root = ct_new_app(t.path(), .Fullstack)?
         ct_append(root, "app/routes.blood", "\nget \"/health\" => health_again\n\nget \"/ghost\" => ghost\n")?
         let cfg = load_config(root)?
-        let result = run_check(root, cfg, .None)?
+        let result = run_check(root, cfg, .None, false)?
         assert !result.ok
         let dup = ct_find(result.diagnostics, CODE_ROUTE_DUPLICATE)
         let contract = ct_contract(dup)
@@ -330,7 +345,7 @@ test "hand-edited generated file is refused with user edited" {
         let root = ct_new_app(t.path(), .Fullstack)?
         ct_append(root, "app/generated/jobs.blood", "// hand edit\n")?
         let cfg = load_config(root)?
-        let result = run_check(root, cfg, .None)?
+        let result = run_check(root, cfg, .None, false)?
         assert !result.ok
         let diag = ct_find(result.diagnostics, CODE_GENERATED_USER_EDITED)
         assert diag.file == "app/generated/jobs.blood"
@@ -378,7 +393,7 @@ test "undeclared needs patch applies and clears on recheck" {
         let rel = "app/actions/health.blood"
         ct_write(root, rel, "namespace app.actions\n\npub fn health() -> app.Health {\n    let _now = std.sys.Clock.now()\n    app.Health { id: 0, status: \"ok\" }\n}\n")?
         let cfg = load_config(root)?
-        let first = run_check(root, cfg, .None)?
+        let first = run_check(root, cfg, .None, false)?
         assert !first.ok
         let diag = ct_find(first.diagnostics, CODE_NEEDS_UNDECLARED)
         assert diag.message == "handler uses std.sys.Clock but does not declare it in needs"
@@ -393,7 +408,7 @@ test "undeclared needs patch applies and clears on recheck" {
         assert applied != original
         assert applied.contains("needs { std.sys.Clock }")
         ct_write(root, rel, applied)?
-        let second = run_check(root, cfg, .None)?
+        let second = run_check(root, cfg, .None, false)?
         assert ct_count(second.diagnostics, CODE_NEEDS_UNDECLARED) == 0
         assert second.ok
         // temp dir cleaned by the deferred close above
@@ -409,7 +424,7 @@ test "unhandled fails patch applies and clears on recheck" {
         ct_write(root, rel, "namespace app.actions\n\n@derive(Show, Eq)\npub struct ValidationError {\n    pub field: str,\n    pub message: str,\n}\n\nfn boom() -> u64 fails { ValidationError } {\n    fail ValidationError { field: \"x\", message: \"boom\" }\n}\n\npub fn extra() -> u64 {\n    boom()?\n}\n")?
         ct_append(root, "app/routes.blood", "\nget \"/extra\" => extra\n")?
         let cfg = load_config(root)?
-        let first = run_check(root, cfg, .None)?
+        let first = run_check(root, cfg, .None, false)?
         assert !first.ok
         let diag = ct_find(first.diagnostics, CODE_FAILS_UNHANDLED)
         assert diag.message == "handler can fail with app.actions.ValidationError but it is not declared in fails"
@@ -424,7 +439,7 @@ test "unhandled fails patch applies and clears on recheck" {
         assert applied != original
         assert applied.contains("fails { app.actions.ValidationError }")
         ct_write(root, rel, applied)?
-        let second = run_check(root, cfg, .None)?
+        let second = run_check(root, cfg, .None, false)?
         assert ct_count(second.diagnostics, CODE_FAILS_UNHANDLED) == 0
         assert second.ok
         // temp dir cleaned by the deferred close above
@@ -438,7 +453,7 @@ test "generic compile error stays blood error without patch" {
         let root = ct_new_app(t.path(), .Fullstack)?
         ct_write(root, "app/actions/extra.blood", "namespace app.actions\n\npub fn extra() -> u64 {\n    \"text\"\n}\n")?
         let cfg = load_config(root)?
-        let result = run_check(root, cfg, .None)?
+        let result = run_check(root, cfg, .None, false)?
         assert !result.ok
         let diag = ct_find(result.diagnostics, CODE_BLOOD_ERROR)
         assert diag.file == "app/actions/extra.blood"
@@ -458,7 +473,7 @@ test "job needs diagnostic maps to declaration and round-trips" {
         let rel = "app/jobs/send_clock.blood"
         ct_write(root, rel, "@kardio.job(queue: \"default\", retries: 3)\nfn send_clock() -> ()\n{\n    let _ = std.sys.Clock.now()\n}\n")?
         let cfg = load_config(root)?
-        let first = run_check(root, cfg, .None)?
+        let first = run_check(root, cfg, .None, false)?
         assert !first.ok
         let diag = ct_find(first.diagnostics, CODE_NEEDS_UNDECLARED)
         assert diag.file == "app/jobs/send_clock.blood"
@@ -472,7 +487,7 @@ test "job needs diagnostic maps to declaration and round-trips" {
         assert applied != original
         assert applied.contains("needs { std.sys.Clock }")
         ct_write(root, rel, applied)?
-        let second = run_check(root, cfg, .None)?
+        let second = run_check(root, cfg, .None, false)?
         assert ct_count(second.diagnostics, CODE_NEEDS_UNDECLARED) == 0
         assert ct_count(second.diagnostics, CODE_GENERATED_USER_EDITED) == 0
         assert second.ok
@@ -494,7 +509,7 @@ test "job fails diagnostic maps to declaration and round-trips" {
         let rel = "app/jobs/send_boom.blood"
         ct_write(root, rel, "@kardio.job(queue: \"default\", retries: 3)\nfn send_boom() -> ()\n{\n    let _ = app.actions.boom()?\n}\n")?
         let cfg = load_config(root)?
-        let first = run_check(root, cfg, .None)?
+        let first = run_check(root, cfg, .None, false)?
         assert !first.ok
         let diag = ct_find(first.diagnostics, CODE_FAILS_UNHANDLED)
         assert diag.file == "app/jobs/send_boom.blood"
@@ -509,7 +524,7 @@ test "job fails diagnostic maps to declaration and round-trips" {
         assert applied != original
         assert applied.contains("fails { app.actions.ValidationError }")
         ct_write(root, rel, applied)?
-        let second = run_check(root, cfg, .None)?
+        let second = run_check(root, cfg, .None, false)?
         assert ct_count(second.diagnostics, CODE_FAILS_UNHANDLED) == 0
         assert ct_count(second.diagnostics, CODE_GENERATED_USER_EDITED) == 0
         assert second.ok
@@ -546,7 +561,7 @@ test "mixed diagnostics sort by file line column code across sources" {
         ct_write_prod_toml(root)?
         let cfg = load_config(root)?
         assert cfg.profile == "prod"
-        let result = run_check(root, cfg, .None)?
+        let result = run_check(root, cfg, .None, false)?
         assert !result.ok
         assert result.summary.errors >= 2
         assert result.summary.warnings >= 1
@@ -578,7 +593,7 @@ test "warnings only human summary keeps ok counts" {
         let root = ct_new_app(t.path(), .Fullstack)?
         ct_write_prod_toml(root)?
         let cfg = load_config(root)?
-        let result = run_check(root, cfg, .None)?
+        let result = run_check(root, cfg, .None, false)?
         assert result.ok
         assert result.summary.errors == 0
         assert result.summary.warnings == 1
@@ -617,7 +632,7 @@ test "legacy route emits verified patch that applies and rechecks clean" {
         ct_write(root, "app/actions/legacy_user.blood", "namespace app.actions\n\npub fn legacy_user() -> str {\n    \"legacy\"\n}\n")?
         ct_append(root, "app/routes.blood", "\ngroup \"/api\" {\n    @kardio.get(\"/legacy\")\n    fn legacy_user() -> str\n}\n")?
         let cfg = load_config(root)?
-        let first = run_check(root, cfg, .None)?
+        let first = run_check(root, cfg, .None, false)?
         assert !first.ok
         let diag = ct_find(first.diagnostics, CODE_ROUTE_LEGACY_SIGNATURE)
         let routes_text = ct_read(root, "app/routes.blood")?
@@ -641,7 +656,7 @@ test "legacy route emits verified patch that applies and rechecks clean" {
         assert !applied.contains("@kardio.get(\"/legacy\")")
         assert !applied.contains("fn legacy_user")
         ct_write(root, "app/routes.blood", applied)?
-        let second = run_check(root, cfg, .None)?
+        let second = run_check(root, cfg, .None, false)?
         assert ct_count(second.diagnostics, CODE_ROUTE_LEGACY_SIGNATURE) == 0
         assert second.ok
         let generated = ct_read(root, "app/generated/routes.blood")?
@@ -660,7 +675,7 @@ test "legacy declaration with missing handler keeps unknown action and no patch"
         ct_append(root, "app/routes.blood", "\n@kardio.get(\"/missing\")\nfn missing_handler() -> str\n")?
         ct_queue_blood_ok(root)
         let cfg = load_config(root)?
-        let result = run_check(root, cfg, .None)?
+        let result = run_check(root, cfg, .None, false)?
         assert !result.ok
         let legacy = ct_find(result.diagnostics, CODE_ROUTE_LEGACY_SIGNATURE)
         assert legacy.patch.is_none()
@@ -685,7 +700,7 @@ test "legacy channel and stream emit legacy signature diagnostics with patches" 
         ct_append(root, "app/routes.blood", "\n@kardio.channel(\"/rooms/:id\")\nfn room(id: str) -> app.RoomEvent\n\n@kardio.stream(\"/events\")\nfn events() -> app.Event\n")?
         ct_queue_blood_ok(root)
         let cfg = load_config(root)?
-        let result = run_check(root, cfg, .None)?
+        let result = run_check(root, cfg, .None, false)?
         assert !result.ok
         assert ct_count(result.diagnostics, CODE_ROUTE_LEGACY_SIGNATURE) == 2
         let seen_channel = false
@@ -717,7 +732,7 @@ test "invalid route patterns and duplicate routes across groups are reported" {
         ct_append(root, "app/routes.blood", "\nget \"/bad/:id:extra\" => health\nget \"/dup/:id/orders/:id\" => health\ngroup \"/v1\" {\n    get \"/items\" => health\n}\nget \"/v1/items\" => index\n")?
         ct_queue_blood_ok(root)
         let cfg = load_config(root)?
-        let result = run_check(root, cfg, .None)?
+        let result = run_check(root, cfg, .None, false)?
         assert !result.ok
         assert ct_count(result.diagnostics, CODE_ROUTE_INVALID_PATTERN) == 2
         let invalid = ct_find(result.diagnostics, CODE_ROUTE_INVALID_PATTERN)
@@ -741,7 +756,7 @@ test "orphan handler and route without handler produce stable diagnostics" {
         ct_append(root, "app/routes.blood", "\nget \"/ghost\" => ghost\n")?
         ct_queue_blood_ok(root)
         let cfg = load_config(root)?
-        let result = run_check(root, cfg, .None)?
+        let result = run_check(root, cfg, .None, false)?
         assert !result.ok
         let orphan = ct_find(result.diagnostics, CODE_ROUTE_HANDLER_WITHOUT_ROUTE)
         assert orphan.file == "app/actions/orphan.blood"
@@ -765,7 +780,7 @@ test "route path params match handler params or emit param mismatch" {
         ct_append(root, "app/routes.blood", "\nget \"/users/:slug\" => get_user\n")?
         ct_queue_blood_ok(root)
         let cfg = load_config(root)?
-        let result = run_check(root, cfg, .None)?
+        let result = run_check(root, cfg, .None, false)?
         assert !result.ok
         let mismatch = ct_find(result.diagnostics, CODE_ROUTE_PARAM_MISMATCH)
         let contract = ct_contract(mismatch)
@@ -790,7 +805,7 @@ test "valid group and targeted limits overrides check clean" {
         ct_append(root, "app/routes.blood", "\ngroup \"/uploads\" {\n    limits { body_plan = \"spool\"; body_spool_bytes = 2097152; max_body = 16777216 }\n    post \"/files\" => health\n}\nlimits post \"/uploads/files\" { body_plan = \"worker\"; max_body = 33554432 }\n")?
         ct_queue_blood_ok(root)
         let cfg = load_config(root)?
-        let result = run_check(root, cfg, .None)?
+        let result = run_check(root, cfg, .None, false)?
         assert result.ok
         assert ct_count(result.diagnostics, CODE_ROUTE_INVALID_LIMITS) == 0
         // temp dir cleaned by the deferred close above
@@ -805,7 +820,7 @@ test "invalid limits overrides emit deterministic route diagnostics" {
         ct_append(root, "app/routes.blood", "\nlimits { unknown_key = 1 }\nlimits { max_body = -5 }\nlimits { max_body = abc }\nlimits { body_plan = \"bogus\" }\ngroup \"/s\" {\n    limits { body_plan = \"spool\"; body_spool_bytes = 0 }\n    post \"/spool\" => health\n}\nlimits post \"/nope\" { max_body = 1024 }\n")?
         ct_queue_blood_ok(root)
         let cfg = load_config(root)?
-        let result = run_check(root, cfg, .None)?
+        let result = run_check(root, cfg, .None, false)?
         assert !result.ok
         let n = ct_count(result.diagnostics, CODE_ROUTE_INVALID_LIMITS)
         assert n >= 6
@@ -852,12 +867,12 @@ test "generated project passes own checks and legacy route patch migrates cleanl
         let own = own_checks(root, cfg)?
         assert ct_count(own, CODE_ROUTE_LEGACY_SIGNATURE) == 0
         assert own.is_empty()
-        let clean = run_check(root, cfg, .None)?
+        let clean = run_check(root, cfg, .None, false)?
         assert clean.ok
         assert ct_count(clean.diagnostics, CODE_ROUTE_LEGACY_SIGNATURE) == 0
         ct_write(root, "app/actions/legacy.blood", "namespace app.actions\n\npub fn legacy() -> str {\n    \"legacy\"\n}\n")?
         ct_append(root, "app/routes.blood", "\n@kardio.get(\"/legacy\")\nfn legacy() -> str\n")?
-        let first = run_check(root, cfg, .None)?
+        let first = run_check(root, cfg, .None, false)?
         assert !first.ok
         let diag = ct_find(first.diagnostics, CODE_ROUTE_LEGACY_SIGNATURE)
         assert ct_contract(diag).expected == ["get \"/legacy\" => legacy"]
@@ -868,7 +883,7 @@ test "generated project passes own checks and legacy route patch migrates cleanl
         assert applied.contains("get \"/legacy\" => legacy")
         assert !applied.contains("@kardio.get(\"/legacy\")")
         ct_write(root, "app/routes.blood", applied)?
-        let second = run_check(root, cfg, .None)?
+        let second = run_check(root, cfg, .None, false)?
         assert second.ok
         assert ct_count(second.diagnostics, CODE_ROUTE_LEGACY_SIGNATURE) == 0
         // temp dir cleaned by the deferred close above
@@ -885,7 +900,7 @@ test "group mapped handler fails pass and unmapped fails emit stable diagnostics
         ct_append(root, "app/routes.blood", "\ngroup \"/shop\" {\n    errors { app.OutOfStock => 409 }\n    get \"/stock\" => out_of_stock\n}\nget \"/mystery\" => mystery\n")?
         ct_queue_blood_ok(root)
         let cfg = load_config(root)?
-        let result = run_check(root, cfg, .None)?
+        let result = run_check(root, cfg, .None, false)?
         assert !result.ok
         assert ct_count(result.diagnostics, CODE_FAILS_UNMAPPED) == 1u64
         let diag = ct_find(result.diagnostics, CODE_FAILS_UNMAPPED)
@@ -936,7 +951,7 @@ test "invalid error mappings and limits emit diagnostics" {
         ct_append(root, "app/routes.blood", "\nlimits { unknown_key = 1 }\nerrors { app.X => 200; bad type => abc }\n")?
         ct_queue_blood_ok(root)
         let cfg = load_config(root)?
-        let result = run_check(root, cfg, .None)?
+        let result = run_check(root, cfg, .None, false)?
         assert !result.ok
         assert ct_count(result.diagnostics, CODE_ROUTE_INVALID_LIMITS) == 1u64
         assert ct_count(result.diagnostics, CODE_PARSE_INVALID_DECLARATION) == 2u64
@@ -963,7 +978,7 @@ test "realtime channel check requires bound model spec and passes when present" 
         let cfg = load_config(root)?
         assert cfg.channels_mode == "realtime"
         ct_queue_blood_ok(root)
-        let first = run_check(root, cfg, .None)?
+        let first = run_check(root, cfg, .None, false)?
         assert !first.ok
         let diag = ct_find(first.diagnostics, CODE_CHANNEL_MISSING_MODEL_SPEC)
         assert diag.code == CODE_CHANNEL_MISSING_MODEL_SPEC
@@ -976,7 +991,7 @@ test "realtime channel check requires bound model spec and passes when present" 
         assert contract.missing == ["tests/channels/room_model_tests.blood"]
         ct_write(root, "tests/channels/room_model_tests.blood", gen_channel_model_spec_content("room"))?
         ct_queue_blood_ok(root)
-        let second = run_check(root, cfg, .None)?
+        let second = run_check(root, cfg, .None, false)?
         assert second.ok
         assert ct_count(second.diagnostics, CODE_CHANNEL_MISSING_MODEL_SPEC) == 0u64
         assert ct_count(second.diagnostics, CODE_CHANNEL_INVALID_CONTRACT) == 0u64
@@ -994,7 +1009,7 @@ test "phase 2 diagnostics keep strict schema v1 sorting and contracts" {
         ct_append(root, "app/routes.blood", "\nget \"/bad\" => bad\nget \"/health/live\" => bad\nmiddleware \"ghost\" {\n    get \"/ghost\" => bad\n}\n")?
         ct_queue_blood_ok(root)
         let cfg = load_config(root)?
-        let result = run_check(root, cfg, .None)?
+        let result = run_check(root, cfg, .None, false)?
         assert result.schema_version == "1"
         assert ct_conforms(result)
         assert !result.ok
@@ -1025,6 +1040,184 @@ test "phase 2 diagnostics keep strict schema v1 sorting and contracts" {
             }
             i += 1u64
         }
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "deploy check secure template prod passes and pristine fails closed" {
+    provide { ToolRunner.Live, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-deploy")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = ct_new_app(t.path(), .Fullstack)?
+        let cfg = load_config(root)?
+        let secure = run_check_with_lookups(root, cfg, .None, true, ct_lookups_with_env(ct_deploy_secret()))?
+        assert secure.ok
+        assert secure.schema_version == "1"
+        assert secure.command == "check"
+        assert secure.summary.errors == 0
+        assert secure.summary.checked_contracts == 9
+        assert ct_conforms(secure)
+        assert ct_count(secure.diagnostics, CODE_SECURITY_SECRET_MISSING) == 0
+        let encoded_secure = std.json.encode(secure)
+        assert !encoded_secure.contains(ct_deploy_secret())
+
+        let pristine = run_check_with_lookups(root, cfg, .None, true, empty_deploy_lookups())?
+        assert !pristine.ok
+        assert ct_count(pristine.diagnostics, CODE_SECURITY_SECRET_MISSING) == 1
+        let missing = ct_find(pristine.diagnostics, CODE_SECURITY_SECRET_MISSING)
+        assert missing.severity == .Error
+        assert missing.file == "kardio.toml"
+        assert missing.line >= 1u64
+        assert missing.column == 1u64
+        assert ct_contract(missing).kind == .Tls
+        assert missing.hint.is_some()
+        assert ct_conforms(pristine)
+
+        let placeholder = run_check_with_lookups(root, cfg, .None, true, ct_lookups_with_env("change-me"))?
+        assert !placeholder.ok
+        assert ct_count(placeholder.diagnostics, CODE_SECURITY_SECRET_PLACEHOLDER) == 1
+        let placeholder_d = ct_find(placeholder.diagnostics, CODE_SECURITY_SECRET_PLACEHOLDER)
+        assert placeholder_d.severity == .Error
+        assert ct_contract(placeholder_d).kind == .Tls
+        assert placeholder_d.patch.is_none()
+        let encoded_placeholder = std.json.encode(placeholder)
+        assert !encoded_placeholder.contains("change-me")
+
+        let short = run_check_with_lookups(root, cfg, .None, true, ct_lookups_with_env("too-short"))?
+        assert ct_count(short.diagnostics, CODE_SECURITY_SECRET_PLACEHOLDER) == 1
+
+        let normal = run_check(root, cfg, .None, false)?
+        assert normal.ok
+        assert normal.summary.checked_contracts == 8
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "deploy check rejects literal secret refs and crypto memory with patches" {
+    provide { ToolRunner.Live, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-deploy")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = ct_new_app(t.path(), .Fullstack)?
+        let cfg = load_config(root)?
+        let original = ct_deploy_text(root)?
+
+        let literal_text = original.replace("secret_refs = [\"env:KARDIO_SECRET_KEY\"]", "secret_refs = [\"LITERAL-SENTINEL-9241\"]")
+        assert literal_text != original
+        ct_write(root, "kardio.toml", literal_text)?
+        let lit = run_check_with_lookups(root, cfg, .None, true, empty_deploy_lookups())?
+        assert !lit.ok
+        assert ct_count(lit.diagnostics, CODE_CONFIG_INVALID_SECRET_REF) == 1
+        let ld = ct_find(lit.diagnostics, CODE_CONFIG_INVALID_SECRET_REF)
+        assert ld.severity == .Error
+        assert ct_contract(ld).kind == .Tls
+        assert ld.line >= 1u64
+        let lit_enc = std.json.encode(lit)
+        assert !lit_enc.contains("LITERAL-SENTINEL-9241")
+
+        let mem_text = original.replace("crypto = \"live\"", "crypto = \"memory\"")
+        assert mem_text != original
+        ct_write(root, "kardio.toml", mem_text)?
+        let mem = run_check_with_lookups(root, cfg, .None, true, ct_lookups_with_env(ct_deploy_secret()))?
+        assert !mem.ok
+        assert ct_count(mem.diagnostics, CODE_SECURITY_CRYPTO_MEMORY_IN_PROD) == 1
+        let md = ct_find(mem.diagnostics, CODE_SECURITY_CRYPTO_MEMORY_IN_PROD)
+        assert md.severity == .Error
+        assert ct_contract(md).kind == .Tls
+        assert md.hint.is_some()
+        assert md.patch.is_some()
+        assert md.message.contains("Crypto.Memory")
+        let mem_enc = std.json.encode(mem)
+        assert !mem_enc.contains(ct_deploy_secret())
+        let md_patch = ct_patch_diff(md)
+        assert md_patch.contains("a/kardio.toml")
+        let applied = ct_apply(mem_text, md_patch)
+        assert applied != mem_text
+        assert applied.contains("crypto = \"live\"")
+        ct_write(root, "kardio.toml", applied)?
+        let fixed = run_check_with_lookups(root, cfg, .None, true, ct_lookups_with_env(ct_deploy_secret()))?
+        assert fixed.ok
+        assert ct_count(fixed.diagnostics, CODE_SECURITY_CRYPTO_MEMORY_IN_PROD) == 0
+
+        let nested_text = original.replace("[profiles.prod.security]\n", "[profiles.prod.security]\ncrypto = \"memory\"\n")
+        assert nested_text != original
+        ct_write(root, "kardio.toml", nested_text)?
+        let nested = run_check_with_lookups(root, cfg, .None, true, ct_lookups_with_env(ct_deploy_secret()))?
+        assert ct_count(nested.diagnostics, CODE_SECURITY_CRYPTO_MEMORY_IN_PROD) == 1
+        let nd = ct_find(nested.diagnostics, CODE_SECURITY_CRYPTO_MEMORY_IN_PROD)
+        let nested_applied = ct_apply(nested_text, ct_patch_diff(nd))
+        assert nested_applied.contains("crypto = \"live\"")
+        ct_write(root, "kardio.toml", nested_applied)?
+        let nested_fixed = run_check_with_lookups(root, cfg, .None, true, ct_lookups_with_env(ct_deploy_secret()))?
+        assert nested_fixed.ok
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "deploy check enforces cookie csp csrf and profile overrides with patches" {
+    provide { ToolRunner.Live, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-deploy")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = ct_new_app(t.path(), .Fullstack)?
+        let cfg = load_config(root)?
+        let original = ct_deploy_text(root)?
+        let weak = original.replace("cookie_secure = true", "cookie_secure = false").replace("csp = \"nonce\"", "csp = \"off\"").replace("csrf = \"token_origin\"", "csrf = \"off\"")
+        assert weak != original
+        let codes: Vec<str> = [CODE_SECURITY_COOKIE_INSECURE, CODE_SECURITY_CSP_DISABLED, CODE_SECURITY_CSRF_WEAK]
+        ct_write(root, "kardio.toml", weak)?
+        let result = run_check_with_lookups(root, cfg, .None, true, ct_lookups_with_env(ct_deploy_secret()))?
+        assert !result.ok
+        for code in codes.clone() {
+            assert ct_count(result.diagnostics, code) == 1
+            let d = ct_find(result.diagnostics, code)
+            assert d.severity == .Error
+            assert d.file == "kardio.toml"
+            assert d.line >= 1u64
+            assert ct_contract(d).kind == .Tls
+            assert d.hint.is_some()
+            assert d.patch.is_some()
+        }
+        let current = weak.clone()
+        for code in codes.clone() {
+            ct_write(root, "kardio.toml", current)?
+            let step = run_check_with_lookups(root, cfg, .None, true, ct_lookups_with_env(ct_deploy_secret()))?
+            let d = ct_find(step.diagnostics, code)
+            let next = ct_apply(current, ct_patch_diff(d))
+            assert next != current
+            current = next
+        }
+        ct_write(root, "kardio.toml", current)?
+        let final = run_check_with_lookups(root, cfg, .None, true, ct_lookups_with_env(ct_deploy_secret()))?
+        assert final.ok
+        assert ct_count(final.diagnostics, CODE_SECURITY_COOKIE_INSECURE) == 0
+        assert ct_count(final.diagnostics, CODE_SECURITY_CSP_DISABLED) == 0
+        assert ct_count(final.diagnostics, CODE_SECURITY_CSRF_WEAK) == 0
+
+        // Nested [profiles.prod.security] overrides base [security].
+        let nested = original.replace("[profiles.prod.security]\n", "[profiles.prod.security]\ncookie_secure = false\n")
+        ct_write(root, "kardio.toml", nested)?
+        let nested_res = run_check_with_lookups(root, cfg, .None, true, ct_lookups_with_env(ct_deploy_secret()))?
+        assert !nested_res.ok
+        assert ct_count(nested_res.diagnostics, CODE_SECURITY_COOKIE_INSECURE) == 1
+        let nd = ct_find(nested_res.diagnostics, CODE_SECURITY_COOKIE_INSECURE)
+        assert nd.line == ct_line_of(nested, "cookie_secure = false")
+        let nested_applied = ct_apply(nested, ct_patch_diff(nd))
+        assert nested_applied.contains("cookie_secure = true")
+        ct_write(root, "kardio.toml", nested_applied)?
+        let nested_fixed = run_check_with_lookups(root, cfg, .None, true, ct_lookups_with_env(ct_deploy_secret()))?
+        assert nested_fixed.ok
+
+        // Dev ephemeral key warning vs prod fail-closed secret diagnostic.
+        let dev_eff = parse_effective_config(original, .Some("dev"))?
+        let dev_diags = secret_policy_diagnostics(original, dev_eff, empty_deploy_lookups())
+        assert dev_diags.len() == 1
+        assert dev_diags[0].code == CODE_SECURITY_EPHEMERAL_KEY_DEV
+        assert dev_diags[0].severity == .Warning
+        let prod_eff = parse_effective_config(original, .Some("prod"))?
+        let prod_diags = secret_policy_diagnostics(original, prod_eff, empty_deploy_lookups())
+        assert prod_diags.len() == 1
+        assert prod_diags[0].code == CODE_SECURITY_SECRET_MISSING
+        assert prod_diags[0].severity == .Error
+        assert prod_diags[0].patch.is_none()
         // temp dir cleaned by the deferred close above
     }
 }

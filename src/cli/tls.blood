@@ -64,40 +64,21 @@ priv fn tl_is_loopback(host: str) -> bool {
     host == "127.0.0.1" || host == "localhost" || host == "::1"
 }
 
-/// Set a string key in TOML text preserving comments: `set_string_with`
-/// first, `set_value` as the fallback. `None` when both edits fail.
-priv fn tl_edit_string(text: str, path: str, value: str) -> Option<str> {
-    let first = try {
-        (toml.set_string_with(text, path, value, toml.Spec.V1_1)?, true)
-    } catch {
-        toml.EditError.Parse { .. } => ("", false),
-        toml.EditError.NotFound { .. } => ("", false),
-        toml.EditError.Conflict { .. } => ("", false),
+priv fn tl_patch_for(text: str, paths: Vec<str>, value: str) -> Option<Patch> {
+    let site = toml_key_site(text, paths)
+    if !site.found {
+        return .None
     }
-    if first.1 {
-        return .Some(first.0)
-    }
-    let quoted = "\""
-    quoted.push(value)
-    quoted.push("\"")
-    let second = try {
-        (toml.set_value(text, path, quoted)?, true)
-    } catch {
-        toml.EditError.Parse { .. } => ("", false),
-        toml.EditError.NotFound { .. } => ("", false),
-        toml.EditError.Conflict { .. } => ("", false),
-    }
-    if second.1 {
-        .Some(second.0)
-    } else {
-        .None
+    match toml_edit_string_value(text, site.path, value) {
+        .Some(edited) => make_verified_patch(text, edited, "kardio.toml"),
+        .None => .None,
     }
 }
 
-priv fn tl_diag(code: str, message: str, hint: str, expected: Vec<str>, found: Vec<str>, patch: Option<Patch>) -> Diagnostic {
+priv fn tl_diag(code: str, severity: Severity, message: str, hint: str, expected: Vec<str>, found: Vec<str>, patch: Option<Patch>) -> Diagnostic {
     Diagnostic {
         code: code.clone(),
-        severity: .Warning,
+        severity,
         message: message.clone(),
         file: "kardio.toml",
         line: 1,
@@ -115,11 +96,43 @@ priv fn tl_diag(code: str, message: str, hint: str, expected: Vec<str>, found: V
     }
 }
 
-priv fn tl_patch_for(text: str, toml_path: str, value: str) -> Option<Patch> {
-    match tl_edit_string(text, toml_path, value) {
-        .Some(edited) => make_verified_patch(text, edited, "kardio.toml"),
-        .None => .None,
+/// Production TLS boundary diagnostics for an already-resolved effective
+/// config (`server.tls`/`server.bind` merged from base + profile). Normal
+/// `kardio check` renders these as warnings (`severity: .Warning`); `kardio
+/// check --deploy` escalates the same codes, copy and patches to errors.
+pub fn tls_diagnostics_from(text: str, eff: EffectiveConfig, severity: Severity) -> Vec<Diagnostic> {
+    let effective_tls: str = eff.server.tls.clone()
+    let effective_bind: str = eff.server.bind.clone()
+    let diags: Vec<Diagnostic> = []
+    if effective_tls != "proxy" {
+        diags.push(tl_diag(
+            CODE_TLS_DIRECT_IN_PROD.clone(),
+            severity,
+            "production profile enables direct TLS without a proxy",
+            "Set tls = \"proxy\" in [profiles.prod] and terminate TLS at the reverse proxy.",
+            ["proxy"],
+            [effective_tls.clone()],
+            tl_patch_for(text, prod_key_paths("server", "tls"), "proxy"),
+        ))
+        let parsed_bind = tl_parse_bind(effective_bind)
+        let is_unix = effective_bind.starts_with("/") || effective_bind.starts_with("unix:")
+        if !is_unix && !tl_is_loopback(parsed_bind.0) {
+            let new_bind = "127.0.0.1:"
+            let port_text = ""
+            std.text.push_u64(mut port_text, parsed_bind.1)
+            new_bind.push(port_text)
+            diags.push(tl_diag(
+                CODE_TLS_NONLOOPBACK_BIND.clone(),
+                severity,
+                "production profile binds plaintext HTTP to a non-loopback address without a proxy",
+                "Bind production to 127.0.0.1 or a Unix socket and terminate TLS at the reverse proxy.",
+                ["loopback"],
+                [effective_bind.clone()],
+                tl_patch_for(text, prod_key_paths("server", "bind"), new_bind),
+            ))
+        }
     }
+    diags
 }
 
 /// Production TLS boundary warnings (TLS-01, D-15). The active profile
@@ -145,34 +158,5 @@ pub fn tls_warnings(root: str, config: ProjectConfig) -> Vec<Diagnostic> needs {
         _ => ?,
     }
     let eff: EffectiveConfig = parse_effective_config(text, Option.Some(config.profile.clone()))?
-    let effective_tls: str = eff.server.tls.clone()
-    let effective_bind: str = eff.server.bind.clone()
-    let diags: Vec<Diagnostic> = []
-    if effective_tls != "proxy" {
-        diags.push(tl_diag(
-            CODE_TLS_DIRECT_IN_PROD.clone(),
-            "production profile enables direct TLS without a proxy",
-            "Set tls = \"proxy\" in [profiles.prod] and terminate TLS at the reverse proxy.",
-            ["proxy"],
-            [effective_tls.clone()],
-            tl_patch_for(text, "profiles.prod.tls", "proxy"),
-        ))
-        let parsed_bind = tl_parse_bind(effective_bind)
-        let is_unix = effective_bind.starts_with("/") || effective_bind.starts_with("unix:")
-        if !is_unix && !tl_is_loopback(parsed_bind.0) {
-            let new_bind = "127.0.0.1:"
-            let port_text = ""
-            std.text.push_u64(mut port_text, parsed_bind.1)
-            new_bind.push(port_text)
-            diags.push(tl_diag(
-                CODE_TLS_NONLOOPBACK_BIND.clone(),
-                "production profile binds plaintext HTTP to a non-loopback address without a proxy",
-                "Bind production to 127.0.0.1 or a Unix socket and terminate TLS at the reverse proxy.",
-                ["loopback"],
-                [effective_bind.clone()],
-                tl_patch_for(text, "profiles.prod.bind", new_bind),
-            ))
-        }
-    }
-    diags
+    tls_diagnostics_from(text, eff, .Warning)
 }
