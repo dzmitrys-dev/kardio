@@ -19,6 +19,7 @@ The ideology in `PROJECT.md`, as testable requirements. Research: `docs/research
 - [ ] **DX-02**: One `kardio.Db` call locks a row, applies a function and saves the result in one transaction
 - [ ] **DX-03**: `kardio explain <symbol>` shows the convention that applies, its source and how to override it; a default can be changed by config, by replacing one function or layer, or by ejecting one unit, without taking over the rest
 - [ ] **DX-04**: Reference tasks measure hand-written lines, files touched and repeated facts per feature; CI fails on an unapproved increase
+- [ ] **DX-05**: An app names the layers of its own services once, in a file the user owns; the generated server and the tests use them, and `kardio check` names a missing layer and where to add it
 - [x] **TOOL-01**: Kardio, its templates and docs target Blood 0.0.24 before Phase 3 starts (D-35)
 
 ### CLI & Agent Contract
@@ -55,6 +56,7 @@ The ideology in `PROJECT.md`, as testable requirements. Research: `docs/research
 ### Docs & Contract Reconciliation (from Phase 2)
 
 - [x] **DOCS-01**: Before later generators multiply contract drift, reconcile `docs/SPEC.md`, `docs/CLI.md`, `README.md`, `ROADMAP.md`, `.planning/*`, and `templates/*` (D-33; after TOOL-01 and before runtime API work): include the admin contract in SPEC/CLI/README/templates and root ROADMAP; define `kardio.Mail`/`kardio.MailError`; fix SPEC §4.3 `fails`; define `kardio sync` browser-client scope/paths (`app/assets/kardio-client.js`, Phase 9); add `[app] base_url`, `[admin]`, capability keys, consistent profile keys, and production `channels.adapter = "postgres"`; name the TLS override flag (`--allow-direct-tls`) and unify WASM flag naming (`--target wasm32`); make `kardio check` scope-aware; link the research report from affected docs; keep `templates/SKILLS.md` library-served auth + `--eject <screen>` wording
+- [ ] **DOCS-02**: The demo of the site is a normal app that starts, and the home page shows a recorded request and response from it; CI follows the quickstart as printed, with an empty home folder
 
 ### App Modes
 
@@ -363,6 +365,7 @@ Which phases cover which requirements. Updated during roadmap creation.
 | CLI-10 | Phase 7 | Pending |
 | CLI-11 | Phase 12 | Pending |
 | DOCS-01 | Phase 2 | Complete |
+| DOCS-02 | Phase 2.2 | Pending |
 | MODE-01 | Phase 1 | Complete |
 | MODE-02 | Phase 1 | Complete |
 | MODE-03 | Phase 1 | Complete |
@@ -496,6 +499,7 @@ Which phases cover which requirements. Updated during roadmap creation.
 | DX-02 | Phase 3 | Pending |
 | DX-03 | Phase 5 | Pending |
 | DX-04 | Phase 12 | Pending |
+| DX-05 | Phase 2.2 | Pending |
 | TOOL-01 | Phase 2 | Complete |
 | DB-06 | Phase 3 | Pending |
 | HTTP-14 | Phase 5.2 | Pending |
@@ -554,11 +558,11 @@ Which phases cover which requirements. Updated during roadmap creation.
 | REL-10 | Phase 12 | Pending |
 
 **Coverage:**
-- v1 requirements: 201 total
-- Mapped to phases: 201
+- v1 requirements: 203 total
+- Mapped to phases: 203
 - Unmapped: 0 ✓
 
 ---
 
 *Requirements defined: 2026-12-26*
-*Last updated: 2026-12-27: added Phase 2.2 (releases and upgrades, REL); earlier the same day split Phase 5 into 5, 5.1 and 5.2, added Phase 2.1 (CLI output) and the view, interactivity and admin requirements; earlier the same day added Phase 3.1 (local development) and the missing batteries from `docs/research/cloud-patterns.md`; earlier the same day the ideology (DX), login providers and SSO, access rules, Redis, events and brokers, microservices; phases 6-9 became 7, 9, 10 and 12*
+*Last updated: 2026-12-27: added DX-05 and DOCS-02 to Phase 2.2 (own services on the server, a demo that starts); earlier the same day added Phase 2.2 (releases and upgrades, REL); earlier the same day split Phase 5 into 5, 5.1 and 5.2, added Phase 2.1 (CLI output) and the view, interactivity and admin requirements; earlier the same day added Phase 3.1 (local development) and the missing batteries from `docs/research/cloud-patterns.md`; earlier the same day the ideology (DX), login providers and SSO, access rules, Redis, events and brokers, microservices; phases 6-9 became 7, 9, 10 and 12*

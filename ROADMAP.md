@@ -50,6 +50,8 @@ Phase 2 is implemented and accepted on Blood 0.0.25: repo, verify fixture and ge
 
 ## Phase 2.2 — Releases and upgrades
 
+- [ ] An app names the layers of its own services once and starts; today it must edit a generated file, and `kardio check` refuses that.
+- [ ] The demo of the site starts like a new app, and the home page shows a real request and response.
 - [ ] Each app records the Kardio version that made it.
 - [ ] `kardio upgrade`: plan, apply one version step, verify; user edits are merged.
 - [ ] `[app] defaults` keeps the behavior of a version until you raise it.

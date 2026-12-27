@@ -1172,6 +1172,11 @@ All three must pass before a commit.
       continuation chains currently compile only with an empty `needs { }` row for middleware
       (the fixture auth middleware declares `needs { }` + `fails { kardio.Unauthorized }`);
       non-empty middleware needs require a continuation redesign and remain a disclosed gap.
+    - An app cannot give the server its own services yet. The `provide` list in the generated
+      `app/generated/server.blood` is fixed, so a handler with `needs { app.Orders }` is refused by
+      `blood build` and `kardio check` (`missing_provider`). Adding the layer there by hand builds
+      and serves, but `kardio check` then reports `kardio::generated::user_edited`. Tests are not
+      affected: they choose their layers with `provide`. Planned for Phase 2.2 (DX-05).
     - `kardio dev`, `kardio build --release`, `kardio doctor`, `kardio ci` and the manager
       commands are planned (Phases 3.1/7/12); generated apps include the server entry that calls
       `kardio.Http.run`. `scripts/smoke-new-app.sh` runs in CI: it builds a new app, sends requests to
