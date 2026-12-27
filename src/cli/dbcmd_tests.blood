@@ -369,6 +369,50 @@ test "db squash succeeds on a matching baseline and is idempotent" {
     }
 }
 
+test "db diff typed reports changed columns when SQL types narrow" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-dbcmd")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = dbt_make_project(t.path())?
+        dbt_write(root, "migrations/0001_create_widgets.sql", "CREATE TABLE widgets (id INTEGER PRIMARY KEY, ratio INTEGER NOT NULL);\n")?
+        let decl = ModelDecl {
+            name: "Widget",
+            table: "widgets",
+            fields: parse_fields("ratio:f64")?,
+            file: "app/models/widget.blood",
+            line: 1,
+        }
+        let changed = db_diff_typed([decl], db_load_migration_files(root)?, "sqlite")
+        assert changed == ["widgets.ratio"]
+        let matching = ModelDecl {
+            name: "Widget",
+            table: "widgets",
+            fields: parse_fields("ratio:i64")?,
+            file: "app/models/widget.blood",
+            line: 1,
+        }
+        assert db_diff_typed([matching], db_load_migration_files(root)?, "sqlite").is_empty()
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "db validate reports a missing down migration file" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-dbcmd")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = dbt_make_project(t.path())?
+        dbt_write_user_migration(root)?
+        let state = new_db_ledger_state()
+        let _ = db_migrate(root, "sqlite", mut state)?
+        std.sys.Fs.remove(std.path.join(root, "migrations/0001_create_users.down.sql"))?
+        let result = db_validate(root, db_load_ledger(root)?)?
+        assert !result.ok
+        assert result.errors.len() == 1
+        assert result.errors[0].contains("missing down migration file")
+        // temp dir cleaned by the deferred close above
+    }
+}
+
 test "migration DDL parsing helpers split versions and columns" {
     let vn = db_migration_version_name("migrations/0001_create_users.sql")
     assert vn.0 == "0001"
