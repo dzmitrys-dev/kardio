@@ -44,6 +44,9 @@ pub const BOOTSTRAP_SECRET_MISSING_CODE: str = "kardio::security::secret_missing
 pub const BOOTSTRAP_SECRET_PLACEHOLDER_CODE: str = "kardio::security::secret_placeholder"
 /// Stable code for the dev ephemeral-key warning.
 pub const BOOTSTRAP_EPHEMERAL_KEY_DEV_CODE: str = "kardio::security::ephemeral_key_dev"
+/// Stable code for a profile outside the `dev`/`test`/`prod` allowlist
+/// (WR-06: unknown profiles fail closed, never silently weaker).
+pub const BOOTSTRAP_UNKNOWN_PROFILE_CODE: str = "kardio::config::unknown_profile"
 
 priv fn boot_error(code: str, message: str) -> BootstrapError {
     BootstrapError { code: code.clone(), message: message.clone() }
@@ -69,7 +72,36 @@ priv fn boot_secret_placeholder(value: Vec<u8>) -> bool {
         return true
     }
     let lower = std.text.ascii_lower_str(trimmed)
-    lower == "change-me" || lower == "changeme" || lower == "change_me" || lower == "example" || lower == "test" || lower == "placeholder" || lower == "secret"
+    boot_placeholder_value(lower)
+}
+
+/// Placeholder shapes on the normalized (trimmed, lowercased) value, checked
+/// independent of the 32-byte gate (WR-07): exact literals, repeated-token
+/// forms (`change-me-change-me-...`, `testtest...`), and substring containment
+/// of the distinctive tokens. Common words (`test`, `secret`) match only
+/// exactly or repeated, so real secrets merely containing them still pass.
+/// Never echoes the value.
+priv fn boot_placeholder_value(lower: str) -> bool {
+    if lower == "change-me" || lower == "changeme" || lower == "change_me" || lower == "example" || lower == "test" || lower == "placeholder" || lower == "secret" {
+        return true
+    }
+    if lower.contains("change-me") || lower.contains("changeme") || lower.contains("change_me") || lower.contains("placeholder") {
+        return true
+    }
+    boot_placeholder_repeated(lower, "change-me") || boot_placeholder_repeated(lower, "changeme") || boot_placeholder_repeated(lower, "change_me") || boot_placeholder_repeated(lower, "example") || boot_placeholder_repeated(lower, "test") || boot_placeholder_repeated(lower, "placeholder") || boot_placeholder_repeated(lower, "secret")
+}
+
+priv fn boot_placeholder_repeated(lower: str, token: str) -> bool {
+    let rest: str = lower.clone()
+    let count: u64 = 0u64
+    while rest.starts_with(token) {
+        rest = rest[token.len()..].clone()
+        if rest.starts_with("-") {
+            rest = rest[1..].clone()
+        }
+        count += 1u64
+    }
+    count >= 2u64 && rest.is_empty()
 }
 
 priv fn boot_key_id(index: u64) -> str {
@@ -91,10 +123,12 @@ priv fn boot_dev_ephemeral(value: Vec<u8>) -> kardio.CryptoKey {
 /// Pure bootstrap core with injected env/file lookups and ephemeral key bytes
 /// (deterministic tests). Rules:
 /// - `test` profile selects deterministic `Crypto.Memory` (never ephemeral).
+/// - Any profile outside `dev`/`test`/`prod` fails closed (WR-06; the CLI
+///   resolver rejects the same names, so check and startup agree).
 /// - `prod`/`dev` reject `[security] crypto = "memory"` fail-closed (D-30).
 /// - `prod` requires at least one `secret_refs` entry and resolves every entry
 ///   in declaration order once (entry 0 is active `key-0`).
-/// - `dev` with no refs generates one ephemeral key and one
+/// - `dev` (exactly) with no refs generates one ephemeral key and one
 ///   `kardio::security::ephemeral_key_dev` warning; refs are resolved like prod.
 /// - Only `env:VAR` and `file:/path` refs are accepted; literals/missing/
 ///   placeholder/short values fail closed with the stable check codes.
@@ -116,6 +150,12 @@ pub fn bootstrap_crypto_material_with(
             material: kardio.CryptoKeyMaterial { keys: [] },
             warnings: [],
         })
+    }
+    if prof != "dev" && prof != "prod" {
+        return Result.Err(boot_error(
+            BOOTSTRAP_UNKNOWN_PROFILE_CODE,
+            "unknown profile: only dev, test, and prod profiles are supported",
+        ))
     }
     if crypto_setting == "memory" {
         return Result.Err(boot_error(
@@ -192,7 +232,7 @@ pub fn bootstrap_crypto_material(
     let env_lookup: Map<str, str> = Map.new()
     let file_lookup: Map<str, Vec<u8>> = Map.new()
     let prof = std.text.ascii_lower_str(profile.trim())
-    let needs_ephemeral: bool = prof != "test" && prof != "prod" && refs.is_empty()
+    let needs_ephemeral: bool = prof == "dev" && refs.is_empty()
     for raw in refs.clone() {
         match kardio.cli.parse_secret_ref(raw) {
             .Some(kardio.cli.SecretRef.Env { var }) => {
