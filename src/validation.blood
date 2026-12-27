@@ -48,3 +48,63 @@ pub fn validate_email_and_name(email: str, name: str) -> () fails { ValidationEr
     }
     fail_if_errors(move errors)?
 }
+
+/// Constraint kinds a persistence boundary can report. The
+/// `UniqueViolation`/`ForeignKeyViolation`/`Constraint` kinds of
+/// `sql.Error` and the `is_unique`/`is_foreign_key`/`is_not_null`/
+/// `is_check` predicates of `pg.ServerError` (pkg.sig 9958-9963)
+/// are normalized onto this local enum before mapping, because
+/// `sql`/`pg` are not dependencies of this package (see the
+/// `ToVal`/`FromVal` probe in docs/IMPLEMENTATION-NOTES.md).
+/// `Other` is the unknown kind: it maps to `DbError`, never to a
+/// fabricated field error.
+@derive(Copy)
+pub enum ConstraintKind {
+    Unique,
+    ForeignKey,
+    NotNull,
+    Check,
+    PrimaryKey,
+    Other,
+}
+
+pub fn constraint_code(kind: ConstraintKind) -> str {
+    match kind {
+        .Unique => "kardio::db::unique_violation",
+        .ForeignKey => "kardio::db::foreign_key_violation",
+        .NotNull => "kardio::db::not_null_violation",
+        .Check => "kardio::db::check_violation",
+        .PrimaryKey => "kardio::db::primary_key_violation",
+        .Other => "kardio::db::unknown_constraint",
+    }
+}
+
+/// Map one constraint violation to the same `ValidationError`
+/// shape as a refinement failure (D-07), naming the exact field.
+/// Unknown kinds fail with `DbError` instead.
+pub fn constraint_to_validation_error(kind: ConstraintKind, field: str) -> ValidationError fails { DbError } {
+    match kind {
+        .Unique => ValidationError { field: field.clone(), code: "kardio::db::unique_violation", message: "must be unique" },
+        .ForeignKey => ValidationError { field: field.clone(), code: "kardio::db::foreign_key_violation", message: "references a missing row" },
+        .NotNull => ValidationError { field: field.clone(), code: "kardio::db::not_null_violation", message: "must not be null" },
+        .Check => ValidationError { field: field.clone(), code: "kardio::db::check_violation", message: "violates a check constraint" },
+        .PrimaryKey => ValidationError { field: field.clone(), code: "kardio::db::primary_key_violation", message: "must be unique" },
+        .Other => {
+            let message: str = "unknown constraint on field "
+            message.push(field)
+            fail DbError { message, kind: "unknown_constraint" }
+        },
+    }
+}
+
+/// Collect constraint violations in declared field order into a
+/// single `ValidationErrors` aggregate (D-07). An empty input is a
+/// success; any `Other` kind fails with `DbError` before returning
+/// a partial aggregate.
+pub fn collect_constraint_errors(pairs: Vec<(ConstraintKind, str)>) -> () fails { ValidationErrors, DbError } {
+    let errors: Vec<ValidationError> = []
+    for pair in pairs {
+        errors.push(constraint_to_validation_error(pair.0, pair.1)?)
+    }
+    fail_if_errors(move errors)?
+}
