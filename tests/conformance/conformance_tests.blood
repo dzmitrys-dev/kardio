@@ -1,0 +1,209 @@
+namespace kardio
+
+// Shared conformance suite (MOD-07 / D-13 / D-15 / D-16): the same
+// typed operations run against Db.Memory and Db.Sqlite, and any
+// divergence inside the documented subset (see SUBSET.md) fails
+// the suite. Transaction/outbox is asserted only on the Db.Sqlite
+// lane (and the opt-in PostgreSQL lane), because Db.Memory has no
+// transaction/outbox in the documented subset. Hermetic:
+// no Docker, ports, network or wall-clock.
+
+test "conformance memory and sqlite CRUD query and error shapes agree" {
+    provide { Db.Memory } {
+        let bad = try {
+            Db.insert_user(NewUser { email: "bad", name: .Some("") })?
+            "ok"
+        } catch {
+            ValidationErrors { errors } => {
+                assert errors.len() == 2
+                assert errors[0].field == "email"
+                "errors"
+            },
+            DbError { .. } => "db",
+        }
+        assert bad == "errors"
+        assert Db.user_count() == 0
+        let user = Db.insert_user(NewUser { email: "ada@example.com", name: .Some("Ada") })?
+        assert Db.get_user(user.id)? == user
+        let updated = Db.update_user(user.id, NewUser { email: "ada2@example.com", name: .Some("Ada Lovelace") })?
+        assert updated.email == "ada2@example.com"
+        let found = Db.query_user(QueryUser { email: .Some("ada2@example.com"), name: .None, order_by: "id" })
+        assert found.len() == 1
+        assert found[0] == updated
+        assert Db.query_user(QueryUser { email: .Some("missing@example.com"), name: .None, order_by: "id" }).is_empty()
+        Db.delete_user(user.id)?
+        assert Db.user_count() == 0
+        assert (try Db.get_user(user.id)).is_err()
+        assert (try Db.delete_user(user.id)).is_err()
+    }
+    provide { Db.Sqlite(DbConfig {}) } {
+        let bad = try {
+            Db.insert_user(NewUser { email: "bad", name: .Some("") })?
+            "ok"
+        } catch {
+            ValidationErrors { errors } => {
+                assert errors.len() == 2
+                assert errors[0].field == "email"
+                "errors"
+            },
+            DbError { .. } => "db",
+        }
+        assert bad == "errors"
+        assert Db.user_count() == 0
+        let user = Db.insert_user(NewUser { email: "ada@example.com", name: .Some("Ada") })?
+        assert Db.get_user(user.id)? == user
+        let updated = Db.update_user(user.id, NewUser { email: "ada2@example.com", name: .Some("Ada Lovelace") })?
+        assert updated.email == "ada2@example.com"
+        let found = Db.query_user(QueryUser { email: .Some("ada2@example.com"), name: .None, order_by: "id" })
+        assert found.len() == 1
+        assert found[0] == updated
+        assert Db.query_user(QueryUser { email: .Some("missing@example.com"), name: .None, order_by: "id" }).is_empty()
+        Db.delete_user(user.id)?
+        assert Db.user_count() == 0
+        assert (try Db.get_user(user.id)).is_err()
+        assert (try Db.delete_user(user.id)).is_err()
+    }
+}
+
+test "conformance duplicate unique and missing record failures match on every backend" {
+    provide { Db.Memory } {
+        let _ = Db.insert_user(NewUser { email: "ada@example.com", name: .Some("Ada") })?
+        let dup = try {
+            Db.insert_user(NewUser { email: "ada@example.com", name: .Some("Other") })?
+            "ok"
+        } catch {
+            ValidationErrors { errors } => {
+                assert errors[0].field == "email"
+                assert errors[0].code == "kardio::db::unique_violation"
+                "errors"
+            },
+            DbError { .. } => "db",
+        }
+        assert dup == "errors"
+        assert Db.user_count() == 1
+        let missing_update = try {
+            Db.update_user(99, NewUser { email: "x@example.com", name: .Some("X") })?
+            "ok"
+        } catch {
+            DbError { kind } => kind,
+            ValidationErrors { .. } => "errors",
+        }
+        assert missing_update == "not_found"
+    }
+    provide { Db.Sqlite(DbConfig {}) } {
+        let _ = Db.insert_user(NewUser { email: "ada@example.com", name: .Some("Ada") })?
+        let dup = try {
+            Db.insert_user(NewUser { email: "ada@example.com", name: .Some("Other") })?
+            "ok"
+        } catch {
+            ValidationErrors { errors } => {
+                assert errors[0].field == "email"
+                assert errors[0].code == "kardio::db::unique_violation"
+                "errors"
+            },
+            DbError { .. } => "db",
+        }
+        assert dup == "errors"
+        assert Db.user_count() == 1
+        let missing_update = try {
+            Db.update_user(99, NewUser { email: "x@example.com", name: .Some("X") })?
+            "ok"
+        } catch {
+            DbError { kind } => kind,
+            ValidationErrors { .. } => "errors",
+        }
+        assert missing_update == "not_found"
+    }
+}
+
+test "conformance fresh layers return empty results with no state leak" {
+    provide { Db.Memory } {
+        assert Db.user_count() == 0
+        assert Db.query_user(QueryUser { email: .None, name: .None, order_by: "id" }).is_empty()
+        let page: Page<User> = DbPaged.query_user_page(QueryUser { email: .None, name: .None, order_by: "id" }, PageParams { limit: 2, offset: 0, cursor: .None, sort_key: "id", max_limit: 100, filter: "" })?
+        assert page.items.is_empty()
+        assert page.next_cursor.is_none()
+        assert !page.has_more
+    }
+    provide { Db.Sqlite(DbConfig {}) } {
+        assert Db.user_count() == 0
+        assert Db.query_user(QueryUser { email: .None, name: .None, order_by: "id" }).is_empty()
+        let page: Page<User> = DbPaged.query_user_page(QueryUser { email: .None, name: .None, order_by: "id" }, PageParams { limit: 2, offset: 0, cursor: .None, sort_key: "id", max_limit: 100, filter: "" })?
+        assert page.items.is_empty()
+        assert page.next_cursor.is_none()
+        assert !page.has_more
+    }
+}
+
+test "conformance page walks agree on memory and sqlite for out-of-order inserts" {
+    provide { Db.Memory } {
+        let _ = Db.insert_user(NewUser { email: "z@example.com", name: .Some("Zoe") })?
+        let _ = Db.insert_user(NewUser { email: "a@example.com", name: .Some("Amy") })?
+        let _ = Db.insert_user(NewUser { email: "m@example.com", name: .Some("Max") })?
+        let _ = Db.insert_user(NewUser { email: "b@example.com", name: .Some("Ben") })?
+        let first: Page<User> = DbPaged.query_user_page(QueryUser { email: .None, name: .None, order_by: "id" }, PageParams { limit: 2, offset: 0, cursor: .None, sort_key: "name", max_limit: 100, filter: "" })?
+        assert first.items.len() == 2
+        assert first.items[0].name == .Some("Amy")
+        assert first.items[1].name == .Some("Ben")
+        assert first.has_more
+        let cursor1: str = first.next_cursor ?? ""
+        let second: Page<User> = DbPaged.query_user_page(QueryUser { email: .None, name: .None, order_by: "id" }, PageParams { limit: 2, offset: 0, cursor: .Some(cursor1), sort_key: "name", max_limit: 100, filter: "" })?
+        assert second.items.len() == 2
+        assert second.items[0].name == .Some("Max")
+        assert second.items[1].name == .Some("Zoe")
+        assert !second.has_more
+        assert second.next_cursor.is_none()
+    }
+    provide { Db.Sqlite(DbConfig {}) } {
+        let _ = Db.insert_user(NewUser { email: "z@example.com", name: .Some("Zoe") })?
+        let _ = Db.insert_user(NewUser { email: "a@example.com", name: .Some("Amy") })?
+        let _ = Db.insert_user(NewUser { email: "m@example.com", name: .Some("Max") })?
+        let _ = Db.insert_user(NewUser { email: "b@example.com", name: .Some("Ben") })?
+        let first: Page<User> = DbPaged.query_user_page(QueryUser { email: .None, name: .None, order_by: "id" }, PageParams { limit: 2, offset: 0, cursor: .None, sort_key: "name", max_limit: 100, filter: "" })?
+        assert first.items.len() == 2
+        assert first.items[0].name == .Some("Amy")
+        assert first.items[1].name == .Some("Ben")
+        assert first.has_more
+        let cursor1: str = first.next_cursor ?? ""
+        let second: Page<User> = DbPaged.query_user_page(QueryUser { email: .None, name: .None, order_by: "id" }, PageParams { limit: 2, offset: 0, cursor: .Some(cursor1), sort_key: "name", max_limit: 100, filter: "" })?
+        assert second.items.len() == 2
+        assert second.items[0].name == .Some("Max")
+        assert second.items[1].name == .Some("Zoe")
+        assert !second.has_more
+        assert second.next_cursor.is_none()
+    }
+}
+
+test "conformance sqlite transaction rollback discards outbox records" {
+    provide { Db.Sqlite(DbConfig {}) } {
+        DbBridge.begin_transaction()?
+        let user = Db.insert_user(NewUser { email: "ada@example.com", name: .Some("Ada") })?
+        DbBridge.enqueue_outbox(OutboxRecord { id: 0, dedupe_key: "welcome-${user.id}", payload: "welcome", state: .Pending })?
+        assert Db.user_count() == 1
+        assert DbBridge.pending_outbox().len() == 1
+        DbBridge.rollback_transaction()?
+        assert Db.user_count() == 0
+        assert DbBridge.pending_outbox().is_empty()
+        assert DbBridge.delivered_outbox().is_empty()
+        DbBridge.begin_transaction()?
+        Db.insert_user(NewUser { email: "ada@example.com", name: .Some("Ada") })?
+        DbBridge.enqueue_outbox(OutboxRecord { id: 0, dedupe_key: "welcome-1", payload: "welcome", state: .Pending })?
+        let delivered = DbBridge.commit_transaction()?
+        assert delivered.len() == 1
+        assert Db.user_count() == 1
+    }
+}
+
+test "conformance sqlite MemoryWith applies generated migrations in order" {
+    let memory: SqliteMemory = sqlite_memory_with_migrations([
+        SqliteMigration { version: 1, name: "create_users", up: "CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT NOT NULL, name TEXT);\n" },
+        SqliteMigration { version: 2, name: "create_posts", up: "CREATE TABLE posts (id INTEGER PRIMARY KEY, title TEXT NOT NULL);\n" },
+    ])
+    assert memory.tables == ["users", "posts"]
+    assert memory.applied == [1, 2]
+    assert sqlite_table_from_up("DROP TABLE users;") == .None
+    assert sqlite_table_from_up("CREATE TABLE users (id INTEGER PRIMARY KEY);") == .Some("users")
+    let empty: SqliteMemory = sqlite_memory_with_migrations([])
+    assert empty.tables.is_empty()
+    assert empty.applied.is_empty()
+}

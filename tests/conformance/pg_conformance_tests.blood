@@ -1,0 +1,52 @@
+namespace kardio
+
+// Opt-in PostgreSQL conformance lane (MOD-07 / D-15): run only
+// explicitly when a Docker PostgreSQL container is up, e.g.
+// `blood test --json tests/conformance/pg_conformance_tests.blood`.
+// The skipped test below is the live-lane gate; the default suite
+// must not depend on it. The deterministic bridge lane in the
+// second test runs without a container and asserts the same
+// CRUD / outbox shapes as the SQLite conformance lane.
+// Live `sql.pg.Pooled` wiring is deferred with the bridge probe
+// (see docs/IMPLEMENTATION-NOTES.md).
+
+@skip("opt-in: requires a Docker PostgreSQL container; run explicitly with a live PostgreSQL, the default suite must not depend on it")
+test "pg conformance live lane runs the documented subset against Db.Postgres" {
+    provide { Db.Postgres(DbConfig {}) } {
+        let user = Db.insert_user(NewUser { email: "ada@example.com", name: .Some("Ada") })?
+        assert Db.get_user(user.id)? == user
+        let updated = Db.update_user(user.id, NewUser { email: "ada2@example.com", name: .Some("Ada Lovelace") })?
+        assert updated.email == "ada2@example.com"
+        let found = Db.query_user(QueryUser { email: .Some("ada2@example.com"), name: .None, order_by: "id" })
+        assert found.len() == 1
+        assert found[0] == updated
+        Db.delete_user(user.id)?
+        assert Db.user_count() == 0
+        DbBridge.begin_transaction()?
+        Db.insert_user(NewUser { email: "ada@example.com", name: .Some("Ada") })?
+        DbBridge.enqueue_outbox(OutboxRecord { id: 0, dedupe_key: "welcome-1", payload: "welcome", state: .Pending })?
+        DbBridge.rollback_transaction()?
+        assert Db.user_count() == 0
+        assert DbBridge.delivered_outbox().is_empty()
+    }
+}
+
+test "pg bridge lane deterministic CRUD and outbox parity" {
+    provide { Db.Postgres(DbConfig {}) } {
+        assert DbBridge.dialect() == "postgres"
+        let user = Db.insert_user(NewUser { email: "ada@example.com", name: .Some("Ada") })?
+        assert Db.get_user(user.id)? == user
+        let updated = Db.update_user(user.id, NewUser { email: "ada2@example.com", name: .Some("Ada Lovelace") })?
+        assert updated.email == "ada2@example.com"
+        let found = Db.query_user(QueryUser { email: .Some("ada2@example.com"), name: .None, order_by: "id" })
+        assert found.len() == 1
+        Db.delete_user(user.id)?
+        assert Db.user_count() == 0
+        DbBridge.begin_transaction()?
+        Db.insert_user(NewUser { email: "ada@example.com", name: .Some("Ada") })?
+        DbBridge.enqueue_outbox(OutboxRecord { id: 0, dedupe_key: "welcome-1", payload: "welcome", state: .Pending })?
+        let delivered = DbBridge.commit_transaction()?
+        assert delivered.len() == 1
+        assert Db.user_count() == 1
+    }
+}
