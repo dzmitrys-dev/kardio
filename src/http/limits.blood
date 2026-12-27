@@ -86,14 +86,39 @@ pub fn zero_limit_flags(limits: ServerLimits) -> Vec<str> {
     out
 }
 
-/// Maps `[server.limits]` onto `pkg/http` 0.0.24 `http.Config`. Every field
-/// is passed through literally (including `0`); no hidden defaults.
+/// Zero-meaning translation for Option caps: `0` means explicitly
+/// unbounded/disabled (`None`), never a hidden default and never a literal
+/// reject-all `Some(0)`.
+priv fn limit_option(v: u64) -> Option<u64> {
+    if v == 0u64 {
+        Option.None
+    } else {
+        Option.Some(v)
+    }
+}
+
+/// Zero-meaning translation for plain-`u64` pkg/http caps: `0` means
+/// explicitly unbounded (`std.u64.MAX`, which pkg/http clamps or compares
+/// against sizes that can never reach it). Use only for byte/count caps —
+/// timeouts are rejected at config parse instead (see project.blood).
+priv fn limit_or_unbounded(v: u64) -> u64 {
+    if v == 0u64 {
+        std.u64.MAX
+    } else {
+        v
+    }
+}
+
+/// Maps `[server.limits]` onto `pkg/http` 0.0.24 `http.Config`. Byte/count
+/// caps translate `0` to the unbounded sentinel; timeout fields pass through
+/// literally because effective-config parse rejects explicit `0` timeouts by
+/// name (no supported disabled representation in pkg/http timeouts).
 pub fn to_http_config(limits: ServerLimits) -> http.Config {
     http.Config {
-        max_body: limits.max_body,
-        max_chunked_wire: limits.max_chunked_wire,
-        max_head: limits.max_head,
-        max_headers: limits.max_headers,
+        max_body: limit_or_unbounded(limits.max_body),
+        max_chunked_wire: limit_or_unbounded(limits.max_chunked_wire),
+        max_head: limit_or_unbounded(limits.max_head),
+        max_headers: limit_or_unbounded(limits.max_headers),
         idle_ms: limits.idle_ms,
         read_progress_ms: limits.read_progress_ms,
         write_ms: limits.write_ms,
@@ -137,12 +162,14 @@ priv fn limits_clamp_u32(n: u64) -> u32 {
     }
 }
 
-/// Maps H2 limits onto `pkg/http` 0.0.24 `http.H2Config`.
+/// Maps H2 limits onto `pkg/http` 0.0.24 `http.H2Config`. Zero caps translate
+/// to unbounded (`std.u64.MAX`, clamped to `std.u32.MAX` for streams); no
+/// consumer allocates sized by these values.
 pub fn to_h2_config(limits: ServerLimits) -> http.H2Config {
     http.H2Config {
-        max_streams: limits_clamp_u32(limits.h2_max_streams),
-        max_body: limits.h2_max_body,
-        max_buffered: limits.h2_max_buffered,
+        max_streams: limits_clamp_u32(limit_or_unbounded(limits.h2_max_streams)),
+        max_body: limit_or_unbounded(limits.h2_max_body),
+        max_buffered: limit_or_unbounded(limits.h2_max_buffered),
     }
 }
 
@@ -150,7 +177,7 @@ pub fn to_h2_config(limits: ServerLimits) -> http.H2Config {
 /// default `sse_heartbeat_ms` is positive; explicit `0` disables heartbeats.
 pub fn to_sse_config(limits: ServerLimits) -> http.SseConfig {
     http.SseConfig {
-        max_queue_bytes: limits.sse_max_queue_bytes,
+        max_queue_bytes: limit_or_unbounded(limits.sse_max_queue_bytes),
         heartbeat_ms: limits.sse_heartbeat_ms,
         write_timeout_ms: limits.write_ms,
     }
@@ -600,6 +627,40 @@ priv fn plan_cap(max_body: u64, other: u64) -> u64 {
     }
 }
 
+/// Option form of `plan_cap` under the zero-meaning contract: a `0`
+/// component is unbounded, so both unbounded yields `None`, one unbounded
+/// yields the other positive cap, and two positives yield their minimum.
+priv fn plan_cap_option(max_body: Option<u64>, other: u64) -> Option<u64> {
+    if other == 0u64 {
+        return max_body
+    }
+    match max_body {
+        .None => Option.Some(other),
+        .Some(mb) => if other < mb { Option.Some(other) } else { Option.Some(mb) },
+    }
+}
+
+/// The single spool rule shared by registration (`route_policy_for`) and
+/// dispatch (`select_body_plan`): spool is allowed only with an explicit
+/// positive cap — `body_spool_bytes > 0` and the combined plan cap positive.
+/// Spool is the one plan where `0` never means unbounded.
+priv fn spool_cap(limits: EffectiveRouteLimits) -> Result<u64, LimitError> {
+    if limits.body_spool_bytes == 0u64 {
+        return Result.Err(LimitError {
+            field: "body_spool_bytes",
+            message: "spool body_plan requires a positive max_bytes",
+        })
+    }
+    let cap: u64 = plan_cap(limits.max_body, limits.body_spool_bytes)
+    if cap == 0u64 {
+        return Result.Err(LimitError {
+            field: "body_spool_bytes",
+            message: "spool body_plan requires a positive max_bytes",
+        })
+    }
+    Result.Ok(cap)
+}
+
 /// Selects the body plan from the effective route limits and a declared
 /// content length (`None` = streaming/chunked -> `pipe` when supported).
 /// Thresholds are inclusive: `size <= body_buffer_bytes` -> `buffer`;
@@ -613,18 +674,9 @@ pub fn select_body_plan(limits: EffectiveRouteLimits, content_length: Option<u64
         .None => false,
     }
     if forced_spool {
-        if limits.body_spool_bytes == 0u64 {
-            return Result.Err(LimitError {
-                field: "body_spool_bytes",
-                message: "spool body_plan requires a positive max_bytes",
-            })
-        }
-        let cap: u64 = plan_cap(limits.max_body, limits.body_spool_bytes)
-        if cap == 0u64 {
-            return Result.Err(LimitError {
-                field: "body_spool_bytes",
-                message: "spool body_plan requires a positive max_bytes",
-            })
+        let cap: u64 = match spool_cap(limits) {
+            .Ok(v) => v,
+            .Err(err) => return Result.Err(err),
         }
         return Result.Ok(BodyPlanChoice { kind: "spool", max_bytes: cap })
     }
@@ -672,18 +724,26 @@ pub fn select_body_plan(limits: EffectiveRouteLimits, content_length: Option<u64
 
 /// Maps effective route limits onto `http.RoutePolicy` for a Reply route.
 /// Explicit `body_plan` names select the matching `pkg/http` `BodyPlan`;
-/// default is `Worker` with the effective `max_body` cap. `0` is passed
-/// through literally.
+/// default is `Worker` with the effective `max_body` cap. `0` caps translate
+/// to unbounded (`None`), an explicit buffer plan enforces
+/// `body_buffer_bytes` via `plan_cap_option`, and a spool plan requires an
+/// explicit positive cap through the shared `spool_cap` rule — a spool-zero
+/// plan fails here with `LimitError` naming `body_spool_bytes` instead of
+/// registering a `Spool { 0 }` policy.
 pub fn route_policy_for(limits: EffectiveRouteLimits) -> Result<http.RoutePolicy, LimitError> {
-    let max_body: Option<u64> = Option.Some(limits.max_body)
+    let max_body: Option<u64> = limit_option(limits.max_body)
     let plan_name: str = match limits.body_plan.clone() {
         .Some(p) => p,
         .None => "worker",
     }
     let body_plan: http.BodyPlan = if plan_name == "buffer" {
-        http.BodyPlan.Buffer { max_bytes: max_body }
+        http.BodyPlan.Buffer { max_bytes: plan_cap_option(max_body, limits.body_buffer_bytes) }
     } else if plan_name == "spool" {
-        http.BodyPlan.Spool { max_bytes: plan_cap(limits.max_body, limits.body_spool_bytes) }
+        let cap: u64 = match spool_cap(limits) {
+            .Ok(v) => v,
+            .Err(err) => return Result.Err(err),
+        }
+        http.BodyPlan.Spool { max_bytes: cap }
     } else if plan_name == "pipe" {
         http.BodyPlan.Pipe
     } else {
