@@ -4,16 +4,16 @@ milestone: v0.4.1
 current_phase: 02
 current_phase_name: HTTP, Routing, and Channels
 status: executing
-stopped_at: Completed 02-11-PLAN.md
-last_updated: "2026-12-27T10:26:24.648Z"
+stopped_at: Completed 02-13-PLAN.md
+last_updated: "2026-12-27T10:53:42.052Z"
 last_activity: 2026-12-27
 last_activity_desc: Phase 02 execution started
-state_head: f5af43850e3d5fca904a811a5804db841018a063
+state_head: 296abdb9caced2bbee7df9ce372918022006ea4c
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 27
-  completed_plans: 19
+  completed_plans: 20
 ---
 
 # Project State
@@ -28,7 +28,7 @@ See: .planning/PROJECT.md (updated 2026-12-26)
 ## Current Position
 
 Phase: 02 (HTTP, Routing, and Channels) — EXECUTING
-Plan: 13 of 20
+Plan: 14 of 20
 Status: Ready to execute
 Last activity: 2026-12-27 — Phase 02 execution started
 
@@ -69,6 +69,7 @@ Progress: [█░░░░░░░░░] 6%
 | Phase 02 P10 | 10 min | 2 tasks | 13 files |
 | Phase 02 P12 | 14 min | 2 tasks | 15 files |
 | Phase 02 P11 | 14min | 3 tasks | 24 files |
+| Phase 02 P13 | 20min | 3 tasks | 18 files |
 
 ## Accumulated Context
 
@@ -123,6 +124,9 @@ Recent decisions affecting current work:
 - [Phase 02]: Session Set-Cookie commits at the response boundary only for non-5xx replies (success/redirect/4xx); 5xx/Abort and CSRF failures close the draft with no cookie or rotation
 - [Phase 02]: Session cookies use __Host-kardio_session when Secure else kardio_session with HttpOnly, Secure from cookie_secure, SameSite Lax default and Path=/; expiry is now>=expires or idle age>=idle with injected Clock
 - [Phase 02]: CSRF is a per-session 128-bit CSPRNG token rotated with Session.rotate, accepted via X-CSRF-Token or bounded _csrf form/multipart scan, plus Origin/Sec-Fetch-Site policy; safe/bearer/stateless/off exemptions; 403 problem+json stable codes before handler
+- [Phase 02]: Effective config resolver in project.blood merges base + selected profile (nested/flat) with zero_flags and crypto live|memory validation; limits.blood exclusively maps server limits to pkg/http configs with bounded compression and route body-plan thresholds
+- [Phase 02]: BodyPlan/BodyStore enforces caps and deterministic spool cleanup with base Fs-free exchange/memory layers and explicit spooling/asset layers; multipart parser enforces boundary/count/size/header/MIME/magic/filename/duplicate rules with 413/422 problem mapping
+- [Phase 02]: Manifest-driven static assets use strong content-hash ETag, immutable cache, 304, Range 206/416, HEAD SizedEmpty length, full-GET-only br>zstd>gzip precompressed selection with Vary/variant ETag, SRI helper/header, SymlinkPolicy.Forbid and manifest-only lookup
 
 ### Roadmap Evolution
 
@@ -154,8 +158,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-27T10:26:24.559Z
-Stopped at: Completed 02-11-PLAN.md
+Last session: 2026-12-27T10:53:41.964Z
+Stopped at: Completed 02-13-PLAN.md
 Resume file: None
 
 ## Rebuild Log

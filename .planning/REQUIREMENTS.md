@@ -85,7 +85,7 @@ The ideology in `PROJECT.md`, as testable requirements. Research: `docs/research
 - [ ] **HTTP-10**: HTTP robustness defaults protect every app out of the box: max header/request-line sizes, body caps with Buffer/Spool/Pipe/Worker plans and temp-file cleanup, idle/write timeouts, compression and inflate-ratio limits, HTTP/2 stream caps, WebSocket frame/message limits, and slow-client protection
 - [x] **HTTP-11**: Handler `fails` map deterministically to HTTP statuses and RFC 9457/problem+json bodies (plus HTML error pages in fullstack mode); content negotiation supports JSON/HTML/Markdown for typed structures with stable error codes and no stack traces in production
 - [ ] **HTTP-12**: Security baseline middleware provides CSP with nonces, standard security headers, CORS allowlists, trusted-proxy/client-IP and Host/Origin validation, with secure defaults, explicit config, and patch hints from `kardio check --deploy`
-- [ ] **HTTP-13**: Multipart/streaming upload transport and static asset delivery support size/MIME limits, cancellation and cleanup on disconnect, fingerprinted asset manifest, Range requests, precompressed variants, and SRI metadata
+- [x] **HTTP-13**: Multipart/streaming upload transport and static asset delivery support size/MIME limits, cancellation and cleanup on disconnect, fingerprinted asset manifest, Range requests, precompressed variants, and SRI metadata
 - [ ] **HTTP-14**: A route marked idempotent stores the key, the body hash and the response together with the data change
 
 ### Realtime Channels
@@ -381,7 +381,7 @@ Which phases cover which requirements. Updated during roadmap creation.
 | HTTP-10 | Phase 2 | Pending |
 | HTTP-11 | Phase 2 | Complete |
 | HTTP-12 | Phase 2 | Pending |
-| HTTP-13 | Phase 2 | Pending |
+| HTTP-13 | Phase 2 | Complete |
 | RT-01 | Phase 2 | Pending |
 | RT-02 | Phase 2 | Pending |
 | RT-03 | Phase 2 | Pending |
