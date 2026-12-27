@@ -15,5 +15,7 @@ Code samples are sketches and have not been compiled.
 | [Authentication](authentication.md) | Login generator, OAuth, OIDC and enterprise SSO |
 | [Authorization](authorization.md) | One rule for both a record check and a list filter |
 | [Jobs and messaging](jobs-and-messaging.md) | Job queue backends, events and message brokers |
+| [Local development and deployment](local-development.md) | Whether Kardio needs an analogue of .NET Aspire, and what must never run in production |
+| [Cloud patterns](cloud-patterns.md) | What to borrow from Spring Cloud, Consul and similar systems, and which batteries are missing |
 | [Microservices](microservices.md) | Moving a module out of the monolith by configuration |
 | [Virtual actors](virtual-actors.md) | Whether Kardio needs an analogue of Microsoft Orleans |

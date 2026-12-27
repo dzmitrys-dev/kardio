@@ -137,6 +137,9 @@ A developer or coding agent can scaffold, check, test, and ship a full-stack Blo
 | No SAML in Kardio; an external OIDC broker covers it | XML signature handling keeps producing login bypasses | Approved 2026-12-27 |
 | Reconcile contract docs, templates, schemas, planning and site status (`DOCS-01`/D-33) after `TOOL-01` and before runtime API work | Drift in docs/templates/schemas multiplies once generators and runtime implement the contract; one reconciled contract keeps later plans consistent | Approved 2026-12-27; Phase 2 |
 | Move to Blood 0.0.24 before Phase 3 (`TOOL-01`/D-35) | `linq` targets it, and Phase 2 research recommends it | Approved 2026-12-27; Phase 2 Plan 02-01 landed |
+| Local services are started by `kardio dev` from `kardio.toml`, in Phase 3.1; the orchestrator is refused in production, where `kardio gen deploy` writes ordinary files the user owns | An orchestrator without reboot recovery, backups or safe upgrades must not run production (`docs/research/local-development.md`) | Requested by the owner 2026-12-27; Phase 3.1 and 7 |
+| No config server, service registry, gateway or circuit breaker; Consul, Kubernetes and Vault connect through DNS, files and HTTP | One to ten servers do not need them, and shared control services cause large outages (`docs/research/cloud-patterns.md`) | Proposed 2026-12-27 |
+| The default `mapper` style does not depend on `linq`; `active_record` does | `linq` stays optional | Proposed 2026-12-27; confirm before planning Phase 3 |
 | Orleans analogue (`Entity`) is a prototype after Phase 3, decided after Phase 7, without a cluster | Its value over a row lock helper plus jobs is unproven | Approved 2026-12-27 |
 
 ---

@@ -19,10 +19,11 @@ Decimal phases appear between their surrounding integers in numeric order.
 - [x] **Phase 1: CLI and Agent Contract** - Scaffold fullstack-default or API-mode apps, check, generate, introspect, sync, and selectively test Kardio apps through a stable JSON CLI over the Blood compiler. (completed 2026-12-26)
 - [ ] **Phase 2: HTTP, Routing, and Channels** - Serve and test routes, middleware groups, request types, sessions/CSRF, security/HTTP hardening, crypto/health/logging primitives, and SSE/WebSocket channels over `kardio.Http` with a compiled route tree and multi-core runtime.
 - [ ] **Phase 3: Models, Migrations, and Database** - Lower models with relations/constraints to typed SQL over `pkg/sql`, shared migrations, transactions/outbox, pagination, seeds/factories, and drift checks across SQLite, PostgreSQL, and `Db.Memory`.
+- [ ] **Phase 3.1: Local Development** (INSERTED) - One command after cloning an app gives a running app with its database; missing services start in containers, and the orchestrator is refused in production.
 - [ ] **Phase 4: Optional ActiveRecord-Style Query Layer** - Add an opt-in model-centric API and typed query composition with explicit preloads, joins, transactions, pagination, and no lazy loading or callbacks.
 - [ ] **Phase 5: Fullstack Views, Assets, Forms, Mail, Security, and SEO** - Render typed server-side HTML views, serve fingerprinted assets, provide forms/sessions/CSRF, security posture, mail, storage, cache/rate limits, and typed SEO metadata with check diagnostics.
 - [ ] **Phase 6: Login and Access Rules** - Add login, OAuth and SSO over OIDC from the library with one command, and typed access rules where one function both checks a record and filters a list.
-- [ ] **Phase 7: Jobs, Runtime Ops, Dev Loop, and Build** - Run background jobs/scheduler ops with outbox delivery, seeds/factories/console, deploy/CI/doctor, watch-check development, and ship single-binary or pure-handler WASM builds embedding migrations and fullstack assets.
+- [ ] **Phase 7: Jobs, Runtime Ops, Dev Loop, and Build** - Run background jobs/scheduler ops with outbox delivery, seeds/factories/console, deploy/CI/doctor, webhooks and feature flags, and ship single-binary or pure-handler WASM builds embedding migrations and fullstack assets.
 - [ ] **Phase 8: Redis, Events, and Message Brokers** - Add an optional Redis/Valkey job backend, typed events separate from jobs, and RabbitMQ then Kafka adapters.
 - [ ] **Phase 9: Realtime Hub and Broadcasts** - Add the Action Cable-style `kardio.Hub` with typed topics/streams, presence, adapters, browser client, reliability/limits, notifications, and model-checked channel state machines.
 - [ ] **Phase 10: Automatic Admin Panel** - Ship an automatic yet flexibly configurable Alpine.js admin panel with auto-discovered resources, ActiveAdmin-style widgets/actions/views, auth/CSRF/masking/audit defaults, CSP-safe runtime, ops cards, and research-backed design borrowing from `sqlx-admin`.
@@ -149,7 +150,8 @@ Plans:
 ### Phase 3: Models, Migrations, and Database
 **Goal**: Models combine refinement types and `kardio.Table` mapping over Blood's `pkg/sql` primitives into generated typed SQL operations, shared ordered migrations, relations/constraints, transactions/outbox, pagination, seeds/factories, and schema drift checks across SQLite, PostgreSQL, and `Db.Memory`.
 **Depends on**: Phase 2
-**Requirements**: MOD-01, MOD-02, MOD-03, MOD-04, MOD-05, MOD-06, MOD-07, DB-01, DB-02, DB-03, DB-04, MIG-01, MIG-02, DX-02
+**Requirements**: MOD-01, MOD-02, MOD-03, MOD-04, MOD-05, MOD-06, MOD-07, DB-01, DB-02, DB-03, DB-04, MIG-01, MIG-02, DX-02, DB-06
+**Prototype first**: a `kardio.Db` to `sql.Db` bridge with nested transactions and savepoints, because `pkg/sql` keeps its transaction hooks private; wrapper types for timestamps, UUID, decimal and JSON.
 **Research inputs**: Rails/Laravel/Ecto model metadata and migrations, Ecto.Multi/Oban transactional enqueue, Laravel/Phoenix/etc. pagination/model conformance.
 **Success Criteria** (what must be TRUE):
   1. A model in `app/models/` using `std.Json` and `kardio.Table(name: "...")` yields generated SQL mapping/schema metadata and concrete per-model typed insert/get/update/query operations built on `pkg/sql` (`sql.Table`, `sql.Row`, query fragments), including a model with a refined field such as `email: Email`; handlers contain no dynamic SQL.
@@ -160,15 +162,35 @@ Plans:
   6. Validation returns multiple field errors with stable codes; DB constraint violations map to the same typed `ValidationError` shape without side effects on failure; a shared conformance suite covers metadata/constraints/migrations/validation across SQLite, PostgreSQL, and `Db.Memory`.
   7. `kardio.Db.transaction` works in both data-access styles with enqueue-after-commit defaults and transactional outbox primitives; `Page<T>`/`PageParams` support limit/offset + cursor pagination with max limits and a typed view component.
   8. One call locks a row, applies a function and saves the result in one transaction; two processes changing the same row on PostgreSQL never lose an update.
+  9. A slow query or a forgotten transaction ends at a default limit with a typed error.
 **Plans**: TBD
 **UI hint**: no
 
 **After this phase**: prototype `Entity` (`ACT-01`), a record with behaviour that handles one request at a time. Go/no-go after Phase 7; see `docs/research/virtual-actors.md`.
 
+### Phase 3.1: Local Development (INSERTED)
+**Goal**: After cloning an app, one command gives a running app with its database. The author writes no container files, and nothing of this can reach production.
+**Depends on**: Phase 2, Phase 3
+**Requirements**: DEV-01, DEV-02, DEV-03, DEV-04, DEV-05, DEV-06
+**Research inputs**: `docs/research/local-development.md` (.NET Aspire, Quarkus Dev Services, Spring Boot, Encore, Kamal, Compose).
+**Success Criteria** (what must be TRUE):
+  1. A new PostgreSQL app runs with `kardio dev` and no edits; a SQLite app runs with no container engine installed.
+  2. A configured `url` means that no container starts and no migration runs by itself.
+  3. `kardio dev` runs `blood check` on every save and rebuilds only when it is green; a failed check keeps the last working app running.
+  4. Two worktrees of one app run together with separate data, passwords and ports.
+  5. Data survives a restart; `kardio dev reset` removes only this project's volumes.
+  6. Without Docker or Podman the error names each way out and exits 2; Kardio never swaps PostgreSQL for SQLite or memory on its own.
+  7. All published ports listen on loopback only, proved by a test.
+  8. `kardio dev plan`, `status` and `logs` have stable JSON without secret values.
+  9. A production profile is refused without an override, a remote container engine needs an explicit flag, and a release binary contains no orchestrator code.
+**Prototype first**: start, health wait and port discovery through Docker and Podman; clean shutdown of child processes from Blood.
+**Plans**: TBD
+**UI hint**: no
+
 ### Phase 4: Optional ActiveRecord-Style Query Layer
 **Status of `linq`**: optional but recommended dependency, adopted when `https://github.com/dzmitrys-dev/linq-blood-lang` ships its SQL builder.
 **Goal**: Apps can opt into `[db] style = "active_record"` for model-centric typed queries over `pkg/sql` and the separate `linq` package as the single typed query DSL once pinned, with explicit joins/preloads/transactions, while `mapper` remains the default and both styles share `kardio.Table` metadata and `kardio db` migrations.
-**Depends on**: Phase 3
+**Depends on**: Phase 3; `linq` with its Phases 11 (rows and relations) and 12 (paging and safe writes) released and pinned
 **Requirements**: AR-01, AR-02, AR-03, AR-04, AR-05, AR-06
 **Research inputs**: AR pagination/cursor and transaction/outbox parity with mapper.
 **Success Criteria** (what must be TRUE):
@@ -184,7 +206,7 @@ Plans:
 ### Phase 5: Fullstack Views, Assets, Forms, Mail, Security, and SEO
 **Goal**: Fullstack apps render server-side HTML through typed Blood views, serve fingerprinted assets, provide explicit form/session/CSRF primitives, security posture, mail, storage, cache/rate limiting, and ship typed SEO metadata, sitemap/robots generation, redirects, and check diagnostics; API-mode apps remain free of fullstack-only capabilities.
 **Depends on**: Phase 2, Phase 3
-**Requirements**: WEB-01, WEB-02, WEB-03, SEO-01, SEO-02, SEO-03, SEC-02, SEC-03, SEC-04, MAIL-01, MAIL-02, MAIL-04, DX-03, FILE-01, FILE-02, FILE-03, CACHE-01, CACHE-02, RATE-01, RATE-02
+**Requirements**: WEB-01, WEB-02, WEB-03, SEO-01, SEO-02, SEO-03, SEC-02, SEC-03, SEC-04, MAIL-01, MAIL-02, MAIL-04, DX-03, FILE-01, FILE-02, FILE-03, CACHE-01, CACHE-02, RATE-01, RATE-02, OUT-01, CONF-01, CACHE-03, HTTP-14, I18N-01
 **Research inputs**: mail/storage/cache/rate-limit/security standards (OWASP ASVS, CSP-safe Alpine); Blood cryptography trusted via `kardio.Crypto`.
 **Success Criteria** (what must be TRUE):
   1. Fullstack HTML routes return server-rendered HTML from typed Blood view functions in `app/views/` over `pkg/html` safe builders with no separate template DSL; `kardio.Html` responses, layouts, and escaping are type-checked, and view errors are reported by `kardio check` with file/line diagnostics.
@@ -196,6 +218,11 @@ Plans:
   7. `kardio.Cache` (Memory/InMem/Db) with TTL/tags and `kardio.RateLimit` (fixed/sliding/token bucket, `429 + Retry-After`) work as shareable explicit effects; conditional GET/fragment/response caching respects auth/vary/private responses; auth/upload/API rate-limit defaults are enforced and testable with fixed clock.
   8. Mail written in a transaction is sent from the Phase 3 outbox by a minimal sender, so a request never waits for the mail server; full queueing arrives in Phase 7.
   9. `kardio explain <symbol>` shows which convention applies, where it comes from and how to override it.
+  10. With an outside API down, retries stay within their budget and other routes keep responding; a test fails on any outside call that is not faked.
+  11. A missing or mistyped app setting stops the start and names its key.
+  12. A hundred parallel cache misses on one key run one load per process.
+  13. Repeating a request with the same idempotency key changes data once.
+  14. Every visible text comes from one file per language, and `kardio check` reports missing keys; this lands before login pages and the admin panel.
 **Plans**: TBD
 **UI hint**: no
 
@@ -219,20 +246,26 @@ Plans:
 **UI hint**: yes
 
 ### Phase 7: Jobs, Runtime Ops, Dev Loop, and Build
-**Goal**: Background jobs and cron schedules run reliably through a durable retrying queue with operational CLI/UI, outbox delivery, seeds/factories/console, deploy/CI/doctor, `kardio dev` gives a check-first development loop, and `kardio build` ships a single release binary (embedding migrations and fullstack assets) or pure-handler WASM module under the TLS guardrail.
+**Goal**: Background jobs and cron schedules run reliably through a durable retrying queue with operational CLI/UI, outbox delivery, seeds/factories/console, deploy/CI/doctor, and `kardio build` ships a single release binary (embedding migrations and fullstack assets) or pure-handler WASM module under the TLS guardrail.
 **Depends on**: Phase 5, Phase 6
-**Requirements**: JOB-01, JOB-02, JOB-03, JOB-04, JOB-05, JOB-06, JOB-07, JOB-08, JOB-09, MAIL-03, DB-05, CLI-10, HEALTH-02, OBS-02, DEPLOY-01, DEPLOY-02, DEV-01, BUILD-01, BUILD-02, BUILD-03
+**Requirements**: JOB-01, JOB-02, JOB-03, JOB-04, JOB-05, JOB-06, JOB-07, JOB-08, JOB-09, MAIL-03, DB-05, CLI-10, HEALTH-02, OBS-02, DEPLOY-01, DEPLOY-02, BUILD-01, BUILD-02, BUILD-03, HOOK-01, HOOK-02, OBS-04, OBS-05, JOB-11, FLAG-01, DEPLOY-03, DEPLOY-04
 **Research inputs**: Horizon/Oban/Solid Queue job ops, Rails 8.1 continuations/local CI, Loco `doctor`/seeds/fixtures/console, OTel propagation, Docker/systemd/Caddy/SRI deployment.
 **Success Criteria** (what must be TRUE):
   1. Jobs in `app/jobs/` declare queue, retries, and `needs`/`fails`; `kardio check` rejects a job whose queue is not declared in `kardio.toml` and cron schedules that are invalid or target unknown jobs.
   2. `kardio.Queue` runs jobs with retries/backoff through its persistent layer over `pkg/schedule`, while `kardio.Queue.Inline` runs them inline in tests with deterministic results.
-  3. `kardio dev` runs `blood check` on every save for fast feedback, only rebuilds and restarts when the check is green, and prints the TLS boundary warning when a production profile requests direct TLS.
+  3. `kardio dev` from Phase 3.1 also runs the worker and the scheduler, and `--traces` starts a trace viewer.
   4. `kardio build --release` produces a single native binary embedding migrations and fingerprinted fullstack assets; `--target wasm32` produces a compact `.wasm` module for handlers whose `needs` are pure only; production direct-TLS builds are refused without an explicit override.
   5. Worker/scheduler ops work through `kardio worker`/`schedule`/`jobs`: durable DB queue default, failed-job table, retries/backoff/timeout/heartbeat, concurrency caps, pause/resume/cancel/requeue/purge, DB leader lock for cron, and continuations/checkpoints compatible with `drain_ms`; unique/idempotency/routing and deterministic ForegroundBlocking tests hold.
   6. Outbox/enqueue-after-commit makes DB writes plus Queue/Mail/Hub side effects atomic with at-least-once delivery/dedupe; queued mail retries with per-adapter limits and failure visibility; job ops expose metrics snapshots, long-wait alerts, admin replay, and test helpers.
   7. `kardio db seed [--reset]` idempotent seeds/factories/fixtures run deterministically; `kardio console`/`run`/`eval` use real app layers/profiles with read-only/JSON modes and no ambient globals.
   8. `kardio ci` runs the local pipeline (`check`/`test --changed`/lint/drift/security audit/seed-smoke); deploy artifacts include non-root multi-stage Dockerfile, systemd/Caddy/nginx examples, separate migrate command (no auto-migrate on boot), asset manifest/SRI, reproducible builds, and zero-downtime/rollback recipe for future process mode; `kardio doctor` validates config/DB/migrations/connectivity/deploy preflight with stable JSON; OTel export/trace propagation works across HTTP/jobs/mail/hub.
   9. The queue runs on PostgreSQL and SQLite with the same API. A job with default settings is one function in one file, and changing the backend changes no file under `app/`. A worker killed mid-job never loses the job.
+  10. A webhook delivered twice runs its job once; outgoing webhooks are signed, retried and can be replayed.
+  11. A feature flag changes on all servers within seconds without a restart; if the database is down, the last value stays.
+  12. `/metrics` and `/info` listen on a private address; production errors are grouped, redacted and reported.
+  13. `kardio gen deploy` writes systemd and web server files that belong to the user; Kardio generates no production database and never runs its development orchestrator there.
+  14. A release app refuses to start with a missing URL, credentials made by `kardio dev`, or a memory driver.
+  15. A one-off data task runs once and resumes after a deploy.
 **Plans**: TBD
 **UI hint**: no
 
@@ -269,7 +302,7 @@ Plans:
 ### Phase 10: Automatic Admin Panel
 **Goal**: Kardio ships an automatic yet flexibly configurable, Alpine.js-powered admin panel before release: resources are auto-discovered from `kardio.Table` models, migrations, and database schema, customized through an ActiveAdmin-style configuration DSL with custom widgets, actions, and views, secured by default (auth, CSRF, masking, audit), and embedded in the single binary without a Node.js toolchain — grounded in prior research and borrowing patterns from `sqlx-admin`.
 **Depends on**: Phase 3, Phase 5, Phase 6, Phase 7
-**Requirements**: ADMIN-01, ADMIN-02, ADMIN-03, ADMIN-04, ADMIN-05, ADMIN-06, ADMIN-07, ADMIN-08, OBS-03
+**Requirements**: ADMIN-01, ADMIN-02, ADMIN-03, ADMIN-04, ADMIN-05, ADMIN-06, ADMIN-07, ADMIN-08, OBS-03, AUDIT-01, DATA-01
 **Research inputs**: Django/ActiveAdmin/Nova patterns, Alpine CSP build, keyed DOM ownership, form UX, ops cards (Telescope/Pulse/LiveDashboard), audit in same transaction.
 **Success Criteria** (what must be TRUE):
   1. A research/design artifact (ADMIN-01) compares ActiveAdmin, Django Admin, Administrate, Filament/Nova-style analogues, and `sqlx-admin`, and fixes the resource auto-discovery contract, configuration DSL, Alpine.js extension points (widgets/actions/views), security defaults, and what is borrowed from `sqlx-admin` (license-compatible).
@@ -279,13 +312,15 @@ Plans:
   5. `kardio.toml`/`app/admin/` config and `kardio new`/`kardio gen` scaffolds wire admin resources/widgets/examples; `kardio map --json` and `kardio sync` reflect admin resources/widgets/actions; API-mode apps reject admin artifacts; `kardio build --release` embeds admin assets; admin behavior tests run deterministically in memory with no Docker, ports, or network and a fullstack app with admin passes `blood check`, `blood test`, and `blood lint`.
   6. Admin runtime hardening holds: Alpine CSP build (`@alpinejs/csp` + `Alpine.data`, no `unsafe-eval`), keyed lists with stable IDs, touched-field validation UX, loading/disabled submits, passwords never re-rendered, jobs/mail/metrics cards, audit in the same transaction, asset manifest/SRI, and CSP checks.
   7. `kardio.Debug` development observability ring buffer/admin cards show recent requests, exceptions, job/mail failures, hub metrics, and slow queries with redaction; production defaults are off unless configured.
+  8. A model marked as audited records who changed what, in the same transaction, also for changes made by app code.
+  9. CSV import and export stream rows, reuse model validation and report errors by row.
 **Plans**: TBD
 **UI hint**: yes
 
 ### Phase 11: Microservices
 **Goal**: A module starts as an ordinary service inside one app and moves to its own process with one config line. Kardio generates the client, server side, deadlines, retries and tracing; network failures stay visible in `fails`.
 **Depends on**: Phase 2, Phase 3, Phase 7
-**Requirements**: SVC-01, SVC-02, SVC-03, SVC-04, SVC-05, SVC-06
+**Requirements**: SVC-01, SVC-02, SVC-03, SVC-04, SVC-05, SVC-06, SVC-07, SVC-08
 **Research inputs**: `docs/research/microservices.md`.
 **Prototype first**: a remote layer derived from a service, including how it receives the deadline and trace context.
 **Success Criteria** (what must be TRUE):
@@ -295,6 +330,8 @@ Plans:
   4. `kardio dev` runs everything in one process, and one flag runs the real split; one test suite passes for both.
   5. A callee never gets more time than its caller has left, and a call that may have run is not repeated unless it is marked safe to repeat.
   6. `kardio check` rejects a breaking contract change against the main branch and reports tables shared by two services.
+  7. `kardio check` rejects module cycles and use of another module's tables, even while everything runs in one process.
+  8. A call between services can carry a short-lived signed identity.
 **Out of scope**: encryption between services. The platform provides it, for example a service mesh, because Blood has no client certificates yet.
 **Plans**: TBD
 **UI hint**: no
@@ -302,7 +339,7 @@ Plans:
 ### Phase 12: Hardening and Ecosystem
 **Goal**: Kardio is hardened and released: OpenAPI/typed client/agent MCP surfaces exist; cross-cutting static checks cover views, SQL/schema, SEO, and effects; model-checking stories cover channels/hub and core domain invariants; benchmarks establish performance and size baselines; and the framework is published as a Blood package and listed in HOL.
 **Depends on**: Phase 10, Phase 11
-**Requirements**: HARD-01, HARD-02, HARD-03, HARD-04, API-01, API-02, CLI-11, DX-04
+**Requirements**: HARD-01, HARD-02, HARD-03, HARD-04, API-01, API-02, CLI-11, DX-04, API-03
 **Research inputs**: Laravel Boost MCP/Wayfinder/Phoenix AGENTS.md, OpenAPI 3.1/typed TS client, read-only query CLI, `llms.txt`, benchmarks/publish.
 **Success Criteria** (what must be TRUE):
   1. View/template diagnostics, SQL/schema checks, SEO metadata validation, and realtime declaration checks are integrated across `kardio check`/`kardio build` and reported with file/line locations.
@@ -312,19 +349,21 @@ Plans:
   5. Compile-time OpenAPI 3.1 (`kardio openapi`), problem+json schemas, JSON/HTML/Markdown content negotiation, versioned snapshots, and `kardio gen client ts` typed TypeScript client align with declared routes/channels/streams.
   6. Agent surface ships: read-only `kardio mcp` server over `map`/`check`/`routes`/`db status`/`query`/`explain`/traces, `kardio query --read-only --json` (`schema`/`models`/`explain`/pagination), and generated `AGENTS.md`/`CLAUDE.md` stubs plus `llms.txt`.
   7. Five reference tasks (CRUD with login, a background job, a filtered list, one added field, one override plus an upgrade) have measured baselines for hand-written lines, files touched and repeated facts, and CI fails on an unapproved increase. Results are compared with Rails, Laravel and Phoenix. Baselines are recorded as soon as a phase makes a task possible.
+  8. A route group can declare its deprecation and end dates, and responses carry them.
 **Plans**: TBD
 **UI hint**: no
 
 ## Progress
 
 **Execution Order:**
-Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6 → 7 → 8 → 9 → 10 → 11 → 12
+Phases execute in numeric order: 1 → 2 → 3 → 3.1 → 4 → 5 → 6 → 7 → 8 → 9 → 10 → 11 → 12
 
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
 | 1. CLI and Agent Contract | 7/7 | Complete    | 2026-12-26 |
 | 2. HTTP, Routing, and Channels | 2/20 | In Progress | - |
 | 3. Models, Migrations, and Database | 0/0 | Not started | - |
+| 3.1. Local Development | 0/0 | Not started | - |
 | 4. Optional ActiveRecord-Style Query Layer | 0/0 | Not started | - |
 | 5. Fullstack Views, Assets, Forms, Mail, Security, and SEO | 0/0 | Not started | - |
 | 6. Login and Access Rules | 0/0 | Not started | - |

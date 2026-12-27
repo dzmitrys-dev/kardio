@@ -328,6 +328,12 @@ Interactive development loop:
 2. only when the check is green, rebuild and restart the server;
 3. print the TLS boundary warning if the profile requests direct TLS in production.
 
+Planned with it in Phase 3.1: databases and brokers named in `kardio.toml` without a URL start in
+Docker or Podman, with separate data and ports for every project and worktree. The subcommands
+`kardio dev plan`, `status` and `logs` will accept `--json`; `stop` and `reset` manage the
+containers. `kardio dev` will refuse a production profile (exit 2). See
+[`research/local-development.md`](research/local-development.md).
+
 ### `kardio build --release [--target wasm32] [--allow-direct-tls] [--out PATH]`
 
 Builds the app into a single release binary (or a `.wasm` module for pure handlers when

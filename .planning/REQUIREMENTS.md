@@ -67,6 +67,7 @@ The ideology in `PROJECT.md`, as testable requirements. Research: `docs/research
 - [ ] **HTTP-11**: Handler `fails` map deterministically to HTTP statuses and RFC 9457/problem+json bodies (plus HTML error pages in fullstack mode); content negotiation supports JSON/HTML/Markdown for typed structures with stable error codes and no stack traces in production
 - [ ] **HTTP-12**: Security baseline middleware provides CSP with nonces, standard security headers, CORS allowlists, trusted-proxy/client-IP and Host/Origin validation, with secure defaults, explicit config, and patch hints from `kardio check --deploy`
 - [ ] **HTTP-13**: Multipart/streaming upload transport and static asset delivery support size/MIME limits, cancellation and cleanup on disconnect, fingerprinted asset manifest, Range requests, precompressed variants, and SRI metadata
+- [ ] **HTTP-14**: A route marked idempotent stores the key, the body hash and the response together with the data change
 
 ### Realtime Channels
 
@@ -89,6 +90,7 @@ The ideology in `PROJECT.md`, as testable requirements. Research: `docs/research
 - [ ] **SEC-02**: `kardio check --deploy` / `kardio doctor --profile prod` fail closed on insecure production defaults (placeholder/missing secrets, insecure cookie/TLS/proxy settings, missing CSP/rate limits on auth, weak crypto settings) with stable codes and patch hints
 - [ ] **SEC-03**: Secrets/config are read at startup into layer state (never via `std.sys.Env` in handlers), support key rotation with previous keys, redact secrets in logs/errors, and provide an explicit encrypted-field wrapper with opt-in deterministic mode and documented rotation
 - [ ] **SEC-04**: Security defaults shared across HTTP/views/Hub/Admin: security headers with nonce CSP, CORS/trusted proxy/Host/Origin allowlists, CSRF/Origin checks, secure cookie/session settings, and CSP-safe UI defaults; deviations require explicit config and are reported by `kardio check --deploy`
+- [ ] **CONF-01**: `[settings]` in `kardio.toml` becomes a typed value at build time and is validated at start; the error names the key
 
 ### Auth & Account Security
 
@@ -130,6 +132,8 @@ The ideology in `PROJECT.md`, as testable requirements. Research: `docs/research
 - [ ] **CACHE-02**: HTTP conditional GET helpers (`ETag`/`Last-Modified`/304) and opt-in response/fragment caching with tag invalidation; caching respects auth/session/vary cookies and never caches private responses by default
 - [ ] **RATE-01**: `kardio.RateLimit` shareable service over Cache/DB with fixed-window/sliding-window/token-bucket policies, keys by IP/user/token/route, and `429 + Retry-After + X-RateLimit-*` responses
 - [ ] **RATE-02**: Declarative rate-limit defaults cover auth/login/reset/verify, uploads, and API routes; tests use `Clock.Fixed` and the cache layer, and `kardio check --deploy` rejects production configs with auth endpoints unprotected
+- [ ] **CACHE-03**: `get_or_load` runs one loader per key per process; serving old data on error is an explicit option
+- [ ] **OUT-01**: `kardio.HttpClient` for outside APIs is named in `needs`, has typed errors, a deadline, a per-host limit and a retry budget, retries only safe or marked calls, and has a memory layer for tests
 
 ### Observability, Health & Operations
 
@@ -138,6 +142,9 @@ The ideology in `PROJECT.md`, as testable requirements. Research: `docs/research
 - [ ] **OBS-03**: Development observability panel (`kardio.Debug` ring buffer + admin cards) shows recent requests, exceptions, job/mail failures, hub metrics, and slow queries with redaction; production defaults stay off unless configured
 - [ ] **HEALTH-01**: `kardio.Http` exposes `/health/live` (no dependencies) and `/health/ready` (200/503, `no-store`, protected details) and readiness turns false while draining; both work in memory tests
 - [ ] **HEALTH-02**: `kardio doctor [--environment|--profile]` validates config/profile merge, DB/migrations, storage/mail/queue/hub connectivity, asset manifest, and deploy preflight; exits non-zero on production blockers with stable JSON diagnostics
+- [ ] **OBS-04**: `/metrics` and `/info` listen on a private address; a log level changed at run time returns to normal by itself
+- [ ] **OBS-05**: Production errors are grouped, redacted and sent by mail or through an optional package
+- [ ] **FLAG-01**: Typed feature flags live in the app database with percentage rollout, an owner and an end date (core of ECO-03)
 
 ### Fullstack Views and SEO
 
@@ -147,6 +154,7 @@ The ideology in `PROJECT.md`, as testable requirements. Research: `docs/research
 - [ ] **SEO-01**: HTML routes declare typed page metadata (title, description, canonical URL, Open Graph/Twitter, JSON-LD, `lang`, robots directives); response helpers emit deterministic `<head>` tags and `kardio check --json` reports missing/invalid metadata with file/field diagnostics
 - [ ] **SEO-02**: Fullstack apps generate `sitemap.xml` and `robots.txt` from declared indexable routes; 301/308 redirects and 404/410 responses are first-class; `kardio check` validates canonical/sitemap consistency and duplicate metadata
 - [ ] **SEO-03**: Fullstack HTML responses support ETag/Last-Modified caching and correct status/content-type semantics, and `kardio build` preserves SEO/asset metadata; API-mode apps reject SEO-specific artifacts
+- [ ] **I18N-01**: One catalog file per language, language chosen per request, translated validation and error pages; `kardio check` reports missing keys (was ECO-02)
 
 ### Models & Validation
 
@@ -176,6 +184,7 @@ The ideology in `PROJECT.md`, as testable requirements. Research: `docs/research
 - [ ] **DB-03**: `kardio.Db.transaction` works in mapper and active_record styles; enqueue-after-commit is the default and transactional outbox primitives make DB writes and Queue/Mail/Hub side effects atomic
 - [ ] **DB-04**: Typed pagination primitives `Page<T>`/`PageParams` support limit/offset and cursor modes with a mandatory max limit, deterministic ordering, JSON envelope, and a typed view component
 - [ ] **DB-05**: `kardio db seed [--reset]` offers idempotent seeds, generated factories with seedable RNG, and fixtures/snapshots that run deterministically against memory and SQL layers
+- [ ] **DB-06**: Statement, lock, idle and transaction timeouts have safe defaults and end with a typed error
 
 ### Background Jobs & Queue
 
@@ -189,6 +198,7 @@ The ideology in `PROJECT.md`, as testable requirements. Research: `docs/research
 - [ ] **JOB-08**: Transactional outbox + idempotent consumer primitive for Queue/Mail/Hub side effects: atomic with DB transaction where requested, retry until delivered, dedupe keys, documented at-least-once semantics
 - [ ] **JOB-09**: The durable queue runs on PostgreSQL and SQLite behind one API; a job with default settings is one function in one file, changing the backend changes no file under `app/`, a crashed worker never loses a job, and an incompatible payload change fails `kardio check`
 - [ ] **JOB-10**: Redis/Valkey is an optional queue package that passes the same conformance suite; each backend declares its capabilities and `kardio check` rejects an app that needs one its backend lacks
+- [ ] **JOB-11**: One-off data tasks run once, resume after a deploy and can be slowed down
 
 ### Events & Message Brokers
 
@@ -196,6 +206,8 @@ The ideology in `PROJECT.md`, as testable requirements. Research: `docs/research
 - [ ] **EVT-02**: Publishing uses the transactional outbox by default; consumers record handled events so a redelivery does not repeat database changes; failures retry and then go to a dead letter
 - [ ] **EVT-03**: Events work over memory and the app database without a broker; RabbitMQ and then Kafka are optional packages selected in `kardio.toml`
 - [ ] **EVT-04**: `kardio check` rejects incompatible event changes, and differences between brokers (order, replay, partitions) are declared capabilities, not hidden
+- [ ] **HOOK-01**: Incoming webhooks are verified on the raw body, stored once and handled by a job
+- [ ] **HOOK-02**: Outgoing webhooks use the outbox, signatures, retries with jitter, and replay
 
 ### Microservices
 
@@ -205,6 +217,8 @@ The ideology in `PROJECT.md`, as testable requirements. Research: `docs/research
 - [ ] **SVC-04**: Deadlines and trace context pass to the callee; retries have a budget and apply only to unsent or explicitly repeatable calls
 - [ ] **SVC-05**: `kardio dev` runs all services in one process or split with one flag; one test suite passes for both without a network
 - [ ] **SVC-06**: Contract snapshots are compared with the main branch; `kardio map` and `kardio check` cover the whole workspace, including tables shared by two services
+- [ ] **SVC-07**: Module cycles and use of another module's tables fail `kardio check`, also in one process
+- [ ] **SVC-08**: Calls between services can carry a short-lived signed identity
 
 ### Dev Loop & Build
 
@@ -215,6 +229,13 @@ The ideology in `PROJECT.md`, as testable requirements. Research: `docs/research
 - [ ] **CLI-10**: `kardio console`, `kardio run`, and `kardio eval` execute against the app's real layers/profiles with deterministic test mode, read-only/Eval JSON modes, and no ambient global state
 - [ ] **DEPLOY-01**: `kardio ci` local pipeline (`check`/`test --changed`/lint/drift/security audit/seed-smoke) and deploy artifacts (multi-stage Dockerfile with non-root runner, systemd/Caddy/nginx examples, separate migrate command with no auto-migrate on boot, asset manifest/SRI, reproducible builds)
 - [ ] **DEPLOY-02**: Zero-downtime deployment/rollback recipe for future `[server] processes` mode (SO_REUSEPORT, readiness/drain alignment, rolling restart) and production preflight documentation
+- [ ] **DEV-02**: `kardio dev` derives services from `kardio.toml` and starts only those without a URL
+- [ ] **DEV-03**: Projects and worktrees get separate names, ports, volumes and passwords
+- [ ] **DEV-04**: `kardio dev plan`, `status` and `logs` have stable JSON without secret values
+- [ ] **DEV-05**: `kardio dev` refuses production profiles and, by default, remote container engines; release binaries contain no orchestrator code
+- [ ] **DEV-06**: An optional `compose.dev.yaml` adds services that Kardio does not know
+- [ ] **DEPLOY-03**: `kardio gen deploy` writes user-owned systemd and web server files that match `kardio.toml`
+- [ ] **DEPLOY-04**: A release app refuses to start with missing URLs, development credentials or memory drivers
 
 ### Admin Panel
 
@@ -226,6 +247,8 @@ The ideology in `PROJECT.md`, as testable requirements. Research: `docs/research
 - [ ] **ADMIN-06**: `kardio` integration: `kardio.toml` `[admin]`/`app/admin/` configuration plus `kardio new`/`kardio gen` scaffolds admin wiring/widgets/examples where applicable; `kardio check` validates admin config (unknown tables/columns/widgets, missing auth/authorization guard, unsafe masking or raw SQL, mode violations); `kardio map --json`/`kardio sync` include admin resources/widgets/actions; `kardio build --release` embeds admin assets
 - [ ] **ADMIN-07**: Verification and release readiness: deterministic tests exercise discovery, CRUD, filters, widgets/actions/views, authz denial, CSRF, masking, and audit through `provide`/in-memory HTTP with no Docker, ports, or network; a fullstack app with the admin panel passes `blood check`, `blood test`, and `blood lint`; docs/spec/templates (`SPEC.md`, `CLI.md`, `SKILLS.md`, `README.md`) describe the admin contract before release
 - [ ] **ADMIN-08**: Admin runtime hardening: Alpine CSP build (`@alpinejs/csp` + `Alpine.data`, no `unsafe-eval`), keyed lists with stable IDs, touched-field validation UX, loading/disabled submits, passwords never re-rendered, jobs/mail/metrics cards, audit in the same transaction, asset manifest/SRI, and deterministic CSP checks
+- [ ] **AUDIT-01**: The audit log also covers marked models changed by app code
+- [ ] **DATA-01**: CSV import and export stream rows, reuse model validation and report errors by row
 
 ### Hardening & Ecosystem
 
@@ -236,6 +259,7 @@ The ideology in `PROJECT.md`, as testable requirements. Research: `docs/research
 - [ ] **CLI-11**: `kardio mcp` (read-only MCP server over `map`/`check`/`routes`/`db status`/`query`/`explain`/traces), `kardio query --read-only --json` (`schema`/`models`/`explain`/pagination), and generated `AGENTS.md`/`CLAUDE.md` stubs plus `llms.txt` keep agent tooling aligned with the framework CLI
 - [ ] **API-01**: Compile-time OpenAPI 3.1 emitted from `app/routes.blood`/typed contracts (`kardio openapi`), problem+json schemas, JSON/HTML/Markdown content negotiation for typed structures, and versioned snapshots
 - [ ] **API-02**: `kardio gen client ts` generates a typed TypeScript client aligned with declared routes/channels/streams and OpenAPI
+- [ ] **API-03**: A route group can declare deprecation and end dates
 
 ## v2 Requirements
 
@@ -260,8 +284,7 @@ Deferred to future release. Tracked but not in current roadmap.
 ### Ecosystem
 
 - **ECO-01**: Optional AI/vector/search package (`kardio.Ai` effect + typed pgvector helpers), JSON:API serializer, and search helpers stay outside core effects
-- **ECO-02**: Typed i18n catalogs/locale negotiation and translated validation/error pages
-- **ECO-03**: `kardio.Flags` feature flags with admin UI and tenant product feature matrix
+- **ECO-03**: Admin UI for feature flags and a tenant product feature matrix (the core moved to FLAG-01)
 - **ECO-04**: Enterprise identity beyond AUTH-07: per-customer SSO connections managed inside the app, SCIM, acting as an OAuth2/OIDC server, passkey attestation; SAML stays with an external broker
 - **ACT-01**: `Entity`, a record with behaviour that handles one request at a time (an analogue of Microsoft Orleans without a cluster): prototype after Phase 3, decide after Phase 7 by the criteria in `docs/research/virtual-actors.md`
 - **ECO-05**: Media pipeline (image/video variants), job batches/DAG UI, retention pruning, precompressed assets/CDN integration
@@ -414,7 +437,7 @@ Which phases cover which requirements. Updated during roadmap creation.
 | SVC-04 | Phase 11 | Pending |
 | SVC-05 | Phase 11 | Pending |
 | SVC-06 | Phase 11 | Pending |
-| DEV-01 | Phase 7 | Pending |
+| DEV-01 | Phase 3.1 | Pending |
 | BUILD-01 | Phase 7 | Pending |
 | BUILD-02 | Phase 7 | Pending |
 | BUILD-03 | Phase 7 | Pending |
@@ -439,13 +462,37 @@ Which phases cover which requirements. Updated during roadmap creation.
 | DX-03 | Phase 5 | Pending |
 | DX-04 | Phase 12 | Pending |
 | TOOL-01 | Phase 2 | Pending |
+| DB-06 | Phase 3 | Pending |
+| HTTP-14 | Phase 5 | Pending |
+| CONF-01 | Phase 5 | Pending |
+| CACHE-03 | Phase 5 | Pending |
+| OUT-01 | Phase 5 | Pending |
+| I18N-01 | Phase 5 | Pending |
+| HOOK-01 | Phase 7 | Pending |
+| HOOK-02 | Phase 7 | Pending |
+| OBS-04 | Phase 7 | Pending |
+| OBS-05 | Phase 7 | Pending |
+| JOB-11 | Phase 7 | Pending |
+| FLAG-01 | Phase 7 | Pending |
+| AUDIT-01 | Phase 10 | Pending |
+| DATA-01 | Phase 10 | Pending |
+| SVC-07 | Phase 11 | Pending |
+| SVC-08 | Phase 11 | Pending |
+| API-03 | Phase 12 | Pending |
+| DEV-02 | Phase 3.1 | Pending |
+| DEV-03 | Phase 3.1 | Pending |
+| DEV-04 | Phase 3.1 | Pending |
+| DEV-05 | Phase 3.1 | Pending |
+| DEV-06 | Phase 3.1 | Pending |
+| DEPLOY-03 | Phase 7 | Pending |
+| DEPLOY-04 | Phase 7 | Pending |
 
 **Coverage:**
-- v1 requirements: 146 total
-- Mapped to phases: 146
+- v1 requirements: 170 total
+- Mapped to phases: 170
 - Unmapped: 0 ✓
 
 ---
 
 *Requirements defined: 2026-12-26*
-*Last updated: 2026-12-27: added the ideology (DX), login providers and SSO, access rules, Redis, events and brokers, microservices; phases 6-9 became 7, 9, 10 and 12*
+*Last updated: 2026-12-27: added Phase 3.1 (local development) and the missing batteries from `docs/research/cloud-patterns.md`; earlier the same day the ideology (DX), login providers and SSO, access rules, Redis, events and brokers, microservices; phases 6-9 became 7, 9, 10 and 12*

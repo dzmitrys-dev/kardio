@@ -49,6 +49,13 @@ code as possible. See [Principles](README.md#principles).
 - [ ] `kardio.Db.transaction` in both styles, enqueue-after-commit/outbox, `Page<T>`/`PageParams` pagination.
 - [ ] One call that locks a row, applies a function and saves it.
 - [ ] `kardio db migrate|rollback|status|seed`; SQLite/PostgreSQL layers; `Db.Memory` parity; schema drift.
+- [ ] Safe default timeouts for queries, locks and transactions.
+
+## Phase 3.1 — Local development
+
+- [ ] `kardio dev`: check on every save, rebuild on green, start missing databases in Docker or Podman from `kardio.toml`.
+- [ ] Separate data, ports and passwords for every project and worktree; SQLite apps need no containers.
+- [ ] Refused in production: `kardio gen deploy` (Phase 7) writes ordinary systemd files there instead.
 
 ## Phase 4 — Optional ActiveRecord-style query layer
 
@@ -62,6 +69,7 @@ code as possible. See [Principles](README.md#principles).
 - [ ] Security preflight (`check --deploy`/doctor), secrets/key rotation, encrypted fields, headers/CSP defaults.
 - [ ] `kardio explain`: which convention applies, where it comes from, how to override it.
 - [ ] `kardio.Mail` (typed `MailMessage`/`kardio.MailError`), `kardio.Storage`/uploads/signed URLs, `kardio.Cache`, `kardio.RateLimit`.
+- [ ] Client for outside APIs with timeouts and retry budget, typed app settings, translations, idempotency keys, one cache load per key.
 
 ## Phase 6 — Login and access rules (optional modules, recommended)
 
@@ -77,7 +85,8 @@ code as possible. See [Principles](README.md#principles).
 - [ ] Unique/idempotency/routing, outbox delivery, queued mail, job ops metrics/admin replay.
 - [ ] Seeds/factories, `kardio console`/`run`/`eval`, `kardio doctor`, OTel export/trace propagation.
 - [ ] `kardio ci`, deploy artifacts (non-root Docker/systemd/Caddy, migrate step, SRI, reproducible builds), zero-downtime recipe; `kardio build --release --allow-direct-tls` is the explicit direct-TLS override.
-- [ ] `kardio dev` check-first loop; `kardio build --release` single binary / pure-handler WASM via `--target wasm32` (artifact `wasm32-unknown-unknown`).
+- [ ] `kardio build --release` single binary / pure-handler WASM via `--target wasm32` (artifact `wasm32-unknown-unknown`).
+- [ ] Webhooks in both directions, feature flags, metrics, error reports, one-off data tasks, `kardio gen deploy`.
 
 ## Phase 8 — Redis, events, and message brokers (optional modules)
 
@@ -96,12 +105,14 @@ code as possible. See [Principles](README.md#principles).
 - [ ] Auto-discovered `kardio.Table` resources, ActiveAdmin-style widgets/actions/views/config via `[admin]` and `app/admin/`, embedded Alpine.js assets with no Node build step.
 - [ ] Auth/authz default-deny, CSRF, allowlisted identifiers/bound values, masking/read-only, audit in same transaction.
 - [ ] Alpine CSP build (`@alpinejs/csp`), keyed lists, touched-field form UX, jobs/mail/metrics cards, `kardio.Debug` panel.
+- [ ] Audit log for app writes; CSV import and export.
 
 ## Phase 11 — Microservices (optional module)
 
 - [ ] Move a module to its own process with one line in `kardio.toml`.
 - [ ] Generated client and server side; deadlines, retries, tracing; network errors visible in `fails`.
 - [ ] `kardio dev` in one process or split; contract checks against the main branch.
+- [ ] Module boundary checks and signed calls between services.
 
 ## Phase 12 — Hardening, API, agent surfaces, ecosystem
 
@@ -115,5 +126,5 @@ code as possible. See [Principles](README.md#principles).
 
 - [ ] `Entity`, a record that handles one request at a time (Orleans analogue): prototype after Phase 3, decision after Phase 7.
 - [ ] Process-per-core `[server] processes` mode (`PROC-01`).
-- [ ] Optional ecosystem packages (`ECO-01`..`ECO-05`): AI/vector/search, typed i18n, feature flags, enterprise identity, media pipeline/job DAG UI.
+- [ ] Optional ecosystem packages (`ECO-01`..`ECO-05`): AI/vector/search, enterprise identity, media pipeline/job DAG UI.
 - [ ] Production direct TLS without proxy (`SEC-01`), additional DB drivers (`DBX-01`), native `@kardio.*` attributes (`GEN-01`).
