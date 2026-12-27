@@ -202,7 +202,22 @@ created: "2026-12-27"
 | T-02-96 | Spoofing / Transparency | acceptance gate correctness | high | mitigate | Fail tests on non-zero exit, missing lint `count:0`, failed/refused tests, missing mapped test files, schema-invalid output, template drift; no silent skip/defaults; manual-only rows documented explicitly with commands. | closed |
 | T-02-97 | Information Disclosure | fixture templates/docs | medium | mitigate | No literal secrets in fixture config/templates (env:/file:/test fixed keys only); docs/templates status labels remain honest; mirrors byte-identical. | closed |
 | T-02-98 | Tampering | package legitimacy in generated app deps | high | mitigate | Generated app `kardio`/`verify` deps are first-party workspace/locked v0.0.24 packages; no new external registries; workspace fixture lock committed/verified. | closed |
-| T-02-SC | Tampering | Blood package dependency installs (`http`, `toml`, `diff`, `verify`) | high | mitigate | Package legitimacy audit in RESEARCH.md approves first-party `.Blood` packages only, pinned to v0.0.24 commit `41b020de0f8213cccfbd1d538d937ca0eb4b9c1a`; no `[ASSUMED]`/`[SUS]` external installs. | closed |
+| T-02-99 | Tampering | session rotate-then-revoke leaving old ID valid (`src/http/session.blood`) | critical | mitigate | Revoked branches invalidate both `draft.session_id` and `draft.old_id` (memory entry removal; cookie jti denials); regression tests `session_tests.blood:908,936`. | closed |
+| T-02-100 | Tampering | pending revoke lost on 5xx/Abort; full cookie denylist fail-open (`src/http/session.blood`) | high | mitigate | Revoke applied through `finish()` on 5xx (clear-cookie attached) and Abort (server-side); `cookie_deny` total with deterministic earliest-expiry eviction; tests `session_tests.blood:1038,1061,1190,1248`. | closed |
+| T-02-101 | Tampering | live WebSocket flush drops partial sends, WouldBlock fatal (`src/http/realtime.blood`) | high | mitigate | `rt_io_flush` offset loop advances only by returned byte count; Blocked = wait-for-writable; unsent implies want_write; test `realtime_tests.blood:1258`. | closed |
+| T-02-102 | Tampering | poller fd leaks / stale write-interest (`src/http/realtime.blood`) | high | mitigate | `rt_poll_reconcile` deregisters unwanted fds, modifies on interest change, registers new; fd-reuse test `realtime_tests.blood:1362`. | closed |
+| T-02-103 | Information Disclosure | generated channel disconnect skipped after fatal `handle_event` (`src/cli/lower.blood`) | medium | mitigate | Clone-before-move + `state_put` restore in every event catch arm; disconnect receives final state exactly once; test `lower_tests.blood:121`. | closed |
+| T-02-104 | Information Disclosure | health details token unwired in generated runtime (`src/cli/templates.blood`, `src/http/health.blood`) | high | mitigate | Token resolved (env:/file:) after `Startup.configure`, provided as `Health.Custom`; constant-time compare via `health_token_matches`; tests `health_tests.blood:583-610`, `templates_tests.blood:389`. | closed |
+| T-02-105 | Spoofing | `Http.run` shadowing app Health layer (`src/http/runtime.blood`) | medium | mitigate | `Http.run` needs `Health` with no internal `Health.Memory` provide; generated server provides `Health.Custom`; ordering test `health_tests.blood:664-726`. | closed |
+| T-02-106 | Tampering | group-root trailing-slash parse/check divergence (`src/cli/parse.blood`) | medium | mitigate | Single canonical normalization (group root strips to prefix; single trailing `/` stripped) consumed by checks/lowering; tests `parse_tests.blood`. | closed |
+| T-02-107 | Tampering | cross-kind effective-GET duplicate routes pass check (`src/cli/checks.blood`) | high | mitigate | Duplicate keys by effective method (channel/stream as GET; HEAD folds to GET) in one shared seen set; tests `checks_phase2_tests.blood:249,273,295`. | closed |
+| T-02-108 | Spoofing | SSE stream key collisions across shards (`src/http/sse.blood`, `src/http/exchange.blood`) | critical | mitigate | `SseStreamKey` includes `shard_id` at stage/activate/close; tests `sse_tests.blood:405,610`. | closed |
+| T-02-109 | Denial of Service | SSE replacement clearing new subscriptions; staged descriptor leak (`src/http/sse.blood`) | medium | mitigate | Replacement ordering fixed; staged descriptors discarded on failure/abort and capped (`SSE_MAX_STAGED=1024`); test `sse_tests.blood:530`. | closed |
+| T-02-110 | Denial of Service | zero limits passed literally as caps/timeouts (`src/http/limits.blood`, `src/cli/project.blood`) | high | mitigate | Cap 0 translated to unbounded per layer; buffer/spool rules single-sourced (`spool_cap`); zero timeouts rejected by name at parse; tests `limits_tests.blood:483-532,664`. | closed |
+| T-02-111 | Denial of Service | explicit buffer plan discarding `body_buffer_bytes` (`src/http/limits.blood`) | high | mitigate | Buffer plan cap = `plan_cap_option(max_body, body_buffer_bytes)`; test `limits_tests.blood:598`. | closed |
+| T-02-112 | Tampering | worker spool cross-shard path collisions (`src/http/exchange.blood`) | high | mitigate | Process-unique Crypto-seeded token in shard slot for shard-less layers; own-file cleanup via in-flight token map; tests `upload_tests.blood:827,873`. | closed |
+| T-02-113 | Information Disclosure | live-socket manual smoke evidence (02-07 T1) | low | accept | Loopback/`/tmp`-Unix only manual smoke recorded verbatim in `02-30-SUMMARY.md` (bind/reuseport/Unix/PoolTasks/drain); hermetic default prelude stays socket-free per AGENTS.md. Post-execution fix `e547a6d` additionally proved live ready-503 flip during drain. | closed |
+| T-02-SC | Tampering | Blood package dependency installs (`http`, `toml`, `diff`, `verify`) | high | mitigate | Package legitimacy audit in RESEARCH.md approves first-party `.Blood` packages only, pinned to v0.0.24 commit `41b020de0f8213cccfbd1d538d937ca0eb4b9c1a`; no `[ASSUMED]`/`[SUS]` external installs. No dependency files changed by gap plans 02-21..02-30 or fix `e547a6d`. | closed |
 
 *Status: open · closed · open — below high threshold (non-blocking)*
 *Severity: critical > high > medium > low — only open threats at or above workflow.security_block_on count toward threats_open*
@@ -214,8 +229,7 @@ created: "2026-12-27"
 
 | Risk ID | Threat Ref | Rationale | Accepted By | Date |
 |---------|------------|-----------|-------------|------|
-
-*No accepted risks.*
+| AR-02-01 | T-02-113 | Live OS socket behavior (bind/SO_REUSEPORT/Unix/PoolTasks/drain) is verified by recorded manual smoke only; the hermetic default prelude must stay socket-free (AGENTS.md), so no automated socket test exists. Evidence: `02-30-SUMMARY.md` live-smoke section + post-fix addendum (`e547a6d` ready-503 live proof). | project owner (checkpoint direction 2026-12-27) | 2026-12-27 |
 
 ---
 
@@ -235,3 +249,11 @@ created: "2026-12-27"
 - [x] `status: verified` set in frontmatter
 
 **Approval:** verified 2026-12-27
+
+## Security Audit 2026-12-27
+
+| Metric | Count |
+|---|---|
+| Threats found | 114 |
+| Closed | 114 |
+| Open | 0 |

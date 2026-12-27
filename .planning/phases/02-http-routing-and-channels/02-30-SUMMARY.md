@@ -373,6 +373,10 @@ None - no external service configuration required.
 *Phase: 02-http-routing-and-channels*
 *Completed: 2026-12-27*
 
+## Post-Execution Addendum (2026-12-27, fix e547a6d)
+
+The Task 3 deviation above (externally-visible /health/ready 503 flip NOT observed) was fixed post-execution at user direction ("fix" / "both, drain first"): root cause was `run_drain` calling `ListenerSet.shutdown_all()` before waiting for in-flight work, so pkg/http closed listeners/idle keep-alive connections at drain start and masked the already-flipped readiness. Fix `e547a6d` (`src/http/runtime.blood` reorder + regression test in `runtime_host_tests.blood`): readiness flips first, admitted work drains up to `drain_ms`, then listeners shut down. Re-smoke evidence (fresh scaffold, scratch-only 3s `/slow` handler): SIGTERM at 1501ms with slow request in-flight → ready 200 until 1499ms, then **503 ×660 (1501–3002ms)**, slow request completes `200 'slow'` at 3002ms, drain_stop completed ~1.5s, server exits, port freed. Full gate after fix: 585 passed, lint 0. The deviation is therefore closed by code+test+live evidence; the original recorded disposition above remains as the pre-fix record.
+
 ## Self-Check: PASSED
 
 - Files exist: `.planning/phases/02-http-routing-and-channels/COVERAGE.md`, `02-30-SUMMARY.md`, `docs/IMPLEMENTATION-NOTES.md`, `docs/SPEC.md`, `CHANGELOG.md`, `templates/SKILLS.md`, `src/cli/templates.blood` — FOUND.
