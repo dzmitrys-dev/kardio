@@ -21,15 +21,15 @@ findings:
     title: "Drain deferral (e547a6d) only waits for broker and realtime work — SSE streams and inline reactor requests still hit immediate listener shutdown"
   - id: WR-03
     severity: warning
-    disposition: open
+    disposition: fixed
     title: "SSE staging-cap rejection silently opens a dead 200 stream instead of aborting"
   - id: WR-04
     severity: warning
-    disposition: open
+    disposition: fixed
     title: "Spool-token in-flight map and on_close cleanup can never fire (necessity)"
   - id: WR-05
     severity: warning
-    disposition: open
+    disposition: fixed
     title: "`discard_staged` after a failed SSE open is always a no-op (necessity)"
   - id: WR-06
     severity: warning
@@ -57,7 +57,7 @@ findings:
     title: "`SseRuntime.Memory.activate` and `open_descriptor` are ~80-line duplicate bodies"
   - id: IN-05
     severity: info
-    disposition: open
+    disposition: fixed
     title: "Spool-token seeding silently degenerates to a shared counter starting at 1 when Crypto fails"
 ---
 
@@ -71,13 +71,13 @@ Scope: `02-REVIEW.md` gap-scope review (diff 427276e..HEAD, plans 02-21..02-30 +
 | CR-02 | critical | fixed | health_route_reserved against normalized path at all 3 sites; test reserved trailing slash |
 | WR-01 | warning | open | gap review |
 | WR-02 | warning | open | gap review |
-| WR-03 | warning | open | gap review |
-| WR-04 | warning | open | gap review (necessity) |
-| WR-05 | warning | open | gap review (necessity) |
+| WR-03 | warning | fixed | exchange_stage_sse checks has_staged after stage; cap -> 503 problem; exchange-level cap test in sse_tests |
+| WR-04 | warning | fixed | in-flight map deleted; configured exchanges use next_spool_token counter directly; upload test rewritten to counter+cleanup_spool_for_request |
+| WR-05 | warning | fixed | discard_staged no-op calls removed from both SSE on_send hooks (activate always takes staged first) |
 | WR-06 | warning | open | gap review |
 | WR-07 | warning | fixed | routes.blood normalize mirrors cli trailing-slash// rule; runtime_tests cases |
 | IN-01 | info | open | gap review |
 | IN-02 | info | open | gap review |
 | IN-03 | info | open | gap review |
 | IN-04 | info | open | gap review |
-| IN-05 | info | open | gap review |
+| IN-05 | info | fixed | next_spool_token only marks seeded when CSPRNG bytes drawn (retries next call) |

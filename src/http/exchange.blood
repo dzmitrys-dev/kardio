@@ -320,11 +320,10 @@ priv fn exchange_dispatch_with_session(
 priv struct SpoolTokenState {
     seeded: bool,
     last: u64,
-    in_flight: Map<str, u64>,
 }
 
 priv fn new_spool_token_state() -> std.sync.Mutex<SpoolTokenState> {
-    std.sync.Mutex.new(SpoolTokenState { seeded: false, last: 0u64, in_flight: Map.new<str, u64>() })
+    std.sync.Mutex.new(SpoolTokenState { seeded: false, last: 0u64 })
 }
 
 priv fn spool_token_seed(bytes: Vec<u8>) -> u64 {
@@ -347,7 +346,10 @@ priv fn next_spool_token(tokens: std.sync.Mutex<SpoolTokenState>) -> u64 needs {
         }
         let seed: u64 = spool_token_seed(bytes)
         tokens.with { mut s =>
-            if !s.seeded {
+            // Only mark seeded when CSPRNG bytes were actually drawn; on
+            // Crypto failure stay unseeded so the next call retries the draw
+            // instead of permanently walking a shared fallback counter (IN-05).
+            if !s.seeded && bytes.len() > 0u64 {
                 s.seeded = true
                 s.last = seed
             }
@@ -359,52 +361,12 @@ priv fn next_spool_token(tokens: std.sync.Mutex<SpoolTokenState>) -> u64 needs {
     }
 }
 
-priv fn spool_token_key(conn_id: u64, request_id: u64) -> str {
-    let key: str = ""
-    std.text.push_u64(mut key, conn_id)
-    key.push("-")
-    std.text.push_u64(mut key, request_id)
-    key
-}
-
-/// Allocates the next token and remembers it for (conn, request) so the
-/// exchange `on_close` hook can reconstruct this request's own spool path.
-priv fn spool_token_begin(
-    tokens: std.sync.Mutex<SpoolTokenState>,
-    conn_id: u64,
-    request_id: u64,
-) -> u64 needs { Crypto } {
-    let token: u64 = next_spool_token(tokens)
-    let key: str = spool_token_key(conn_id, request_id)
-    tokens.with { mut s => s.in_flight.insert(key, token) }
-    token
-}
-
-priv fn spool_token_end(tokens: std.sync.Mutex<SpoolTokenState>, conn_id: u64, request_id: u64) {
-    let key: str = spool_token_key(conn_id, request_id)
-    tokens.with { mut s =>
-        match s.in_flight.remove(key) {
-            .Some(_) => (),
-            .None => (),
-        }
-    }
-}
-
-/// Removes only this request's own spool file (looked up by token), never a
-/// same-local-id file belonging to another shard/request.
-priv fn spool_token_cleanup(
-    tokens: std.sync.Mutex<SpoolTokenState>,
-    spool_root: str,
-    conn_id: u64,
-    request_id: u64,
-) needs { std.sys.Fs } {
-    let key: str = spool_token_key(conn_id, request_id)
-    let token: Option<u64> = tokens.with { mut s => s.in_flight.remove(key) }
-    match token {
-        .Some(t) => cleanup_spool_for_request(spool_root, t, conn_id, request_id),
-        .None => (),
-    }
-}
+// No in-flight token map: spool dispatch already cleans its own temp file
+// synchronously on every path (`BodyStore.cleanup` in
+// `exchange_dispatch_with_session_spooling`), and the configured exchanges'
+// `handle` returned (and unregistered) before `on_close` could ever look the
+// token up — the map defended against a state dispatch already prevents
+// (WR-04 necessity). The counter in `next_spool_token` is the WR-04 fix.
 
 /// Spooling body-checked dispatch used by the production runtime/memory
 /// spooling layer: enforces the same caps, spills `Spool` plans into a
@@ -686,7 +648,14 @@ priv fn exchange_stage_sse(meta: http.RequestMeta, shard_id: u64, move outcome: 
                         .with_header("Retry-After", "5"),
                 )
             }
-            SseRuntime.stage(sse_stream_key(meta, shard_id), desc)
+            let key: SseStreamKey = sse_stream_key(meta, shard_id)
+            SseRuntime.stage(key, desc)
+            if !SseRuntime.has_staged(key) {
+                return HttpOutcome.Reply(
+                    Response.problem(503u16, "sse_staging_full", "Service Unavailable", "stream staging capacity exceeded")
+                        .with_header("Retry-After", "5"),
+                )
+            }
             HttpOutcome.Sse(move desc)
         },
         HttpOutcome.Upgrade(pending) => HttpOutcome.Upgrade(move pending),
@@ -893,10 +862,7 @@ pub layer HttpExchange.ConfiguredSse(limits: ServerLimits, shard_id: u64): http.
     }
 
     fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
-        let opened: bool = sse_open_stream(meta, shard_id)
-        if !opened {
-            SseRuntime.discard_staged(sse_stream_key(meta, shard_id))
-        }
+        let _opened: bool = sse_open_stream(meta, shard_id)
         exchange_on_send(meta, mut head)
     }
 
@@ -967,10 +933,7 @@ pub layer HttpExchange.ShardSpoolingAssetsSse(shard_id: u64, limits: ServerLimit
     }
 
     fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
-        let opened: bool = sse_open_stream(meta, shard_id)
-        if !opened {
-            SseRuntime.discard_staged(sse_stream_key(meta, shard_id))
-        }
+        let _opened: bool = sse_open_stream(meta, shard_id)
         exchange_on_send(meta, mut head)
         let key: RequestKey = RequestKey.for_request(shard_id, meta.conn_id, meta)
         let _ = RequestScopes.remove(key)
@@ -1203,10 +1166,8 @@ pub layer HttpExchange.ConfiguredSpooling(limits: ServerLimits, spool_root: str)
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
-        let token: u64 = spool_token_begin(spool_tokens, meta.conn_id.raw(), meta.request_id)
-        let outcome: http.Outcome = exchange_handle_inline_spooling(meta, mut req, body, limits, token, spool_root, empty_asset_server())
-        spool_token_end(spool_tokens, meta.conn_id.raw(), meta.request_id)
-        outcome
+        let token: u64 = next_spool_token(spool_tokens)
+        exchange_handle_inline_spooling(meta, mut req, body, limits, token, spool_root, empty_asset_server())
     }
 
     fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
@@ -1214,7 +1175,6 @@ pub layer HttpExchange.ConfiguredSpooling(limits: ServerLimits, spool_root: str)
     }
 
     fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
-        spool_token_cleanup(spool_tokens, spool_root, meta.conn_id.raw(), meta.request_id)
         exchange_on_close(meta, reason)
     }
 }
@@ -1222,7 +1182,7 @@ pub layer HttpExchange.ConfiguredSpooling(limits: ServerLimits, spool_root: str)
 /// Spooling + manifest static asset exchange used by `Http.Memory.Assets`
 /// tests (no shard scope / request-scope registry). Like
 /// `ConfiguredSpooling`, spool files use a process-unique token in the
-/// shard slot (WR-04), remembered per request for `on_close` cleanup.
+/// shard slot (WR-04); spooling dispatch cleans its own temp file.
 pub layer HttpExchange.ConfiguredSpoolingAssets(limits: ServerLimits, spool_root: str, assets: AssetServer): http.Exchange needs { Routes, Security, Telemetry, Crypto, Health, SessionStore, std.sys.Clock, std.sys.Fs } {
     let spool_tokens: std.sync.Mutex<SpoolTokenState> = new_spool_token_state()
 
@@ -1235,10 +1195,8 @@ pub layer HttpExchange.ConfiguredSpoolingAssets(limits: ServerLimits, spool_root
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
-        let token: u64 = spool_token_begin(spool_tokens, meta.conn_id.raw(), meta.request_id)
-        let outcome: http.Outcome = exchange_handle_inline_spooling(meta, mut req, body, limits, token, spool_root, assets)
-        spool_token_end(spool_tokens, meta.conn_id.raw(), meta.request_id)
-        outcome
+        let token: u64 = next_spool_token(spool_tokens)
+        exchange_handle_inline_spooling(meta, mut req, body, limits, token, spool_root, assets)
     }
 
     fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
@@ -1246,7 +1204,6 @@ pub layer HttpExchange.ConfiguredSpoolingAssets(limits: ServerLimits, spool_root
     }
 
     fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
-        spool_token_cleanup(spool_tokens, spool_root, meta.conn_id.raw(), meta.request_id)
         exchange_on_close(meta, reason)
     }
 }
