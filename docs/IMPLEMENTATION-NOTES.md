@@ -1022,7 +1022,48 @@ All three must pass before a commit.
     `ok: false` / exit 1; JSON stays schema_version `"1"` with `severity: "warning"`/`"error"`.
     `errors.blood` exports `CODE_GENERATED_STALE`, `deprecation_code` and
     `CODE_STARTUP_INVALID_CONTRACT`/`CODE_STARTUP_INVALID_ENTRY`. `deprecation_tests.blood`
-    covers deprecated warning + patch cache/recheck, removed error exit 1 + patch clearing,
+    covers deprecated warning + patch apply/recheck, removed error exit 1 + patch clearing,
     registry edge cases, stale marker non-overwrite, removed template version patch, deterministic
     merge and custom registry; `check_tests`/`diagnostics_tests`/`contract_tests` verify
     warning/error JSON severity, sorting and no regression.
+
+- **Phase 2 generated `Http.Memory` typed helpers (Plan 02-19 Task 3, D-12).**
+  - **`src/http/memory.blood`.** `HelperResponse<T> { status: u16, value: Option<T>, raw:
+    TestResponse }`; `helper_decode<T>(res)` decodes JSON bodies on 2xx into `Option<T>`
+    (invalid/non-2xx leaves `None` while raw problem details/status remain deterministic);
+    `helper_text(res)` decodes UTF-8 text/HTML; `helper_pairs<T>(value)` flattens a `std.Json`
+    struct into ordered scalar `(field, text)` pairs; `query_string<T>` encodes
+    `application/x-www-form-urlencoded` query text in field order; `header_pairs<T>` yields
+    normalized header pairs; `cookie_header<T>` builds a `Cookie` header value. All helpers
+    traverse the existing `kardio.Http` memory service (same dispatch/middleware/CSRF/session/
+    validation pipeline, no sockets/ports/Docker), share a `kardio.TestClient` cookie jar/session
+    state across calls and never leak raw request details.
+  - **`lower_http_helpers` (`src/cli/lower.blood`).** Generates plain-Blood
+    `app/generated/http_helpers.blood` from `app/routes.blood` + handler-owned signatures for
+    GET/POST/stream/channel routes in deterministic `(path, method, handler)` order:
+    helper names `<verb>_<handler>` (deduplicated deterministically), first parameter
+    `client: kardio.TestClient`, then typed path params (str percent-encoded via
+    `std.url.encode_component`; numeric/scalar via `std.text.show`), `kardio.Json<T>` body
+    (serialized JSON + `Content-Type: application/json`), `kardio.Query<T>` (encoded query
+    suffix), `kardio.Headers<T>`, `kardio.Cookies<T>` (Cookie header), raw `[u8]`/`str` body
+    params and fallback `str` path params; session params are carried by the client handle.
+    Result types follow the route contract: `Created<Inner>`/typed data -> `HelperResponse<Inner>`
+    with `helper_decode`, `str`/HTML -> `HelperResponse<str>` with `helper_text`, unit/Response/
+    HttpOutcome/SSE/channel/stream -> `TestResponse`. Every file also exports generic
+    `call(method, path, headers, body)` and `call_with(client, method, path, headers, body)`
+    escape hatches. Generated files carry the versioned marker, are manifest-tracked/refreshed
+    by `dg_refresh_lowering` (deleted regenerated; hand-edited refused with
+    `kardio::generated::user_edited`) and drift-match `GENERATED_HTTP_HELPERS`/
+    `GENERATED_HTTP_HELPERS_API` in `templates.blood`. Lowering also fixes generated dispatch
+    completeness: `route_<id>_dispatch_advance` declares `needs { kardio.SessionStore }` for
+    session routes, and handler `fails` catch blocks omit the unreachable `_` fallback when all
+    declared fail types have exhaustive arms.
+  - **Tests.** `http_helpers_tests.blood` covers helper encoding/decoding, typed lowering for
+    GET/POST/stream/channel + query/header contracts, deterministic ordering, handler-signature
+    change propagation without editing `routes.blood`, manifest tracking/user-edit refusal, and a
+    real temporary `kardio` workspace compile/run (`blood check`, `blood test`) exercising
+    `POST /users` `kardio.Json<CreateUser>`/`Created<User>` → 201 typed value, invalid body → 422
+    with `value: None`, path helper, raw `call_with`/`call` escape hatches, shared cookie
+    jar/session state across helper calls (`Session.set` then `Session.get`), and typed
+    query/header encoding. `templates_tests.blood` asserts template/lowering drift for
+    `GENERATED_HTTP_HELPERS`, `GENERATED_HTTP_HELPERS_API` and `GENERATED_SERVER`.

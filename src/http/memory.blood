@@ -607,3 +607,183 @@ pub layer Http.Memory.Sse(limits: ServerLimits): Http needs { Routes, Security, 
         memory_call_on_sse(state, client, method, path, headers, body, limits)
     }
 }
+
+/// Typed result returned by generated `kardio.Http.Memory` helpers (D-12):
+/// the HTTP status, the decoded typed value when the route declares a JSON/
+/// text result (absent for non-2xx/validation/problem responses or empty
+/// bodies), and the raw `TestResponse` for headers/status assertions.
+@derive(Show, Eq)
+pub struct HelperResponse<T> {
+    pub status: u16,
+    pub value: Option<T>,
+    pub raw: TestResponse,
+}
+
+/// Decodes a JSON body into `T` for a 2xx helper response; invalid/absent
+/// bodies leave `value` as `None` (the raw response still carries the
+/// validation problem details deterministically).
+pub fn helper_decode<T: std.Json>(res: TestResponse) -> HelperResponse<T> {
+    let value: Option<T> = .None
+    if res.status >= 200u16 && res.status < 300u16 && res.body.len() > 0u64 {
+        let decoded: Option<T> = try {
+            Option.Some(std.json.decode_bytes<T>(res.body)?)
+        } catch {
+            std.json.Bad { .. } => Option.None,
+        }
+        value = decoded
+    }
+    HelperResponse { status: res.status, value, raw: res.clone() }
+}
+
+/// Decodes a UTF-8 text/HTML helper body into `str` for a 2xx response.
+pub fn helper_text(res: TestResponse) -> HelperResponse<str> {
+    let value: Option<str> = .None
+    if res.status >= 200u16 && res.status < 300u16 {
+        let decoded: Option<str> = try {
+            Option.Some(res.body_text()?)
+        } catch {
+            std.Malformed { .. } => Option.None,
+        }
+        value = decoded
+    }
+    HelperResponse { status: res.status, value, raw: res.clone() }
+}
+
+priv fn helper_scalar_text(c: std.json.Cursor) -> Option<str> {
+    let kind_res: (std.json.Kind, bool) = try {
+        (std.json.Cursor.kind(c)?, true)
+    } catch {
+        std.json.Bad { .. } => (std.json.Kind.Null, false),
+    }
+    if !kind_res.1 {
+        return .None
+    }
+    let kind = kind_res.0
+    if kind is .Str {
+        let decoded: (str, bool) = try {
+            (std.json.Cursor.as_str(c)?, true)
+        } catch {
+            std.json.Bad { .. } => ("", false),
+        }
+        if decoded.1 {
+            return .Some(decoded.0.clone())
+        }
+        return .None
+    }
+    if kind is .Number {
+        let raw_res: ([u8], bool) = try {
+            (std.json.Cursor.raw(c)?, true)
+        } catch {
+            std.json.Bad { .. } => ([], false),
+        }
+        if !raw_res.1 {
+            return .None
+        }
+        let text_res: (str, bool) = try {
+            (std.text.from_utf8_slice(raw_res.0)?, true)
+        } catch {
+            std.Malformed { .. } => ("", false),
+        }
+        if text_res.1 {
+            return .Some(text_res.0.clone())
+        }
+        return .None
+    }
+    if kind is .Bool {
+        let boolean: (bool, bool) = try {
+            (std.json.Cursor.as_bool(c)?, true)
+        } catch {
+            std.json.Bad { .. } => (false, false),
+        }
+        if !boolean.1 {
+            return .None
+        }
+        if boolean.0 {
+            return .Some("true")
+        }
+        return .Some("false")
+    }
+    .None
+}
+
+/// Flattens a `std.Json` struct into ordered scalar `(field, text)` pairs
+/// (query/header/cookie helper encoding); nested objects/arrays/null are
+/// skipped and malformed JSON yields an empty list instead of trapping.
+pub fn helper_pairs<T: std.Json>(value: T) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let encoded: str = std.json.encode(value)
+    let cursor: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(encoded))
+    let cur: std.json.Cursor = cursor
+    loop {
+        let next_res: (Option<std.json.Field>, bool) = try {
+            (std.json.Cursor.next_field(mut cur)?, true)
+        } catch {
+            std.json.Bad { .. } => (Option.None, false),
+        }
+        if !next_res.1 {
+            break
+        }
+        match next_res.0 {
+            .None => break,
+            .Some(f) => {
+                let key_res: (str, bool) = try {
+                    (std.json.Field.key_str(f)?, true)
+                } catch {
+                    std.json.Bad { .. } => ("", false),
+                }
+                if !key_res.1 {
+                    continue
+                }
+                match helper_scalar_text(f.value) {
+                    .Some(text) => out.push((key_res.0.clone(), text.clone())),
+                    .None => {},
+                }
+            },
+        }
+    }
+    out
+}
+
+/// Encodes a typed query struct (`kardio.Query<T>`) into an
+/// `application/x-www-form-urlencoded` string in deterministic field order.
+pub fn query_string<T: std.Json>(value: T) -> str {
+    let out = ""
+    let pairs = helper_pairs(value)
+    let i: u64 = 0
+    while i < pairs.len() {
+        let pair = pairs.get_cloned(i) ?? ("", "")
+        if i > 0u64 {
+            out.push("&")
+        }
+        std.url.encode_form(mut out, pair.0)
+        out.push("=")
+        std.url.encode_form(mut out, pair.1)
+        i += 1u64
+    }
+    out
+}
+
+/// Encodes a typed header struct (`kardio.Headers<T>`) into header pairs;
+/// extractor normalization maps the snake_case field names back to fields.
+pub fn header_pairs<T: std.Json>(value: T) -> Vec<(str, str)> {
+    helper_pairs(value)
+}
+
+/// Encodes a typed cookie struct (`kardio.Cookies<T>`) into a `Cookie` header
+/// value (`name=value; ...`), preserving field order.
+pub fn cookie_header<T: std.Json>(value: T) -> str {
+    let out = ""
+    let pairs = helper_pairs(value)
+    let i: u64 = 0
+    while i < pairs.len() {
+        let pair = pairs.get_cloned(i) ?? ("", "")
+        if i > 0u64 {
+            out.push("; ")
+        }
+        out.push(pair.0)
+        out.push("=")
+        out.push(pair.1)
+        i += 1u64
+    }
+    out
+}

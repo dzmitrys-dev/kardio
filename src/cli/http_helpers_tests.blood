@@ -1,0 +1,294 @@
+namespace kardio.cli
+
+@derive(std.Json)
+priv struct HpFilter {
+    pub q: str,
+}
+
+priv fn hp_write(root: str, rel: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_atomic_text(std.path.join(root, rel), text)?
+}
+
+priv fn hp_copy_tree(src: str, dst: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dst)?
+    let entries = std.sys.Fs.list(src)?
+    for e in entries {
+        if e.name.starts_with(".") || e.kind == .Symlink {
+            continue
+        }
+        let from = std.path.join(src, e.name)
+        let to = std.path.join(dst, e.name)
+        if e.kind == .Dir {
+            hp_copy_tree(from, to)?
+        } else if e.kind == .File {
+            let data = std.sys.Fs.read(from)?
+            std.sys.Fs.write_atomic(to, data)?
+        }
+    }
+}
+
+priv fn hp_queue_blood_ok(root: str) needs { ToolScript } {
+    ToolScript.queue(root, "blood", ["check", "--json"], ToolOutput {
+        code: 0,
+        stdout: "{\"ok\":true,\"diagnostics\":[]}",
+        stderr: "",
+    })
+}
+
+/// Materialize a real workspace with the kardio package copy and generated
+/// app (no symlinks/network) so generated `http_helpers.blood` can be compiled
+/// and executed through `blood check`/`blood test`.
+priv fn hp_prepare_workspace(app_root: str, app_name: str) -> str needs { std.sys.Fs } fails { CliError, std.sys.IoError, std.Malformed } {
+    let parent_res = try std.path.parent(app_root)
+    let ws = match parent_res {
+        .Ok(p) => p,
+        .Err(std.NotFound { .. }) => {
+            assert false
+            "".clone()
+        },
+    }
+    let kardio_dir = std.path.join(ws, "kardio")
+    hp_copy_tree("src", std.path.join(kardio_dir, "src"))?
+    hp_copy_tree("bin", std.path.join(kardio_dir, "bin"))?
+    let pkg_text = std.sys.Fs.read_text("package.blood")?
+    let marker = "    grants: ["
+    let at = try {
+        pkg_text.find(marker)?
+    } catch {
+        std.NotFound { .. } => pkg_text.len(),
+    }
+    let stripped = if at < pkg_text.len() {
+        let out = pkg_text[0..at].clone()
+        out.push("}\n")
+        out
+    } else {
+        pkg_text.clone()
+    }
+    hp_write(kardio_dir, "package.blood", stripped)?
+    let lock = std.sys.Fs.read("package.lock")?
+    std.sys.Fs.write_atomic(std.path.join(ws, "package.lock"), lock)?
+    let ws_text = "Workspace {\n    members: [\"kardio\", \""
+    ws_text.push(app_name)
+    ws_text.push("\"]\n    grants: [\n        Grant { via: [\"http\", \"schedule\"], caps: [.Clock] },\n        Grant { via: [\"http\", \"tls\"], caps: [.Fs] },\n        Grant { via: [\"http\", \"tls.io\"], caps: [.Fs, .Net] }\n    ]\n}\n")
+    hp_write(ws, "workspace.blood", ws_text)?
+    let pkg = "Package {\n    name: \""
+    pkg.push(app_name)
+    pkg.push("\"\n    version: \"0.1.0\"\n    entry: \"app.generated.server.main\"\n    unloaded: [\"")
+    pkg.push(app_name)
+    pkg.push("/app/routes.blood\", \"")
+    pkg.push(app_name)
+    pkg.push("/app/models\", \"")
+    pkg.push(app_name)
+    pkg.push("/app/jobs\"]\n    deps: [\n        Dep { name: \"kardio\", source: .Path { path: \"../kardio\" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env, .Stdio, .Tty] }\n    ]\n}\n")
+    hp_write(app_root, "package.blood", pkg)?
+    ws
+}
+
+priv fn hp_create_sig(name: str, body_type: str, output_type: str) -> HandlerSig {
+    HandlerSig {
+        name: name.clone(),
+        file: "app/actions/create_user.blood",
+        input_type: .Some(body_type.clone()),
+        output_type: output_type.clone(),
+        needs: [],
+        fails: ["kardio.ValidationError"],
+        params: [HandlerParam { name: "body", type_name: body_type.clone() }],
+    }
+}
+
+test "memory helper encoding decodes typed values and encodes query headers cookies" {
+    assert kardio.query_string(HpFilter { q: "a b" }) == "q=a+b"
+    let pairs = kardio.header_pairs(HpFilter { q: "ada" })
+    assert pairs.len() == 1u64
+    assert pairs[0].0 == "q"
+    assert pairs[0].1 == "ada"
+    assert kardio.cookie_header(HpFilter { q: "ada" }) == "q=ada"
+    let ok_res: kardio.TestResponse = kardio.TestResponse {
+        status: 200u16,
+        headers: [],
+        body: std.bytes.of_str("{\"q\":\"hello\"}"),
+    }
+    let decoded = kardio.helper_decode<HpFilter>(ok_res)
+    assert decoded.status == 200u16
+    match decoded.value.clone() {
+        .Some(v) => assert v.q == "hello",
+        .None => assert false,
+    }
+    let bad_res: kardio.TestResponse = kardio.TestResponse {
+        status: 422u16,
+        headers: [],
+        body: std.bytes.of_str("{\"code\":\"validation_error\"}"),
+    }
+    let invalid = kardio.helper_decode<HpFilter>(bad_res)
+    assert invalid.value.is_none()
+    let text_res: kardio.TestResponse = kardio.TestResponse { status: 200u16, headers: [], body: std.bytes.of_str("hello") }
+    let text = kardio.helper_text(text_res)
+    assert text.value == .Some("hello")
+}
+
+test "lowering emits typed helpers for GET POST stream and channel routes" {
+    let routes_text = "get \"/health\" => health\npost \"/users\" => create_user\nget \"/users/:id\" => get_user\nstream \"/orders/:id/events\" => order_events\nchannel \"/rooms/:room_id\" => room\nget \"/search\" => search\n"
+    let fs = parse_route_file("app/routes.blood", routes_text)?
+    let health_sig = HandlerSig {
+        name: "health",
+        file: "app/actions/health.blood",
+        input_type: .None,
+        output_type: "app.Health",
+        needs: [],
+        fails: [],
+        params: [],
+    }
+    let create_sig = hp_create_sig("create_user", "kardio.Json<app.CreateUser>", "kardio.Created<app.User>")
+    let get_sig = HandlerSig {
+        name: "get_user",
+        file: "app/actions/get_user.blood",
+        input_type: .Some("u64"),
+        output_type: "app.User",
+        needs: [],
+        fails: [],
+        params: [HandlerParam { name: "id", type_name: "u64" }],
+    }
+    let stream_sig = HandlerSig {
+        name: "order_events",
+        file: "app/actions/order_events.blood",
+        input_type: .Some("u64"),
+        output_type: "kardio.Sse<app.Event>",
+        needs: [],
+        fails: [],
+        params: [HandlerParam { name: "id", type_name: "u64" }],
+    }
+    let search_sig = HandlerSig {
+        name: "search",
+        file: "app/actions/search.blood",
+        input_type: .None,
+        output_type: "app.SearchResult",
+        needs: [],
+        fails: [],
+        params: [
+            HandlerParam { name: "query", type_name: "kardio.Query<app.Filter>" },
+            HandlerParam { name: "headers", type_name: "kardio.Headers<app.AuthHeaders>" },
+        ],
+    }
+    let handlers: Vec<HandlerSig> = [health_sig, create_sig, get_sig, stream_sig, search_sig]
+    let lowered = lower_http_helpers(fs.routes, fs.channels, fs.streams, handlers)
+    assert lowered.contains("pub fn get_health(client: kardio.TestClient) -> kardio.HelperResponse<app.Health> needs { kardio.Http }")
+    assert lowered.contains("pub fn post_create_user(client: kardio.TestClient, body: app.CreateUser) -> kardio.HelperResponse<app.User> needs { kardio.Http }")
+    assert lowered.contains("std.json.encode(body)")
+    assert lowered.contains("call_headers.push((\"Content-Type\", \"application/json\"))")
+    assert lowered.contains("kardio.helper_decode<app.User>(res)")
+    assert lowered.contains("pub fn get_get_user(client: kardio.TestClient, id: u64) -> kardio.HelperResponse<app.User> needs { kardio.Http }")
+    assert lowered.contains("std.text.show(id)")
+    assert lowered.contains("call_path.replace(\":id\", seg_id)")
+    assert lowered.contains("pub fn stream_order_events(client: kardio.TestClient, id: u64) -> kardio.TestResponse needs { kardio.Http }")
+    assert lowered.contains("kardio.Http.call_client(client, \"GET\", call_path, call_headers,")
+    assert lowered.contains("pub fn channel_room(client: kardio.TestClient, room_id: str) -> kardio.TestResponse needs { kardio.Http }")
+    assert lowered.contains("std.url.encode_component(mut seg_room_id, room_id)")
+    assert lowered.contains("pub fn get_search(client: kardio.TestClient, query: app.Filter, headers: app.AuthHeaders) -> kardio.HelperResponse<app.SearchResult> needs { kardio.Http }")
+    assert lowered.contains("kardio.query_string(query)")
+    assert lowered.contains("kardio.header_pairs(headers)")
+    assert lowered.contains("pub fn call(method: str, path: str, headers: Vec<(str, str)>, body: [u8]) -> kardio.TestResponse needs { kardio.Http }")
+    assert lowered.contains("pub fn call_with(client: kardio.TestClient")
+    // Deterministic ordering by (path, method, handler).
+    let health_at = try { lowered.find("pub fn get_health(")? } catch { NotFound { .. } => 999999999u64 }
+    let orders_at = try { lowered.find("pub fn stream_order_events(")? } catch { NotFound { .. } => 999999999u64 }
+    let rooms_at = try { lowered.find("pub fn channel_room(")? } catch { NotFound { .. } => 999999999u64 }
+    let users_at = try { lowered.find("pub fn post_create_user(")? } catch { NotFound { .. } => 999999999u64 }
+    assert health_at < orders_at
+    assert orders_at < rooms_at
+    assert rooms_at < users_at
+    // Changing the handler signature updates lowering without editing routes.
+    let changed_sig = hp_create_sig("create_user", "kardio.Json<app.NewCreateUser>", "kardio.Created<app.NewUser>")
+    let changed = lower_http_helpers(fs.routes, fs.channels, fs.streams, [changed_sig])
+    assert changed.contains("body: app.NewCreateUser")
+    assert changed.contains("kardio.HelperResponse<app.NewUser>")
+    assert !changed.contains("body: app.CreateUser")
+    assert routes_text.contains("post \"/users\" => create_user")
+}
+
+test "manifest refresh tracks http_helpers and refuses user-edited overwrite" {
+    provide { ToolRunner.Fake, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-helpers")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = std.path.join(t.path(), "hpapp")
+        let _ = run_new(root, "hpapp", .Fullstack, "sqlite", false)?
+        let cfg = load_config(root)?
+        hp_queue_blood_ok(root)
+        let clean = run_check(root, cfg, .None, false)?
+        assert clean.ok
+        let manifest = load_manifest(root)?
+        let current = std.sys.Fs.read_text(std.path.join(root, "app/generated/http_helpers.blood"))?
+        assert manifest_hash(manifest, "app/generated/http_helpers.blood") == .Some(sha256_hex(current))
+        let edited = current.clone()
+        edited.push("\n// hand edit\n")
+        hp_write(root, "app/generated/http_helpers.blood", edited)?
+        hp_queue_blood_ok(root)
+        let refused = run_check(root, cfg, .None, false)?
+        assert !refused.ok
+        let diag = hp_find_generated(refused.diagnostics)
+        assert diag.file == "app/generated/http_helpers.blood"
+        assert std.sys.Fs.read_text(std.path.join(root, "app/generated/http_helpers.blood"))? == edited
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+priv fn hp_find_generated(diags: Vec<Diagnostic>) -> Diagnostic {
+    for d in diags.clone() {
+        if d.code == CODE_GENERATED_USER_EDITED {
+            return d.clone()
+        }
+    }
+    Diagnostic {
+        code: "",
+        severity: .Note,
+        message: "",
+        file: "",
+        line: 1u64,
+        column: 1u64,
+        symbol: .None,
+        contract: .None,
+        hint: .None,
+        patch: .None,
+    }
+}
+
+test "generated Http.Memory helpers compile and exercise the memory pipeline" {
+    provide { ToolRunner.Live, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-helpers-ws")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = std.path.join(t.path(), "hpapp")
+        let _ = run_new(root, "hpapp", .Fullstack, "sqlite", false)?
+        hp_write(root, "app/types.blood", "namespace app\n\n@derive(Show, Eq, std.Json)\npub struct CreateUser {\n    pub name: str,\n}\n\n@derive(Show, Eq, std.Json)\npub struct User {\n    pub id: u64,\n    pub name: str,\n}\n\n@derive(Show, Eq, std.Json)\npub struct Filter {\n    pub q: str,\n}\n\n@derive(Show, Eq, std.Json)\npub struct AuthHeaders {\n    pub x_token: str,\n}\n\n@derive(Show, Eq, std.Json)\npub struct SearchResult {\n    pub q: str,\n    pub token: str,\n}\n")?
+        hp_write(root, "app/actions/create_user.blood", "namespace app.actions\n\npub fn create_user(body: kardio.Json<app.CreateUser>) -> kardio.Created<app.User>\n    fails { kardio.ValidationError }\n{\n    if body.value.name.len() == 0u64 {\n        fail kardio.ValidationError { field: \"name\", message: \"required\" }\n    }\n    kardio.Created { value: app.User { id: 1u64, name: body.value.name.clone() } }\n}\n")?
+        hp_write(root, "app/actions/get_user.blood", "namespace app.actions\n\npub fn get_user(id: u64) -> app.User {\n    app.User { id: id, name: \"user\".clone() }\n}\n")?
+        hp_write(root, "app/actions/session_set.blood", "namespace app.actions\n\npub fn session_set(session: kardio.Session) -> str\n    needs { kardio.SessionStore }\n{\n    let ok = kardio.Session.set(session, \"user\", \"ada\")\n    let _ = ok\n    \"set\"\n}\n")?
+        hp_write(root, "app/actions/session_check.blood", "namespace app.actions\n\npub fn session_check(session: kardio.Session) -> str\n    needs { kardio.SessionStore }\n{\n    match kardio.Session.get(session, \"user\") {\n        .Some(v) => v,\n        .None => \"none\".clone(),\n    }\n}\n")?
+        hp_write(root, "app/actions/search.blood", "namespace app.actions\n\npub fn search(query: kardio.Query<app.Filter>, headers: kardio.Headers<app.AuthHeaders>) -> app.SearchResult {\n    app.SearchResult { q: query.value.q.clone(), token: headers.value.x_token.clone() }\n}\n")?
+        let routes_text = "get \"/\" => index\nget \"/health\" => health\npost \"/users\" => create_user\nget \"/users/:id\" => get_user\nget \"/session/set\" => session_set\nget \"/session/check\" => session_check\nget \"/search\" => search\n"
+        hp_write(root, "app/routes.blood", routes_text)?
+        let fs_scan = parse_route_file("app/routes.blood", routes_text)?
+        let handlers = resolve_action_handlers(root, fs_scan.routes, fs_scan.channels, fs_scan.streams)?
+        let middleware_sigs = resolve_middleware_sigs(root, fs_scan.routes, fs_scan.channels, fs_scan.streams)?
+        let channel_modules = resolve_channel_modules(root, fs_scan.channels)?
+        let lowered_routes = lower_routes_with_channel_modules(
+            fs_scan.routes,
+            fs_scan.channels,
+            fs_scan.streams,
+            fs_scan.blocks,
+            fs_scan.error_maps,
+            handlers,
+            middleware_sigs,
+            channel_modules,
+        )
+        hp_write(root, "app/generated/routes.blood", lowered_routes)?
+        hp_write(root, "app/generated/http_helpers.blood", lower_http_helpers(fs_scan.routes, fs_scan.channels, fs_scan.streams, handlers))?
+        hp_write(root, "tests/helpers_tests.blood", "namespace app.tests\n\ntest \"generated helpers cover create validation path and call escape hatch\" {\n    provide { TestEnv } {\n        let client = kardio.Http.client(\"localhost\", true)\n        let ok = app.generated.post_create_user(client, app.CreateUser { name: \"ada\" })\n        assert ok.status == 201u16\n        match ok.value.clone() {\n            .Some(u) => {\n                assert u.id == 1u64\n                assert u.name == \"ada\"\n            },\n            .None => assert false,\n        }\n        let bad = app.generated.post_create_user(client, app.CreateUser { name: \"\" })\n        assert bad.status == 422u16\n        assert bad.value.is_none()\n        let typed = app.generated.get_get_user(client, 2u64)\n        assert typed.status == 200u16\n        let raw = app.generated.call_with(client, \"GET\", \"/users/2\", [], [])\n        assert raw.status == 200u16\n        let generic = app.generated.call(\"GET\", \"/health\", [], [])\n        assert generic.status == 200u16\n    }\n}\n\ntest \"generated helpers share cookie jar session state\" {\n    provide { TestEnv } {\n        let client = kardio.Http.client(\"localhost\", true)\n        let set_res = app.generated.get_session_set(client)\n        assert set_res.status == 200u16\n        let check = app.generated.get_session_check(client)\n        assert check.status == 200u16\n        let name = check.value ?? \"\"\n        assert name == \"ada\"\n    }\n}\n\ntest \"generated helper encodes typed query and headers\" {\n    provide { TestEnv } {\n        let client = kardio.Http.client(\"localhost\", true)\n        let res = app.generated.get_search(client, app.Filter { q: \"hello world\" }, app.AuthHeaders { x_token: \"tok-1\" })\n        assert res.status == 200u16\n        match res.value.clone() {\n            .Some(v) => {\n                assert v.q == \"hello world\"\n                assert v.token == \"tok-1\"\n            },\n            .None => assert false,\n        }\n    }\n}\n")?
+        let ws = hp_prepare_workspace(root, "hpapp")?
+        let check = run_tool(ws, "blood", ["check", "--json", "hpapp"])?
+        assert check.code == 0
+        assert check.stdout.contains("\"ok\":true")
+        let tested = run_tool(ws, "blood", ["test", "--json", "hpapp/tests/helpers_tests.blood"])?
+        assert tested.code == 0
+        assert tested.stdout.contains("\"ok\":true")
+        // temp dir cleaned by the deferred close above
+    }
+}

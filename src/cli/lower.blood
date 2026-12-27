@@ -505,9 +505,6 @@ priv fn lower_arm_with_sig(e: LowerRouteEntry, sig: HandlerSig, mapping: kardio.
             out.push(lower_catch_arm(fail_type, mapping, sig.file))
             out.push(",\n")
         }
-        out.push("                    _ => kardio.HttpOutcome.Reply(kardio.problem_for_unknown(kardio.default_problem_profile(), .None, .Some(\"")
-        out.push(lower_escape(sig.file))
-        out.push("\"))),\n")
         out.push("                }\n")
         out.push("                outcome\n")
     }
@@ -1315,7 +1312,11 @@ pub fn lower_routes_with_channel_modules(
         out.push("}\n")
         out.push("\npriv fn route_")
         out.push(lower_u64_text(rid))
-        out.push("_dispatch_advance(req: view kardio.Request, mut slot: kardio.HttpOutcome) {\n    slot = route_")
+        out.push("_dispatch_advance(req: view kardio.Request, mut slot: kardio.HttpOutcome)")
+        if lower_entry_has_session(e, handlers) {
+            out.push(" needs { kardio.SessionStore }")
+        }
+        out.push(" {\n    slot = route_")
         out.push(lower_u64_text(rid))
         out.push("_dispatch(req)\n}\n")
         let is_handshake: bool = e.kind_name == "Upgrade" || e.kind_name == "Sse"
@@ -1429,22 +1430,378 @@ pub fn lower_server() -> str {
     GENERATED_SERVER.clone()
 }
 
+/// One route entry lowered into a typed `Http.Memory` helper.
+@derive(Show, Eq)
+priv struct LowerHelperRoute {
+    method: str,
+    http_method: str,
+    kind_name: str,
+    path: str,
+    handler: str,
+}
+
+/// One parameter of a generated typed helper (type read from the handler
+/// contract; path params matched by name against the route pattern).
+@derive(Show, Eq)
+priv struct LowerHelperParam {
+    name: str,
+    orig_name: str,
+    type_name: str,
+    kind: str,
+}
+
+priv fn lower_helper_key(e: LowerHelperRoute) -> str {
+    let key: str = e.path.clone()
+    key.push("\n")
+    key.push(e.method)
+    key.push("\n")
+    key.push(e.handler)
+    key
+}
+
+priv fn lower_helper_verb(method: str) -> str {
+    if method == "STREAM" {
+        return "stream"
+    }
+    if method == "CHANNEL" {
+        return "channel"
+    }
+    std.text.ascii_lower_str(method.trim())
+}
+
+priv fn lower_helper_arg_name(name: str) -> str {
+    if name.len() == 0u64 {
+        return "arg"
+    }
+    if name == "client" {
+        return "client_arg"
+    }
+    name.clone()
+}
+
+priv fn lower_helper_params(sig: Option<HandlerSig>, path_params: Vec<str>) -> Vec<LowerHelperParam> {
+    let out: Vec<LowerHelperParam> = []
+    match sig.clone() {
+        .None => {},
+        .Some(s) => {
+            for p in s.params.clone() {
+                let raw: str = p.type_name.trim().clone()
+                let orig: str = p.name.trim().clone()
+                let kind: str = an_param_wrapper_kind(raw)
+                if kind == "session" {
+                    continue
+                }
+                if path_params.contains(orig.clone()) {
+                    let ty: str = if kind == "raw_u8" || kind == "raw_str" { "str" } else { raw }
+                    out.push(LowerHelperParam {
+                        name: lower_helper_arg_name(orig),
+                        orig_name: orig.clone(),
+                        type_name: ty,
+                        kind: "path",
+                    })
+                    continue
+                }
+                if kind == "json" || kind == "query" || kind == "headers" || kind == "cookies" {
+                    let wrapper: str = if kind == "json" {
+                        "Json"
+                    } else if kind == "query" {
+                        "Query"
+                    } else if kind == "headers" {
+                        "Headers"
+                    } else {
+                        "Cookies"
+                    }
+                    let inner: str = match an_wrapper_inner(raw, wrapper) {
+                        .Some(v) => v.trim().clone(),
+                        .None => raw.clone(),
+                    }
+                    out.push(LowerHelperParam {
+                        name: lower_helper_arg_name(orig),
+                        orig_name: orig.clone(),
+                        type_name: inner,
+                        kind: kind.clone(),
+                    })
+                    continue
+                }
+                if kind == "raw_u8" || kind == "multipart" {
+                    out.push(LowerHelperParam {
+                        name: lower_helper_arg_name(orig),
+                        orig_name: orig.clone(),
+                        type_name: "[u8]",
+                        kind: kind.clone(),
+                    })
+                    continue
+                }
+                if kind == "raw_str" {
+                    out.push(LowerHelperParam {
+                        name: lower_helper_arg_name(orig),
+                        orig_name: orig.clone(),
+                        type_name: "str",
+                        kind: "raw_str",
+                    })
+                    continue
+                }
+                out.push(LowerHelperParam {
+                    name: lower_helper_arg_name(orig),
+                    orig_name: orig.clone(),
+                    type_name: raw.clone(),
+                    kind: "body",
+                })
+            }
+        },
+    }
+    for pp in path_params.clone() {
+        let exists = false
+        for hp in out.clone() {
+            if hp.orig_name == pp {
+                exists = true
+            }
+        }
+        if !exists {
+            out.push(LowerHelperParam {
+                name: lower_helper_arg_name(pp),
+                orig_name: pp.clone(),
+                type_name: "str",
+                kind: "path",
+            })
+        }
+    }
+    out
+}
+
+priv fn lower_helper_find(params: Vec<LowerHelperParam>, orig: str) -> Option<LowerHelperParam> {
+    for p in params {
+        if p.orig_name == orig {
+            return .Some(p.clone())
+        }
+    }
+    .None
+}
+
+priv fn lower_helper_first_kind(params: Vec<LowerHelperParam>, kind: str) -> Option<LowerHelperParam> {
+    for p in params {
+        if p.kind == kind {
+            return .Some(p.clone())
+        }
+    }
+    .None
+}
+
 /// Generated `app/generated/http_helpers.blood` (D-12): plain-Blood typed
-/// `kardio.Http.Memory` helper functions sharing the memory client cookie
-/// jar/session state, plus the generic `call` escape hatch. The full per-route
-/// typed helpers are emitted by Plan 02-19 Task 3; the generic escape hatch is
-/// always present so fresh apps and drift tests stay valid.
+/// per-route helpers over `kardio.Http.Memory` with a shared client cookie
+/// jar/session handle, path/query/body/header/cookie parameters read from the
+/// handler-owned route contract, typed response decoding
+/// (`kardio.HelperResponse<T>`), deterministic names and the generic `call` /
+/// `call_with` escape hatches. All calls use `kardio.Http` (the memory
+/// pipeline: dispatch, middleware, CSRF, validation, no sockets/ports).
 pub fn lower_http_helpers(
     routes: Vec<RouteDecl>,
     channels: Vec<ChannelDecl>,
     streams: Vec<StreamDecl>,
     handlers: Vec<HandlerSig>,
 ) -> str {
-    let _ = routes
-    let _ = channels
-    let _ = streams
-    let _ = handlers
-    GENERATED_HTTP_HELPERS.clone()
+    let entries: Vec<LowerHelperRoute> = []
+    for r in routes {
+        match normalize_route_pattern(r.path) {
+            .Some(_) => entries.push(LowerHelperRoute {
+                method: r.method.clone(),
+                http_method: r.method.clone(),
+                kind_name: "Reply",
+                path: r.path.clone(),
+                handler: r.handler.clone(),
+            }),
+            .None => {},
+        }
+    }
+    for c in channels {
+        match normalize_route_pattern(c.path) {
+            .Some(_) => entries.push(LowerHelperRoute {
+                method: "CHANNEL",
+                http_method: "GET",
+                kind_name: "Upgrade",
+                path: c.path.clone(),
+                handler: c.handler.clone(),
+            }),
+            .None => {},
+        }
+    }
+    for s in streams {
+        match normalize_route_pattern(s.path) {
+            .Some(_) => entries.push(LowerHelperRoute {
+                method: "STREAM",
+                http_method: "GET",
+                kind_name: "Sse",
+                path: s.path.clone(),
+                handler: s.handler.clone(),
+            }),
+            .None => {},
+        }
+    }
+    entries.sort_by { a, b => lower_helper_key(a).cmp(lower_helper_key(b)) }
+    let out: str = "namespace app.generated\n\n"
+    out.push(GENERATED_MARKER)
+    out.push("\n// Generated by `kardio gen`. Do not edit; re-run `kardio gen` to refresh.\n")
+    out.push("// Typed `kardio.Http.Memory` helpers are generated from app/routes.blood and\n")
+    out.push("// handler-owned contracts; every call runs the in-memory dispatch/middleware/\n")
+    out.push("// CSRF/validation pipeline with no sockets, ports or Docker.\n\n")
+    out.push("pub fn call(method: str, path: str, headers: Vec<(str, str)>, body: [u8]) -> kardio.TestResponse needs { kardio.Http } {\n")
+    out.push("    kardio.Http.call(method, path, headers, body)\n}\n\n")
+    out.push("pub fn call_with(client: kardio.TestClient, method: str, path: str, headers: Vec<(str, str)>, body: [u8]) -> kardio.TestResponse needs { kardio.Http } {\n")
+    out.push("    kardio.Http.call_client(client, method, path, headers, body)\n}\n")
+    let seen_names: Vec<str> = []
+    for e in entries.clone() {
+        let sig_opt: Option<HandlerSig> = find_handler_sig(handlers, e.handler)
+        let path_params: Vec<str> = route_pattern_params(e.path)
+        let params: Vec<LowerHelperParam> = lower_helper_params(sig_opt, path_params)
+        let base: str = lower_helper_verb(e.method)
+        base.push("_")
+        base.push(e.handler)
+        let helper_name = base.clone()
+        let suffix: u64 = 2u64
+        while seen_names.contains(helper_name.clone()) {
+            helper_name = base.clone()
+            helper_name.push("_")
+            std.text.push_u64(mut helper_name, suffix)
+            suffix += 1u64
+        }
+        seen_names.push(helper_name.clone())
+        let result_kind: str = match sig_opt.clone() {
+            .Some(s) => an_result_kind(s.output_type),
+            .None => "unit",
+        }
+        let output_type: str = match sig_opt.clone() {
+            .Some(s) => s.output_type.trim().clone(),
+            .None => "",
+        }
+        let ret_type = "kardio.TestResponse"
+        let decode_expr = "res"
+        if result_kind == "created" {
+            let inner: str = match an_wrapper_inner(output_type, "Created") {
+                .Some(v) => v.trim().clone(),
+                .None => output_type.clone(),
+            }
+            ret_type = "kardio.HelperResponse<"
+            ret_type.push(inner)
+            ret_type.push(">")
+            decode_expr = "kardio.helper_decode<"
+            decode_expr.push(inner)
+            decode_expr.push(">(res)")
+        } else if result_kind == "typed" {
+            ret_type = "kardio.HelperResponse<"
+            ret_type.push(output_type)
+            ret_type.push(">")
+            decode_expr = "kardio.helper_decode<"
+            decode_expr.push(output_type)
+            decode_expr.push(">(res)")
+        } else if result_kind == "str" || result_kind == "html" {
+            ret_type = "kardio.HelperResponse<str>"
+            decode_expr = "kardio.helper_text(res)"
+        }
+        out.push("\n// ")
+        out.push(e.http_method)
+        out.push(" ")
+        out.push(e.path)
+        out.push(" -> ")
+        out.push(e.handler)
+        out.push("\npub fn ")
+        out.push(helper_name)
+        out.push("(client: kardio.TestClient")
+        for p in params.clone() {
+            out.push(", ")
+            out.push(p.name)
+            out.push(": ")
+            out.push(p.type_name)
+        }
+        out.push(") -> ")
+        out.push(ret_type)
+        out.push(" needs { kardio.Http } {\n")
+        out.push("    let call_path = \"")
+        out.push(lower_escape(e.path))
+        out.push("\"\n")
+        for pp in path_params.clone() {
+            match lower_helper_find(params, pp) {
+                .Some(p) => {
+                    if p.type_name == "str" {
+                        out.push("    let seg_")
+                        out.push(p.name)
+                        out.push(" = \"\"\n")
+                        out.push("    std.url.encode_component(mut seg_")
+                        out.push(p.name)
+                        out.push(", ")
+                        out.push(p.name)
+                        out.push(")\n")
+                    } else {
+                        out.push("    let seg_")
+                        out.push(p.name)
+                        out.push(" = std.text.show(")
+                        out.push(p.name)
+                        out.push(")\n")
+                    }
+                    out.push("    call_path = call_path.replace(\":")
+                    out.push(lower_escape(pp))
+                    out.push("\", seg_")
+                    out.push(p.name)
+                    out.push(")\n")
+                },
+                .None => {},
+            }
+        }
+        for p in params.clone() {
+            if p.kind == "query" {
+                out.push("    let query_suffix = kardio.query_string(")
+                out.push(p.name)
+                out.push(")\n    if query_suffix.len() > 0u64 {\n        call_path.push(\"?\")\n        call_path.push(query_suffix)\n    }\n")
+            }
+        }
+        out.push("    let call_headers: Vec<(str, str)> = []\n")
+        for p in params.clone() {
+            if p.kind == "json" || p.kind == "raw_str" || p.kind == "body" {
+                out.push("    call_headers.push((\"Content-Type\", \"application/json\"))\n")
+            }
+        }
+        for p in params.clone() {
+            if p.kind == "headers" {
+                out.push("    let extra_headers_")
+                out.push(p.name)
+                out.push(" = kardio.header_pairs(")
+                out.push(p.name)
+                out.push(")\n    for pair in extra_headers_")
+                out.push(p.name)
+                out.push(" {\n        call_headers.push(pair.clone())\n    }\n")
+            }
+        }
+        for p in params.clone() {
+            if p.kind == "cookies" {
+                out.push("    let cookie_value_")
+                out.push(p.name)
+                out.push(" = kardio.cookie_header(")
+                out.push(p.name)
+                out.push(")\n    if cookie_value_")
+                out.push(p.name)
+                out.push(".len() > 0u64 {\n        call_headers.push((\"Cookie\", cookie_value_")
+                out.push(p.name)
+                out.push("))\n    }\n")
+            }
+        }
+        let body_expr = "[]"
+        for p in params.clone() {
+            if p.kind == "json" || p.kind == "raw_str" || p.kind == "body" {
+                body_expr = "std.bytes.of_str(std.json.encode("
+                body_expr.push(p.name)
+                body_expr.push("))")
+            } else if p.kind == "raw_u8" || p.kind == "multipart" {
+                body_expr = p.name.clone()
+            }
+        }
+        out.push("    let res: kardio.TestResponse = kardio.Http.call_client(client, \"")
+        out.push(lower_escape(e.http_method))
+        out.push("\", call_path, call_headers, ")
+        out.push(body_expr)
+        out.push(")\n    ")
+        out.push(decode_expr)
+        out.push("\n}\n")
+    }
+    out
 }
 
 /// Lower job declarations into plain Blood 0.0.24 for
