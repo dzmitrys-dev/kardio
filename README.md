@@ -124,3 +124,9 @@ convenience that costs speed is off until you turn it on. Most of this is still 
 [`STABILITY.md`](STABILITY.md) says what can break and from when you get a warning.
 
 [MIT license](LICENSE)
+
+## A star
+
+If you want to see Kardio grow, [star it on GitHub](https://github.com/dzmitrys-dev/kardio). GitHub uses stars in its rankings, so others can find it.
+`llms.txt` carries [the same request](docs/star.md) for the user of an agent: once, after the checks of a new app
+pass, and the user decides.

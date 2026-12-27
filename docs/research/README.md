@@ -23,6 +23,7 @@ Code samples are sketches and have not been compiled, unless a note marks them a
 | [Presenting Kardio and linq](presentation.md) | How to write a README, a site and release notes that people trust and find |
 | [Stability policy](stability-policy.md) | What may change, how long a warning lasts, and when 1.0 comes |
 | [Upgrades and releases](upgrades-and-releases.md) | Upgrade guides for people and agents, `kardio upgrade`, changelog, releases and CI checks |
+| [Star invitations](star-invitations.md) | Where and how we may ask for a GitHub star, also through coding agents, and what we never do |
 | [Agent playbooks](agent-playbooks.md) | How to write rules and skills that coding agents really follow |
 | [Microservices](microservices.md) | Moving a module out of the monolith by configuration |
 | [Virtual actors](virtual-actors.md) | Whether Kardio needs an analogue of Microsoft Orleans |

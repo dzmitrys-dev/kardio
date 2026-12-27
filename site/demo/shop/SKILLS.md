@@ -79,8 +79,9 @@ Data-access style: `mapper` (`mapper` default or optional `active_record`).
   clients handle reconnect/heartbeat; critical events use outbox/catch-up cursors; respect limits.
 - Fullstack HTML routes return typed `kardio.Html` views from `app/views/` over `pkg/html` (no
   separate template DSL) and declare typed page metadata for SEO.
-- Admin uses the CSP-safe Alpine build (`@alpinejs/csp`, logic in `Alpine.data`, no `unsafe-eval`),
-  keyed lists, default-deny auth/authz, CSRF, masking/read-only, and same-transaction audit.
+- Admin uses the shared components and browser script under a strict CSP (no `unsafe-eval`,
+  no Alpine.js), keyed lists, default-deny auth/authz, CSRF, masking/read-only,
+  and same-transaction audit.
 - TLS terminates at the proxy (Caddy/nginx/HAProxy/Cloudflare). Do not enable direct TLS in
   production unless explicitly overridden; Blood cryptography is trusted via `kardio.Crypto`.
 

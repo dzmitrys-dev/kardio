@@ -20,11 +20,6 @@ What changed for people who use Kardio. There is no release yet, and anything ca
 - A route is one line, `get "/orders/:id" => get_order`, and the signature stays in the handler. `kardio check`
   reports the old form and offers a patch.
 
-### Known defect
-
-- `kardio gen resource` still writes routes in the old form and `get_<name>` without its `id` parameter, so
-  `kardio check` fails after it. Apply the offered patches and add `id: u64` to the handler.
-
 ### Not yet
 
 - There is no HTTP server, so an app cannot be served.

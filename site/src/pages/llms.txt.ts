@@ -1,5 +1,6 @@
 import type { APIRoute } from 'astro';
 import { pages } from '../data/pages';
+import star from '../../../docs/star.md?raw';
 import { origin } from '../data/sources';
 import { planned, summary, works } from '../data/status';
 
@@ -29,5 +30,7 @@ ${docs.join('\n')}
 - [Repository](https://github.com/dzmitrys-dev/kardio)
 - [JSON schemas](https://github.com/dzmitrys-dev/kardio/tree/main/schemas)
 - [Specification](https://github.com/dzmitrys-dev/kardio/blob/main/docs/SPEC.md): the target design, not the current state
+
+${star.trimEnd()}
 `);
 };
