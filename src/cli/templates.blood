@@ -911,7 +911,9 @@ pub layer Layers: kardio.Startup {
 /// Generated `app/generated/server.blood` template (manifest-tracked, D-31):
 /// thin entry that loads the selected profile/config once, resolves startup
 /// secrets into `Crypto.Live` key material through `src/http/bootstrap.blood`,
-/// applies `kardio.Startup`, provides host/app layers and calls `Http.run`.
+/// applies `kardio.Startup`, resolves the optional `[server] health_details_token`
+/// reference into `Health.Custom` selection, provides host/app layers and
+/// calls `Http.run`.
 /// Contains no project logic, no hardcoded secrets and never references
 /// `Crypto.Memory` (test profile uses `tests/prelude.blood`).
 pub const GENERATED_SERVER: str = r##"// kardio:generated generated_by=kardio kardio_version=0.1.0 template_version=1
@@ -946,6 +948,55 @@ priv fn startup_main() -> u8
         profile: eff.profile.clone(),
         settings: server_settings,
     })
+    // Resolve [server] health_details_token after Startup.configure so an
+    // app startup override of the settings reference wins over kardio.toml
+    // (D-21/D-31). Only the env:/file: reference travels in settings; the
+    // resolved value stays in this startup scope and never enters generated
+    // source. Selection sits in the provide below because exchange layers
+    // bind Health where Http.run is instantiated.
+    let health_env_lookup: Map<str, str> = Map.new()
+    let health_file_lookup: Map<str, Vec<u8>> = Map.new()
+    match configured.settings.health_details_token {
+        .Some(raw_ref) => {
+            match kardio.cli.parse_secret_ref(raw_ref) {
+                .Some(kardio.cli.SecretRef.Env { var }) => {
+                    match std.sys.Env.var(var) {
+                        .Some(value) => health_env_lookup.insert(var.clone(), value),
+                        .None => {},
+                    }
+                },
+                .Some(kardio.cli.SecretRef.File { path }) => {
+                    let normalized: str = std.path.normalize(path)
+                    let paths: Vec<str> = if normalized == path { [path.clone()] } else { [normalized.clone(), path.clone()] }
+                    for p in paths {
+                        let exists: (bool, bool) = try {
+                            (std.sys.Fs.exists(p)?, true)
+                        } catch {
+                            std.sys.IoError { .. } => (false, false),
+                        }
+                        if exists.1 && exists.0 {
+                            let read: (Vec<u8>, bool) = try {
+                                (std.sys.Fs.read(p)?, true)
+                            } catch {
+                                std.sys.IoError { .. } => ([], false),
+                            }
+                            if read.1 {
+                                health_file_lookup.insert(p.clone(), read.0)
+                            }
+                        }
+                    }
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    let health_details_token: Option<str> = kardio.health_details_token_for(
+        configured.settings.health_details_token,
+        Option.None,
+        health_env_lookup,
+        health_file_lookup,
+    )
     let boot: Result<kardio.BootstrapCrypto, kardio.BootstrapError> = kardio.bootstrap_crypto_material(
         configured.profile,
         eff.security.crypto,
@@ -967,6 +1018,7 @@ priv fn startup_main() -> u8
         kardio.Crypto.Live(crypto_boot.material),
         kardio.Security.Custom(security_settings),
         kardio.Telemetry.Pretty,
+        kardio.Health.Custom(kardio.HealthSettings { details_token: health_details_token }),
         kardio.SessionStore.Memory,
         kardio.Hub.Memory,
         kardio.Db.Memory,
