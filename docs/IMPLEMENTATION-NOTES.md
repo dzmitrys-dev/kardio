@@ -913,7 +913,7 @@ All three must pass before a commit.
     `kardio check` validates the layer/contract version marker: missing/partial/mismatched
     version emits `kardio::startup::invalid_contract` (error, hint; stale literal version gets a
     verified patch updating the return line to `kardio.STARTUP_CONTRACT_VERSION`). Generated
-    `package.blood` uses `entry: "app.generated.server.main"` and
+    `package.blood` uses `entry: "app.generated.main"` and
     `unloaded: ["app/routes.blood", "app/models", "app/jobs"]`; the `kardio` dependency declares
     caps `.Clock .Fs .Net .Process .Random .Scheduler .Env .Stdio .Tty` and grants for
     `http -> schedule` (`.Clock`), `http -> tls` (`.Fs`), `http -> tls.io` (`.Fs, .Net`).
@@ -923,7 +923,7 @@ All three must pass before a commit.
     requires `app/generated/server.blood` and the generated `package.blood` entry (missing server
     or wrong/missing entry = `kardio::startup::invalid_entry`; hand-edited generated files still
     fail `kardio::generated::user_edited`). Custom mode validates a non-empty app-owned
-    `package.blood` entry (not `app.generated.server.main`) and still validates
+    `package.blood` entry (not `app.generated.main`) and still validates
     `app/startup.blood`; `app/generated/server.blood` is not required. Projects with no generated
     runtime artifacts (no startup file, no generated server, no generated package entry) are
     treated as legacy/partial fixtures and are not flagged.
@@ -1130,12 +1130,10 @@ All three must pass before a commit.
     - `kardio dev`, `kardio build --release`, `kardio doctor`, `kardio ci` and the manager
       commands are planned (Phases 3.1/7/12); generated apps include the server entry that calls
       `kardio.Http.run`, but OS-level socket/SO_REUSEPORT and SIGTERM drain smoke are manual
-      verification rows (see `02-VALIDATION.md` and the 02-20 summary). Attempting the native
-      build on Blood 0.0.24 currently stops before the socket smoke: `blood build` reports an
-      ownership `UseUninit` on the `Http.run` shard `fork` capture in
-      `src/http/runtime.blood`, and the generated program resolves as `app.generated.main` while
-      `package.blood` carries `entry: "app.generated.server.main"`. Both are open follow-ups
-      before a real socket/SIGTERM drain smoke can run.
+      verification rows (see `02-VALIDATION.md` and the 02-20 summary).
+      A test now builds the generated server; before 2026-12-27 `blood build` refused the third
+      `fork` site in `Http.run` that needed the same service, and `package.blood` named an entry
+      that does not exist. All background tasks now start from one `fork` in `run_server_task`.
   - **Phase 2 requirement-to-test checklist** (enforced by `workspace_tests.blood`; each listed
     file must exist and contain the named test):
     `HTTP-01` runtime_tests; `HTTP-02` check_tests; `HTTP-03` routes_tests; `HTTP-04`

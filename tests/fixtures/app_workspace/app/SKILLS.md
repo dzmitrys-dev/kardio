@@ -60,7 +60,7 @@ App mode: `fullstack` (fullstack is the default; `api` omits views/assets/SEO/fo
 Data-access style: `mapper` (`mapper` default or optional `active_record`).
 
 Runtime startup: generated mode uses the manifest-tracked `app/generated/server.blood` entry
-(`entry: "app.generated.server.main"` in `package.blood`) which loads `kardio.toml`, resolves
+(`entry: "app.generated.main"` in `package.blood`) which loads `kardio.toml`, resolves
 `[security] secret_refs` once at startup into `Crypto.Live` (dev may generate one ephemeral key
 with a warning; prod fails closed), provides layers and calls `kardio.Http.run`.
 `[server] runtime = "custom"` selects your own `package.blood` entry instead (the generated
