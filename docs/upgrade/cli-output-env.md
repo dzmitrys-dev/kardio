@@ -88,10 +88,9 @@ yes. 4. Tried on this repository's seed and tests — yes.
 ## kardio-cli-placeholder-secret
 
 **Changed:** Placeholder detection in bootstrap and `kardio check --deploy`
-now catches padded and repeated placeholders of 32+ bytes (exact literals,
-repeated tokens such as `change-me-change-me-...` or `testtest...`, and
-substring containment of distinctive tokens), not only values under 32 bytes.
-The secret value is never printed.
+now catches padded and repeated placeholders of 32+ bytes. It matches exact
+literals, repeated tokens such as `change-me-change-me-...` or `testtest...`,
+and distinctive-token substrings. The secret value is never printed.
 
 **Search:** your `env:` variable names for `secret_refs` entries. Search
 cannot see environment values.

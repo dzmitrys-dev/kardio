@@ -10,14 +10,13 @@ What changed for people who use Kardio. There is no release yet, and anything ca
 - **Breaking:** `request_trace_key(meta)` now takes the executing shard id and
   `RequestTraceKey` gains `pub shard_id` — pass your reactor shard id.
   [kardio-cli-shard-trace-key](docs/upgrade/cli-output-env.md#kardio-cli-shard-trace-key)
-- **Breaking:** profiles outside `dev`/`test`/`prod` (for example `staging` or
-  `production`) now fail closed in `kardio check` and at startup instead of
-  starting with a temporary key — rename the profile, or supply secret refs and
-  use `prod`.
+- **Breaking:** profiles outside `dev`/`test`/`prod` now fail closed. `staging`
+  and `production` no longer start with a temporary key. Rename the profile, or
+  supply secret refs and use `prod`.
   [kardio-cli-fail-closed-profiles](docs/upgrade/cli-output-env.md#kardio-cli-fail-closed-profiles)
-- **Breaking:** long placeholder secrets (padded or repeated `change-me` and
-  kin, 32+ bytes) are now rejected at startup and by `kardio check --deploy` —
-  set a real secret of at least 32 bytes. The value is never printed.
+- **Breaking:** long placeholder secrets are now rejected at startup and by
+  `kardio check --deploy`. This covers padded or repeated `change-me` values
+  of 32+ bytes. Set a real secret. The value is never printed.
   [kardio-cli-placeholder-secret](docs/upgrade/cli-output-env.md#kardio-cli-placeholder-secret)
 
 ### Works
