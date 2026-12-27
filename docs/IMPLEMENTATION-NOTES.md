@@ -1159,3 +1159,39 @@ All three must pass before a commit.
     `OBS-01` telemetry_tests; `RT-01` channel_tests; `RT-02` realtime_scope_tests; `RT-03`
     sse_tests (+ realtime_tests); `DOCS-01` templates_tests; `DX-01` parse_tests (+ check/routes/
     gen_tests); `TOOL-01` toolchain_tests.
+
+## Phase 2.1 split spike at Blood 0.0.25 (no files moved)
+
+Full evidence: `.planning/gate-evidence/02.1/spike.md`. Verdicts recorded
+2026-12-27 from a throwaway `cli/` skeleton (deleted; no `src/cli` file moved):
+
+- A `cli/` sibling package builds and runs entry `kardio_cli.cli.main`
+  (`cli/package.blood` name `kardio_cli`, `cli/bin/kardio.blood`,
+  `cli/src/cli/*.blood`), depending on the `kardio` library by
+  `.Path { path: ".." }` — but only under a root
+  `workspace.blood` (`members: [".", "cli"]`); without it `blood pkg lock`
+  refuses the path dep. The workspace has one root `package.lock`.
+  The library Dep must carry `caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]`.
+- `blood pkg lock` generates the `tui` transitives (`ansi`, `ui.tokens`,
+  `ui.doc`, `fuzzy`) at the pinned v0.0.25 commit; `tui`/`terminal` Deps
+  need `caps: [.Env], allow_ffi: true`. No hand-written hashes.
+- FFI placement: `ffi: Ffi {}` in the CLI manifest (needed to provide
+  `std.os.Libc` from `main`, the same shape `pkg/tui` declares); the
+  library manifest carries no `tui`/`terminal` deps and no FFI section
+  for them, so library apps stay grant-clean.
+- Spellings proved by a compile/run probe: `tui.RunConfig { alt_screen: false, inline_rows: 5u16, mouse: false }`,
+  `tui.TestApp.new<u8>(...)` + `draw`, `tui.Runtime.new` + `render`,
+  `terminal.sanitize` (strips escapes), `std.sys.ColorMode.Auto.is_enabled(1)`,
+  `std.os.term_winsize(1)` returning `std.sys.Winsize { rows, cols, x_pixels, y_pixels }`.
+  **Limit found:** there is no `tui.printer` at 0.0.25 — the research
+  prototype's printer was its own helper over `Runtime.render`; printed
+  blocks must be built over `Runtime`/`TestApp`, not a pkg one-shot printer.
+- Build/test commands: `blood build kardio_cli.cli.main -o ./kardio-bin`;
+  tests by named target (`blood test 'kardio_cli.cli.<title>'`). Bare
+  `blood test` inside `cli/` runs the whole workspace (593 tests in the
+  spike) and root-relative fixture tests fail on cwd, so CI must not run
+  bare tests from `cli/`.
+- Corpus home confirmed: `tests/corpus/breaks_corpus_tests.blood` in the
+  main package (`verify` test_dep) is discovered by the default
+  `blood test` lane; the 12-mutant `verify.breaks` corpus stands there
+  (`.planning/gate-evidence/02.1/corpus-log.md`).
