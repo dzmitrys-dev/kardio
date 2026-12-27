@@ -387,6 +387,46 @@ pub fn bridge_unlock_user(mut s: BridgeState, id: u64) -> () {
     ()
 }
 
+/// One-call lock-update over a layer's `Mutex<BridgeState>`:
+/// lock, load, apply the typed update function, validate, save
+/// and unlock, retrying only lock acquisition (up to 3 attempts).
+/// Shared by Db.Sqlite and Db.Postgres, so both dialects run the
+/// same code path; they differ only in dialect and timeout setup.
+pub fn lock_update_with_state(state: std.sync.Mutex<BridgeState>, id: u64, update: (User) -> NewUser) -> User fails { ValidationErrors, DbError } {
+    let attempts: u64 = 0
+    let loaded: Option<User> = loop {
+        if attempts >= 3u64 {
+            fail DbError { message: "lock acquisition timed out for user $id", kind: "lock_timeout" }
+        }
+        let got: Option<User> = state.with { mut s => bridge_lock_and_load(mut s, id) }
+        if got is .Some(u) {
+            break .Some(u)
+        }
+        let exists: bool = state.with { mut s => bridge_get_user(s, id).is_some() }
+        if !exists {
+            break .None
+        }
+        attempts += 1
+        continue
+    }
+    match loaded {
+        .None => {
+            state.with { mut s => bridge_unlock_user(mut s, id) }
+            fail DbError { message: "user $id not found", kind: "not_found" }
+        },
+        .Some(current) => {
+            let new_body: NewUser = update(current)
+            validate_new_user(new_body)?
+            let updated: Option<User> = state.with { mut s => bridge_update_user(mut s, id, new_body) }
+            state.with { mut s => bridge_unlock_user(mut s, id) }
+            match updated {
+                .Some(u) => u,
+                .None => fail DbError { message: "user $id not found", kind: "not_found" },
+            }
+        },
+    }
+}
+
 priv fn bridge_is_locked(s: BridgeState, id: u64) -> bool {
     for locked_id in s.locked {
         if locked_id == id {

@@ -1,0 +1,209 @@
+namespace kardio
+
+// Db.Postgres layer over the bridge (D-17 / DB-01 / DB-06). In
+// this package `sql` / `pg` are not dependencies, so this layer
+// runs the bridge's deterministic store with PostgreSQL dialect
+// semantics. The live `sql.pg.Pooled` wiring lands when the
+// `sql` dependency is added (see docs/IMPLEMENTATION-NOTES.md).
+// It shares every bridge helper with Db.Sqlite and differs only
+// in dialect and timeout setup: per-session `SET` statements
+// (the `pg.Config` / `PoolConfig` structs have no timeout fields
+// in the sig, so none is assumed) and the `FOR UPDATE` /
+// advisory-lock read-modify-write shape.
+
+/// PostgreSQL dialect name for the bridge.
+pub fn postgres_dialect_name() -> str {
+    "postgres"
+}
+
+/// Per-session timeout statements applied on checkout. The
+/// `pg.Config` and `PoolConfig` structs expose no statement,
+/// lock, idle or transaction timeout field, so the layer sets
+/// them per session instead of assuming config fields.
+pub fn postgres_session_sql(config: DbConfig) -> str {
+    let out: str = "SET statement_timeout = '"
+    std.text.push_u64(mut out, config.statement_ms)
+    out.push("'; SET lock_timeout = '")
+    std.text.push_u64(mut out, config.lock_ms)
+    out.push("'; SET idle_in_transaction_session_timeout = '")
+    std.text.push_u64(mut out, config.idle_ms)
+    out.push("';")
+    out
+}
+
+/// Row-lock statement for the PostgreSQL lock-update path.
+/// `sql.frag` and `sql.Template` are unbound in this package
+/// (no `sql` dependency), so the `FOR UPDATE` shape is recorded
+/// as a fragment constant here; the advisory-lock fallback
+/// below is the distinct route used when the fragment cannot
+/// be built.
+pub fn postgres_lock_sql(table: str, id_column: str) -> str {
+    let out: str = "SELECT * FROM "
+    out.push(table)
+    out.push(" WHERE ")
+    out.push(id_column)
+    out.push(" = $1 FOR UPDATE")
+    out
+}
+
+/// Advisory-lock fallback (route (c)): a transaction-scoped
+/// advisory lock keyed by (model, primary key), issued through
+/// the bridge's own statement path, then the ordinary typed
+/// read-modify-write inside the same transaction.
+pub fn postgres_advisory_lock_sql(model: str, id_column: str) -> str {
+    let out: str = r#"SELECT pg_advisory_xact_lock(hashtext('"#
+    out.push(model)
+    out.push(r#"') || $1::text)"#)
+    out
+}
+
+priv fn new_pg_bridge_state(config: DbConfig) -> std.sync.Mutex<BridgeState> {
+    std.sync.Mutex.new(BridgeState {
+        dialect: .Postgres,
+        config,
+        users: [],
+        next_id: 1,
+        frames: [],
+        pending_outbox: [],
+        delivered: [],
+        locked: [],
+        next_outbox_id: 1,
+        forced_deadline_ms: .None,
+        write_lock_held: false,
+    })
+}
+
+/// Db.Postgres: typed per-model CRUD + bridge transactions,
+/// outbox and lock-update over the shared bridge helpers.
+pub layer Db.Postgres(config: DbConfig): Db, DbBridge {
+    let state: std.sync.Mutex<BridgeState> = new_pg_bridge_state(config)
+
+    fn insert_user(body: NewUser) -> User fails { ValidationErrors, DbError } {
+        validate_new_user(body)?
+        state.with { mut s => bridge_insert_user(mut s, body.clone()) }
+    }
+
+    fn get_user(id: u64) -> User fails { DbError } {
+        let found: Option<User> = state.with { mut s => bridge_get_user(s, id) }
+        match found {
+            .Some(user) => user,
+            .None => fail DbError { message: "user $id not found", kind: "not_found" },
+        }
+    }
+
+    fn update_user(id: u64, body: NewUser) -> User fails { ValidationErrors, DbError } {
+        validate_new_user(body)?
+        let updated: Option<User> = state.with { mut s => bridge_update_user(mut s, id, body.clone()) }
+        match updated {
+            .Some(user) => user,
+            .None => fail DbError { message: "user $id not found", kind: "not_found" },
+        }
+    }
+
+    fn delete_user(id: u64) -> () fails { DbError } {
+        let deleted: bool = state.with { mut s => bridge_delete_user(mut s, id) }
+        if !deleted {
+            fail DbError { message: "user $id not found", kind: "not_found" }
+        }
+        ()
+    }
+
+    fn query_user(q: QueryUser) -> Vec<User> {
+        state.with { mut s => bridge_query_user(s, q.clone()) }
+    }
+
+    fn user_count() -> u64 {
+        state.with { mut s => s.users.len() }
+    }
+
+    fn dialect() -> str {
+        "postgres"
+    }
+
+    fn config() -> DbConfig {
+        state.with { mut s => s.config }
+    }
+
+    fn tx_depth() -> u64 {
+        state.with { mut s => s.frames.len() }
+    }
+
+    fn begin_transaction() -> () fails { DbError } {
+        state.with { mut s => bridge_begin(mut s) }
+    }
+
+    fn commit_transaction() -> Vec<OutboxRecord> fails { DbError } {
+        state.with { mut s => bridge_commit(mut s) }
+    }
+
+    fn rollback_transaction() -> () fails { DbError } {
+        state.with { mut s => bridge_rollback(mut s) }
+    }
+
+    fn savepoint() -> () fails { DbError } {
+        state.with { mut s => bridge_begin(mut s) }
+    }
+
+    fn release_savepoint() -> () fails { DbError } {
+        state.with { mut s => bridge_release_savepoint(mut s) }
+    }
+
+    fn rollback_savepoint() -> () fails { DbError } {
+        state.with { mut s => bridge_rollback(mut s) }
+    }
+
+    fn enqueue_outbox(record: OutboxRecord) -> () fails { DbError } {
+        state.with { mut s => bridge_enqueue_outbox(mut s, record.clone()) }
+    }
+
+    fn pending_outbox() -> Vec<OutboxRecord> {
+        state.with { mut s => s.pending_outbox.clone() }
+    }
+
+    fn delivered_outbox() -> Vec<OutboxRecord> {
+        state.with { mut s => s.delivered.clone() }
+    }
+
+    fn lock_update_user(id: u64, update: (User) -> NewUser) -> User fails { ValidationErrors, DbError } {
+        // PostgreSQL locks the row with FOR UPDATE (or the
+        // advisory-lock fallback); the shared bridge then
+        // loads, applies, validates and saves in one call.
+        lock_update_with_state(state, id, update)?
+    }
+
+    fn run_statement(elapsed_ms: u64) -> () fails { DbError } {
+        let ok: bool = state.with { mut s => bridge_statement_ok(s, elapsed_ms) }
+        if !ok {
+            fail DbError { message: "statement timeout", kind: "statement_timeout" }
+        }
+        ()
+    }
+
+    fn set_forced_deadline_ms(deadline: u64) -> () {
+        state.with { mut s => s.forced_deadline_ms = .Some(deadline) }
+    }
+
+    fn clear_forced_deadline() -> () {
+        state.with { mut s => s.forced_deadline_ms = .None }
+    }
+
+    fn statement_timeout_ms() -> u64 {
+        state.with { mut s => s.config.statement_ms }
+    }
+
+    fn lock_timeout_ms() -> u64 {
+        state.with { mut s => s.config.lock_ms }
+    }
+
+    fn idle_timeout_ms() -> u64 {
+        state.with { mut s => s.config.idle_ms }
+    }
+
+    fn transaction_timeout_ms() -> u64 {
+        state.with { mut s => s.config.transaction_ms }
+    }
+
+    fn busy_timeout_ms() -> u64 {
+        state.with { mut s => s.config.busy_timeout_ms }
+    }
+}

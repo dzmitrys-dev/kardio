@@ -105,3 +105,121 @@ test "db bridge outbox enqueue outside a transaction delivers at once" {
         assert DbBridge.pending_outbox().is_empty()
     }
 }
+
+test "db config parses defaults, explicit values and prod zero rejection" {
+    let cfg = parse_db_config_text("[db]\ndriver = \"sqlite\"\n")?
+    assert cfg.statement_ms == 30_000
+    assert cfg.lock_ms == 10_000
+    assert cfg.idle_ms == 60_000
+    assert cfg.transaction_ms == 120_000
+    let explicit = parse_db_config_text("[db]\nstatement_timeout_ms = 500\nlock_timeout_ms = 200\nidle_timeout_ms = 300\ntransaction_timeout_ms = 400\n")?
+    assert explicit.statement_ms == 500
+    assert explicit.lock_ms == 200
+    assert explicit.idle_ms == 300
+    assert explicit.transaction_ms == 400
+    let bad = try {
+        validate_db_config_prod(DbConfig { statement_ms: 0 }, "prod")?
+        "ok"
+    } catch {
+        DbConfigError { .. } => "error",
+    }
+    assert bad == "error"
+    let ok_dev = try {
+        validate_db_config_prod(DbConfig { statement_ms: 0 }, "dev")?
+        "ok"
+    } catch {
+        DbConfigError { .. } => "error",
+    }
+    assert ok_dev == "ok"
+    let parsed = try {
+        kardio.cli.parse_db_config("[db]\nstatement_timeout_ms = 0\n", "prod")?
+        "ok"
+    } catch {
+        kardio.cli.CliError { .. } => "error",
+    }
+    assert parsed == "error"
+    let parsed_ok = kardio.cli.parse_db_config("[db]\n", "prod")?
+    assert parsed_ok.statement_ms == 30_000
+}
+
+test "db timeout expiry ends with a typed DbError, never a hang" {
+    provide { Db.Sqlite(DbConfig { statement_ms: 10 }) } {
+        assert DbBridge.statement_timeout_ms() == 10
+        DbBridge.run_statement(9)?
+        let at_boundary = try {
+            DbBridge.run_statement(10)?
+            "ok"
+        } catch {
+            DbError { kind } => kind,
+        }
+        assert at_boundary == "statement_timeout"
+        DbBridge.set_forced_deadline_ms(5)
+        let forced = try {
+            DbBridge.run_statement(5)?
+            "ok"
+        } catch {
+            DbError { kind } => kind,
+        }
+        assert forced == "statement_timeout"
+        DbBridge.clear_forced_deadline()
+        DbBridge.run_statement(9)?
+    }
+    let kind = timeout_kind_name(.Lock)
+    assert kind == "lock_timeout"
+    let err = try {
+        enforce_timeout(.Idle, 60_000, default_db_config())?
+        "ok"
+    } catch {
+        DbError { kind } => kind,
+    }
+    assert err == "idle_timeout"
+}
+
+test "db postgres session sql sets timeouts per session without config fields" {
+    let sql = postgres_session_sql(default_db_config())
+    assert sql.contains("SET statement_timeout = '30000'")
+    assert sql.contains("SET lock_timeout = '10000'")
+    assert sql.contains("SET idle_in_transaction_session_timeout = '60000'")
+    assert postgres_lock_sql("users", "id").contains("FOR UPDATE")
+    assert postgres_advisory_lock_sql("users", "id").contains("pg_advisory_xact_lock")
+}
+
+test "db postgres layer shares the bridge CRUD path with sqlite" {
+    provide { Db.Postgres(DbConfig {}) } {
+        assert DbBridge.dialect() == "postgres"
+        let user = Db.insert_user(NewUser { email: "ada@example.com", name: .Some("Ada") })?
+        assert Db.get_user(user.id)? == user
+        let updated = Db.update_user(user.id, NewUser { email: "ada2@example.com", name: .Some("Ada Lovelace") })?
+        assert updated.email == "ada2@example.com"
+        let found = Db.query_user(QueryUser { email: .Some("ada2@example.com"), name: .None, order_by: "id" })
+        assert found.len() == 1
+        let bad = try {
+            Db.insert_user(NewUser { email: "bad", name: .Some("") })?
+            "ok"
+        } catch {
+            ValidationErrors { .. } => "errors",
+            DbError { .. } => "db",
+        }
+        assert bad == "errors"
+        assert Db.user_count() == 1
+        Db.delete_user(user.id)?
+        assert Db.user_count() == 0
+    }
+}
+
+test "db postgres transaction outbox uses the same bridge semantics" {
+    provide { Db.Postgres(DbConfig {}) } {
+        DbBridge.begin_transaction()?
+        let user = Db.insert_user(NewUser { email: "ada@example.com", name: .Some("Ada") })?
+        DbBridge.enqueue_outbox(OutboxRecord { id: 0, dedupe_key: "welcome-${user.id}", payload: "welcome", state: .Pending })?
+        DbBridge.rollback_transaction()?
+        assert Db.user_count() == 0
+        assert DbBridge.delivered_outbox().is_empty()
+        DbBridge.begin_transaction()?
+        Db.insert_user(NewUser { email: "ada@example.com", name: .Some("Ada") })?
+        DbBridge.enqueue_outbox(OutboxRecord { id: 0, dedupe_key: "welcome-1", payload: "welcome", state: .Pending })?
+        let delivered = DbBridge.commit_transaction()?
+        assert delivered.len() == 1
+        assert Db.user_count() == 1
+    }
+}
