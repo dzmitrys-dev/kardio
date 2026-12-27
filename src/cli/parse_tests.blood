@@ -17,53 +17,177 @@ priv fn pt_find_pos(text: str, needle: str) -> u64 {
     try { text.find(needle)? } catch { std.NotFound { .. } => 999999999 }
 }
 
-test "route declarations parse methods paths handlers and types" {
-    let text = "@kardio.get(\"/health\")\nfn health() -> Health\n\n@kardio.post(\"/invoices\")\nfn create_invoice(body: app.Invoice) -> app.Invoice\n    needs { kardio.Db }\n    fails { kardio.DbError }\n{\n    body\n}\n"
-    let routes = parse_route_declarations("app/routes.blood", text)?
-    assert routes.len() == 2
-    assert routes[0].method == "GET"
-    assert routes[0].path == "/health"
-    assert routes[0].handler == "health"
-    assert routes[0].output_type == .Some("Health")
-    assert routes[0].input_type.is_none()
-    assert routes[0].line == 1
-    assert routes[0].middleware.is_empty()
-    assert routes[1].method == "POST"
-    assert routes[1].path == "/invoices"
-    assert routes[1].handler == "create_invoice"
-    assert routes[1].input_type == .Some("app.Invoice")
-    assert routes[1].output_type == .Some("app.Invoice")
-    assert routes[1].line == 4
+test "arrow declarations parse lowercase verbs paths handlers and order" {
+    let text = "get \"/health\" => health\npost \"/invoices\" => create_invoice\nput \"/invoices/:id\" => replace_invoice\npatch \"/invoices/:id\" => patch_invoice\ndelete \"/invoices/:id\" => delete_invoice\nhead \"/health\" => head_health\noptions \"/invoices\" => invoice_options\nchannel \"/rooms/:id\" => room\nstream \"/feed\" => feed\n"
+    let scan = parse_route_file("app/routes.blood", text)?
+    assert scan.routes.len() == 7
+    assert scan.routes[0].method == "GET"
+    assert scan.routes[0].path == "/health"
+    assert scan.routes[0].handler == "health"
+    assert scan.routes[0].line == 1
+    assert scan.routes[0].middleware.is_empty()
+    assert !scan.routes[0].legacy
+    assert scan.routes[1].method == "POST"
+    assert scan.routes[2].method == "PUT"
+    assert scan.routes[3].method == "PATCH"
+    assert scan.routes[4].method == "DELETE"
+    assert scan.routes[5].method == "HEAD"
+    assert scan.routes[6].method == "OPTIONS"
+    assert scan.channels.len() == 1
+    assert scan.channels[0].path == "/rooms/:id"
+    assert scan.channels[0].handler == "room"
+    assert !scan.channels[0].legacy
+    assert scan.streams.len() == 1
+    assert scan.streams[0].path == "/feed"
+    assert scan.streams[0].handler == "feed"
 }
 
-test "middleware groups scope routes and channels outer to inner" {
-    let text = "middleware \"auth\" {\n@kardio.get(\"/a\")\nfn a() -> str\nmiddleware \"admin\" {\n@kardio.channel(\"/b\")\nfn b(id: str) -> BEvent\n}\n@kardio.get(\"/c\")\nfn c() -> str\n}\n@kardio.get(\"/d\")\nfn d() -> str\n"
-    let routes = parse_route_declarations("app/routes.blood", text)?
-    assert routes.len() == 3
-    assert routes[0].middleware == ["auth"]
-    assert routes[1].middleware == ["auth"]
-    assert routes[2].middleware.is_empty()
-    let channels = parse_channel_declarations("app/routes.blood", text)?
-    assert channels.len() == 1
-    assert channels[0].path == "/b"
-    assert channels[0].handler == "b"
-    assert channels[0].event_type == .Some("BEvent")
-    assert channels[0].middleware == ["auth", "admin"]
+test "middleware groups preserve declaration order outer to inner" {
+    let text = "middleware \"zeta\" {\nget \"/a\" => a\nmiddleware \"auth\" {\nchannel \"/b\" => b\nstream \"/events\" => events\n}\nget \"/c\" => c\n}\nget \"/d\" => d\n"
+    let scan = parse_route_file("app/routes.blood", text)?
+    assert scan.routes.len() == 3
+    assert scan.routes[0].middleware == ["zeta"]
+    assert scan.routes[1].middleware == ["zeta"]
+    assert scan.routes[2].middleware.is_empty()
+    assert scan.channels.len() == 1
+    assert scan.channels[0].path == "/b"
+    assert scan.channels[0].middleware == ["zeta", "auth"]
+    assert scan.streams.len() == 1
+    assert scan.streams[0].middleware == ["zeta", "auth"]
 }
 
-test "channel and stream declarations parse separately" {
-    let text = "@kardio.channel(\"/rooms/:id\")\nfn room(id: str) -> RoomEvent\n\n@kardio.stream(\"/feed\")\nfn feed() -> FeedEvent\n"
-    let channels = parse_channel_declarations("app/routes.blood", text)?
-    assert channels.len() == 1
-    assert channels[0].path == "/rooms/:id"
-    assert channels[0].event_type == .Some("RoomEvent")
-    let streams = parse_stream_declarations("app/routes.blood", text)?
-    assert streams.len() == 1
-    assert streams[0].path == "/feed"
-    assert streams[0].handler == "feed"
-    assert streams[0].event_type == .Some("FeedEvent")
-    let routes = parse_route_declarations("app/routes.blood", text)?
-    assert routes.is_empty()
+test "nested group prefixes accumulate with single slash boundaries" {
+    let text = "group \"/api\" {\nget \"/users/:id\" => get_user\nmiddleware \"auth\" {\ngroup \"/v1/\" {\npost \"/users\" => create_user\nstream \"/events/\" => events\n}\n}\n}\n"
+    let scan = parse_route_file("app/routes.blood", text)?
+    assert scan.routes.len() == 2
+    assert scan.routes[0].path == "/api/users/:id"
+    assert scan.routes[0].handler == "get_user"
+    assert scan.routes[0].middleware.is_empty()
+    assert scan.routes[1].path == "/api/v1/users"
+    assert scan.routes[1].middleware == ["auth"]
+    assert scan.streams.len() == 1
+    assert scan.streams[0].path == "/api/v1/events/"
+    assert scan.streams[0].middleware == ["auth"]
+}
+
+test "empty routes groups and middleware parse to zero declarations" {
+    let empty = parse_route_file("app/routes.blood", "")?
+    assert empty.routes.is_empty()
+    assert empty.channels.is_empty()
+    assert empty.streams.is_empty()
+    let text = "group \"/empty\" {\n}\nmiddleware \"none\" {}\n// just a comment\n"
+    let scan = parse_route_file("app/routes.blood", text)?
+    assert scan.routes.is_empty()
+    assert scan.channels.is_empty()
+    assert scan.streams.is_empty()
+}
+
+test "legacy declarations parse flagged with line ranges" {
+    let text = "@kardio.get(\"/health\")\nfn health() -> Health\n\n@kardio.post(\"/invoices\")\nfn create_invoice(body: app.Invoice) -> app.Invoice\n    needs { kardio.Db }\n    fails { kardio.DbError }\n{\n    body\n}\n\n@kardio.channel(\"/rooms/:id\")\nfn room(id: str) -> RoomEvent\n\n@kardio.stream(\"/feed\")\nfn feed() -> FeedEvent\n"
+    let scan = parse_route_file("app/routes.blood", text)?
+    assert scan.routes.len() == 2
+    assert scan.routes[0].legacy
+    assert scan.routes[0].legacy_end_line == 2
+    assert scan.routes[0].method == "GET"
+    assert scan.routes[1].legacy
+    assert scan.routes[1].legacy_end_line == 10
+    assert scan.channels.len() == 1
+    assert scan.channels[0].legacy
+    assert scan.channels[0].legacy_end_line == 13
+    assert scan.streams.len() == 1
+    assert scan.streams[0].legacy
+    assert scan.streams[0].legacy_end_line == 16
+    let routes_only = parse_route_declarations("app/routes.blood", text)?
+    assert routes_only.len() == 2
+}
+
+test "limits blocks accumulate outer to inner and targeted overrides win" {
+    let text = "limits { max_body = 1048576 }\ngroup \"/uploads\" {\nlimits { body_plan = \"spool\"; body_spool_bytes = 2097152; max_body = 16777216 }\npost \"/files\" => create_upload\ngroup \"/big\" {\nlimits { max_body = 33554432 }\npost \"/files\" => create_big_upload\n}\nget \"/list\" => list_uploads\n}\nlimits post \"/uploads/files\" { body_plan = \"worker\"; max_body = 67108864 }\n"
+    let scan = parse_route_file("app/routes.blood", text)?
+    assert scan.routes.len() == 3
+    assert scan.routes[0].path == "/uploads/files"
+    assert scan.routes[1].path == "/uploads/big/files"
+    assert scan.routes[2].path == "/uploads/list"
+    let up = scan.route_limits.get_cloned(0) ?? empty_limit_overrides()
+    assert up.max_body == .Some(67108864)
+    assert up.body_plan == .Some("worker")
+    assert up.body_spool_bytes == .Some(2097152)
+    let big = scan.route_limits.get_cloned(1) ?? empty_limit_overrides()
+    assert big.max_body == .Some(33554432)
+    assert big.body_plan == .Some("spool")
+    assert big.body_spool_bytes == .Some(2097152)
+    let list = scan.route_limits.get_cloned(2) ?? empty_limit_overrides()
+    assert list.max_body == .Some(16777216)
+    assert list.body_plan == .Some("spool")
+    assert list.body_spool_bytes == .Some(2097152)
+    assert scan.blocks.len() == 4
+    assert scan.blocks[3].targeted
+    assert scan.blocks[3].target_method == "POST"
+    assert scan.blocks[3].target_path == "/uploads/files"
+    assert scan.blocks[3].values.body_plan == .Some("worker")
+}
+
+test "invalid limits entries fail strict parsing and stay as issues when lenient" {
+    assert pt_error_code("route", "limits { nope = 1 }\nget \"/x\" => x\n") == CODE_PARSE_INVALID_DECLARATION
+    assert pt_error_code("route", "limits { max_body = -5 }\nget \"/x\" => x\n") == CODE_PARSE_INVALID_DECLARATION
+    assert pt_error_code("route", "limits { max_body = abc }\nget \"/x\" => x\n") == CODE_PARSE_INVALID_DECLARATION
+    assert pt_error_code("route", "limits { body_plan = \"bogus\" }\nget \"/x\" => x\n") == CODE_PARSE_INVALID_DECLARATION
+    assert pt_error_code("route", "limits { max_body = 1; max_body = 2 }\nget \"/x\" => x\n") == CODE_PARSE_INVALID_DECLARATION
+    assert pt_error_code("route", "limits { max_body = 99999999999 }\nget \"/x\" => x\n") == CODE_PARSE_INVALID_DECLARATION
+    let lenient = parse_route_file_lenient("app/routes.blood", "limits { nope = 1 }\nget \"/x\" => x\n")?
+    assert lenient.blocks.len() == 1
+    assert !lenient.blocks[0].issues.is_empty()
+    let first_issue = lenient.blocks[0].issues.get_cloned(0) ?? LimitIssue { line: 0, message: "" }
+    assert first_issue.message.contains("unknown limits key")
+}
+
+test "route pattern normalization and param extraction" {
+    assert normalize_route_pattern("/") == .Some("/")
+    assert normalize_route_pattern("/users/:id") == .Some("/users/{id}")
+    assert normalize_route_pattern("/files/*rest") == .Some("/files/*rest")
+    assert normalize_route_pattern("/a/:id/b/:other") == .Some("/a/{id}/b/{other}")
+    assert normalize_route_pattern("/users/:id:extra").is_none()
+    assert normalize_route_pattern("/users/:id/orders/:id").is_none()
+    assert normalize_route_pattern("/files/*rest/more").is_none()
+    assert normalize_route_pattern("/users//x").is_none()
+    assert normalize_route_pattern("/users/:bad-name").is_none()
+    assert normalize_route_pattern("users/:id").is_none()
+    assert route_pattern_params("/a/:id/b/:other") == ["id", "other"]
+    assert route_pattern_params("/files/*rest") == ["rest"]
+}
+
+test "lower_routes preserves middleware order streams and resolved limits" {
+    let text = "middleware \"auth\" {\nmiddleware \"zeta\" {\npost \"/invoices\" => create_invoice\n}\n}\nmiddleware \"beta\" {\nmiddleware \"alpha\" {\nchannel \"/chat\" => chat\nstream \"/feed\" => feed\n}\n}\nlimits { max_body = 4096 }\nlimits stream \"/feed\" { body_plan = \"pipe\" }\n"
+    let scan = parse_route_file("app/routes.blood", text)?
+    let lowered = lower_routes(scan.routes, scan.channels, scan.streams, scan.blocks)
+    assert lowered.contains("namespace app\n")
+    assert lowered.contains("pub struct GeneratedRoute {")
+    assert lowered.contains("pub limits: GeneratedLimits,")
+    assert lowered.contains("pub struct GeneratedLimits {")
+    assert lowered.contains("pub fn route_table() -> Vec<GeneratedRoute> {")
+    assert !lowered.contains("@kardio.")
+    let root_at = pt_find_pos(lowered, "path: \"/chat\"")
+    let feed_at = pt_find_pos(lowered, "path: \"/feed\"")
+    let invoice_at = pt_find_pos(lowered, "path: \"/invoices\"")
+    assert root_at < feed_at
+    assert feed_at < invoice_at
+    assert lowered.contains("middleware: [\"auth\", \"zeta\"]")
+    assert lowered.contains("middleware: [\"beta\", \"alpha\"]")
+    assert lowered.contains("max_body: .Some(4096)")
+    assert lowered.contains("body_plan: .Some(\"pipe\")")
+    let empty = lower_routes([], [], [], [])
+    assert empty.contains("route_table")
+    assert empty.contains("GeneratedLimits")
+}
+
+test "comments and namespace lines are ignored by declaration parsers" {
+    let text = "// leading comment\nnamespace app.jobs\n\n// another\n@kardio.job(queue: \"default\", retries: 2)\n// between attr and fn\nfn quiet() -> ()\n"
+    let jobs = parse_job_declarations("app/jobs/quiet.blood", text)?
+    assert jobs.len() == 1
+    assert jobs[0].name == "quiet"
+    assert jobs[0].body == ""
+    let no_jobs = parse_job_declarations("app/jobs/placeholder.blood", "namespace app.jobs\n\n// Job declarations live here.\n")?
+    assert no_jobs.is_empty()
 }
 
 test "job declarations capture body verbatim and empty bodies stay empty" {
@@ -95,54 +219,17 @@ test "job body with nested braces is brace matched" {
     assert jobs[0].body.ends_with("    }")
 }
 
-test "declaration parsers reject malformed and unknown attributes" {
+test "declaration parsers reject malformed and unknown declarations" {
     assert pt_error_code("route", "@kardio.frobnicate(\"/x\")\nfn x() -> str\n") == CODE_PARSE_INVALID_DECLARATION
     assert pt_error_code("route", "@kardio.get(/x)\nfn x() -> str\n") == CODE_PARSE_INVALID_DECLARATION
     assert pt_error_code("route", "@kardio.get(\"/x\")\nfn X() -> str\n") == CODE_PARSE_INVALID_DECLARATION
     assert pt_error_code("job", "@kardio.job(queue: \"x\")\nfn x() -> ()\n") == CODE_PARSE_INVALID_DECLARATION
     assert pt_error_code("route", "fn x() -> str\n") == CODE_PARSE_INVALID_DECLARATION
+    assert pt_error_code("route", "get \"/x\" x\n") == CODE_PARSE_INVALID_DECLARATION
+    assert pt_error_code("route", "GET \"/x\" => x\n") == CODE_PARSE_INVALID_DECLARATION
+    assert pt_error_code("route", "get \"/x\" => X\n") == CODE_PARSE_INVALID_DECLARATION
     let msg = try { parse_route_declarations("app/routes.blood", "@kardio.frobnicate(\"/x\")\nfn x() -> str\n")?; "ok" } catch { CliError { message, .. } => message.clone() }
     assert msg.contains("app/routes.blood:1:")
-}
-
-test "comments and namespace lines are ignored by declaration parsers" {
-    let text = "// leading comment\nnamespace app.jobs\n\n// another\n@kardio.job(queue: \"default\", retries: 2)\n// between attr and fn\nfn quiet() -> ()\n"
-    let jobs = parse_job_declarations("app/jobs/quiet.blood", text)?
-    assert jobs.len() == 1
-    assert jobs[0].name == "quiet"
-    assert jobs[0].body == ""
-    let no_jobs = parse_job_declarations("app/jobs/placeholder.blood", "namespace app.jobs\n\n// Job declarations live here.\n")?
-    assert no_jobs.is_empty()
-}
-
-test "lower_routes sorts by path and method with sorted middleware" {
-    let routes: Vec<RouteDecl> = [
-        RouteDecl { method: "POST", path: "/invoices", handler: "create_invoice", file: "app/routes.blood", line: 1, input_type: .Some("app.Invoice"), output_type: .Some("app.Invoice"), middleware: ["zeta", "auth"] },
-        RouteDecl { method: "GET", path: "/", handler: "index", file: "app/routes.blood", line: 2, input_type: .None, output_type: .Some("str"), middleware: [] },
-    ]
-    let channels: Vec<ChannelDecl> = [
-        ChannelDecl { path: "/chat", handler: "chat", file: "app/routes.blood", line: 3, event_type: .Some("ChatEvent"), middleware: ["beta", "alpha"] },
-    ]
-    let streams: Vec<StreamDecl> = [
-        StreamDecl { path: "/feed", handler: "feed", file: "app/routes.blood", line: 4, event_type: .Some("FeedEvent") },
-    ]
-    let lowered = lower_routes(routes, channels, streams)
-    assert lowered.contains("namespace app\n")
-    assert lowered.contains("pub struct GeneratedRoute {")
-    assert lowered.contains("pub middleware: Vec<str>,")
-    assert lowered.contains("pub fn route_table() -> Vec<GeneratedRoute> {")
-    assert !lowered.contains("@kardio.")
-    let root_at = pt_find_pos(lowered, "path: \"/\"")
-    let chat_at = pt_find_pos(lowered, "method: \"CHANNEL\"")
-    let feed_at = pt_find_pos(lowered, "method: \"STREAM\"")
-    let invoices_at = pt_find_pos(lowered, "path: \"/invoices\"")
-    assert root_at < chat_at
-    assert chat_at < feed_at
-    assert feed_at < invoices_at
-    assert lowered.contains("middleware: [\"auth\", \"zeta\"]")
-    assert lowered.contains("middleware: [\"alpha\", \"beta\"]")
-    let empty = lower_routes([], [], [])
-    assert empty.contains("route_table")
 }
 
 test "lower_jobs emits body verbatim with sorted contract rows" {

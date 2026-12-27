@@ -14,6 +14,7 @@ pub struct RouteInfo {
     pub tables: Vec<str>,
     pub jobs: Vec<str>,
     pub middleware: Vec<str>,
+    pub limits: LimitOverrides,
 }
 
 /// One compiled channel with its handler signature resolved. `middleware`
@@ -27,6 +28,7 @@ pub struct ChannelInfo {
     pub needs: Vec<str>,
     pub fails: Vec<str>,
     pub middleware: Vec<str>,
+    pub limits: LimitOverrides,
 }
 
 /// One compiled hub stream declaration.
@@ -36,6 +38,10 @@ pub struct StreamInfo {
     pub handler: str,
     pub file: str,
     pub event_type: Option<str>,
+    pub needs: Vec<str>,
+    pub fails: Vec<str>,
+    pub middleware: Vec<str>,
+    pub limits: LimitOverrides,
 }
 
 /// One `migrations/*.sql` file.
@@ -259,6 +265,13 @@ priv fn an_handler_rel(handler: str) -> str {
     rel
 }
 
+priv fn an_channel_rel(handler: str) -> str {
+    let rel = "app/channels/"
+    rel.push(handler)
+    rel.push(".blood")
+    rel
+}
+
 priv fn an_handler_text(root: str, handler: str) -> str needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
     let abs = std.path.join(root, an_handler_rel(handler))
     match an_read_if_exists(abs)? {
@@ -267,9 +280,54 @@ priv fn an_handler_text(root: str, handler: str) -> str needs { std.sys.Fs } fai
     }
 }
 
-priv fn an_sig_output(sig_out: str, decl: Option<str>) -> Option<str> {
+priv fn an_channel_text(root: str, handler: str) -> str needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+    let abs = std.path.join(root, an_channel_rel(handler))
+    match an_read_if_exists(abs)? {
+        .Some(t) => t,
+        .None => "",
+    }
+}
+
+/// Resolve a channel module contract: the handler-named function when
+/// present, otherwise the union of `connect`/`handle_event`/`disconnect`
+/// lifecycle `needs`/`fails` rows. Signatures are never read from routes.blood.
+priv fn an_channel_contract(rel: str, text: str, handler: str) -> (Option<str>, Vec<str>, Vec<str>) {
+    match parse_handler_signature(rel, text, handler) {
+        .Some(s) => {
+            let out: Option<str> = if s.output_type.is_empty() || s.output_type == "()" {
+                .None
+            } else {
+                .Some(s.output_type.clone())
+            }
+            return (out, s.needs.clone(), s.fails.clone())
+        },
+        .None => {},
+    }
+    let needs: Vec<str> = []
+    let fails: Vec<str> = []
+    for fname in ["connect", "handle_event", "disconnect"] {
+        match parse_handler_signature(rel, text, fname) {
+            .Some(s) => {
+                for n in s.needs.clone() {
+                    if !needs.contains(n.clone()) {
+                        needs.push(n.clone())
+                    }
+                }
+                for f in s.fails.clone() {
+                    if !fails.contains(f.clone()) {
+                        fails.push(f.clone())
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+    (.None, sorted_strings(needs), sorted_strings(fails))
+}
+
+priv fn an_sig_output(sig_out: str) -> Option<str> {
     if sig_out.is_empty() || sig_out == "()" {
-        decl
+        .None
     } else {
         .Some(sig_out.clone())
     }
@@ -491,24 +549,22 @@ pub fn analyze_project(root: str, config: ProjectConfig) -> ProjectGraph needs {
         .Some(t) => t,
         .None => "",
     }
-    let route_decls = if routes_text.trim().is_empty() {
-        []
+    let scan = if routes_text.trim().is_empty() {
+        RouteFileScan {
+            routes: [],
+            channels: [],
+            streams: [],
+            blocks: [],
+            route_limits: [],
+            channel_limits: [],
+            stream_limits: [],
+        }
     } else {
-        parse_route_declarations("app/routes.blood", routes_text)?
-    }
-    let channel_decls = if routes_text.trim().is_empty() {
-        []
-    } else {
-        parse_channel_declarations("app/routes.blood", routes_text)?
-    }
-    let stream_decls = if routes_text.trim().is_empty() {
-        []
-    } else {
-        parse_stream_declarations("app/routes.blood", routes_text)?
+        parse_route_file_lenient("app/routes.blood", routes_text)?
     }
 
     let routes: Vec<RouteInfo> = []
-    for d in route_decls {
+    for d in scan.routes.clone() {
         let htext = an_handler_text(root, d.handler)?
         let tables: Vec<str> = []
         for m in models.clone() {
@@ -524,7 +580,8 @@ pub fn analyze_project(root: str, config: ProjectConfig) -> ProjectGraph needs {
             }
         }
         let sorted_jobs_for_route = sorted_strings(route_jobs.clone())
-        let middleware = sorted_strings(d.middleware.clone())
+        let middleware = d.middleware.clone()
+        let limits = resolve_limits(scan.blocks, d.line, d.method, d.path)
         let sig = parse_handler_signature(an_handler_rel(d.handler), htext, d.handler)
         routes.push(match sig {
             .Some(s) => RouteInfo {
@@ -532,26 +589,28 @@ pub fn analyze_project(root: str, config: ProjectConfig) -> ProjectGraph needs {
                 path: d.path.clone(),
                 handler: d.handler.clone(),
                 file: d.file.clone(),
-                input_type: if s.input_type.is_some() { s.input_type.clone() } else { d.input_type.clone() },
-                output_type: an_sig_output(s.output_type, d.output_type),
+                input_type: s.input_type.clone(),
+                output_type: an_sig_output(s.output_type),
                 needs: s.needs.clone(),
                 fails: s.fails.clone(),
                 tables: sorted_tables.clone(),
                 jobs: sorted_jobs_for_route.clone(),
                 middleware: middleware.clone(),
+                limits,
             },
             .None => RouteInfo {
                 method: d.method.clone(),
                 path: d.path.clone(),
                 handler: d.handler.clone(),
                 file: d.file.clone(),
-                input_type: d.input_type.clone(),
-                output_type: d.output_type.clone(),
+                input_type: .None,
+                output_type: .None,
                 needs: [],
                 fails: [],
                 tables: sorted_tables.clone(),
                 jobs: sorted_jobs_for_route.clone(),
                 middleware: middleware.clone(),
+                limits,
             },
         })
     }
@@ -562,29 +621,20 @@ pub fn analyze_project(root: str, config: ProjectConfig) -> ProjectGraph needs {
     }
 
     let channels: Vec<ChannelInfo> = []
-    for d in channel_decls {
-        let htext = an_handler_text(root, d.handler)?
-        let middleware = sorted_strings(d.middleware.clone())
-        let sig = parse_handler_signature(an_handler_rel(d.handler), htext, d.handler)
-        channels.push(match sig {
-            .Some(s) => ChannelInfo {
-                path: d.path.clone(),
-                handler: d.handler.clone(),
-                file: d.file.clone(),
-                event_type: an_sig_output(s.output_type, d.event_type),
-                needs: s.needs.clone(),
-                fails: s.fails.clone(),
-                middleware: middleware.clone(),
-            },
-            .None => ChannelInfo {
-                path: d.path.clone(),
-                handler: d.handler.clone(),
-                file: d.file.clone(),
-                event_type: d.event_type.clone(),
-                needs: [],
-                fails: [],
-                middleware: middleware.clone(),
-            },
+    for d in scan.channels.clone() {
+        let rel = an_channel_rel(d.handler)
+        let ctext = an_channel_text(root, d.handler)?
+        let contract = an_channel_contract(rel, ctext, d.handler)
+        let limits = resolve_limits(scan.blocks, d.line, "CHANNEL", d.path)
+        channels.push(ChannelInfo {
+            path: d.path.clone(),
+            handler: d.handler.clone(),
+            file: d.file.clone(),
+            event_type: contract.0.clone(),
+            needs: contract.1.clone(),
+            fails: contract.2.clone(),
+            middleware: d.middleware.clone(),
+            limits,
         })
     }
     channels.sort_by { a, b =>
@@ -593,13 +643,32 @@ pub fn analyze_project(root: str, config: ProjectConfig) -> ProjectGraph needs {
     }
 
     let streams: Vec<StreamInfo> = []
-    for d in stream_decls {
-        streams.push(StreamInfo {
-            path: d.path.clone(),
-            handler: d.handler.clone(),
-            file: d.file.clone(),
-            event_type: d.event_type.clone(),
-        })
+    for d in scan.streams.clone() {
+        let htext = an_handler_text(root, d.handler)?
+        let sig = parse_handler_signature(an_handler_rel(d.handler), htext, d.handler)
+        let limits = resolve_limits(scan.blocks, d.line, "STREAM", d.path)
+        match sig {
+            .Some(s) => streams.push(StreamInfo {
+                path: d.path.clone(),
+                handler: d.handler.clone(),
+                file: d.file.clone(),
+                event_type: an_sig_output(s.output_type),
+                needs: s.needs.clone(),
+                fails: s.fails.clone(),
+                middleware: d.middleware.clone(),
+                limits,
+            }),
+            .None => streams.push(StreamInfo {
+                path: d.path.clone(),
+                handler: d.handler.clone(),
+                file: d.file.clone(),
+                event_type: .None,
+                needs: [],
+                fails: [],
+                middleware: d.middleware.clone(),
+                limits,
+            }),
+        }
     }
     streams.sort_by { a, b =>
         let o1 = a.path.cmp(b.path)
@@ -797,7 +866,7 @@ pub fn supplement_compiler_data(root: str, move graph: ProjectGraph) -> ProjectG
     let channels: Vec<ChannelInfo> = []
     for c in graph.channels.clone() {
         let mut_c = c.clone()
-        match an_find_outline(data.outline, c.handler, an_handler_rel(c.handler)) {
+        match an_find_outline(data.outline, c.handler, an_channel_rel(c.handler)) {
             .Some(entry) => {
                 match parse_handler_signature(entry.file, entry.sig, c.handler) {
                     .Some(sig) => {

@@ -88,11 +88,11 @@ priv fn rt_make_fixture(tpath: str) -> str needs { std.sys.Fs } fails { std.sys.
     let root = std.path.join(tpath, "proj")
     std.sys.Fs.make_dir_all(root)?
     rt_write(root, "kardio.toml", "[app]\nname = \"fixture\"\nmode = \"fullstack\"\nprofile = \"dev\"\n")?
-    rt_write(root, "app/routes.blood", "middleware \"auth\" {\n@kardio.post(\"/invoices\")\nfn create_invoice(body: app.Invoice) -> app.Invoice\nmiddleware \"metrics\" {\n@kardio.channel(\"/chat\")\nfn chat(id: str) -> app.ChatEvent\n}\n@kardio.channel(\"/alerts\")\nfn alerts(id: str) -> app.AlertEvent\n}\n@kardio.stream(\"/feed\")\nfn feed() -> app.FeedEvent\n@kardio.channel(\"/public\")\nfn public_chat(id: str) -> app.PublicEvent\n\n@kardio.get(\"/health\")\nfn health() -> app.Health\n\n@kardio.get(\"/\")\nfn index() -> str\n")?
+    rt_write(root, "app/routes.blood", "middleware \"auth\" {\npost \"/invoices\" => create_invoice\nmiddleware \"zeta\" {\nchannel \"/chat\" => chat\nstream \"/feed\" => feed\n}\nchannel \"/alerts\" => alerts\n}\nchannel \"/public\" => public_chat\nget \"/health\" => health\nget \"/\" => index\n")?
     rt_write(root, "app/actions/create_invoice.blood", "namespace app.actions\n\npub fn create_invoice(body: app.Invoice) -> app.Invoice\n    needs { kardio.Queue, kardio.Db }\n    fails { kardio.QueueError, kardio.DbError }\n{\n    body\n}\n")?
-    rt_write(root, "app/actions/chat.blood", "namespace app.actions\n\npub fn chat(id: str) -> app.ChatEvent\n    needs { kardio.Hub }\n    fails { kardio.HubError }\n{\n    app.ChatEvent { message: id }\n}\n")?
-    rt_write(root, "app/actions/alerts.blood", "namespace app.actions\n\npub fn alerts(id: str) -> app.AlertEvent {\n    app.AlertEvent { message: id }\n}\n")?
-    rt_write(root, "app/actions/public_chat.blood", "namespace app.actions\n\npub fn public_chat(id: str) -> app.PublicEvent {\n    app.PublicEvent { message: id }\n}\n")?
+    rt_write(root, "app/channels/chat.blood", "namespace app.channels\n\npub fn chat(id: str) -> app.ChatEvent\n    needs { kardio.Hub }\n    fails { kardio.HubError }\n{\n    app.ChatEvent { message: id }\n}\n")?
+    rt_write(root, "app/channels/alerts.blood", "namespace app.channels\n\npub fn alerts(id: str) -> app.AlertEvent {\n    app.AlertEvent { message: id }\n}\n")?
+    rt_write(root, "app/channels/public_chat.blood", "namespace app.channels\n\npub fn public_chat(id: str) -> app.PublicEvent {\n    app.PublicEvent { message: id }\n}\n")?
     rt_write(root, "app/actions/feed.blood", "namespace app.actions\n\npub fn feed() -> app.FeedEvent {\n    app.FeedEvent { message: \"\" }\n}\n")?
     rt_write(root, "app/actions/health.blood", "namespace app.actions\n\npub fn health() -> app.Health {\n    app.Health { id: 0, status: \"ok\" }\n}\n")?
     rt_write(root, "app/actions/index.blood", "namespace app.actions\n\npub fn index() -> str {\n    \"home\"\n}\n")?
@@ -117,6 +117,7 @@ priv fn rt_route(routes: Vec<RouteInfo>, path: str, method: str) -> RouteInfo {
         tables: [],
         jobs: [],
         middleware: [],
+        limits: empty_limit_overrides(),
     }
 }
 
@@ -134,6 +135,7 @@ priv fn rt_channel(channels: Vec<ChannelInfo>, path: str) -> ChannelInfo {
         needs: [],
         fails: [],
         middleware: [],
+        limits: empty_limit_overrides(),
     }
 }
 
@@ -203,7 +205,7 @@ test "api generated routes report api mode per route" {
     }
 }
 
-test "fixture routes preserve nested middleware on routes and channels" {
+test "fixture routes preserve nested declaration-order middleware and handler contracts" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("kardio-routes")?
         defer std.r#test.TempDir.close_quiet(move t)
@@ -230,7 +232,7 @@ test "fixture routes preserve nested middleware on routes and channels" {
         assert result.channels[1].path == "/chat"
         assert result.channels[2].path == "/public"
         let chat = rt_channel(result_channels(graph), "/chat")
-        assert chat.middleware == ["auth", "metrics"]
+        assert chat.middleware == ["auth", "zeta"]
         assert chat.handler == "chat"
         assert chat.event_type == .Some("app.ChatEvent")
         assert chat.needs == ["kardio.Hub"]
@@ -246,9 +248,27 @@ test "fixture routes preserve nested middleware on routes and channels" {
         assert result.streams[0].handler == "feed"
         assert result.streams[0].event_type == .Some("app.FeedEvent")
         assert result.streams[0].mode == "fullstack"
+        let feed_stream = graph.streams.get_cloned(0) ?? StreamInfo { path: "", handler: "", file: "", event_type: .None, needs: [], fails: [], middleware: [], limits: empty_limit_overrides() }
+        assert feed_stream.middleware == ["auth", "zeta"]
         let encoded = std.json.encode(result.clone())
         let again = std.json.encode(build_routes_result(analyze_project(root, load_config(root)?)?))
         assert again == encoded
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "changing a handler signature changes route contracts without editing routes" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-routes")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = rt_make_fixture(t.path())?
+        let before = build_routes_result(analyze_project(root, load_config(root)?)?)
+        assert before.routes[1].output_type == .Some("app.Health")
+        rt_write(root, "app/actions/health.blood", "namespace app.actions\n\npub fn health() -> app.Status\n    needs { kardio.Db }\n    fails { kardio.DbError }\n{\n    app.Status { code: 200 }\n}\n")?
+        let after = build_routes_result(analyze_project(root, load_config(root)?)?)
+        assert after.routes[1].output_type == .Some("app.Status")
+        assert after.routes[1].needs == ["kardio.Db"]
+        assert after.routes[1].fails == ["kardio.DbError"]
         // temp dir cleaned by the deferred close above
     }
 }
@@ -264,7 +284,7 @@ test "routes supplement fills empty channel needs from compiler outline" {
         let root = rt_make_fixture(t.path())?
         ToolScript.queue(root, "blood", ["map", "--json", "--outline"], ToolOutput {
             code: 0,
-            stdout: "[{\"name\":\"app.actions.alerts\",\"kind\":\"fn\",\"file\":\"app/actions/alerts.blood\",\"sig\":\"pub fn alerts(id: str) -> app.AlertEvent needs { kardio.Hub } fails { kardio.HubError }\"},{\"name\":\"app.actions.chat\",\"kind\":\"fn\",\"file\":\"app/actions/chat.blood\",\"sig\":\"pub fn chat(id: str) -> app.ChatEvent needs { kardio.Cache } fails { kardio.CacheError }\"}]",
+            stdout: "[{\"name\":\"app.channels.alerts\",\"kind\":\"fn\",\"file\":\"app/channels/alerts.blood\",\"sig\":\"pub fn alerts(id: str) -> app.AlertEvent needs { kardio.Hub } fails { kardio.HubError }\"},{\"name\":\"app.channels.chat\",\"kind\":\"fn\",\"file\":\"app/channels/chat.blood\",\"sig\":\"pub fn chat(id: str) -> app.ChatEvent needs { kardio.Cache } fails { kardio.CacheError }\"}]",
             stderr: "",
         })
         ToolScript.queue(root, "blood", ["map", "--json", "--deps"], ToolOutput {
@@ -329,7 +349,7 @@ test "human routes renderer lists fixture channels and streams indented" {
         assert text.contains("\n    CHANNEL /chat -> chat")
         assert text.contains("\n    CHANNEL /alerts -> alerts")
         assert text.contains("\n    STREAM /feed -> feed")
-        assert text.contains("\n        middleware: auth, metrics")
+        assert text.contains("\n        middleware: auth, zeta")
         assert !text.contains("No channels declared")
         assert !text.contains("No streams declared")
         assert !rt_has_box_glyph(text)
