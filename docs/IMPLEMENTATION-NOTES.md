@@ -457,12 +457,16 @@ environment error envelope with exit `2`.
     `clear_checks`/`check_count` support deterministic tests.
   - Deterministic per-check timeout: `timeout_ms = 0` selects
     `HEALTH_DEFAULT_CHECK_TIMEOUT_MS = 1000`, capped at
-    `HEALTH_MAX_CHECK_TIMEOUT_MS = 30000`. `delay_ms > timeout_ms` is bounded
-    at the timeout deadline (status `timeout`, no hang) and advances the
-    injected clock by exactly `timeout_ms`; otherwise `delay_ms` advances the
-    clock and the check yields `pass`/`fail`. Evaluation uses
-    `std.sys.Clock.sleep`/`now` (`Clock.Test` advances virtual time instantly;
-    `Clock.Fixed` is a no-op; no wall-clock sleeps in tests). `std.tasks.with_timeout`
+    `HEALTH_MAX_CHECK_TIMEOUT_MS = 30000`. Since WR-08 (Phase 2.1 batch A),
+    `delay_ms > timeout_ms` reports status `timeout` by pure deadline
+    comparison and evaluation never sleeps on the caller (reactor) thread —
+    virtual time does not advance during `ready()`/`snapshot()`. (Before
+    WR-08, `health_step` called `Clock.sleep` bounded at the deadline; that
+    parked the calling reactor thread for the timeout.) Checks remain typed
+    descriptors: `delay_ms` is bookkeeping for the in-timeout `pass`/`fail`
+    verdict, and a live check's own execution off the reactor path is not
+    modeled here — the live-lane probe is a Phase 2.1 Plan 04 ledger/manual
+    item, not claimed by the hermetic tests. `std.tasks.with_timeout`
     was checked in 0.0.25: it needs `std.tasks.Tasks` and native deterministic
     forks run inline, so a timer task cannot preempt a sleeping check; the
     explicit deadline bound plus injected clock is deterministic on both VM and
@@ -1195,3 +1199,38 @@ Full evidence: `.planning/gate-evidence/02.1/spike.md`. Verdicts recorded
   main package (`verify` test_dep) is discovered by the default
   `blood test` lane; the 12-mutant `verify.breaks` corpus stands there
   (`.planning/gate-evidence/02.1/corpus-log.md`).
+
+## Phase 2.1 batch A debt fixes (WR-01/06/07/08)
+
+From the first Phase 2 review (`cacd351`, roadmap D-13 descriptions); each fix
+landed fail-first. Break classification and upgrade entries:
+`docs/upgrade/cli-output-env.md`.
+
+- **WR-01 (shard-less trace key).** `RequestTraceKey` gains `pub shard_id: u64`
+  (last field) and `request_trace_key(meta, shard_id)` threads the executing
+  shard through every exchange put/take/peek; unsharded exchanges use shard 0
+  consistently on all hooks. Residual: `pkg/http`'s
+  `WorkerHandler.handle(meta, ...)` carries no shard and the handler is one
+  shared instance, so the three worker handlers peek shard 0 only —
+  `worker_offload` telemetry for contexts stored under shard > 0 is dropped
+  rather than misattributed across shards. Threading the owning shard through
+  the worker seam needs a `pkg/http` interface change; until then the drop is
+  the disclosed behavior.
+- **WR-06 (unknown profiles).** The effective-config resolver rejects profiles
+  outside `dev`/`test`/`prod` (`kardio::config::invalid`), bootstrap requires
+  refs for every non-`dev`/`test` profile and issues the ephemeral key only
+  for exactly `dev`; unknown profiles fail with
+  `kardio::config::unknown_profile`. `staging`/`production` can never start
+  ephemeral in either seam.
+- **WR-07 (long placeholder secrets).** Both placeholder predicates
+  (`boot_secret_placeholder`, `ck_secret_value_placeholder`) now detect exact
+  literals, repeated-token forms, and distinctive-token substrings on the
+  normalized value independent of the 32-byte gate; `test`/`secret` match only
+  exactly or repeated so real secrets containing them still pass. The value is
+  never echoed in message, hint, or patch (asserted in both test files).
+- **WR-08 (reactor-blocking readiness).** `health_step` no longer calls
+  `Clock.sleep`; timeout/pass/fail come from deadline comparison on the check
+  descriptor. Residual: checks are descriptors, not live executions — proving
+  a genuinely slow live check runs off the reactor needs a live-lane probe
+  (Phase 2.1 Plan 04 ledger/manual item); the hermetic lane proves zero
+  virtual-time advance and unchanged statuses only.

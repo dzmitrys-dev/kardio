@@ -8,7 +8,8 @@ People and coding agents read the same text. `kardio upgrade` is planned (Phase 
 
 ## Guides
 
-None yet.
+- [CLI output environment hardening (Phase 2.1 batch A)](cli-output-env.md) —
+  shard-qualified trace keys, fail-closed profiles, long placeholder secrets.
 
 ## Write a guide
 

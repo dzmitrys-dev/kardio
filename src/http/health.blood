@@ -12,9 +12,11 @@ namespace kardio
 //
 // Blood 0.0.25 services cannot store closures, so a registered check is a
 // typed descriptor (`HealthCheck`) and the deterministic delay/timeout bound
-// uses the injected `std.sys.Clock`: `Clock.Test.sleep` advances virtual time
-// instantly (no wall-clock sleeps in tests) and a check whose `delay_ms`
-// exceeds its `timeout_ms` is bounded at the timeout deadline without hanging.
+// is pure deadline arithmetic on the descriptor (WR-08): a check whose
+// `delay_ms` exceeds its `timeout_ms` reports `timeout` immediately and
+// evaluation never sleeps on the caller (reactor) thread. Actual waiting for
+// a live check belongs to that check's own execution off the reactor path,
+// not to readiness evaluation (see docs/IMPLEMENTATION-NOTES.md).
 
 /// Body returned by the built-in `/health/live` and `/health/ready` routes.
 /// Status-only by default; `checks` is added only when a configured
@@ -182,19 +184,15 @@ priv fn health_register(
     }
 }
 
-priv fn health_step(check: HealthCheck) -> HealthCheckDetail needs { std.sys.Clock } {
+priv fn health_step(check: HealthCheck) -> HealthCheckDetail {
     let timeout_ms: u64 = check.timeout_ms
     if check.delay_ms > timeout_ms {
-        // Bounded at the timeout deadline: never wait for the full slow
-        // check; under `Clock.Test` this advances only `timeout_ms`.
-        std.sys.Clock.sleep(std.time.millis(timeout_ms.to_i64()))
+        // Deadline comparison only (WR-08): a slow check reports `timeout`
+        // immediately; readiness evaluation never sleeps on the caller thread.
         return HealthCheckDetail {
             name: check.name.clone(),
             status: health_detail_status_text(2u8),
         }
-    }
-    if check.delay_ms > 0u64 {
-        std.sys.Clock.sleep(std.time.millis(check.delay_ms.to_i64()))
     }
     let code: u8 = if check.passing { 0u8 } else { 1u8 }
     HealthCheckDetail {
@@ -203,7 +201,7 @@ priv fn health_step(check: HealthCheck) -> HealthCheckDetail needs { std.sys.Clo
     }
 }
 
-priv fn health_snapshot(state: std.sync.Mutex<HealthState>) -> HealthSnapshot needs { std.sys.Clock } {
+priv fn health_snapshot(state: std.sync.Mutex<HealthState>) -> HealthSnapshot {
     let taken: (bool, bool, Vec<HealthCheck>) = state.with { s =>
         (s.draining, s.serving, s.checks.clone())
     }

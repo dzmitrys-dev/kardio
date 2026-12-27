@@ -5,6 +5,21 @@ What changed for people who use Kardio. There is no release yet, and anything ca
 
 ## Unreleased
 
+### Breaking
+
+- **Breaking:** `request_trace_key(meta)` now takes the executing shard id and
+  `RequestTraceKey` gains `pub shard_id` — pass your reactor shard id.
+  [kardio-cli-shard-trace-key](docs/upgrade/cli-output-env.md#kardio-cli-shard-trace-key)
+- **Breaking:** profiles outside `dev`/`test`/`prod` (for example `staging` or
+  `production`) now fail closed in `kardio check` and at startup instead of
+  starting with a temporary key — rename the profile, or supply secret refs and
+  use `prod`.
+  [kardio-cli-fail-closed-profiles](docs/upgrade/cli-output-env.md#kardio-cli-fail-closed-profiles)
+- **Breaking:** long placeholder secrets (padded or repeated `change-me` and
+  kin, 32+ bytes) are now rejected at startup and by `kardio check --deploy` —
+  set a real secret of at least 32 bytes. The value is never printed.
+  [kardio-cli-placeholder-secret](docs/upgrade/cli-output-env.md#kardio-cli-placeholder-secret)
+
 ### Works
 
 - A new app serves requests: `blood build -o ./shop-server`, then `./shop-server`. It answers over HTTP, SSE
@@ -38,6 +53,9 @@ What changed for people who use Kardio. There is no release yet, and anything ca
 
 ### Fixed
 
+- Readiness evaluation no longer sleeps on the caller thread: a check slower
+  than its timeout reports `timeout` by deadline comparison, with the status
+  and detail shape unchanged (WR-08).
 - `kardio new` apps take Kardio from GitHub at one exact commit and ship `package.lock`, so the
   README quickstart works outside a workspace. Run `blood pkg fetch` once in a new app: `kardio check` and
   `kardio test` name this command when the packages are missing.
