@@ -110,9 +110,9 @@ priv fn st_make_project(tpath: str, mode: str) -> str needs { std.sys.Fs } fails
     toml_text.push("\"\nprofile = \"dev\"\n")
     st_write(root, "kardio.toml", toml_text)?
     if mode == "api" {
-        st_write(root, "app/routes.blood", "@kardio.get(\"/health\")\nfn health() -> app.Health\n")?
+        st_write(root, "app/routes.blood", "get \"/health\" => health\n")?
     } else {
-        st_write(root, "app/routes.blood", "@kardio.get(\"/health\")\nfn health() -> app.Health\n\n@kardio.get(\"/\")\nfn index() -> str\n")?
+        st_write(root, "app/routes.blood", "get \"/health\" => health\n\nget \"/\" => index\n")?
         st_write(root, "app/actions/index.blood", "namespace app.actions\n\npub fn index() -> str {\n    \"home\"\n}\n")?
     }
     st_write(root, "app/actions/health.blood", "namespace app.actions\n\npub fn health() -> app.Health {\n    app.Health { id: 0, status: \"ok\" }\n}\n")?
@@ -264,7 +264,7 @@ test "check drift exits with exact copy and writes nothing" {
         let synced = run_sync(root, cfg.clone(), analyze_project(root, cfg)?, false)?
         assert synced.ok
         let before = st_read(root, "SKILLS.md")?
-        st_write(root, "app/routes.blood", "@kardio.get(\"/health\")\nfn health() -> app.Health\n\n@kardio.get(\"/\")\nfn index() -> str\n\n@kardio.get(\"/extra\")\nfn extra() -> str\n")?
+        st_write(root, "app/routes.blood", "get \"/health\" => health\n\nget \"/\" => index\n\nget \"/extra\" => extra\n")?
         st_write(root, "app/actions/extra.blood", "namespace app.actions\n\npub fn extra() -> str {\n    \"extra\"\n}\n")?
         let drift = run_sync(root, cfg.clone(), analyze_project(root, cfg)?, true)?
         assert !drift.ok
@@ -376,6 +376,29 @@ test "missing blood still syncs the static services block" {
         assert result.ok
         let text = st_read(root, "SKILLS.md")?
         assert text.contains("<!-- BEGIN GENERATED: services -->\nkardio.Db\n<!-- END GENERATED: services -->")
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "sync routes block reflects group prefixes channels streams and stream services" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-sync")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = std.path.join(t.path(), "proj")
+        std.sys.Fs.make_dir_all(root)?
+        st_write(root, "kardio.toml", "[app]\nname = \"stapp\"\nmode = \"fullstack\"\nprofile = \"dev\"\n")?
+        st_write(root, "app/routes.blood", "group \"/api\" {\n    get \"/health\" => health\n}\nchannel \"/chat\" => chat\nstream \"/feed\" => feed\n")?
+        st_write(root, "app/actions/health.blood", "namespace app.actions\n\npub fn health() -> app.Health {\n    app.Health { id: 0, status: \"ok\" }\n}\n")?
+        st_write(root, "app/channels/chat.blood", "namespace app.channels\n\npub fn chat(id: str) -> app.ChatEvent\n    needs { kardio.Hub }\n    fails { kardio.HubError }\n{\n    app.ChatEvent { message: id }\n}\n")?
+        st_write(root, "app/actions/feed.blood", "namespace app.actions\n\npub fn feed() -> app.FeedEvent\n    needs { kardio.Queue }\n    fails { kardio.QueueError }\n{\n    app.FeedEvent { message: \"\" }\n}\n")?
+        let cfg = load_config(root)?
+        let graph = analyze_project(root, cfg)?
+        let result = run_sync(root, cfg, graph, false)?
+        assert result.ok
+        let text = st_read(root, "SKILLS.md")?
+        assert text.contains("<!-- BEGIN GENERATED: routes -->\nMode: fullstack\nGET /api/health -> health\nCHANNEL /chat -> chat\nSTREAM /feed -> feed\n<!-- END GENERATED: routes -->")
+        assert text.contains("kardio.Hub")
+        assert text.contains("kardio.Queue")
         // temp dir cleaned by the deferred close above
     }
 }

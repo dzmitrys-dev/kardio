@@ -10,6 +10,18 @@ priv struct RtApp {
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
+priv struct RtLimits {
+    pub max_body: Option<u64>,
+    pub max_chunked_wire: Option<u64>,
+    pub body_buffer_bytes: Option<u64>,
+    pub body_spool_bytes: Option<u64>,
+    pub body_plan: Option<str>,
+    pub read_progress_ms: Option<u64>,
+    pub write_ms: Option<u64>,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
 priv struct RtRoute {
     pub method: str,
     pub path: str,
@@ -20,6 +32,7 @@ priv struct RtRoute {
     pub needs: Vec<str>,
     pub fails: Vec<str>,
     pub middleware: Vec<str>,
+    pub limits: RtLimits,
     pub mode: str,
 }
 
@@ -33,6 +46,7 @@ priv struct RtChannel {
     pub needs: Vec<str>,
     pub fails: Vec<str>,
     pub middleware: Vec<str>,
+    pub limits: RtLimits,
     pub mode: str,
 }
 
@@ -43,6 +57,10 @@ priv struct RtStream {
     pub handler: str,
     pub file: str,
     pub event_type: Option<str>,
+    pub needs: Vec<str>,
+    pub fails: Vec<str>,
+    pub middleware: Vec<str>,
+    pub limits: RtLimits,
     pub mode: str,
 }
 
@@ -247,6 +265,9 @@ test "fixture routes preserve nested declaration-order middleware and handler co
         assert result.streams[0].path == "/feed"
         assert result.streams[0].handler == "feed"
         assert result.streams[0].event_type == .Some("app.FeedEvent")
+        assert result.streams[0].needs.is_empty()
+        assert result.streams[0].fails.is_empty()
+        assert result.streams[0].middleware == ["auth", "zeta"]
         assert result.streams[0].mode == "fullstack"
         let feed_stream = graph.streams.get_cloned(0) ?? StreamInfo { path: "", handler: "", file: "", event_type: .None, needs: [], fails: [], middleware: [], limits: empty_limit_overrides() }
         assert feed_stream.middleware == ["auth", "zeta"]
@@ -353,6 +374,36 @@ test "human routes renderer lists fixture channels and streams indented" {
         assert !text.contains("No channels declared")
         assert !text.contains("No streams declared")
         assert !rt_has_box_glyph(text)
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "routes json exposes group prefixes and resolved limits without route signatures" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-routes")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = std.path.join(t.path(), "limitsproj")
+        std.sys.Fs.make_dir_all(root)?
+        rt_write(root, "kardio.toml", "[app]\nname = \"fixture\"\nmode = \"fullstack\"\nprofile = \"dev\"\n")?
+        let routes_src = "group \"/uploads\" {\n    limits { body_plan = \"spool\"; body_spool_bytes = 2097152; max_body = 16777216 }\n    post \"/files\" => create_upload\n}\nlimits post \"/uploads/files\" { body_plan = \"worker\"; max_body = 33554432 }\n"
+        rt_write(root, "app/routes.blood", routes_src)?
+        rt_write(root, "app/actions/create_upload.blood", "namespace app.actions\n\npub fn create_upload(body: app.Upload) -> app.Upload {\n    body\n}\n")?
+        let cfg = load_config(root)?
+        let result = build_routes_result(analyze_project(root, cfg)?)
+        assert rt_conforms(result)
+        assert result.routes.len() == 1
+        assert result.routes[0].method == "POST"
+        assert result.routes[0].path == "/uploads/files"
+        assert result.routes[0].handler == "create_upload"
+        assert result.routes[0].input_type == .Some("app.Upload")
+        assert result.routes[0].output_type == .Some("app.Upload")
+        assert result.routes[0].limits.max_body == .Some(33554432)
+        assert result.routes[0].limits.body_plan == .Some("worker")
+        assert result.routes[0].limits.body_spool_bytes == .Some(2097152)
+        assert !routes_src.contains("fn create_upload")
+        let encoded = std.json.encode(result)
+        assert encoded.contains("\"body_plan\":\"worker\"")
+        assert encoded.contains("\"limits\":{\"max_body\":33554432")
         // temp dir cleaned by the deferred close above
     }
 }

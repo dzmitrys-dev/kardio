@@ -155,7 +155,7 @@ priv fn mt_make_fixture(tpath: str) -> str needs { std.sys.Fs } fails { std.sys.
     let root = std.path.join(tpath, "proj")
     std.sys.Fs.make_dir_all(root)?
     mt_write(root, "kardio.toml", "[app]\nname = \"fixture\"\nmode = \"fullstack\"\nprofile = \"dev\"\n")?
-    mt_write(root, "app/routes.blood", "middleware \"auth\" {\n@kardio.post(\"/invoices\")\nfn create_invoice(body: app.Invoice) -> app.Invoice\n\n@kardio.get(\"/invoices\")\nfn list_invoices() -> str\nmiddleware \"metrics\" {\n@kardio.channel(\"/chat\")\nfn chat(id: str) -> app.ChatEvent\n}\n}\n@kardio.stream(\"/feed\")\nfn feed() -> app.FeedEvent\n\n@kardio.get(\"/health\")\nfn health() -> app.Health\n")?
+    mt_write(root, "app/routes.blood", "middleware \"auth\" {\npost \"/invoices\" => create_invoice\n\nget \"/invoices\" => list_invoices\nmiddleware \"metrics\" {\nchannel \"/chat\" => chat\n}\n}\nstream \"/feed\" => feed\n\nget \"/health\" => health\n")?
     mt_write(root, "app/models/invoice.blood", "@derive(std.Json, kardio.Table(name: \"invoices\"))\nstruct Invoice {\n    pub id: u64,\n    pub title: str,\n    pub total: u64,\n}\n")?
     mt_write(root, "app/models/health.blood", "@derive(std.Json, kardio.Table(name: \"health_reports\"))\nstruct Health {\n    pub id: u64,\n    pub status: str,\n}\n")?
     mt_write(root, "app/models/customer.blood", "@derive(std.Json, kardio.Table(name: \"customers\"))\nstruct Customer {\n    pub id: u64,\n    pub name: str,\n}\n")?
@@ -163,7 +163,7 @@ priv fn mt_make_fixture(tpath: str) -> str needs { std.sys.Fs } fails { std.sys.
     mt_write(root, "app/actions/create_invoice.blood", "namespace app.actions\n\npub fn create_invoice(body: app.Invoice) -> app.Invoice\n    needs { kardio.Queue, kardio.Db }\n    fails { kardio.QueueError, kardio.DbError }\n{\n    let table = \"invoices\"\n    let job = \"send_mail\"\n    let _ = table\n    let _ = job\n    body\n}\n")?
     mt_write(root, "app/actions/list_invoices.blood", "namespace app.actions\n\npub fn list_invoices() -> str\n    needs { kardio.Db }\n    fails { kardio.DbError }\n{\n    \"none\"\n}\n")?
     mt_write(root, "app/actions/health.blood", "namespace app.actions\n\npub fn health() -> app.Health {\n    app.Health { id: 0, status: \"ok\" }\n}\n")?
-    mt_write(root, "app/actions/chat.blood", "namespace app.actions\n\npub fn chat(id: str) -> app.ChatEvent\n    needs { kardio.Hub }\n    fails { kardio.HubError }\n{\n    app.ChatEvent { message: id }\n}\n")?
+    mt_write(root, "app/channels/chat.blood", "namespace app.channels\n\npub fn chat(id: str) -> app.ChatEvent\n    needs { kardio.Hub }\n    fails { kardio.HubError }\n{\n    app.ChatEvent { message: id }\n}\n")?
     mt_write(root, "app/actions/feed.blood", "namespace app.actions\n\npub fn feed() -> app.FeedEvent {\n    app.FeedEvent { message: \"\" }\n}\n")?
     mt_write(root, "migrations/0002_add_customers.sql", "CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT);\n")?
     mt_write(root, "migrations/0001_create_invoices.sql", "CREATE TABLE invoices (id INTEGER PRIMARY KEY, title TEXT, total INTEGER);\n")?
@@ -537,4 +537,41 @@ test "malformed routes surface a parse config error instead of partial data" {
         assert mt_analyze_error_code(root, cfg)? == CODE_PARSE_INVALID_DECLARATION
         // temp dir cleaned by the deferred close above
     }
+}
+
+test "map exposes group prefixes middleware order and handler-sourced contracts" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-map")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = std.path.join(t.path(), "proj")
+        std.sys.Fs.make_dir_all(root)?
+        mt_write(root, "kardio.toml", "[app]\nname = \"fixture\"\nmode = \"fullstack\"\nprofile = \"dev\"\n")?
+        let routes_src = "group \"/api\" {\n    middleware \"zeta\" {\n        middleware \"auth\" {\n            get \"/items/:id\" => get_item\n        }\n    }\n}\n"
+        mt_write(root, "app/routes.blood", routes_src)?
+        mt_write(root, "app/actions/get_item.blood", "namespace app.actions\n\npub fn get_item(id: u64) -> str\n    needs { kardio.Db }\n    fails { kardio.DbError }\n{\n    \"item\"\n}\n")?
+        let cfg = load_config(root)?
+        let first = build_map_result(analyze_project(root, cfg)?)
+        assert mt_conforms(first)
+        assert first.routes.len() == 1
+        assert first.routes[0].method == "GET"
+        assert first.routes[0].path == "/api/items/:id"
+        assert first.routes[0].middleware == ["zeta", "auth"]
+        assert first.routes[0].input_type == .Some("u64")
+        assert first.routes[0].output_type == .Some("str")
+        assert first.routes[0].needs == ["kardio.Db"]
+        assert first.routes[0].fails == ["kardio.DbError"]
+        let encoded = std.json.encode(first)
+        assert !encoded.contains("\"limits\"")
+        mt_write(root, "app/actions/get_item.blood", "namespace app.actions\n\npub fn get_item(id: u64) -> app.Item\n    needs { kardio.Cache }\n    fails { kardio.CacheError }\n{\n    app.Item { id: id }\n}\n")?
+        let second = build_map_result(analyze_project(root, cfg)?)
+        assert second.routes[0].output_type == .Some("app.Item")
+        assert second.routes[0].needs == ["kardio.Cache"]
+        assert second.routes[0].fails == ["kardio.CacheError"]
+        assert mt_read_routes(root)? == routes_src
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+priv fn mt_read_routes(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(std.path.join(root, "app/routes.blood"))?
 }
