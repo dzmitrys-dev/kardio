@@ -4,16 +4,16 @@ milestone: v0.4.1
 current_phase: 02
 current_phase_name: HTTP, Routing, and Channels
 status: executing
-stopped_at: Completed 02-10-PLAN.md
-last_updated: "2026-12-27T09:46:52.618Z"
+stopped_at: Completed 02-12-PLAN.md
+last_updated: "2026-12-27T10:03:10.614Z"
 last_activity: 2026-12-27
 last_activity_desc: Phase 02 execution started
-state_head: 10396ba790934c770e1d819b5a9c72e0c97e6d21
+state_head: e9c45aecdf432c8afcbd4aa65df50ea3bc66bb71
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 27
-  completed_plans: 17
+  completed_plans: 18
 ---
 
 # Project State
@@ -28,7 +28,7 @@ See: .planning/PROJECT.md (updated 2026-12-26)
 ## Current Position
 
 Phase: 02 (HTTP, Routing, and Channels) — EXECUTING
-Plan: 11 of 20
+Plan: 12 of 20
 Status: Ready to execute
 Last activity: 2026-12-27 — Phase 02 execution started
 
@@ -67,6 +67,7 @@ Progress: [█░░░░░░░░░] 6%
 | Phase 02 P08 | 15 min | 3 tasks | 21 files |
 | Phase 02 P09 | 36 min | 3 tasks | 24 files |
 | Phase 02 P10 | 10 min | 2 tasks | 13 files |
+| Phase 02 P12 | 14 min | 2 tasks | 15 files |
 
 ## Accumulated Context
 
@@ -114,6 +115,9 @@ Recent decisions affecting current work:
 - [Phase 02]: Telemetry in-flight request contexts live on kardio.Telemetry (put/take/peek) and are stored by every layer including Telemetry.None so X-Request-ID echo and cleanup work regardless of sink
 - [Phase 02]: Inbound X-Request-ID/traceparent are trusted only via SecuritySettings.trust_inbound_ids or peer_is_trusted_proxy with peer_ip=None fail-closed in Exchange today; IDs require [A-Za-z0-9._-]{1,128} and duplicate traceparent is ignored
 - [Phase 02]: Deterministic telemetry: Memory/MemoryBounded ring sinks (drop-oldest + dropped count), JSON-lines and ANSI-free pretty sinks, profile mapping test=Memory dev=Pretty prod=JsonLines, injected std.sys.Clock timestamps
+- [Phase 02]: kardio.Health registry uses typed HealthCheck descriptors (no closures) with 64-check cap and duplicate replace-in-place; deterministic per-check timeouts use injected Clock sleep/now (timeout bound) instead of with_timeout because 0.0.24 native Deterministic forks run inline
+- [Phase 02]: Built-in /health/live and /health/ready use reserved high route ids below http.NO_ROUTE, RouteSpec.builtin=true, inline Buffer{max_bytes:0} policy, no-store status-only bodies; details require Health.Custom token matched in constant time via X-Health-Token
+- [Phase 02]: RuntimeDrain sets Health draining before admission stop/ListenerSet.shutdown_all, ListenerSet records health_observed_draining, and run_drain marks Health stopped after RuntimeState.mark_stopped
 
 ### Roadmap Evolution
 
@@ -145,8 +149,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-27T09:46:22.853Z
-Stopped at: Completed 02-10-PLAN.md
+Last session: 2026-12-27T10:03:10.527Z
+Stopped at: Completed 02-12-PLAN.md
 Resume file: None
 
 ## Rebuild Log
