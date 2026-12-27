@@ -109,6 +109,36 @@ priv fn exchange_route_dispatch(
     }
 }
 
+/// Runs one application route through the session boundary:
+/// 1. opens the explicit session handle from the request cookie (valid cookie
+///    attaches the server-side session; missing/tampered cookie is anonymous
+///    and lazy),
+/// 2. binds the handle to the request so `extract_session` yields it to a
+///    `session: kardio.Session` handler parameter (no ambient state),
+/// 3. dispatches through the built-in pipeline (session/CSRF stage lands in
+///    `csrf_middleware` before user middleware and handler),
+/// 4. commits `Set-Cookie` at the response boundary: changed session state is
+///    committed for non-5xx replies (success, redirects and 4xx errors);
+///    5xx replies and `Abort` discard the draft without a cookie.
+/// Built-in health routes bypass session handling entirely.
+priv fn exchange_dispatch_with_session(
+    route_id: u64,
+    kreq: Request,
+    kbody: BodyState,
+) -> HttpOutcome needs { Routes, Health, SessionStore } {
+    if is_builtin_health_route_id(route_id) {
+        return exchange_route_dispatch(route_id, kreq, kbody)
+    }
+    let handle: Session = SessionStore.open_request(kreq)
+    let bound: Request = kreq.with_session(handle)
+    let dispatched: HttpOutcome = run_builtin_pipeline(
+        bound,
+        default_pipeline_hooks(),
+        { r => exchange_route_dispatch(route_id, r, kbody.clone()) },
+    )
+    session_apply_boundary(handle, move dispatched)
+}
+
 /// Early `check_head` gate: creates the validated request/trace context and
 /// emits `request_start`, then runs Host/unsafe-Origin allowlist validation
 /// and fail-closed CORS preflight before body buffering or worker dispatch.
@@ -204,7 +234,7 @@ priv fn exchange_handle_inline(
     meta: http.RequestMeta,
     mut req: http.Request,
     body: http.CompletedBody,
-) -> http.Outcome needs { Routes, Security, Health } {
+) -> http.Outcome needs { Routes, Security, Health, SessionStore } {
     if meta.match_status == 405u16 {
         let allow: str = req.allow.clone()
         let kreq_early: Request = request_from_http(req)
@@ -240,11 +270,7 @@ priv fn exchange_handle_inline(
         let kreq: Request = request_from_http(local)
         let kbody: BodyState = body_state_from_completed(body)
         let route_id: u64 = meta.route_id.to_u64()
-        let dispatched: HttpOutcome = run_builtin_pipeline(
-            kreq,
-            default_pipeline_hooks(),
-            { r => exchange_route_dispatch(route_id, r, kbody.clone()) },
-        )
+        let dispatched: HttpOutcome = exchange_dispatch_with_session(route_id, kreq, kbody)
         apply_cors_to_outcome(kreq, move dispatched, Security.cors_config())
     }
     let http.Request {
@@ -269,7 +295,7 @@ priv fn exchange_handle_inline(
 /// `kardio.Routes` route specs and Kardio request/response wrappers to
 /// `pkg/http`. Non-shareable: one instance is provided per reactor/worker
 /// scope, never stored in shared state.
-pub layer HttpExchange: http.Exchange needs { Routes, Security, Telemetry, Crypto, Health, std.sys.Clock } {
+pub layer HttpExchange: http.Exchange needs { Routes, Security, Telemetry, Crypto, Health, SessionStore, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         exchange_register_routes(mut b)?
     }
@@ -294,7 +320,7 @@ pub layer HttpExchange: http.Exchange needs { Routes, Security, Telemetry, Crypt
 /// Per-shard exchange layer carrying the logical shard id used by request
 /// scope keys (and per-shard runtime wiring). Still one non-shareable
 /// instance per reactor; never stored in shared state.
-pub layer HttpExchange.Shard(shard_id: u64): http.Exchange needs { Routes, RequestScopes, Security, Telemetry, Crypto, Health, std.sys.Clock } {
+pub layer HttpExchange.Shard(shard_id: u64): http.Exchange needs { Routes, RequestScopes, Security, Telemetry, Crypto, Health, SessionStore, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let _ = shard_id
         exchange_register_routes(mut b)?
@@ -325,8 +351,8 @@ pub layer HttpExchange.Shard(shard_id: u64): http.Exchange needs { Routes, Reque
 
 /// Shareable worker handler invoked on broker workers: propagates the request
 /// trace context into worker dispatch (`worker_offload` telemetry), runs the
-/// same `kardio.Routes.dispatch` pipeline and applies CORS.
-pub layer HttpWorkerHandler: http.WorkerHandler needs { Routes, Security, Telemetry, Crypto, Health, std.sys.Clock } {
+/// same session boundary/pipeline as inline dispatch and applies CORS.
+pub layer HttpWorkerHandler: http.WorkerHandler needs { Routes, Security, Telemetry, Crypto, Health, SessionStore, std.sys.Clock } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
         match Telemetry.peek_context(request_trace_key(meta)) {
             .Some(ctx) => {
@@ -337,7 +363,7 @@ pub layer HttpWorkerHandler: http.WorkerHandler needs { Routes, Security, Teleme
         }
         let kreq: Request = request_from_http(req)
         let kbody: BodyState = body_state_from_completed(body)
-        let outcome: HttpOutcome = exchange_route_dispatch(meta.route_id.to_u64(), kreq, kbody)
+        let outcome: HttpOutcome = exchange_dispatch_with_session(meta.route_id.to_u64(), kreq, kbody)
         let secured: HttpOutcome = apply_cors_to_outcome(kreq, move outcome, Security.cors_config())
         outcome_to_http(move secured)
     }

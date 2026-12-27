@@ -238,6 +238,12 @@ priv fn lower_param_extract(param: HandlerParam, path_params: Vec<str>, idx: u64
     let raw_type: str = param.type_name.trim().clone()
     let param_name: str = param.name.trim().clone()
     let kind: str = an_param_wrapper_kind(raw_type)
+    if kind == "session" {
+        out.push("                let ")
+        out.push(pname)
+        out.push(": kardio.Session = kardio.extract_session(req)\n")
+        return
+    }
     if path_params.contains(param_name.clone()) {
         if an_is_raw_u8(raw_type) {
             out.push("                let ")
@@ -474,6 +480,32 @@ priv fn lower_arm_with_sig(e: LowerRouteEntry, sig: HandlerSig, mapping: kardio.
     }
 }
 
+priv fn lower_sig_has_session(sig: HandlerSig) -> bool {
+    for p in sig.params {
+        let text: str = p.type_name.trim()
+        if text == "kardio.Session" || text == "Session" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn lower_entry_has_session(e: LowerRouteEntry, handlers: Vec<HandlerSig>) -> bool {
+    match find_handler_sig(handlers, e.handler) {
+        .Some(sig) => lower_sig_has_session(sig),
+        .None => false,
+    }
+}
+
+priv fn lower_entries_have_session(entries: Vec<LowerRouteEntry>, handlers: Vec<HandlerSig>) -> bool {
+    for e in entries {
+        if lower_entry_has_session(e, handlers) {
+            return true
+        }
+    }
+    false
+}
+
 priv fn lower_arm(e: LowerRouteEntry, handlers: Vec<HandlerSig>, error_maps: Vec<ErrorMapBlock>, mut out: str) {
     if e.kind_name == "Upgrade" {
         out.push("                kardio.HttpOutcome.Reply(kardio.Response.problem(501u16, \"not_implemented\", \"Not Implemented\", \"channel dispatch is planned\"))\n")
@@ -647,12 +679,17 @@ pub fn lower_routes(
         out.push(",\n")
     }
     out.push("    ]\n}\n")
+    let any_session: bool = lower_entries_have_session(entries, handlers)
     let rid: u64 = 0
     for e in entries.clone() {
         rid += 1u64
         out.push("\npriv fn route_")
         out.push(lower_u64_text(rid))
-        out.push("_dispatch(req: kardio.Request) -> kardio.HttpOutcome {\n")
+        out.push("_dispatch(req: kardio.Request) -> kardio.HttpOutcome")
+        if lower_entry_has_session(e, handlers) {
+            out.push(" needs { kardio.SessionStore }")
+        }
+        out.push(" {\n")
         lower_arm(e, handlers, error_maps, mut out)
         out.push("}\n")
         out.push("\npriv fn route_")
@@ -695,7 +732,11 @@ pub fn lower_routes(
             out.push("}\n")
         }
     }
-    out.push("\npub layer Routes: kardio.Routes {\n    fn route_specs() -> Vec<kardio.RouteSpec> {\n        [\n")
+    out.push("\npub layer Routes: kardio.Routes")
+    if any_session {
+        out.push(" needs { kardio.SessionStore }")
+    }
+    out.push(" {\n    fn route_specs() -> Vec<kardio.RouteSpec> {\n        [\n")
     let idx: u64 = 0
     for e in entries.clone() {
         idx += 1u64

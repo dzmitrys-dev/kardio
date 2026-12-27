@@ -18,16 +18,41 @@ pub fn TestResponse.header(r: TestResponse, name: str) -> Option<str> {
     .None
 }
 
+/// All response headers named `name` (ASCII case-insensitive) in wire order.
+pub fn TestResponse.headers_all(r: TestResponse, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for pair in r.headers {
+        if pair.0.eq_ignore_ascii_case(name) {
+            out.push(pair.1.clone())
+        }
+    }
+    out
+}
+
 /// Response body decoded as UTF-8 fails `std.Malformed` for non-UTF-8 bytes.
 pub fn TestResponse.body_text(r: TestResponse) -> str fails { std.Malformed } {
     std.bytes.to_str(r.body)?
 }
 
+/// Handle to one in-memory HTTP test client (its own cookie jar and
+/// host/scheme policy). Create with `Http.client(host, https)`; the default
+/// client used by `Http.call` models `https` on `localhost` so `Secure`
+/// session cookies round-trip through in-memory tests.
+@derive(Copy, Show, Eq)
+pub struct TestClient {
+    pub id: u64,
+}
+
 /// HTTP facade. The `Http.Memory` layer runs the same
 /// `Routes` -> `HttpExchange` -> `pkg/http` pipeline in memory (no sockets,
 /// ports or network) and is the canonical deterministic test entry point.
+/// Calls share a per-client cookie jar across requests in one `provide`.
 pub service Http {
     fn call(method: str, path: str, headers: Vec<(str, str)>, body: [u8]) -> TestResponse
+    /// Creates an isolated test client with `host` and `https` scheme policy.
+    fn client(host: str, https: bool) -> TestClient
+    /// Dispatches with `client`'s cookie jar and host/scheme policy.
+    fn call_client(client: TestClient, method: str, path: str, headers: Vec<(str, str)>, body: [u8]) -> TestResponse
 }
 
 priv fn memory_method(name: str) -> Option<http.Method> {
@@ -56,6 +81,39 @@ priv fn memory_method(name: str) -> Option<http.Method> {
     }
 }
 
+priv const MEMORY_DEFAULT_CLIENT_ID: u64 = 0u64
+priv const MEMORY_MAX_CLIENTS: u64 = 64u64
+priv const MEMORY_MAX_COOKIES: u64 = 64u64
+
+@derive(Show, Eq)
+priv struct MemoryCookie {
+    name: str,
+    value: str,
+    secure: bool,
+    path: str,
+    expires_ns: Option<u64>,
+}
+
+@derive(Show, Eq)
+priv struct MemoryClient {
+    id: u64,
+    host: str,
+    https: bool,
+    cookies: Vec<MemoryCookie>,
+}
+
+priv struct MemoryState {
+    clients: Vec<MemoryClient>,
+}
+
+priv fn memory_default_client() -> MemoryClient {
+    MemoryClient { id: MEMORY_DEFAULT_CLIENT_ID, host: "localhost", https: true, cookies: [] }
+}
+
+priv fn new_memory_state() -> std.sync.Mutex<MemoryState> {
+    std.sync.Mutex.new(MemoryState { clients: [memory_default_client()] })
+}
+
 priv fn memory_test_request(
     meth: http.Method,
     path: str,
@@ -81,22 +139,307 @@ priv fn memory_test_response(res: http.TestRes) -> TestResponse {
     }
 }
 
-/// Deterministic in-memory `Http` layer. Each call builds its own request and
-/// response state; there is no socket, port, network or global storage.
-pub layer Http.Memory: Http needs { Routes, Security, Telemetry, Crypto, Health, std.sys.Clock } {
-    fn call(method: str, path: str, headers: Vec<(str, str)>, body: [u8]) -> TestResponse {
-        let meth: http.Method = match memory_method(method) {
-            .Some(m) => m,
-            .None => return TestResponse {
-                status: 501u16,
-                headers: [],
-                body: std.bytes.of_str("unsupported method"),
+priv fn memory_header_has(headers: Vec<(str, str)>, name: str) -> bool {
+    for pair in headers {
+        if pair.0.eq_ignore_ascii_case(name) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn memory_parse_u64_text(text: str) -> Option<u64> {
+    let parsed: (u64, bool) = try {
+        (std.num.parse_u64(text)?, true)
+    } catch {
+        std.Malformed { .. } => (0u64, false),
+        std.Overflow { .. } => (0u64, false),
+    }
+    if parsed.1 { .Some(parsed.0) } else { .None }
+}
+
+priv fn memory_set_cookie_fields(header: str) -> Option<(str, str, bool, str, Option<u64>)> {
+    let parts: Vec<str> = header.split(";")
+    if parts.is_empty() {
+        return .None
+    }
+    let first: str = parts.get_cloned(0) ?? ""
+    let eq: u64 = try {
+        first.find("=")?
+    } catch {
+        std.NotFound { .. } => return .None,
+    }
+    if eq == 0u64 {
+        return .None
+    }
+    let name: str = first[0..eq].trim().clone()
+    let value: str = first[eq + 1u64..].trim().clone()
+    if name.len() == 0u64 || name.len() > 128u64 {
+        return .None
+    }
+    let secure: bool = false
+    let path: str = "/"
+    let max_age: Option<u64> = Option.None
+    for i in 1..parts.len() {
+        let attr: str = parts.get_cloned(i) ?? ""
+        let trimmed: str = attr.trim().clone()
+        if trimmed.eq_ignore_ascii_case("secure") {
+            secure = true
+            continue
+        }
+        if trimmed.len() > 5u64 && trimmed[0..5u64].eq_ignore_ascii_case("path=") {
+            let p: str = trimmed[5..].trim().clone()
+            if p.len() > 0u64 && p.starts_with("/") {
+                path = p
+            }
+            continue
+        }
+        if trimmed.len() > 8u64 && trimmed[0..8u64].eq_ignore_ascii_case("max-age=") {
+            match memory_parse_u64_text(trimmed[8..].trim()) {
+                .Some(n) => max_age = Option.Some(n),
+                .None => (),
+            }
+            continue
+        }
+    }
+    .Some((name, value, secure, path, max_age))
+}
+
+priv fn memory_client_index(clients: [MemoryClient], id: u64) -> Option<u64> {
+    for i in 0..clients.len() {
+        if clients[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn memory_cookie_index(cookies: [MemoryCookie], name: str) -> Option<u64> {
+    for i in 0..cookies.len() {
+        if cookies[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn memory_store_set_cookie(
+    state: std.sync.Mutex<MemoryState>,
+    client_id: u64,
+    header: str,
+    now_ns: u64,
+) {
+    let parsed = memory_set_cookie_fields(header)
+    match parsed {
+        .Some(fields) => {
+            let name: str = fields.0
+            let value: str = fields.1
+            let secure: bool = fields.2
+            let path: str = fields.3
+            let max_age: Option<u64> = fields.4
+            state.with { mut s =>
+                match memory_client_index(s.clients, client_id) {
+                    .Some(ci) => {
+                        let clear: bool = match max_age {
+                            .Some(age) => age == 0u64,
+                            .None => false,
+                        }
+                        if clear {
+                            match memory_cookie_index(s.clients[ci].cookies, name.clone()) {
+                                .Some(idx) => {
+                                    let gone: Option<MemoryCookie> = try {
+                                        Option.Some(s.clients[ci].cookies.remove(idx)?)
+                                    } catch {
+                                        std.NotFound { .. } => Option.None,
+                                    }
+                                    let _ = gone
+                                },
+                                .None => (),
+                            }
+                            return
+                        }
+                        let expires: Option<u64> = match max_age {
+                            .Some(age) => {
+                                let ns: u64 = age * 1_000_000_000u64
+                                if ns > std.u64.MAX - now_ns {
+                                    Option.Some(std.u64.MAX)
+                                } else {
+                                    Option.Some(now_ns + ns)
+                                }
+                            },
+                            .None => Option.None,
+                        }
+                        match memory_cookie_index(s.clients[ci].cookies, name.clone()) {
+                            .Some(idx) => {
+                                s.clients[ci].cookies[idx] = MemoryCookie {
+                                    name: name.clone(),
+                                    value: value.clone(),
+                                    secure,
+                                    path: path.clone(),
+                                    expires_ns: expires,
+                                }
+                            },
+                            .None => {
+                                if s.clients[ci].cookies.len() < MEMORY_MAX_COOKIES {
+                                    s.clients[ci].cookies.push(MemoryCookie {
+                                        name: name.clone(),
+                                        value: value.clone(),
+                                        secure,
+                                        path: path.clone(),
+                                        expires_ns: expires,
+                                    })
+                                }
+                            },
+                        }
+                    },
+                    .None => (),
+                }
+            }
+        },
+        .None => (),
+    }
+}
+
+priv fn memory_cookie_header_for(
+    state: std.sync.Mutex<MemoryState>,
+    client_id: u64,
+    req_path: str,
+    now_ns: u64,
+) -> Option<str> {
+    state.with { s =>
+        let ci_opt: Option<u64> = memory_client_index(s.clients, client_id)
+        match ci_opt {
+            .Some(ci) => {
+                let out: str = ""
+                let first: bool = true
+                for cookie in s.clients[ci].cookies {
+                    if cookie.secure && !s.clients[ci].https {
+                        continue
+                    }
+                    if cookie.path.len() > 1u64 && !req_path.starts_with(cookie.path) {
+                        continue
+                    }
+                    match cookie.expires_ns {
+                        .Some(exp) => if now_ns >= exp { continue },
+                        .None => (),
+                    }
+                    if !first {
+                        out.push("; ")
+                    }
+                    first = false
+                    out.push(cookie.name)
+                    out.push("=")
+                    out.push(cookie.value)
+                }
+                if first {
+                    Option.None
+                } else {
+                    Option.Some(move out)
+                }
             },
+            .None => Option.None,
         }
-        let treq: http.TestReq = memory_test_request(meth, path, headers, body)
-        let res: http.TestRes = provide { HttpExchange } {
-            http.call_exchange(treq)
+    }
+}
+
+priv fn memory_client_policy(
+    state: std.sync.Mutex<MemoryState>,
+    client_id: u64,
+) -> Option<(str, bool)> {
+    state.with { s =>
+        match memory_client_index(s.clients, client_id) {
+            .Some(ci) => Option.Some((s.clients[ci].host.clone(), s.clients[ci].https)),
+            .None => Option.None,
         }
-        memory_test_response(res)
+    }
+}
+
+priv fn memory_call_on(
+    state: std.sync.Mutex<MemoryState>,
+    client: TestClient,
+    method: str,
+    path: str,
+    headers: Vec<(str, str)>,
+    body: [u8],
+) -> TestResponse needs { Routes, Security, Telemetry, Crypto, Health, SessionStore, std.sys.Clock } {
+    let host: str = ""
+    let https: bool = false
+    match memory_client_policy(state, client.id) {
+        .Some(p) => {
+            host = p.0
+            https = p.1
+        },
+        .None => return TestResponse {
+            status: 501u16,
+            headers: [],
+            body: std.bytes.of_str("unknown client"),
+        },
+    }
+    let _ = https
+    let meth: http.Method = match memory_method(method) {
+        .Some(m) => m,
+        .None => return TestResponse {
+            status: 501u16,
+            headers: [],
+            body: std.bytes.of_str("unsupported method"),
+        },
+    }
+    let now_ns: u64 = std.sys.Clock.now()
+    let mut_headers: Vec<(str, str)> = headers.clone()
+    if !memory_header_has(mut_headers, "Host") {
+        mut_headers.push(("Host", host.clone()))
+    }
+    if !memory_header_has(mut_headers, "Cookie") {
+        match memory_cookie_header_for(state, client.id, path, now_ns) {
+            .Some(cookie_header) => mut_headers.push(("Cookie", move cookie_header)),
+            .None => (),
+        }
+    }
+    let treq: http.TestReq = memory_test_request(meth, path, mut_headers, body)
+    let res: http.TestRes = provide { HttpExchange } {
+        http.call_exchange(treq)
+    }
+    let out: TestResponse = memory_test_response(res)
+    for pair in out.headers.clone() {
+        if pair.0.eq_ignore_ascii_case("Set-Cookie") {
+            memory_store_set_cookie(state, client.id, pair.1, now_ns)
+        }
+    }
+    out
+}
+
+/// Deterministic in-memory `Http` layer. Each call runs the same
+/// `Routes`/`HttpExchange` pipeline (sessions, cookies, middleware, CSRF)
+/// without sockets, ports or network. Per-client cookie jars live in
+/// layer-local `Mutex` state and are shared across calls in one `provide`.
+/// The default client (`Http.call`) models `https` on `localhost`: `Secure`
+/// session cookies are stored and sent so in-memory tests exercise the real
+/// flags; use `Http.client(host, false)` to model a plaintext host whose jar
+/// withholds `Secure` cookies.
+pub layer Http.Memory: Http needs { Routes, Security, Telemetry, Crypto, Health, SessionStore, std.sys.Clock } {
+    let state: std.sync.Mutex<MemoryState> = new_memory_state()
+
+    fn call(method: str, path: str, headers: Vec<(str, str)>, body: [u8]) -> TestResponse {
+        memory_call_on(state, TestClient { id: MEMORY_DEFAULT_CLIENT_ID }, method, path, headers, body)
+    }
+
+    fn client(host: str, https: bool) -> TestClient {
+        state.with { mut s =>
+            if s.clients.len() >= MEMORY_MAX_CLIENTS {
+                return TestClient { id: MEMORY_DEFAULT_CLIENT_ID }
+            }
+            let id: u64 = s.clients.len()
+            s.clients.push(MemoryClient {
+                id,
+                host: host.trim().clone(),
+                https,
+                cookies: [],
+            })
+            TestClient { id }
+        }
+    }
+
+    fn call_client(client: TestClient, method: str, path: str, headers: Vec<(str, str)>, body: [u8]) -> TestResponse {
+        memory_call_on(state, client, method, path, headers, body)
     }
 }

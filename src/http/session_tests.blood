@@ -1,0 +1,535 @@
+namespace kardio
+
+// Session primitive tests: lazy session creation, cookie flags/commit
+// boundary, rotation/revocation, fixed-clock expiry/idle boundaries, cookie
+// jar sharing in Http.Memory and explicit kardio.Session parameter behavior.
+
+priv fn st_settings_off() -> SecuritySettings {
+    SecuritySettings { csrf: "off" }
+}
+
+priv fn st_cookie_value_from_header(header: str) -> Option<str> {
+    let eq: u64 = try {
+        header.find("=")?
+    } catch {
+        std.NotFound { .. } => return Option.None,
+    }
+    if eq >= header.len() {
+        return Option.None
+    }
+    let rest: str = header[eq + 1u64..].clone()
+    let semi: u64 = try {
+        rest.find(";")?
+    } catch {
+        std.NotFound { .. } => rest.len(),
+    }
+    Option.Some(rest[0..semi].trim().clone())
+}
+
+priv fn st_response_cookie(res: TestResponse) -> Option<str> {
+    match TestResponse.header(res, "Set-Cookie") {
+        .Some(header) => st_cookie_value_from_header(header),
+        .None => Option.None,
+    }
+}
+
+priv fn st_cookie_request(value: str) -> Vec<(str, str)> {
+    let header: str = "__Host-kardio_session="
+    header.push(value)
+    [("Cookie", header)]
+}
+
+priv fn st_cookie_request_named(name: str, value: str) -> Vec<(str, str)> {
+    let header: str = name.clone()
+    header.push("=")
+    header.push(value)
+    [("Cookie", header)]
+}
+
+priv fn st_tamper(cookie: str) -> str {
+    let last: u8 = cookie.byte(cookie.len() - 1u64)
+    let replacement: str = if last == 'A' { "B" } else { "A" }
+    let out: str = cookie[0..cookie.len() - 1u64].clone()
+    out.push(replacement)
+    out
+}
+
+// --- Test handlers (explicit session parameter + SessionStore need) --------
+
+priv fn st_read(session: Session) -> str needs { SessionStore } {
+    match Session.get(session, "user") {
+        .Some(v) => v,
+        .None => "none",
+    }
+}
+
+priv fn st_read_any(session: Session, key: str) -> str needs { SessionStore } {
+    match Session.get(session, key) {
+        .Some(v) => v,
+        .None => "none",
+    }
+}
+
+priv fn st_set(session: Session) -> str needs { SessionStore } {
+    if Session.set(session, "user", "ada") {
+        "written"
+    } else {
+        "rejected"
+    }
+}
+
+priv fn st_rotate(session: Session) -> str needs { SessionStore } {
+    let ok: bool = Session.rotate(session)
+    if ok {
+        let _ = Session.set(session, "rotated", "1")
+        "rotated"
+    } else {
+        "rotate-failed"
+    }
+}
+
+priv fn st_revoke(session: Session) -> str needs { SessionStore } {
+    if Session.revoke(session) {
+        "revoked"
+    } else {
+        "revoke-failed"
+    }
+}
+
+priv fn st_subject_alice(session: Session) -> str needs { SessionStore } {
+    let _ = Session.bind_subject(session, "alice")
+    let _ = Session.set(session, "who", "alice")
+    "alice"
+}
+
+priv fn st_subject_bob(session: Session) -> str needs { SessionStore } {
+    let _ = Session.bind_subject(session, "bob")
+    let _ = Session.set(session, "who", "bob")
+    "bob"
+}
+
+priv fn st_boom(session: Session) -> Response needs { SessionStore } {
+    let _ = Session.set(session, "boom", "secret-boom")
+    Response.text(500u16, "boom")
+}
+
+priv fn st_redirect(session: Session) -> Response needs { SessionStore } {
+    let _ = Session.set(session, "moved", "1")
+    Response.empty(302u16)
+}
+
+priv fn st_error(session: Session) -> str needs { SessionStore } fails { ValidationError } {
+    let _ = Session.set(session, "partial", "1")
+    fail ValidationError { field: "form", message: "bad" }
+}
+
+priv fn st_empty(session: Session) -> str needs { SessionStore } {
+    if Session.set(session, "note", "") {
+        "empty-set"
+    } else {
+        "empty-rejected"
+    }
+}
+
+priv layer StRoutes: Routes needs { SessionStore } {
+    fn route_specs() -> Vec<RouteSpec> {
+        [
+            RouteSpec { id: 1u64, method: "GET", kind: .Reply, path: "/read", pattern: "/read", handler: "st_read", middleware: [], limits: RouteLimits {} },
+            RouteSpec { id: 2u64, method: "POST", kind: .Reply, path: "/set", pattern: "/set", handler: "st_set", middleware: [], limits: RouteLimits {} },
+            RouteSpec { id: 3u64, method: "POST", kind: .Reply, path: "/rotate", pattern: "/rotate", handler: "st_rotate", middleware: [], limits: RouteLimits {} },
+            RouteSpec { id: 4u64, method: "POST", kind: .Reply, path: "/revoke", pattern: "/revoke", handler: "st_revoke", middleware: [], limits: RouteLimits {} },
+            RouteSpec { id: 5u64, method: "POST", kind: .Reply, path: "/alice", pattern: "/alice", handler: "st_subject_alice", middleware: [], limits: RouteLimits {} },
+            RouteSpec { id: 6u64, method: "POST", kind: .Reply, path: "/bob", pattern: "/bob", handler: "st_subject_bob", middleware: [], limits: RouteLimits {} },
+            RouteSpec { id: 7u64, method: "POST", kind: .Reply, path: "/boom", pattern: "/boom", handler: "st_boom", middleware: [], limits: RouteLimits {} },
+            RouteSpec { id: 8u64, method: "POST", kind: .Reply, path: "/redirect", pattern: "/redirect", handler: "st_redirect", middleware: [], limits: RouteLimits {} },
+            RouteSpec { id: 9u64, method: "POST", kind: .Reply, path: "/error", pattern: "/error", handler: "st_error", middleware: [], limits: RouteLimits {} },
+            RouteSpec { id: 10u64, method: "POST", kind: .Reply, path: "/empty", pattern: "/empty", handler: "st_empty", middleware: [], limits: RouteLimits {} },
+            RouteSpec { id: 11u64, method: "GET", kind: .Reply, path: "/note", pattern: "/note", handler: "st_read_any", middleware: [], limits: RouteLimits {} },
+            RouteSpec { id: 12u64, method: "GET", kind: .Reply, path: "/moved", pattern: "/moved", handler: "st_read_any", middleware: [], limits: RouteLimits {} },
+            RouteSpec { id: 13u64, method: "GET", kind: .Reply, path: "/partial", pattern: "/partial", handler: "st_read_any", middleware: [], limits: RouteLimits {} },
+            RouteSpec { id: 14u64, method: "GET", kind: .Reply, path: "/boom_flag", pattern: "/boom_flag", handler: "st_read_any", middleware: [], limits: RouteLimits {} },
+            RouteSpec { id: 15u64, method: "GET", kind: .Reply, path: "/rotated", pattern: "/rotated", handler: "st_read_any", middleware: [], limits: RouteLimits {} },
+            RouteSpec { id: 16u64, method: "GET", kind: .Reply, path: "/who", pattern: "/who", handler: "st_read_any", middleware: [], limits: RouteLimits {} },
+        ]
+    }
+
+    fn dispatch(route_id: u64, req: Request, _body: BodyState) -> HttpOutcome {
+        let session: Session = extract_session(req)
+        match route_id {
+            1u64 => HttpOutcome.Reply(Response.text(200u16, st_read(session))),
+            2u64 => HttpOutcome.Reply(Response.text(200u16, st_set(session))),
+            3u64 => HttpOutcome.Reply(Response.text(200u16, st_rotate(session))),
+            4u64 => HttpOutcome.Reply(Response.text(200u16, st_revoke(session))),
+            5u64 => HttpOutcome.Reply(Response.text(200u16, st_subject_alice(session))),
+            6u64 => HttpOutcome.Reply(Response.text(200u16, st_subject_bob(session))),
+            7u64 => HttpOutcome.Reply(st_boom(session)),
+            8u64 => HttpOutcome.Reply(st_redirect(session)),
+            9u64 => {
+                let outcome: HttpOutcome = try {
+                    let result = st_error(session)?
+                    HttpOutcome.Reply(Response.text(200u16, result))
+                } catch {
+                    ValidationError { field: _, message } => HttpOutcome.Reply(Response.problem(422u16, "validation_error", "Unprocessable Content", message)),
+                }
+                outcome
+            },
+            10u64 => HttpOutcome.Reply(Response.text(200u16, st_empty(session))),
+            11u64 => HttpOutcome.Reply(Response.text(200u16, st_read_any(session, "note"))),
+            12u64 => HttpOutcome.Reply(Response.text(200u16, st_read_any(session, "moved"))),
+            13u64 => HttpOutcome.Reply(Response.text(200u16, st_read_any(session, "partial"))),
+            14u64 => HttpOutcome.Reply(Response.text(200u16, st_read_any(session, "boom"))),
+            15u64 => HttpOutcome.Reply(Response.text(200u16, st_read_any(session, "rotated"))),
+            16u64 => HttpOutcome.Reply(Response.text(200u16, st_read_any(session, "who"))),
+            _ => HttpOutcome.Reply(Response.problem(404u16, "not_found", "Not Found", "route not found")),
+        }
+    }
+}
+
+test "session lazy anonymous reads set no cookie and writes create secure cookie" {
+    provide { StRoutes, SessionStore.Memory, Crypto.Memory, Security.Custom(st_settings_off()), Health.Memory, Http.Memory, Telemetry.None, std.sys.Clock.Fixed } {
+        let read: TestResponse = Http.call("GET", "/read", [], b"")
+        assert read.status == 200u16
+        assert TestResponse.body_text(read)? == "none"
+        assert TestResponse.header(read, "Set-Cookie") is Option.None
+
+        let write: TestResponse = Http.call("POST", "/set", [], b"")
+        assert write.status == 200u16
+        assert TestResponse.body_text(write)? == "written"
+        match TestResponse.header(write, "Set-Cookie") {
+            .Some(header) => {
+                assert header.starts_with("__Host-kardio_session=")
+                assert header.contains("; Path=/")
+                assert header.contains("; SameSite=Lax")
+                assert header.contains("; Secure")
+                assert header.contains("; HttpOnly")
+                assert !header.contains("ada")
+            },
+            .None => assert false,
+        }
+        // Second call in the same provide sends the jar cookie and reads the value.
+        let read2: TestResponse = Http.call("GET", "/read", [], b"")
+        assert TestResponse.body_text(read2)? == "ada"
+        // Read-only loaded session does not re-emit the cookie.
+        assert TestResponse.header(read2, "Set-Cookie") is Option.None
+    }
+}
+
+test "session cookie flags honor configured secure and same-site policy" {
+    assert session_cookie_name(SecuritySettings {}) == "__Host-kardio_session"
+    assert session_cookie_name(SecuritySettings { cookie_secure: false }) == "kardio_session"
+    assert same_site_from_name("strict") is http.SameSite.Strict
+    assert same_site_from_name("none") is http.SameSite.None
+    assert same_site_from_name("bogus") is http.SameSite.Lax
+
+    let insecure = SecuritySettings { csrf: "off", cookie_secure: false, cookie_same_site: "strict" }
+    provide { StRoutes, SessionStore.Memory, Crypto.Memory, Security.Custom(insecure), Health.Memory, Http.Memory, Telemetry.None, std.sys.Clock.Fixed } {
+        let write: TestResponse = Http.call("POST", "/set", [], b"")
+        match TestResponse.header(write, "Set-Cookie") {
+            .Some(header) => {
+                assert header.starts_with("kardio_session=")
+                assert !header.starts_with("__Host-")
+                assert header.contains("; SameSite=Strict")
+                assert !header.contains("; Secure")
+                assert header.contains("; HttpOnly")
+            },
+            .None => assert false,
+        }
+        let read: TestResponse = Http.call("GET", "/read", [], b"")
+        assert TestResponse.body_text(read)? == "ada"
+    }
+
+    let none_site = SecuritySettings { csrf: "off", cookie_secure: true, cookie_same_site: "none" }
+    provide { StRoutes, SessionStore.Memory, Crypto.Memory, Security.Custom(none_site), Health.Memory, Http.Memory, Telemetry.None, std.sys.Clock.Fixed } {
+        let write: TestResponse = Http.call("POST", "/set", [], b"")
+        match TestResponse.header(write, "Set-Cookie") {
+            .Some(header) => {
+                assert header.starts_with("__Host-kardio_session=")
+                assert header.contains("; SameSite=None")
+                assert header.contains("; Secure")
+            },
+            .None => assert false,
+        }
+    }
+
+    // SameSite=None without Secure fails closed to Lax.
+    let downgraded = SecuritySettings { csrf: "off", cookie_secure: false, cookie_same_site: "none" }
+    provide { StRoutes, SessionStore.Memory, Crypto.Memory, Security.Custom(downgraded), Health.Memory, Http.Memory, Telemetry.None, std.sys.Clock.Fixed } {
+        let write: TestResponse = Http.call("POST", "/set", [], b"")
+        match TestResponse.header(write, "Set-Cookie") {
+            .Some(header) => {
+                assert header.starts_with("kardio_session=")
+                assert header.contains("; SameSite=Lax")
+                assert !header.contains("; Secure")
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "session tampered cookie is ignored without creating or setting a session" {
+    provide { StRoutes, SessionStore.Memory, Crypto.Memory, Security.Custom(st_settings_off()), Health.Memory, Http.Memory, Telemetry.None, std.sys.Clock.Fixed } {
+        let write: TestResponse = Http.call("POST", "/set", [], b"")
+        let cookie: str = match st_response_cookie(write) {
+            .Some(v) => v,
+            .None => "",
+        }
+        assert cookie.len() > 0u64
+        let tampered: str = st_tamper(cookie)
+        let res: TestResponse = Http.call("GET", "/read", st_cookie_request(tampered), b"")
+        assert res.status == 200u16
+        assert TestResponse.body_text(res)? == "none"
+        assert TestResponse.header(res, "Set-Cookie") is Option.None
+    }
+}
+
+test "session rotation replaces id invalidates old cookie and keeps data" {
+    provide { StRoutes, SessionStore.Memory, Crypto.Memory, Security.Custom(st_settings_off()), Health.Memory, Http.Memory, Telemetry.None, std.sys.Clock.Fixed } {
+        let write: TestResponse = Http.call("POST", "/set", [], b"")
+        let old_cookie: str = st_response_cookie(write) ?? ""
+        assert old_cookie.len() > 0u64
+        assert TestResponse.body_text(Http.call("GET", "/read", [], b""))? == "ada"
+
+        let rotated: TestResponse = Http.call("POST", "/rotate", [], b"")
+        assert TestResponse.body_text(rotated)? == "rotated"
+        let new_cookie: str = st_response_cookie(rotated) ?? ""
+        assert new_cookie.len() > 0u64
+        assert new_cookie != old_cookie
+        assert TestResponse.body_text(Http.call("GET", "/read", [], b""))? == "ada"
+        assert TestResponse.body_text(Http.call("GET", "/rotated", [], b""))? == "1"
+
+        // The prior cookie is invalidated (deterministic rotation).
+        let old_res: TestResponse = Http.call("GET", "/read", st_cookie_request(old_cookie), b"")
+        assert TestResponse.body_text(old_res)? == "none"
+        assert TestResponse.header(old_res, "Set-Cookie") is Option.None
+
+        // Only one active stored session remains after rotation.
+        assert SessionStore.active_count() == 1u64
+    }
+}
+
+test "session revoke clears the cookie and invalidates the session" {
+    provide { StRoutes, SessionStore.Memory, Crypto.Memory, Security.Custom(st_settings_off()), Health.Memory, Http.Memory, Telemetry.None, std.sys.Clock.Fixed } {
+        let write: TestResponse = Http.call("POST", "/set", [], b"")
+        let cookie: str = st_response_cookie(write) ?? ""
+        assert cookie.len() > 0u64
+        assert SessionStore.active_count() == 1u64
+
+        let revoked: TestResponse = Http.call("POST", "/revoke", [], b"")
+        assert TestResponse.body_text(revoked)? == "revoked"
+        match TestResponse.header(revoked, "Set-Cookie") {
+            .Some(header) => {
+                assert header.starts_with("__Host-kardio_session=")
+                assert header.contains("Max-Age=0")
+                assert header.contains("; Secure")
+                let cleared: str = st_cookie_value_from_header(header) ?? "x"
+                assert cleared == ""
+            },
+            .None => assert false,
+        }
+        assert SessionStore.active_count() == 0u64
+
+        // The old cookie is invalidated even if replayed explicitly.
+        let replay: TestResponse = Http.call("GET", "/read", st_cookie_request(cookie), b"")
+        assert TestResponse.body_text(replay)? == "none"
+        // The jar cleared the cookie: the next call is anonymous.
+        let after: TestResponse = Http.call("GET", "/read", [], b"")
+        assert TestResponse.body_text(after)? == "none"
+    }
+}
+
+test "session revoke all subjects invalidates every session for that subject" {
+    provide { StRoutes, SessionStore.Memory, Crypto.Memory, Security.Custom(st_settings_off()), Health.Memory, Http.Memory, Telemetry.None, std.sys.Clock.Fixed } {
+        let c1: TestClient = Http.client("localhost", true)
+        let c2: TestClient = Http.client("localhost", true)
+        let c3: TestClient = Http.client("localhost", true)
+        assert TestResponse.body_text(Http.call_client(c1, "POST", "/alice", [], b""))? == "alice"
+        assert TestResponse.body_text(Http.call_client(c2, "POST", "/alice", [], b""))? == "alice"
+        assert TestResponse.body_text(Http.call_client(c3, "POST", "/bob", [], b""))? == "bob"
+        assert SessionStore.active_count() == 3u64
+        assert TestResponse.body_text(Http.call_client(c1, "GET", "/who", [], b""))? == "alice"
+
+        let removed: u64 = SessionStore.revoke_all("alice")
+        assert removed == 2u64
+        assert SessionStore.active_count() == 1u64
+        assert TestResponse.body_text(Http.call_client(c1, "GET", "/who", [], b""))? == "none"
+        assert TestResponse.body_text(Http.call_client(c2, "GET", "/who", [], b""))? == "none"
+        assert TestResponse.body_text(Http.call_client(c3, "GET", "/who", [], b""))? == "bob"
+    }
+}
+
+test "session absolute expiry boundary is exact under the injected clock" {
+    provide { StRoutes, SessionStore.Memory, Crypto.Memory, Security.Custom(st_settings_off()), Health.Memory, Http.Memory, Telemetry.None, std.sys.Clock.Test } {
+        assert TestResponse.body_text(Http.call("POST", "/set", [], b""))? == "written"
+        // Keep the session active (below the idle timeout) while approaching
+        // the absolute lifetime, then probe one nanosecond before expiry.
+        let step: u64 = SESSION_DEFAULT_IDLE_NS - 1u64
+        let target: u64 = SESSION_DEFAULT_TTL_NS - 1u64
+        let elapsed: u64 = 0u64
+        while elapsed + step < target {
+            std.sys.Clock.Test.advance(std.time.nanos(step))
+            elapsed += step
+            let active: TestResponse = Http.call("GET", "/read", [], b"")
+            assert TestResponse.body_text(active)? == "ada"
+        }
+        std.sys.Clock.Test.advance(std.time.nanos(target - elapsed))
+        let before: TestResponse = Http.call("GET", "/read", [], b"")
+        assert TestResponse.body_text(before)? == "ada"
+        // Exactly at the expiry boundary the session is expired.
+        std.sys.Clock.Test.advance(std.time.nanos(1u64))
+        let at_expiry: TestResponse = Http.call("GET", "/read", [], b"")
+        assert TestResponse.body_text(at_expiry)? == "none"
+        assert TestResponse.header(at_expiry, "Set-Cookie") is Option.None
+        assert SessionStore.active_count() == 0u64
+    }
+}
+
+test "session idle timeout boundary is exact under the injected clock" {
+    provide { StRoutes, SessionStore.Memory, Crypto.Memory, Security.Custom(st_settings_off()), Health.Memory, Http.Memory, Telemetry.None, std.sys.Clock.Test } {
+        assert TestResponse.body_text(Http.call("POST", "/set", [], b""))? == "written"
+        std.sys.Clock.Test.advance(std.time.nanos(SESSION_DEFAULT_IDLE_NS - 1u64))
+        let valid: TestResponse = Http.call("GET", "/read", [], b"")
+        assert TestResponse.body_text(valid)? == "ada"
+    }
+    provide { StRoutes, SessionStore.Memory, Crypto.Memory, Security.Custom(st_settings_off()), Health.Memory, Http.Memory, Telemetry.None, std.sys.Clock.Test } {
+        assert TestResponse.body_text(Http.call("POST", "/set", [], b""))? == "written"
+        std.sys.Clock.Test.advance(std.time.nanos(SESSION_DEFAULT_IDLE_NS))
+        let idle_expired: TestResponse = Http.call("GET", "/read", [], b"")
+        assert TestResponse.body_text(idle_expired)? == "none"
+        assert SessionStore.active_count() == 0u64
+    }
+}
+
+test "session commit boundary commits redirects and 4xx but never 5xx errors" {
+    provide { StRoutes, SessionStore.Memory, Crypto.Memory, Security.Custom(st_settings_off()), Health.Memory, Http.Memory, Telemetry.None, std.sys.Clock.Fixed } {
+        let redirect: TestResponse = Http.call("POST", "/redirect", [], b"")
+        assert redirect.status == 302u16
+        assert TestResponse.header(redirect, "Set-Cookie") is Option.Some(_)
+        assert TestResponse.body_text(Http.call("GET", "/moved", [], b""))? == "1"
+
+        let failed: TestResponse = Http.call("POST", "/error", [], b"")
+        assert failed.status == 422u16
+        assert TestResponse.header(failed, "Set-Cookie") is Option.Some(_)
+        assert TestResponse.body_text(Http.call("GET", "/partial", [], b""))? == "1"
+
+        let boom: TestResponse = Http.call("POST", "/boom", [], b"")
+        assert boom.status == 500u16
+        assert TestResponse.header(boom, "Set-Cookie") is Option.None
+        let body: str = TestResponse.body_text(boom)?
+        assert body == "boom"
+        assert !body.contains("secret-boom")
+        assert TestResponse.body_text(Http.call("GET", "/boom_flag", [], b""))? == "none"
+    }
+}
+
+test "session http memory cookie jar is shared per client and respects scheme policy" {
+    provide { StRoutes, SessionStore.Memory, Crypto.Memory, Security.Custom(st_settings_off()), Health.Memory, Http.Memory, Telemetry.None, std.sys.Clock.Fixed } {
+        let c1: TestClient = Http.client("localhost", true)
+        let c2: TestClient = Http.client("localhost", true)
+        let plain: TestClient = Http.client("localhost", false)
+
+        assert TestResponse.body_text(Http.call_client(c1, "POST", "/set", [], b""))? == "written"
+        assert TestResponse.body_text(Http.call_client(c1, "GET", "/read", [], b""))? == "ada"
+        // A second client has an isolated jar.
+        let other: TestResponse = Http.call_client(c2, "GET", "/read", [], b"")
+        assert TestResponse.body_text(other)? == "none"
+        assert TestResponse.header(other, "Set-Cookie") is Option.None
+
+        // A plaintext client stores the response cookie but withholds Secure
+        // cookies on subsequent requests.
+        let plain_write: TestResponse = Http.call_client(plain, "POST", "/set", [], b"")
+        assert plain_write.status == 200u16
+        let plain_read: TestResponse = Http.call_client(plain, "GET", "/read", [], b"")
+        assert TestResponse.body_text(plain_read)? == "none"
+    }
+}
+
+test "session empty values round trip and caps reject invalid writes" {
+    provide { StRoutes, SessionStore.Memory, Crypto.Memory, Security.Custom(st_settings_off()), Health.Memory, Http.Memory, Telemetry.None, std.sys.Clock.Fixed } {
+        let empty_set: TestResponse = Http.call("POST", "/empty", [], b"")
+        assert TestResponse.body_text(empty_set)? == "empty-set"
+        match TestResponse.header(empty_set, "Set-Cookie") {
+            .Some(_) => (),
+            .None => assert false,
+        }
+        // A stored empty value round-trips as `""` (missing keys return "none").
+        let note: TestResponse = Http.call("GET", "/note", [], b"")
+        assert TestResponse.body_text(note)? == ""
+    }
+    provide { SessionStore.Memory, Crypto.Memory, Security.Custom(st_settings_off()), std.sys.Clock.Fixed } {
+        let detached: Session = Session.empty()
+        assert Session.get(detached, "k") is Option.None
+        assert !Session.set(detached, "k", "v")
+        assert !Session.has(detached, "k")
+        assert !Session.delete(detached, "k")
+        assert !Session.rotate(detached)
+        assert !Session.revoke(detached)
+        assert !Session.bind_subject(detached, "s")
+
+        let s: Session = SessionStore.open_cookie(Option.None)
+        assert !Session.set(s, "", "v")
+        let long_key: str = "k"
+        let i: u64 = 0u64
+        while i < SESSION_MAX_KEY_LEN {
+            long_key.push("x")
+            i += 1u64
+        }
+        assert !Session.set(s, long_key, "v")
+        let long_value: str = "v"
+        let j: u64 = 0u64
+        while j <= SESSION_MAX_VALUE_LEN {
+            long_value.push("y")
+            j += 1u64
+        }
+        assert !Session.set(s, "k", long_value)
+        // Empty values are valid and round-trip; delete removes them once.
+        assert Session.set(s, "blank", "")
+        assert Session.has(s, "blank")
+        assert Session.get(s, "blank") == Option.Some("")
+        assert Session.set(s, "a", "1")
+        assert Session.delete(s, "a")
+        assert !Session.delete(s, "a")
+        assert Session.delete(s, "blank")
+        // Entry cap is bounded.
+        let n: u64 = 0u64
+        while n < SESSION_MAX_ENTRIES {
+            let key: str = "cap_"
+            std.text.push_u64(mut key, n)
+            assert Session.set(s, key, "v")
+            n += 1u64
+        }
+        assert !Session.set(s, "cap_overflow", "v")
+        assert SessionStore.finish(s) is Option.Some(_)
+    }
+}
+
+test "session store is shareable and rotation invalidates a concurrent stale draft" {
+    provide { SessionStore.Memory, Crypto.Memory, Security.Custom(st_settings_off()), std.sys.Clock.Fixed } {
+        let first: Session = SessionStore.open_cookie(Option.None)
+        assert Session.set(first, "user", "ada")
+        let first_header: str = SessionStore.finish(first) ?? ""
+        let cookie: str = st_cookie_value_from_header(first_header) ?? ""
+        assert cookie.len() > 0u64
+
+        let stale: Session = SessionStore.open_cookie(Option.Some(cookie.clone()))
+        let rotating: Session = SessionStore.open_cookie(Option.Some(cookie.clone()))
+        assert SessionStore.is_loaded(stale)
+        assert SessionStore.is_loaded(rotating)
+        assert Session.rotate(rotating)
+        let rotated_header: str = SessionStore.finish(rotating) ?? ""
+        let new_cookie: str = st_cookie_value_from_header(rotated_header) ?? ""
+        assert new_cookie.len() > 0u64
+        assert new_cookie != cookie
+
+        // The stale draft must not resurrect the old id or overwrite the new.
+        assert Session.set(stale, "stale", "1")
+        assert SessionStore.finish(stale) is Option.None
+        let old_check: Session = SessionStore.open_cookie(Option.Some(cookie))
+        assert !SessionStore.is_loaded(old_check)
+        SessionStore.close(old_check)
+        let new_check: Session = SessionStore.open_cookie(Option.Some(new_cookie))
+        assert SessionStore.is_loaded(new_check)
+        assert Session.get(new_check, "user") == Option.Some("ada")
+        assert Session.get(new_check, "stale") is Option.None
+        SessionStore.close(new_check)
+    }
+}

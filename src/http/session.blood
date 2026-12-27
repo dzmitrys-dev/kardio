@@ -1,0 +1,1093 @@
+namespace kardio
+
+// ---------------------------------------------------------------------------
+// Explicit sessions (HTTP-09; D-09, D-10, D-11).
+//
+// `kardio.SessionStore` is a shareable service holding server-side session
+// state (default deterministic `SessionStore.Memory`; the opt-in encrypted
+// signed-cookie store is `SessionStore.Cookie`). `kardio.Session` is an
+// explicit per-request handle passed to handlers that declare
+// `session: kardio.Session` and `needs { kardio.SessionStore }`; there is no
+// ambient current-session global. The exchange opens the handle at the request
+// boundary and commits the cookie (if any) only at the response boundary.
+//
+// Session IDs are opaque >=128-bit CSPRNG tokens; the server-side cookie
+// carries a signed opaque session ID verified with `kardio.Crypto` in
+// constant time. Cookies are `HttpOnly`, `Secure` from `[security]
+// cookie_secure`, `SameSite=Lax` by default (configurable), `Path=/`, with the
+// `__Host-` prefix whenever `Secure` is enabled. Anonymous sessions are
+// created lazily on the first write/token request; read-only anonymous
+// requests set no cookie. Session IDs, cookie values and CSRF tokens are never
+// logged or placed in error responses.
+// ---------------------------------------------------------------------------
+
+/// Base session cookie name used when `Secure` is not enabled.
+pub const SESSION_COOKIE_BASE_NAME: str = "kardio_session"
+/// `__Host-` prefix used when the cookie is `Secure` (RFC 6265bis).
+pub const SESSION_HOST_COOKIE_PREFIX: str = "__Host-"
+
+/// Minimum session ID entropy (128 bits = 16 bytes).
+pub const SESSION_MIN_ID_BYTES: u64 = 16u64
+/// CSPRNG CSRF token entropy (128 bits).
+pub const SESSION_CSRF_TOKEN_BYTES: u64 = 16u64
+/// Base64 (URL-safe, no padding) length of a 16-byte token.
+pub const SESSION_TOKEN_TEXT_LEN: u64 = 22u64
+/// Signed server-side cookie value cap (`<id>.<tag>`).
+pub const SESSION_MAX_SIGNED_LEN: u64 = 256u64
+pub const SESSION_MAX_KEY_LEN: u64 = 64u64
+pub const SESSION_MAX_VALUE_LEN: u64 = 1024u64
+pub const SESSION_MAX_SUBJECT_LEN: u64 = 128u64
+pub const SESSION_MAX_ENTRIES: u64 = 64u64
+pub const SESSION_MAX_FLASH_ENTRIES: u64 = 16u64
+/// Total session key/value byte cap (data plus flash) per session.
+pub const SESSION_MAX_TOTAL_BYTES: u64 = 16_384u64
+/// Absolute session lifetime (24 hours in nanoseconds).
+pub const SESSION_DEFAULT_TTL_NS: u64 = 86_400_000_000_000u64
+/// Idle timeout (2 hours in nanoseconds).
+pub const SESSION_DEFAULT_IDLE_NS: u64 = 7_200_000_000_000u64
+/// Bounded number of stored sessions in `SessionStore.Memory`.
+pub const SESSION_MAX_STORED: u64 = 4096u64
+/// Bounded number of concurrent request drafts.
+pub const SESSION_MAX_DRAFTS: u64 = 4096u64
+
+@derive(Show, Eq)
+priv struct SessionPair {
+    key: str,
+    value: str,
+}
+
+@derive(Show, Eq)
+priv struct SessionEntry {
+    id: str,
+    subject_key: Option<str>,
+    data: Vec<SessionPair>,
+    flash: Vec<SessionPair>,
+    csrf_token: Option<str>,
+    created_ns: u64,
+    last_seen_ns: u64,
+    expires_ns: u64,
+}
+
+@derive(Eq)
+priv struct SessionDraft {
+    handle: u64,
+    cookie_token: Option<str>,
+    session_id: Option<str>,
+    old_id: Option<str>,
+    subject_key: Option<str>,
+    data: Vec<SessionPair>,
+    flash: Vec<SessionPair>,
+    csrf_token: Option<str>,
+    created_ns: u64,
+    last_seen_ns: u64,
+    expires_ns: u64,
+    loaded: bool,
+    created: bool,
+    dirty: bool,
+    rotated: bool,
+    revoked: bool,
+}
+
+priv struct SessionStoreState {
+    next_handle: u64,
+    entries: Vec<SessionEntry>,
+    drafts: Vec<SessionDraft>,
+}
+
+priv fn new_session_state() -> std.sync.Mutex<SessionStoreState> {
+    std.sync.Mutex.new(SessionStoreState { next_handle: 1u64, entries: [], drafts: [] })
+}
+
+// ---------------------------------------------------------------------------
+// Cookie policy helpers (shared by both session stores).
+// ---------------------------------------------------------------------------
+
+/// Parses a `SameSite` config spelling; unknown values fail closed to `Lax`.
+pub fn same_site_from_name(name: str) -> http.SameSite {
+    let lowered: str = std.text.ascii_lower_str(name.trim())
+    if lowered == "strict" {
+        http.SameSite.Strict
+    } else if lowered == "none" {
+        http.SameSite.None
+    } else {
+        http.SameSite.Lax
+    }
+}
+
+/// Whether the session cookie carries the `Secure` flag.
+pub fn session_cookie_secure(settings: SecuritySettings) -> bool {
+    settings.cookie_secure
+}
+
+/// Session cookie name: `__Host-kardio_session` when `Secure`, otherwise
+/// `kardio_session`.
+pub fn session_cookie_name(settings: SecuritySettings) -> str {
+    if session_cookie_secure(settings) {
+        let out: str = SESSION_HOST_COOKIE_PREFIX
+        out.push(SESSION_COOKIE_BASE_NAME)
+        out
+    } else {
+        SESSION_COOKIE_BASE_NAME.clone()
+    }
+}
+
+/// Cookie attributes for a committed session cookie. `SameSite=None` without
+/// `Secure` fails closed to `Lax` (RFC 6265bis §4.1.2.7).
+pub fn session_cookie_options(settings: SecuritySettings) -> http.CookieOptions {
+    let secure: bool = session_cookie_secure(settings)
+    let requested: http.SameSite = same_site_from_name(settings.cookie_same_site)
+    let site: http.SameSite = if requested is http.SameSite.None && !secure {
+        http.SameSite.Lax
+    } else {
+        requested
+    }
+    http.CookieOptions {
+        http_only: true,
+        secure,
+        same_site: site,
+        path: "/",
+        max_age: Option.None,
+    }
+}
+
+/// Cookie attributes for clearing the session cookie (`Max-Age=0`, empty
+/// value, same name/flags as the set cookie).
+pub fn session_cookie_clear_options(settings: SecuritySettings) -> http.CookieOptions {
+    let base: http.CookieOptions = session_cookie_options(settings)
+    http.CookieOptions {
+        http_only: base.http_only,
+        secure: base.secure,
+        same_site: base.same_site,
+        path: base.path,
+        max_age: Option.Some(0u64),
+    }
+}
+
+priv fn session_format_set_cookie(settings: SecuritySettings, value: str) -> Option<str> {
+    let name: str = session_cookie_name(settings)
+    let attrs: http.CookieOptions = session_cookie_options(settings)
+    http.Cookie.format(name, value, attrs)
+}
+
+priv fn session_format_clear_cookie(settings: SecuritySettings) -> Option<str> {
+    let name: str = session_cookie_name(settings)
+    let attrs: http.CookieOptions = session_cookie_clear_options(settings)
+    http.Cookie.format(name, "", attrs)
+}
+
+priv fn session_cookie_from_request(req: Request, settings: SecuritySettings) -> Option<str> {
+    let name: str = session_cookie_name(settings)
+    Request.cookie(req, name)
+}
+
+// ---------------------------------------------------------------------------
+// Service contract.
+// ---------------------------------------------------------------------------
+
+/// Shareable session storage and request-handle boundary. `Memory` is the
+/// default deterministic server-side store; `Cookie` is the explicit opt-in
+/// encrypted signed-cookie store. All operations are thread-safe (layer-local
+/// `Mutex` state) and use the injected `std.sys.Clock` for expiry/idle time.
+pub shareable service SessionStore default SessionStore.Memory {
+    /// Opens a request-scoped handle from the request's session cookie (valid
+    /// cookie attaches the existing session; missing/invalid cookie yields an
+    /// anonymous lazy handle). The exchange calls this once per request.
+    fn open_request(req: Request) -> Session
+    /// Opens a handle directly from a raw cookie value (`None` = anonymous).
+    fn open_cookie(cookie: Option<str>) -> Session
+    /// Whether `handle` attached an existing valid session from its cookie.
+    fn is_loaded(handle: Session) -> bool
+    /// Commits the draft at the response boundary and returns the `Set-Cookie`
+    /// header value to emit (`None` when untouched or unchanged); the draft is
+    /// removed.
+    fn finish(handle: Session) -> Option<str>
+    /// Discards the draft without saving (error/abort paths and CSRF failure).
+    fn close(handle: Session)
+
+    fn get(handle: Session, key: str) -> Option<str>
+    fn set(handle: Session, key: str, value: str) -> bool
+    fn delete(handle: Session, key: str) -> bool
+    fn has(handle: Session, key: str) -> bool
+    fn rotate(handle: Session) -> bool
+    fn revoke(handle: Session) -> bool
+    fn bind_subject(handle: Session, subject_key: str) -> bool
+
+    /// Ends all sessions bound to `subject_key`; returns the count of stored
+    /// sessions invalidated (for the stateless cookie store, 1 when the
+    /// subject epoch advanced).
+    fn revoke_all(subject_key: str) -> u64
+    /// Removes expired/idle sessions; returns the count removed.
+    fn cleanup_expired() -> u64
+    /// Number of unexpired active sessions stored (0 for the stateless store).
+    fn active_count() -> u64
+}
+
+// ---------------------------------------------------------------------------
+// Explicit `kardio.Session` handle methods (no ambient state).
+// ---------------------------------------------------------------------------
+
+/// Detached handle used when no request boundary opened a session (direct
+/// helper calls/tests). Every operation on it is a no-op.
+pub fn Session.empty() -> Session {
+    Session { handle: 0u64 }
+}
+
+/// Reads a session value; `None` for missing keys and anonymous sessions.
+pub fn Session.get(s: Session, key: str) -> Option<str> needs { SessionStore } {
+    SessionStore.get(s, key)
+}
+
+/// Writes a string value into the session, lazily creating the session on
+/// the first write. Returns false for invalid/oversized keys or values and
+/// when the session caps are reached.
+pub fn Session.set(s: Session, key: str, value: str) -> bool needs { SessionStore } {
+    SessionStore.set(s, key, value)
+}
+
+/// Removes `key` from the session; returns whether it was present.
+pub fn Session.delete(s: Session, key: str) -> bool needs { SessionStore } {
+    SessionStore.delete(s, key)
+}
+
+/// Whether `key` exists in the session.
+pub fn Session.has(s: Session, key: str) -> bool needs { SessionStore } {
+    SessionStore.has(s, key)
+}
+
+/// Replaces the session ID (invalidating the prior ID and cookie) and clears
+/// the CSRF token so the next `csrf_token()` issues a fresh one. Also resets
+/// the idle state. Returns false when the handle is invalid or revoked.
+pub fn Session.rotate(s: Session) -> bool needs { SessionStore } {
+    SessionStore.rotate(s)
+}
+
+/// Invalidates the session and causes the response boundary to clear the
+/// cookie. Returns false for an anonymous untouched handle.
+pub fn Session.revoke(s: Session) -> bool needs { SessionStore } {
+    SessionStore.revoke(s)
+}
+
+/// Binds the session to a subject key so `SessionStore.revoke_all(subject)`
+/// can end all sessions for that subject. Lazily creates the session.
+pub fn Session.bind_subject(s: Session, subject_key: str) -> bool needs { SessionStore } {
+    SessionStore.bind_subject(s, subject_key)
+}
+
+/// Applies the response-boundary session rule to `outcome`: commits changed
+/// state (attaching `Set-Cookie`) only for non-5xx reply outcomes (success,
+/// redirects and 4xx errors); 5xx replies and `Abort` discard the draft and
+/// never emit a cookie.
+pub fn session_apply_boundary(handle: Session, move outcome: HttpOutcome) -> HttpOutcome needs { SessionStore } {
+    match move outcome {
+        HttpOutcome.Reply(res) => {
+            if res.status >= 500u16 {
+                SessionStore.close(handle)
+                HttpOutcome.Reply(move res)
+            } else {
+                match SessionStore.finish(handle) {
+                    .Some(header) => HttpOutcome.Reply(res.with_header("Set-Cookie", header)),
+                    .None => HttpOutcome.Reply(move res),
+                }
+            }
+        },
+        HttpOutcome.Abort => {
+            SessionStore.close(handle)
+            HttpOutcome.Abort
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared helpers.
+// ---------------------------------------------------------------------------
+
+priv fn session_add_ns(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a {
+        std.u64.MAX
+    } else {
+        a + b
+    }
+}
+
+priv fn session_key_ok(key: str) -> bool {
+    key.len() > 0u64 && key.len() <= SESSION_MAX_KEY_LEN
+}
+
+priv fn session_value_ok(value: str) -> bool {
+    value.len() <= SESSION_MAX_VALUE_LEN
+}
+
+priv fn session_subject_ok(subject: str) -> bool {
+    subject.len() > 0u64 && subject.len() <= SESSION_MAX_SUBJECT_LEN
+}
+
+priv fn session_pair_index(pairs: [SessionPair], key: str) -> Option<u64> {
+    for i in 0..pairs.len() {
+        if pairs[i].key == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn session_pair_bytes(pairs: [SessionPair]) -> u64 {
+    let total: u64 = 0u64
+    for i in 0..pairs.len() {
+        total += pairs[i].key.len() + pairs[i].value.len()
+    }
+    total
+}
+
+priv fn session_entry_expired(entry: SessionEntry, now_ns: u64, idle_ns: u64) -> bool {
+    if now_ns >= entry.expires_ns {
+        return true
+    }
+    if now_ns >= entry.last_seen_ns && now_ns - entry.last_seen_ns >= idle_ns {
+        return true
+    }
+    false
+}
+
+priv fn session_draft_index(drafts: [SessionDraft], handle: Session) -> Option<u64> {
+    let wanted: u64 = session_handle_of(handle)
+    if wanted == 0u64 {
+        return .None
+    }
+    for i in 0..drafts.len() {
+        if drafts[i].handle == wanted {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn session_handle_of(s: Session) -> u64 {
+    s.handle
+}
+
+priv fn session_entry_index(entries: [SessionEntry], id: str) -> Option<u64> {
+    for i in 0..entries.len() {
+        if entries[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn session_prune_expired(entries: Vec<SessionEntry>, now_ns: u64, idle_ns: u64) -> Vec<SessionEntry> {
+    let kept: Vec<SessionEntry> = []
+    for entry in entries {
+        if !session_entry_expired(entry, now_ns, idle_ns) {
+            kept.push(entry.clone())
+        }
+    }
+    kept
+}
+
+/// Validates the shape of an opaque session token text (URL-safe base64).
+priv fn session_token_text_ok(text: str) -> bool {
+    if text.len() == 0u64 || text.len() > SESSION_MAX_SIGNED_LEN {
+        return false
+    }
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        let ok: bool = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '-' || b == '_'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic in-memory server-side session store.
+// ---------------------------------------------------------------------------
+
+priv fn memory_new_draft(handle: u64, cookie: Option<str>) -> SessionDraft {
+    SessionDraft {
+        handle,
+        cookie_token: cookie.clone(),
+        session_id: Option.None,
+        old_id: Option.None,
+        subject_key: Option.None,
+        data: [],
+        flash: [],
+        csrf_token: Option.None,
+        created_ns: 0u64,
+        last_seen_ns: 0u64,
+        expires_ns: 0u64,
+        loaded: false,
+        created: false,
+        dirty: false,
+        rotated: false,
+        revoked: false,
+    }
+}
+
+priv fn memory_sign_id(key_id: str, sid: str) -> Option<str> needs { Crypto } {
+    let tag: Vec<u8> = try {
+        Crypto.hmac_sign(key_id, std.bytes.of_str(sid))?
+    } catch {
+        CryptoError { .. } => return .None,
+    }
+    let out: str = sid.clone()
+    out.push(".")
+    out.push(std.enc.base64_str(tag, .UrlNoPad))
+    .Some(out)
+}
+
+priv fn memory_verify_id(key_id: str, token: str) -> Option<str> needs { Crypto } {
+    if token.len() == 0u64 || token.len() > SESSION_MAX_SIGNED_LEN {
+        return .None
+    }
+    let dot: u64 = try {
+        token.find(".")?
+    } catch {
+        std.NotFound { .. } => return .None,
+    }
+    if dot == 0u64 || dot + 1u64 >= token.len() || dot > SESSION_MAX_SIGNED_LEN {
+        return .None
+    }
+    let sid: str = token[0..dot].trim().clone()
+    let tag_text: str = token[dot + 1u64..].trim().clone()
+    if !session_token_text_ok(sid) || tag_text.len() > 64u64 || tag_text.len() == 0u64 {
+        return .None
+    }
+    let tag: Vec<u8> = try {
+        std.enc.base64_decode_vec_with(std.bytes.of_str(tag_text), .UrlNoPad, .Strict)?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    if tag.len() != 32u64 {
+        return .None
+    }
+    if Crypto.hmac_verify(key_id, std.bytes.of_str(sid), tag) {
+        .Some(sid)
+    } else {
+        .None
+    }
+}
+
+priv fn memory_open_draft(
+    state: std.sync.Mutex<SessionStoreState>,
+    cookie: Option<str>,
+    now_ns: u64,
+    idle_ns: u64,
+    key_id_opt: Option<str>,
+) -> Session needs { Crypto } {
+    let handle: u64 = state.with { mut s =>
+        let had_expired: Vec<SessionEntry> = session_prune_expired(std.mem.take(mut s.entries), now_ns, idle_ns)
+        s.entries = move had_expired
+        let idx_opt: Option<u64> = .None
+        match cookie {
+            .Some(token) => {
+                match key_id_opt {
+                    .Some(key_id) => {
+                        match memory_verify_id(key_id, token.clone()) {
+                            .Some(sid) => {
+                                idx_opt = session_entry_index(s.entries, sid)
+                            },
+                            .None => (),
+                        }
+                    },
+                    .None => (),
+                }
+            },
+            .None => (),
+        }
+        if s.drafts.len() >= SESSION_MAX_DRAFTS {
+            return 0u64
+        }
+        let handle: u64 = s.next_handle
+        s.next_handle += 1u64
+        let draft: SessionDraft = memory_new_draft(handle, cookie.clone())
+        match idx_opt {
+            .Some(idx) => {
+                let entry: SessionEntry = s.entries[idx].clone()
+                s.entries[idx].last_seen_ns = now_ns
+                let loaded: SessionDraft = SessionDraft {
+                    handle,
+                    cookie_token: cookie.clone(),
+                    session_id: Option.Some(entry.id),
+                    old_id: Option.None,
+                    subject_key: entry.subject_key,
+                    data: entry.data,
+                    flash: entry.flash,
+                    csrf_token: entry.csrf_token,
+                    created_ns: entry.created_ns,
+                    last_seen_ns: now_ns,
+                    expires_ns: entry.expires_ns,
+                    loaded: true,
+                    created: false,
+                    dirty: false,
+                    rotated: false,
+                    revoked: false,
+                }
+                s.drafts.push(loaded)
+            },
+            .None => {
+                s.drafts.push(draft)
+            },
+        }
+        handle
+    }
+    Session { handle }
+}
+
+priv fn memory_ensure_session_id(mut draft: SessionDraft, now_ns: u64) -> bool needs { Crypto } {
+    if draft.created || draft.loaded {
+        return draft.session_id is Option.Some(_)
+    }
+    let sid_opt: Option<str> = try {
+        Option.Some(Crypto.random_token(SESSION_MIN_ID_BYTES)?)
+    } catch {
+        CryptoError { .. } => Option.None,
+    }
+    match sid_opt {
+        .Some(sid) => {
+            draft.created = true
+            draft.session_id = Option.Some(sid)
+            draft.created_ns = now_ns
+            draft.last_seen_ns = now_ns
+            draft.expires_ns = session_add_ns(now_ns, SESSION_DEFAULT_TTL_NS)
+            true
+        },
+        .None => false,
+    }
+}
+
+priv fn memory_set(
+    state: std.sync.Mutex<SessionStoreState>,
+    handle: Session,
+    key: str,
+    value: str,
+    now_ns: u64,
+    idle_ns: u64,
+) -> bool needs { Crypto } {
+    if !session_key_ok(key) || !session_value_ok(value) {
+        return false
+    }
+    let created_fresh: bool = false
+    let ok: bool = state.with { mut s =>
+        let idx_opt: Option<u64> = session_draft_index(s.drafts, handle)
+        match idx_opt {
+            .Some(idx) => {
+                let was_fresh: bool = !s.drafts[idx].loaded && !s.drafts[idx].created
+                let current_total: u64 = session_pair_bytes(s.drafts[idx].data)
+                    + session_pair_bytes(s.drafts[idx].flash)
+                let existing: Option<u64> = session_pair_index(s.drafts[idx].data, key)
+                let new_total: u64 = match existing {
+                    .Some(p) => current_total
+                        - s.drafts[idx].data[p].key.len()
+                        - s.drafts[idx].data[p].value.len()
+                        + key.len() + value.len(),
+                    .None => current_total + key.len() + value.len(),
+                }
+                if new_total > SESSION_MAX_TOTAL_BYTES {
+                    return false
+                }
+                if existing is Option.None && s.drafts[idx].data.len() >= SESSION_MAX_ENTRIES {
+                    return false
+                }
+                if was_fresh {
+                    let pruned: Vec<SessionEntry> = session_prune_expired(
+                        std.mem.take(mut s.entries), now_ns, idle_ns)
+                    s.entries = move pruned
+                    if s.entries.len() >= SESSION_MAX_STORED {
+                        return false
+                    }
+                    if !memory_ensure_session_id(mut s.drafts[idx], now_ns) {
+                        return false
+                    }
+                    created_fresh = true
+                }
+                match existing {
+                    .Some(p) => {
+                        s.drafts[idx].data[p].value = value.clone()
+                    },
+                    .None => {
+                        s.drafts[idx].data.push(SessionPair { key: key.clone(), value: value.clone() })
+                    },
+                }
+                s.drafts[idx].dirty = true
+                s.drafts[idx].last_seen_ns = now_ns
+                true
+            },
+            .None => false,
+        }
+    }
+    let _ = created_fresh
+    ok
+}
+
+priv fn memory_get(state: std.sync.Mutex<SessionStoreState>, handle: Session, key: str) -> Option<str> {
+    state.with { s =>
+        match session_draft_index(s.drafts, handle) {
+            .Some(idx) => match session_pair_index(s.drafts[idx].data, key) {
+                .Some(p) => Option.Some(s.drafts[idx].data[p].value.clone()),
+                .None => Option.None,
+            },
+            .None => Option.None,
+        }
+    }
+}
+
+priv fn memory_has(state: std.sync.Mutex<SessionStoreState>, handle: Session, key: str) -> bool {
+    state.with { s =>
+        match session_draft_index(s.drafts, handle) {
+            .Some(idx) => session_pair_index(s.drafts[idx].data, key) is Option.Some(_),
+            .None => false,
+        }
+    }
+}
+
+priv fn memory_delete(
+    state: std.sync.Mutex<SessionStoreState>,
+    handle: Session,
+    key: str,
+    now_ns: u64,
+) -> bool {
+    let _ = now_ns
+    state.with { mut s =>
+        match session_draft_index(s.drafts, handle) {
+            .Some(idx) => match session_pair_index(s.drafts[idx].data, key) {
+                .Some(p) => {
+                    let removed: Option<SessionPair> = try {
+                        Option.Some(s.drafts[idx].data.remove(p)?)
+                    } catch {
+                        std.NotFound { .. } => Option.None,
+                    }
+                    match removed {
+                        .Some(_) => {
+                            s.drafts[idx].dirty = true
+                            true
+                        },
+                        .None => false,
+                    }
+                },
+                .None => false,
+            },
+            .None => false,
+        }
+    }
+}
+
+priv fn memory_rotate(
+    state: std.sync.Mutex<SessionStoreState>,
+    handle: Session,
+    now_ns: u64,
+) -> bool needs { Crypto } {
+    let new_sid_opt: Option<str> = try {
+        Option.Some(Crypto.random_token(SESSION_MIN_ID_BYTES)?)
+    } catch {
+        CryptoError { .. } => Option.None,
+    }
+    let new_sid: str = match new_sid_opt {
+        .Some(s) => s,
+        .None => return false,
+    }
+    state.with { mut s =>
+        match session_draft_index(s.drafts, handle) {
+            .Some(idx) => {
+                if s.drafts[idx].revoked {
+                    return false
+                }
+                if !s.drafts[idx].loaded && !s.drafts[idx].created {
+                    s.drafts[idx].created = true
+                    s.drafts[idx].created_ns = now_ns
+                    s.drafts[idx].expires_ns = session_add_ns(now_ns, SESSION_DEFAULT_TTL_NS)
+                }
+                let old_opt: Option<str> = s.drafts[idx].session_id.clone()
+                match old_opt {
+                    .Some(old) => {
+                        s.drafts[idx].old_id = Option.Some(old)
+                    },
+                    .None => (),
+                }
+                s.drafts[idx].session_id = Option.Some(new_sid.clone())
+                s.drafts[idx].last_seen_ns = now_ns
+                s.drafts[idx].rotated = true
+                s.drafts[idx].dirty = true
+                s.drafts[idx].csrf_token = Option.None
+                true
+            },
+            .None => false,
+        }
+    }
+}
+
+priv fn memory_revoke(state: std.sync.Mutex<SessionStoreState>, handle: Session) -> bool {
+    state.with { mut s =>
+        match session_draft_index(s.drafts, handle) {
+            .Some(idx) => {
+                if !s.drafts[idx].loaded && !s.drafts[idx].created {
+                    return false
+                }
+                s.drafts[idx].revoked = true
+                s.drafts[idx].dirty = true
+                true
+            },
+            .None => false,
+        }
+    }
+}
+
+priv fn memory_bind_subject(
+    state: std.sync.Mutex<SessionStoreState>,
+    handle: Session,
+    subject: str,
+    now_ns: u64,
+    idle_ns: u64,
+) -> bool needs { Crypto } {
+    if !session_subject_ok(subject) {
+        return false
+    }
+    state.with { mut s =>
+        match session_draft_index(s.drafts, handle) {
+            .Some(idx) => {
+                if !s.drafts[idx].loaded && !s.drafts[idx].created {
+                    let pruned: Vec<SessionEntry> = session_prune_expired(
+                        std.mem.take(mut s.entries), now_ns, idle_ns)
+                    s.entries = move pruned
+                    if s.entries.len() >= SESSION_MAX_STORED {
+                        return false
+                    }
+                    if !memory_ensure_session_id(mut s.drafts[idx], now_ns) {
+                        return false
+                    }
+                }
+                s.drafts[idx].subject_key = Option.Some(subject.clone())
+                s.drafts[idx].dirty = true
+                s.drafts[idx].last_seen_ns = now_ns
+                true
+            },
+            .None => false,
+        }
+    }
+}
+
+priv fn memory_take_draft(state: std.sync.Mutex<SessionStoreState>, handle: Session) -> Option<SessionDraft> {
+    state.with { mut s =>
+        match session_draft_index(s.drafts, handle) {
+            .Some(idx) => try {
+                Option.Some(s.drafts.remove(idx)?)
+            } catch {
+                std.NotFound { .. } => Option.None,
+            },
+            .None => Option.None,
+        }
+    }
+}
+
+priv fn memory_finish(
+    state: std.sync.Mutex<SessionStoreState>,
+    settings: SecuritySettings,
+    handle: Session,
+    now_ns: u64,
+    idle_ns: u64,
+    key_id_opt: Option<str>,
+) -> Option<str> needs { Crypto } {
+    let draft_opt: Option<SessionDraft> = memory_take_draft(state, handle)
+    let draft: SessionDraft = match draft_opt {
+        .Some(d) => d,
+        .None => return Option.None,
+    }
+    if draft.revoked {
+        state.with { mut s =>
+            match draft.session_id {
+                .Some(sid) => match session_entry_index(s.entries, sid) {
+                    .Some(idx) => {
+                        let removed: Option<SessionEntry> = try {
+                            Option.Some(s.entries.remove(idx)?)
+                        } catch {
+                            std.NotFound { .. } => Option.None,
+                        }
+                        let _ = removed
+                    },
+                    .None => (),
+                },
+                .None => (),
+            }
+        }
+        if draft.loaded || draft.created || draft.cookie_token is Option.Some(_) {
+            return session_format_clear_cookie(settings)
+        }
+        return Option.None
+    }
+    if !draft.dirty && !draft.rotated {
+        return Option.None
+    }
+    if draft.expires_ns == 0u64 {
+        return Option.None
+    }
+    let sid_opt: Option<str> = draft.session_id.clone()
+    let sid: str = match sid_opt {
+        .Some(id) => id,
+        .None => return Option.None,
+    }
+    let stored_ok: bool = state.with { mut s =>
+        let pruned: Vec<SessionEntry> = session_prune_expired(
+            std.mem.take(mut s.entries), now_ns, idle_ns)
+        s.entries = move pruned
+        match draft.old_id {
+            .Some(old) => match session_entry_index(s.entries, old) {
+                .Some(idx) => {
+                    let removed: Option<SessionEntry> = try {
+                        Option.Some(s.entries.remove(idx)?)
+                    } catch {
+                        std.NotFound { .. } => Option.None,
+                    }
+                    let _ = removed
+                },
+                .None => (),
+            },
+            .None => (),
+        }
+        if draft.loaded && !draft.rotated {
+            match session_entry_index(s.entries, sid.clone()) {
+                .Some(idx) => {
+                    s.entries[idx] = SessionEntry {
+                        id: sid.clone(),
+                        subject_key: draft.subject_key.clone(),
+                        data: draft.data.clone(),
+                        flash: draft.flash.clone(),
+                        csrf_token: draft.csrf_token.clone(),
+                        created_ns: draft.created_ns,
+                        last_seen_ns: now_ns,
+                        expires_ns: draft.expires_ns,
+                    }
+                    return true
+                },
+                .None => return false,
+            }
+        }
+        match session_entry_index(s.entries, sid.clone()) {
+            .Some(idx) => {
+                s.entries[idx] = SessionEntry {
+                    id: sid.clone(),
+                    subject_key: draft.subject_key.clone(),
+                    data: draft.data.clone(),
+                    flash: draft.flash.clone(),
+                    csrf_token: draft.csrf_token.clone(),
+                    created_ns: draft.created_ns,
+                    last_seen_ns: now_ns,
+                    expires_ns: draft.expires_ns,
+                }
+                true
+            },
+            .None => {
+                if s.entries.len() >= SESSION_MAX_STORED {
+                    return false
+                }
+                s.entries.push(SessionEntry {
+                    id: sid.clone(),
+                    subject_key: draft.subject_key.clone(),
+                    data: draft.data.clone(),
+                    flash: draft.flash.clone(),
+                    csrf_token: draft.csrf_token.clone(),
+                    created_ns: draft.created_ns,
+                    last_seen_ns: now_ns,
+                    expires_ns: draft.expires_ns,
+                })
+                true
+            },
+        }
+    }
+    if !stored_ok {
+        return Option.None
+    }
+    let key_id: str = match key_id_opt {
+        .Some(k) => k,
+        .None => return Option.None,
+    }
+    match memory_sign_id(key_id, sid) {
+        .Some(signed) => session_format_set_cookie(settings, signed),
+        .None => Option.None,
+    }
+}
+
+priv fn memory_cleanup_expired(
+    state: std.sync.Mutex<SessionStoreState>,
+    now_ns: u64,
+    idle_ns: u64,
+) -> u64 {
+    state.with { mut s =>
+        let before: u64 = s.entries.len()
+        let kept: Vec<SessionEntry> = session_prune_expired(std.mem.take(mut s.entries), now_ns, idle_ns)
+        s.entries = move kept
+        before - s.entries.len()
+    }
+}
+
+priv fn memory_active_count(
+    state: std.sync.Mutex<SessionStoreState>,
+    now_ns: u64,
+    idle_ns: u64,
+) -> u64 {
+    state.with { s =>
+        let count: u64 = 0u64
+        for i in 0..s.entries.len() {
+            if !session_entry_expired(s.entries[i], now_ns, idle_ns) {
+                count += 1u64
+            }
+        }
+        count
+    }
+}
+
+priv fn memory_revoke_all(
+    state: std.sync.Mutex<SessionStoreState>,
+    subject: str,
+) -> u64 {
+    if !session_subject_ok(subject) {
+        return 0u64
+    }
+    state.with { mut s =>
+        let removed: u64 = 0u64
+        let i: u64 = s.entries.len()
+        while i > 0u64 {
+            i -= 1u64
+            let matches: bool = match s.entries[i].subject_key {
+                .Some(k) => k == subject,
+                .None => false,
+            }
+            if matches {
+                let gone: Option<SessionEntry> = try {
+                    Option.Some(s.entries.remove(i)?)
+                } catch {
+                    std.NotFound { .. } => Option.None,
+                }
+                match gone {
+                    .Some(_) => removed += 1u64,
+                    .None => (),
+                }
+            }
+        }
+        let d: u64 = s.drafts.len()
+        let di: u64 = d
+        while di > 0u64 {
+            di -= 1u64
+            let matches: bool = match s.drafts[di].subject_key {
+                .Some(k) => k == subject,
+                .None => false,
+            }
+            if matches {
+                let gone: Option<SessionDraft> = try {
+                    Option.Some(s.drafts.remove(di)?)
+                } catch {
+                    std.NotFound { .. } => Option.None,
+                }
+                let _ = gone
+            }
+        }
+        removed
+    }
+}
+
+priv fn memory_close(state: std.sync.Mutex<SessionStoreState>, handle: Session) {
+    state.with { mut s =>
+        match session_draft_index(s.drafts, handle) {
+            .Some(idx) => {
+                let gone: Option<SessionDraft> = try {
+                    Option.Some(s.drafts.remove(idx)?)
+                } catch {
+                    std.NotFound { .. } => Option.None,
+                }
+                let _ = gone
+            },
+            .None => (),
+        }
+    }
+}
+
+/// Deterministic in-memory server-side `SessionStore` layer. State lives in
+/// layer-local `Mutex` storage: sessions keyed by signed opaque CSPRNG IDs,
+/// expiry/idle timestamps from the injected `std.sys.Clock`, integrity via
+/// `kardio.Crypto` HMAC and cookie flags from `kardio.Security`. A fresh
+/// `provide` starts with empty state.
+pub layer SessionStore.Memory: SessionStore needs { std.sys.Clock, Crypto, Security } {
+    let state: std.sync.Mutex<SessionStoreState> = new_session_state()
+
+    fn open_request(req: Request) -> Session {
+        let settings: SecuritySettings = Security.settings()
+        let cookie: Option<str> = session_cookie_from_request(req, settings)
+        let now_ns: u64 = std.sys.Clock.now()
+        let key_id_opt: Option<str> = Crypto.active_key_id()
+        memory_open_draft(state, cookie, now_ns, SESSION_DEFAULT_IDLE_NS, key_id_opt)
+    }
+
+    fn open_cookie(cookie: Option<str>) -> Session {
+        let now_ns: u64 = std.sys.Clock.now()
+        let key_id_opt: Option<str> = Crypto.active_key_id()
+        memory_open_draft(state, cookie, now_ns, SESSION_DEFAULT_IDLE_NS, key_id_opt)
+    }
+
+    fn is_loaded(handle: Session) -> bool {
+        state.with { s =>
+            match session_draft_index(s.drafts, handle) {
+                .Some(idx) => s.drafts[idx].loaded,
+                .None => false,
+            }
+        }
+    }
+
+    fn finish(handle: Session) -> Option<str> {
+        let settings: SecuritySettings = Security.settings()
+        let now_ns: u64 = std.sys.Clock.now()
+        let key_id_opt: Option<str> = Crypto.active_key_id()
+        memory_finish(state, settings, handle, now_ns, SESSION_DEFAULT_IDLE_NS, key_id_opt)
+    }
+
+    fn close(handle: Session) {
+        memory_close(state, handle)
+    }
+
+    fn get(handle: Session, key: str) -> Option<str> {
+        memory_get(state, handle, key)
+    }
+
+    fn set(handle: Session, key: str, value: str) -> bool {
+        let now_ns: u64 = std.sys.Clock.now()
+        memory_set(state, handle, key, value, now_ns, SESSION_DEFAULT_IDLE_NS)
+    }
+
+    fn delete(handle: Session, key: str) -> bool {
+        let now_ns: u64 = std.sys.Clock.now()
+        memory_delete(state, handle, key, now_ns)
+    }
+
+    fn has(handle: Session, key: str) -> bool {
+        memory_has(state, handle, key)
+    }
+
+    fn rotate(handle: Session) -> bool {
+        let now_ns: u64 = std.sys.Clock.now()
+        memory_rotate(state, handle, now_ns)
+    }
+
+    fn revoke(handle: Session) -> bool {
+        memory_revoke(state, handle)
+    }
+
+    fn bind_subject(handle: Session, subject_key: str) -> bool {
+        let now_ns: u64 = std.sys.Clock.now()
+        memory_bind_subject(state, handle, subject_key, now_ns, SESSION_DEFAULT_IDLE_NS)
+    }
+
+    fn revoke_all(subject_key: str) -> u64 {
+        memory_revoke_all(state, subject_key)
+    }
+
+    fn cleanup_expired() -> u64 {
+        let now_ns: u64 = std.sys.Clock.now()
+        memory_cleanup_expired(state, now_ns, SESSION_DEFAULT_IDLE_NS)
+    }
+
+    fn active_count() -> u64 {
+        let now_ns: u64 = std.sys.Clock.now()
+        memory_active_count(state, now_ns, SESSION_DEFAULT_IDLE_NS)
+    }
+}
