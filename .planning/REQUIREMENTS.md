@@ -74,13 +74,13 @@ The ideology in `PROJECT.md`, as testable requirements. Research: `docs/research
 ### HTTP & Routing
 
 - [ ] **HTTP-01**: `kardio.Http` is the default server layer over Blood's `pkg/http`, binding `127.0.0.1` or a Unix socket by default; `kardio.Http.Memory` exercises the same routes in memory with no Docker, ports, or network
-- [ ] **HTTP-02**: `app/routes.blood` is the only route table for HTTP routes, middleware, and channels; `kardio check` rejects duplicate routes, unreferenced actions, handlers without routes, and routes pointing at undeclared actions
+- [x] **HTTP-02**: `app/routes.blood` is the only route table for HTTP routes, middleware, and channels; `kardio check` rejects duplicate routes, unreferenced actions, handlers without routes, and routes pointing at undeclared actions
 - [x] **HTTP-03**: `kardio check` lowers the route table into plain compile-time dispatch tables with no runtime route parser; headers, path params, and body slices reach handlers as borrowed `view str` / `view [u8]` without extra allocation
 - [x] **HTTP-04**: Handlers accept typed request bodies via `kardio.Json<T>` and return 201 responses via `kardio.Created<T>`; decode failures go through the validation boundary returning `kardio.ValidationError` instead of trapping
-- [ ] **HTTP-05**: Middleware is declared in `app/routes.blood` around route groups and applies to the group's routes, never ad hoc inside handlers
+- [x] **HTTP-05**: Middleware is declared in `app/routes.blood` around route groups and applies to the group's routes, never ad hoc inside handlers
 - [x] **HTTP-06**: HTTP requests execute in structured scopes; dropping the client connection cancels the request scope and its child tasks, including in-flight `needs` calls
 - [ ] **HTTP-07**: The default `kardio.Http` runtime runs one process with sharded non-blocking `pkg/http` reactors (SO_REUSEPORT) and a bounded `std.tasks.PoolTasks` worker pool configured by `[server] workers` (`auto` = logical cores), `max_conns`, `max_in_flight`, and `drain_ms`; the generated app starts it with no user bootstrap code, handlers stay synchronous `needs`/`fails` functions in request scopes, overload returns `503` with `Retry-After`, SIGTERM/SIGINT drains in-flight work within `drain_ms`, and the same routes run in memory through `kardio.Http.Memory`
-- [ ] **HTTP-08**: Every service reachable from a handler executed on a worker thread is a `shareable service` with thread-safe state; `kardio.Db`, `kardio.Queue`, and `kardio.Hub` (including `Db.Memory`, `Queue.Inline`, `Hub.Memory`) are shareable by contract, `kardio check` rejects non-shareable worker-reachable effects, and non-shareable `std.sys.Env`/`sql.Db` are not exposed in handler `needs` (environment is read at startup into layer state; SQL layers own shareable pool wrappers)
+- [x] **HTTP-08**: Every service reachable from a handler executed on a worker thread is a `shareable service` with thread-safe state; `kardio.Db`, `kardio.Queue`, and `kardio.Hub` (including `Db.Memory`, `Queue.Inline`, `Hub.Memory`) are shareable by contract, `kardio check` rejects non-shareable worker-reachable effects, and non-shareable `std.sys.Env`/`sql.Db` are not exposed in handler `needs` (environment is read at startup into layer state; SQL layers own shareable pool wrappers)
 - [x] **HTTP-09**: Sessions, flash, and CSRF are explicit request primitives (no ambient globals): server/cookie session stores with rotation on login/privilege change, revocation/sign-out-everywhere, secure cookie flags (`HttpOnly`, `Secure`, `SameSite`), and CSRF verification by token plus `Origin`/`Sec-Fetch-Site` checks; tests use fixed clock/layers
 - [ ] **HTTP-10**: HTTP robustness defaults protect every app out of the box: max header/request-line sizes, body caps with Buffer/Spool/Pipe/Worker plans and temp-file cleanup, idle/write timeouts, compression and inflate-ratio limits, HTTP/2 stream caps, WebSocket frame/message limits, and slow-client protection
 - [x] **HTTP-11**: Handler `fails` map deterministically to HTTP statuses and RFC 9457/problem+json bodies (plus HTML error pages in fullstack mode); content negotiation supports JSON/HTML/Markdown for typed structures with stable error codes and no stack traces in production
@@ -160,7 +160,7 @@ The ideology in `PROJECT.md`, as testable requirements. Research: `docs/research
 - [x] **OBS-01**: Structured logging/event contract (`kardio.Telemetry` core) with request/trace IDs, redaction of secrets/cookies, typed spans/counters, and JSON/pretty sinks; no secret values in errors/logs
 - [ ] **OBS-02**: Optional OTel-compatible export (OTLP) and trace propagation across HTTP requests, jobs, mail, and hub events; semantic metric names (e.g. `http.server.request.duration`), with no mandatory OTel dependency
 - [ ] **OBS-03**: Development observability panel (`kardio.Debug` ring buffer + admin cards) shows recent requests, exceptions, job/mail failures, hub metrics, and slow queries with redaction; production defaults stay off unless configured
-- [ ] **HEALTH-01**: `kardio.Http` exposes `/health/live` (no dependencies) and `/health/ready` (200/503, `no-store`, protected details) and readiness turns false while draining; both work in memory tests
+- [x] **HEALTH-01**: `kardio.Http` exposes `/health/live` (no dependencies) and `/health/ready` (200/503, `no-store`, protected details) and readiness turns false while draining; both work in memory tests
 - [ ] **HEALTH-02**: `kardio doctor [--environment|--profile]` validates config/profile merge, DB/migrations, storage/mail/queue/hub connectivity, asset manifest, and deploy preflight; exits non-zero on production blockers with stable JSON diagnostics
 - [ ] **OBS-04**: `/metrics` and `/info` listen on a private address; a log level changed at run time returns to normal by itself
 - [ ] **OBS-05**: Production errors are grouped, redacted and sent by mail or through an optional package
@@ -370,13 +370,13 @@ Which phases cover which requirements. Updated during roadmap creation.
 | TLS-01 | Phase 1 | Complete |
 | TEST-01 | Phase 1 | Complete |
 | HTTP-01 | Phase 2 | Pending |
-| HTTP-02 | Phase 2 | Pending |
+| HTTP-02 | Phase 2 | Complete |
 | HTTP-03 | Phase 2 | Complete |
 | HTTP-04 | Phase 2 | Complete |
-| HTTP-05 | Phase 2 | Pending |
+| HTTP-05 | Phase 2 | Complete |
 | HTTP-06 | Phase 2 | Complete |
 | HTTP-07 | Phase 2 | Pending |
-| HTTP-08 | Phase 2 | Pending |
+| HTTP-08 | Phase 2 | Complete |
 | HTTP-09 | Phase 2 | Complete |
 | HTTP-10 | Phase 2 | Pending |
 | HTTP-11 | Phase 2 | Complete |
@@ -424,7 +424,7 @@ Which phases cover which requirements. Updated during roadmap creation.
 | OBS-01 | Phase 2 | Complete |
 | OBS-02 | Phase 7 | Pending |
 | OBS-03 | Phase 10 | Pending |
-| HEALTH-01 | Phase 2 | Pending |
+| HEALTH-01 | Phase 2 | Complete |
 | HEALTH-02 | Phase 7 | Pending |
 | WEB-01 | Phase 5 | Pending |
 | WEB-02 | Phase 5 | Pending |

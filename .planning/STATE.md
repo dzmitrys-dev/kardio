@@ -4,16 +4,16 @@ milestone: v0.4.1
 current_phase: 02
 current_phase_name: HTTP, Routing, and Channels
 status: executing
-stopped_at: Completed 02-16-PLAN.md
-last_updated: "2026-12-27T12:38:16.008Z"
+stopped_at: Completed 02-17-PLAN.md
+last_updated: "2026-12-27T12:58:47.241Z"
 last_activity: 2026-12-27
 last_activity_desc: Phase 02 execution started
-state_head: e1be054ad478b12bd40cb66a37275fa5ce9c4a87
+state_head: 08c209600c07e9937dbbba46b4deb61cf2545a38
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 27
-  completed_plans: 23
+  completed_plans: 24
 ---
 
 # Project State
@@ -28,7 +28,7 @@ See: .planning/PROJECT.md (updated 2026-12-26)
 ## Current Position
 
 Phase: 02 (HTTP, Routing, and Channels) — EXECUTING
-Plan: 17 of 20
+Plan: 18 of 20
 Status: Ready to execute
 Last activity: 2026-12-27 — Phase 02 execution started
 
@@ -73,6 +73,7 @@ Progress: [█░░░░░░░░░] 6%
 | Phase 02 P15 | 25min | 3 tasks | 28 files |
 | Phase 02 P14 | 13min | 3 tasks | 23 files |
 | Phase 02 P16 | 26min | 3 tasks | 24 files |
+| Phase 02 P17 | 19min | 3 tasks | 16 files |
 
 ## Accumulated Context
 
@@ -142,6 +143,9 @@ Recent decisions affecting current work:
 - [Phase 02]: RealtimeRuntime is a shareable registry with Memory and Poll-driven Live layers; per-connection scopes use RequestKey.for_connection and per-job byte/limit caps outside request workers
 - [Phase 02]: Generated channel lifecycle adapters decode/encode typed events, map declared fails to 1008/4400/1011 close codes, emit typed error events, and keep direct replies distinct from explicit Hub broadcasts
 - [Phase 02]: Drain uses RuntimeDrainHooks for SSE and realtime: sends kardio.server_draining/reconnect, rejects upgrades, force-closes at drain_ms with 1012; TLS direct-dev WebSockets unsupported and TLS terminates at proxy
+- [Phase 02]: Built-in health routes are part of ProjectGraph.routes (builtin=true, route_kind=reply, file=kardio) sorted by (path, method, handler); routes --json exposes builtin/route_kind/limits/channel lifecycle metadata while map --json stays strict schema v1.
+- [Phase 02]: Phase 2 diagnostics use stable codes/contracts with verified patches (health line removal, sql.Db -> kardio.Db, legacy arrow rewrite, empty secret-ref removal) and normal check rejects literal/invalid secret_refs with redacted messages.
+- [Phase 02]: Worker-reachable needs accept known kardio/std shareable services, app shareable services and plain app services with Mutex/Shared/Atomic/Channel/Semaphore layer state; Env/Process/sql.Db/unknown/non-shareable are rejected.
 
 ### Roadmap Evolution
 
@@ -173,8 +177,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-27T12:38:15.908Z
-Stopped at: Completed 02-16-PLAN.md
+Last session: 2026-12-27T12:58:47.129Z
+Stopped at: Completed 02-17-PLAN.md
 Resume file: None
 
 ## Rebuild Log
