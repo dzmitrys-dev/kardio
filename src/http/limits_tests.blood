@@ -226,7 +226,7 @@ test "effective config validates crypto limits workers and zero semantics" {
     assert eff.zero_flags.contains("ws_max_frame_bytes")
     assert !eff.zero_flags.contains("max_head")
     let hc: http.Config = to_http_config(eff.limits)
-    assert hc.max_body == 0u64
+    assert hc.max_body == std.u64.MAX
     assert zero_limit_flags(ServerLimits {}).is_empty()
     assert zero_limit_flags(ServerLimits { idle_ms: 0u64, h2_max_streams: 0u64 }) == ["idle_ms", "h2_max_streams"]
 }
@@ -380,11 +380,17 @@ test "route limits merge validates body plans and selects threshold boundaries" 
     assert other_route.write_ms == Option.Some(2000u64)
 
     // Mapping to pkg/http RoutePolicy preserves the selected plan and cap.
-    let policy: http.RoutePolicy = route_policy_for(merged)
+    let policy: http.RoutePolicy = match route_policy_for(merged) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; http.RoutePolicy { route_kind: http.RouteKind.Reply, max_body: Option.None, body_plan: http.BodyPlan.Pipe } }
+    }
     assert policy.max_body == Option.Some(2048u64)
     assert policy.body_plan == http.BodyPlan.Worker { max_bytes: Option.Some(2048u64) }
-    let spool_policy: http.RoutePolicy = route_policy_for(buffer_override)
-    assert spool_policy.body_plan == http.BodyPlan.Buffer { max_bytes: Option.Some(4096u64) }
+    let spool_policy: http.RoutePolicy = match route_policy_for(buffer_override) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; http.RoutePolicy { route_kind: http.RouteKind.Reply, max_body: Option.None, body_plan: http.BodyPlan.Pipe } }
+    }
+    assert spool_policy.body_plan == http.BodyPlan.Buffer { max_bytes: Option.Some(100u64) }
 }
 
 test "server limits map to pkg http config structs and slow client settings" {
@@ -473,11 +479,186 @@ test "server limits map to pkg http config structs and slow client settings" {
     assert cl.max_output_bytes == 4567u64
     assert compression_limits(default_server_limits()).max_ratio == 100u64
 
-    // Zero passes through untouched on the wire config (never a hidden default).
+    // Zero caps translate to the unbounded sentinel on the wire config (never
+    // a hidden default, never literal reject-all 0). Zero timeouts stay literal
+    // here: config parse rejects them by name (Task 2 disposition).
     let z: http.Config = to_http_config(ServerLimits { max_body: 0u64, idle_ms: 0u64, write_ms: 0u64 })
-    assert z.max_body == 0u64
+    assert z.max_body == std.u64.MAX
     assert z.idle_ms == 0u64
     assert z.write_ms == 0u64
+}
+
+priv fn lt_policy_or_empty(result: Result<http.RoutePolicy, LimitError>) -> http.RoutePolicy {
+    match result {
+        .Ok(v) => v,
+        .Err(_) => http.RoutePolicy { route_kind: http.RouteKind.Reply, max_body: Option.None, body_plan: http.BodyPlan.Pipe },
+    }
+}
+
+priv fn lt_effective(max_body: u64, buffer_bytes: u64, spool_bytes: u64, plan: Option<str>) -> EffectiveRouteLimits {
+    EffectiveRouteLimits {
+        max_body,
+        max_chunked_wire: 0u64,
+        body_buffer_bytes: buffer_bytes,
+        body_spool_bytes: spool_bytes,
+        body_plan: plan.clone(),
+        read_progress_ms: 0u64,
+        write_ms: 0u64,
+    }
+}
+
+test "zero limits table translated unbounded disabled or rejected at every mapping layer" {
+    let zero: ServerLimits = ServerLimits {
+        max_head: 0u64,
+        max_headers: 0u64,
+        max_body: 0u64,
+        max_chunked_wire: 0u64,
+        idle_ms: 0u64,
+        read_progress_ms: 0u64,
+        write_ms: 0u64,
+        linger_ms: 0u64,
+        body_buffer_bytes: 0u64,
+        body_spool_bytes: 0u64,
+        compress_max_ratio: 0u64,
+        ws_max_frame_bytes: 0u64,
+        ws_max_message_bytes: 0u64,
+        ws_max_queue_bytes: 0u64,
+        sse_max_queue_bytes: 0u64,
+        sse_heartbeat_ms: 0u64,
+        h2_max_streams: 0u64,
+        h2_max_body: 0u64,
+        h2_max_buffered: 0u64,
+    }
+    assert zero_limit_flags(zero) == [
+        "max_head", "max_headers", "max_body", "max_chunked_wire", "idle_ms",
+        "read_progress_ms", "write_ms", "linger_ms", "body_buffer_bytes",
+        "body_spool_bytes", "compress_max_ratio", "ws_max_frame_bytes",
+        "ws_max_message_bytes", "ws_max_queue_bytes", "sse_max_queue_bytes",
+        "sse_heartbeat_ms", "h2_max_streams", "h2_max_body", "h2_max_buffered",
+    ]
+    // Byte/count caps: 0 -> u64.MAX sentinel in plain-u64 pkg/http fields.
+    let hc: http.Config = to_http_config(zero)
+    assert hc.max_body == std.u64.MAX
+    assert hc.max_chunked_wire == std.u64.MAX
+    assert hc.max_head == std.u64.MAX
+    assert hc.max_headers == std.u64.MAX
+    // Timeouts: literal at this layer; effective-config parse rejects 0 (Task 2).
+    assert hc.idle_ms == 0u64
+    assert hc.read_progress_ms == 0u64
+    assert hc.write_ms == 0u64
+    assert hc.linger_ms == 0u64
+    let h2: http.H2Config = to_h2_config(zero)
+    assert h2.max_body == std.u64.MAX
+    assert h2.max_buffered == std.u64.MAX
+    assert h2.max_streams == std.u32.MAX
+    let sse: http.SseConfig = to_sse_config(zero)
+    assert sse.max_queue_bytes == std.u64.MAX
+    assert sse.heartbeat_ms == 0u64
+    assert sse.write_timeout_ms == 0u64
+    // WS caps pass 0 through: the realtime decoder layer defines 0 unbounded (02-22).
+    let ws: WsLimits = to_ws_limits(zero)
+    assert ws.max_frame_bytes == 0u64
+    assert ws.max_message_bytes == 0u64
+    assert ws.max_queue_bytes == 0u64
+    // Compression layer defines 0 unbounded/disabled in its own guards.
+    let cl: CompressLimits = compression_limits(zero)
+    assert cl.max_ratio == 0u64
+    assert cl.max_output_bytes == 0u64
+    let slow: SlowClientConfig = slow_client_config(zero)
+    assert slow.idle_ms == 0u64
+    assert slow.read_progress_ms == 0u64
+    assert slow.write_ms == 0u64
+    assert slow.linger_ms == 0u64
+    // Minimal positive value 1 stays exactly 1 everywhere a cap exists.
+    let one: ServerLimits = ServerLimits {
+        max_head: 1u64,
+        max_headers: 1u64,
+        max_body: 1u64,
+        max_chunked_wire: 1u64,
+        sse_max_queue_bytes: 1u64,
+        h2_max_streams: 1u64,
+        h2_max_body: 1u64,
+        h2_max_buffered: 1u64,
+    }
+    let hc1: http.Config = to_http_config(one)
+    assert hc1.max_head == 1u64
+    assert hc1.max_headers == 1u64
+    assert hc1.max_body == 1u64
+    assert hc1.max_chunked_wire == 1u64
+    let h21: http.H2Config = to_h2_config(one)
+    assert h21.max_streams == 1u32
+    assert h21.max_body == 1u64
+    assert h21.max_buffered == 1u64
+    assert to_sse_config(one).max_queue_bytes == 1u64
+    let p1: http.RoutePolicy = lt_policy_or_empty(route_policy_for(lt_effective(1u64, 0u64, 0u64, Option.None)))
+    assert p1.max_body == Option.Some(1u64)
+    assert p1.body_plan == http.BodyPlan.Worker { max_bytes: Option.Some(1u64) }
+}
+
+test "route policy zero max_body unbounded and explicit buffer plan enforces buffer cap" {
+    let unbounded: http.RoutePolicy = lt_policy_or_empty(route_policy_for(lt_effective(0u64, 0u64, 0u64, Option.None)))
+    assert unbounded.max_body == Option.None
+    assert unbounded.body_plan == http.BodyPlan.Worker { max_bytes: Option.None }
+    let positive: http.RoutePolicy = lt_policy_or_empty(route_policy_for(lt_effective(2048u64, 0u64, 0u64, Option.None)))
+    assert positive.max_body == Option.Some(2048u64)
+    assert positive.body_plan == http.BodyPlan.Worker { max_bytes: Option.Some(2048u64) }
+    // Explicit buffer plan: body_buffer_bytes is the cap (WR-03), plan_cap semantics.
+    let buf100: http.RoutePolicy = lt_policy_or_empty(route_policy_for(lt_effective(1_048_576u64, 100u64, 0u64, Option.Some("buffer"))))
+    assert buf100.body_plan == http.BodyPlan.Buffer { max_bytes: Option.Some(100u64) }
+    assert buf100.max_body == Option.Some(1_048_576u64)
+    let buf_none: http.RoutePolicy = lt_policy_or_empty(route_policy_for(lt_effective(0u64, 0u64, 0u64, Option.Some("buffer"))))
+    assert buf_none.body_plan == http.BodyPlan.Buffer { max_bytes: Option.None }
+    let buf_body: http.RoutePolicy = lt_policy_or_empty(route_policy_for(lt_effective(2048u64, 0u64, 0u64, Option.Some("buffer"))))
+    assert buf_body.body_plan == http.BodyPlan.Buffer { max_bytes: Option.Some(2048u64) }
+}
+
+test "spool zero rejected at registration and dispatch with named field" {
+    // Both-zero: declared spool plan with no positive cap anywhere.
+    let both_zero: EffectiveRouteLimits = lt_effective(0u64, 0u64, 0u64, Option.Some("spool"))
+    let reg_err: bool = match route_policy_for(both_zero.clone()) {
+        .Ok(_) => false,
+        .Err(err) => err.field == "body_spool_bytes" && err.message == "spool body_plan requires a positive max_bytes",
+    }
+    assert reg_err
+    let disp_err: bool = match select_body_plan(both_zero, Option.Some(10u64)) {
+        .Ok(_) => false,
+        .Err(err) => err.field == "body_spool_bytes" && err.message == "spool body_plan requires a positive max_bytes",
+    }
+    assert disp_err
+    // Spool bytes zero with a positive max_body: still no explicit spool cap.
+    let spool_zero: EffectiveRouteLimits = lt_effective(2048u64, 0u64, 0u64, Option.Some("spool"))
+    let reg_err2: bool = match route_policy_for(spool_zero.clone()) {
+        .Ok(_) => false,
+        .Err(err) => err.field == "body_spool_bytes",
+    }
+    assert reg_err2
+    let disp_err2: bool = match select_body_plan(spool_zero, Option.Some(10u64)) {
+        .Ok(_) => false,
+        .Err(err) => err.field == "body_spool_bytes",
+    }
+    assert disp_err2
+}
+
+test "spool positive cap accepted at registration and dispatch" {
+    let unbounded_body: EffectiveRouteLimits = lt_effective(0u64, 0u64, 500u64, Option.Some("spool"))
+    let reg: http.RoutePolicy = lt_policy_or_empty(route_policy_for(unbounded_body.clone()))
+    assert reg.body_plan == http.BodyPlan.Spool { max_bytes: 500u64 }
+    assert reg.max_body == Option.None
+    let disp: BodyPlanChoice = match select_body_plan(unbounded_body, Option.Some(10u64)) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; BodyPlanChoice { kind: "", max_bytes: 0 } }
+    }
+    assert disp.kind == "spool"
+    assert disp.max_bytes == 500u64
+    let capped: EffectiveRouteLimits = lt_effective(2048u64, 0u64, 500u64, Option.Some("spool"))
+    let reg2: http.RoutePolicy = lt_policy_or_empty(route_policy_for(capped.clone()))
+    assert reg2.body_plan == http.BodyPlan.Spool { max_bytes: 500u64 }
+    let disp2: BodyPlanChoice = match select_body_plan(capped, Option.Some(10u64)) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; BodyPlanChoice { kind: "", max_bytes: 0 } }
+    }
+    assert disp2.kind == "spool"
+    assert disp2.max_bytes == 500u64
 }
 
 test "bounded compression decode and encode enforce ratio and size guards" {

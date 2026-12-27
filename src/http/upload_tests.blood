@@ -746,6 +746,57 @@ test "exchange close hook cleans deterministic spool file for request" {
     }
 }
 
+test "upload zero max body accepts non-empty part and positive cap still rejects" {
+    let boundary: str = "boundary123"
+    let ct: str = "multipart/form-data; boundary=boundary123"
+    let body: Vec<u8> = ut_boundary_body(boundary, [ut_part_field("note", "hello")])
+    // max_body=0 derived limits: total and per-part caps are unbounded (0).
+    let zero_limits: UploadLimits = upload_limits_from_server(ServerLimits { max_body: 0u64 })
+    assert zero_limits.max_body == 0u64
+    assert zero_limits.max_part_bytes == 0u64
+    let zero_options: MultipartOptions = default_multipart_options(zero_limits)
+    let form: MultipartForm = match ut_parse(ct, body.clone(), zero_options) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; ut_empty_form() }
+    }
+    assert form.fields.len() == 1u64
+    assert (form.fields.get_cloned(0u64) ?? MultipartField { name: "", value: "" }).value == "hello"
+    // Positive cap preserved: a 33-byte part under a 32-byte cap is rejected.
+    let big_value: str = "123456789012345678901234567890123"
+    assert big_value.len() == 33u64
+    let big_body: Vec<u8> = ut_boundary_body(boundary, [ut_part_field("note", big_value)])
+    let capped: MultipartOptions = MultipartOptions {
+        max_body: 0u64,
+        max_parts: 64u64,
+        max_part_bytes: 32u64,
+        max_header_bytes: 8_192u64,
+        max_headers_per_part: 32u64,
+        allow_mime: ["text/plain"],
+        check_magic: false,
+    }
+    let rejected: bool = match ut_parse(ct, big_body.clone(), capped) {
+        .Ok(_) => false,
+        .Err(err) => upload_error_status(err) == 413u16,
+    }
+    assert rejected
+    // Exactly at the 32-byte cap the part is accepted.
+    let at_value: str = "12345678901234567890123456789012"
+    assert at_value.len() == 32u64
+    let at_body: Vec<u8> = ut_boundary_body(boundary, [ut_part_field("note", at_value)])
+    let at_form: MultipartForm = match ut_parse(ct, at_body, capped) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; ut_empty_form() }
+    }
+    assert at_form.fields.len() == 1u64
+    // Server-derived positive cap still rejects an oversized total body.
+    let server32: UploadLimits = upload_limits_from_server(ServerLimits { max_body: 32u64 })
+    let rejected32: bool = match ut_parse(ct, big_body, default_multipart_options(server32)) {
+        .Ok(_) => false,
+        .Err(err) => upload_error_status(err) == 413u16,
+    }
+    assert rejected32
+}
+
 test "multipart lowering classifies Multipart parameter and emits upload_problem extraction" {
     assert kardio.cli.an_param_wrapper_kind("kardio.Multipart") == "multipart"
     assert kardio.cli.an_param_wrapper_kind("Multipart") == "multipart"
