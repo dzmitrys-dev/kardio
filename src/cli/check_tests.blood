@@ -1221,3 +1221,284 @@ test "deploy check enforces cookie csp csrf and profile overrides with patches" 
         // temp dir cleaned by the deferred close above
     }
 }
+
+priv fn ct_u64_text(n: u64) -> str {
+    let out = ""
+    std.text.push_u64(mut out, n)
+    out
+}
+
+test "deploy check validates base_url allowlists and trusted proxies with patches" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-deploy")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = ct_new_app(t.path(), .Fullstack)?
+        let cfg = load_config(root)?
+        let original = ct_deploy_text(root)?
+        let clean = deploy_checks_with(root, cfg, ct_lookups_with_env(ct_deploy_secret()))?
+        assert clean.is_empty()
+
+        let bad_base = original.replace("base_url = \"http://127.0.0.1:4000\"", "base_url = \"not-a-url\"")
+        assert bad_base != original
+        ct_write(root, "kardio.toml", bad_base)?
+        let d1 = deploy_checks_with(root, cfg, ct_lookups_with_env(ct_deploy_secret()))?
+        assert ct_count(d1, CODE_SECURITY_HOST_ORIGIN_MISSING) == 1
+        let bd = ct_find(d1, CODE_SECURITY_HOST_ORIGIN_MISSING)
+        assert bd.severity == .Error
+        assert ct_contract(bd).kind == .Tls
+        assert bd.hint.is_some()
+        assert bd.patch.is_some()
+        assert bd.line == ct_line_of(bad_base, "base_url = \"not-a-url\"")
+        let fixed = ct_apply(bad_base, ct_patch_diff(bd))
+        assert fixed != bad_base
+        ct_write(root, "kardio.toml", fixed)?
+        assert deploy_checks_with(root, cfg, ct_lookups_with_env(ct_deploy_secret()))?.is_empty()
+
+        let no_base = original.replace("base_url = \"http://127.0.0.1:4000\"", "# base_url removed")
+        assert no_base != original
+        ct_write(root, "kardio.toml", no_base)?
+        let d_missing = deploy_checks_with(root, cfg, ct_lookups_with_env(ct_deploy_secret()))?
+        assert ct_count(d_missing, CODE_SECURITY_HOST_ORIGIN_MISSING) == 1
+        let md = ct_find(d_missing, CODE_SECURITY_HOST_ORIGIN_MISSING)
+        assert md.message.contains("missing")
+        assert md.patch.is_some()
+        let base_fixed = ct_apply(no_base, ct_patch_diff(md))
+        ct_write(root, "kardio.toml", base_fixed)?
+        assert deploy_checks_with(root, cfg, ct_lookups_with_env(ct_deploy_secret()))?.is_empty()
+
+        let hosts_bad = original.replace("allowed_hosts = []", "allowed_hosts = [\"*\", \"\"]")
+        assert hosts_bad != original
+        ct_write(root, "kardio.toml", hosts_bad)?
+        let dh = deploy_checks_with(root, cfg, ct_lookups_with_env(ct_deploy_secret()))?
+        assert ct_count(dh, CODE_SECURITY_CORS_WILDCARD) == 1
+        assert ct_count(dh, CODE_SECURITY_HOST_ORIGIN_MISSING) == 1
+        let hd = ct_find(dh, CODE_SECURITY_CORS_WILDCARD)
+        assert hd.file == "kardio.toml"
+        assert ct_contract(hd).kind == .Tls
+        assert hd.patch.is_some()
+        let hosts_fixed = ct_apply(hosts_bad, ct_patch_diff(hd))
+        assert hosts_fixed.contains("allowed_hosts = []")
+        ct_write(root, "kardio.toml", hosts_fixed)?
+        assert deploy_checks_with(root, cfg, ct_lookups_with_env(ct_deploy_secret()))?.is_empty()
+
+        let origins_bad = original.replace("allowed_origins = []", "allowed_origins = [\"*\", \"not-an-origin\", \"https://shop.example.test\"]")
+        assert origins_bad != original
+        ct_write(root, "kardio.toml", origins_bad)?
+        let do_bad = deploy_checks_with(root, cfg, ct_lookups_with_env(ct_deploy_secret()))?
+        assert ct_count(do_bad, CODE_SECURITY_CORS_WILDCARD) == 1
+        assert ct_count(do_bad, CODE_SECURITY_HOST_ORIGIN_MISSING) == 1
+        let od = ct_find(do_bad, CODE_SECURITY_CORS_WILDCARD)
+        assert od.severity == .Error
+        assert od.patch.is_some()
+        let origins_fixed = ct_apply(origins_bad, ct_patch_diff(od))
+        assert origins_fixed.contains("https://shop.example.test")
+        assert !origins_fixed.contains("\"*\"")
+        ct_write(root, "kardio.toml", origins_fixed)?
+        assert deploy_checks_with(root, cfg, ct_lookups_with_env(ct_deploy_secret()))?.is_empty()
+
+        let proxy_bad = original.replace("trusted_proxy_cidrs = []", "trusted_proxy_cidrs = [\"10.0.0.0/8\", \"0.0.0.0/0\", \"not-a-cidr\"]")
+        assert proxy_bad != original
+        ct_write(root, "kardio.toml", proxy_bad)?
+        let dp = deploy_checks_with(root, cfg, ct_lookups_with_env(ct_deploy_secret()))?
+        assert ct_count(dp, CODE_SECURITY_TRUSTED_PROXY_INVALID) == 1
+        let pd = ct_find(dp, CODE_SECURITY_TRUSTED_PROXY_INVALID)
+        assert pd.severity == .Error
+        assert ct_contract(pd).kind == .Tls
+        assert pd.patch.is_some()
+        let proxy_fixed = ct_apply(proxy_bad, ct_patch_diff(pd))
+        assert proxy_fixed.contains("10.0.0.0/8")
+        assert !proxy_fixed.contains("0.0.0.0/0")
+        assert !proxy_fixed.contains("not-a-cidr")
+        ct_write(root, "kardio.toml", proxy_fixed)?
+        assert deploy_checks_with(root, cfg, ct_lookups_with_env(ct_deploy_secret()))?.is_empty()
+
+        let proxy_ok = original.replace("trusted_proxy_cidrs = []", "trusted_proxy_cidrs = [\"10.0.0.0/8\", \"192.168.1.7/32\", \"fd00::/8\", \"::1/128\"]")
+        ct_write(root, "kardio.toml", proxy_ok)?
+        assert deploy_checks_with(root, cfg, ct_lookups_with_env(ct_deploy_secret()))?.is_empty()
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "deploy check rejects zero and oversized server limits with patches" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-deploy")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = ct_new_app(t.path(), .Fullstack)?
+        let cfg = load_config(root)?
+        let original = ct_deploy_text(root)?
+        let keys: Vec<str> = [
+            "max_head", "max_headers", "max_body", "max_chunked_wire", "idle_ms",
+            "read_progress_ms", "write_ms", "compress_max_ratio", "ws_max_frame_bytes",
+            "ws_max_message_bytes", "ws_max_queue_bytes", "sse_max_queue_bytes",
+            "sse_heartbeat_ms", "h2_max_streams", "h2_max_body", "h2_max_buffered",
+        ]
+        let defaults: Vec<u64> = [
+            8192u64, 32u64, 1048576u64, 16384u64, 60000u64, 30000u64, 30000u64,
+            100u64, 1048576u64, 4194304u64, 262144u64, 262144u64, 15000u64,
+            256u64, 1048576u64, 8388608u64,
+        ]
+        let i: u64 = 0
+        while i < keys.len() {
+            let key = keys.get_cloned(i) ?? ""
+            let def = defaults.get_cloned(i) ?? 0u64
+            let needle = "\n"
+            needle.push(key)
+            needle.push(" = ")
+            needle.push(ct_u64_text(def))
+            let replacement = "\n"
+            replacement.push(key)
+            replacement.push(" = 0")
+            let mutated = original.replace(needle, replacement)
+            assert mutated != original
+            ct_write(root, "kardio.toml", mutated)?
+            let diags = deploy_checks_with(root, cfg, ct_lookups_with_env(ct_deploy_secret()))?
+            assert ct_count(diags, CODE_LIMITS_WEAKENED) == 1
+            let ld = ct_find(diags, CODE_LIMITS_WEAKENED)
+            assert ld.severity == .Error
+            assert ld.file == "kardio.toml"
+            assert ld.line >= 1u64
+            assert ct_contract(ld).kind == .Tls
+            assert ld.message.contains(key)
+            assert ld.hint.is_some()
+            assert ld.patch.is_some()
+            let applied = ct_apply(mutated, ct_patch_diff(ld))
+            assert applied != mutated
+            ct_write(root, "kardio.toml", applied)?
+            let after = deploy_checks_with(root, cfg, ct_lookups_with_env(ct_deploy_secret()))?
+            assert ct_count(after, CODE_LIMITS_WEAKENED) == 0
+            i += 1u64
+        }
+        let safe = original.replace("\nmax_head = 8192", "\nmax_head = 65536")
+        ct_write(root, "kardio.toml", safe)?
+        assert ct_count(deploy_checks_with(root, cfg, ct_lookups_with_env(ct_deploy_secret()))?, CODE_LIMITS_WEAKENED) == 0
+        let over = original.replace("\nmax_head = 8192", "\nmax_head = 65537")
+        ct_write(root, "kardio.toml", over)?
+        let over_diags = deploy_checks_with(root, cfg, ct_lookups_with_env(ct_deploy_secret()))?
+        assert ct_count(over_diags, CODE_LIMITS_WEAKENED) == 1
+        let od = ct_find(over_diags, CODE_LIMITS_WEAKENED)
+        assert od.message.contains("65537")
+        assert od.message.contains("65536")
+        let od_applied = ct_apply(over, ct_patch_diff(od))
+        assert od_applied.contains("max_head = 8192")
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "deploy check rejects weakened route and group limits overrides" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-deploy")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = ct_new_app(t.path(), .Fullstack)?
+        let cfg = load_config(root)?
+        let original = ct_read(root, "app/routes.blood")?
+
+        let safe = original.clone()
+        safe.push("\nget \"/limited\" => health\nlimits get \"/limited\" { max_body = 1048576 }\n")
+        ct_write(root, "app/routes.blood", safe)?
+        let safe_diags = deploy_checks_with(root, cfg, ct_lookups_with_env(ct_deploy_secret()))?
+        assert ct_count(safe_diags, CODE_LIMITS_WEAKENED) == 0
+
+        let over = original.clone()
+        over.push("\nlimits { max_body = 1048577 }\n")
+        ct_write(root, "app/routes.blood", over)?
+        let odiags = deploy_checks_with(root, cfg, ct_lookups_with_env(ct_deploy_secret()))?
+        assert ct_count(odiags, CODE_LIMITS_WEAKENED) == 1
+        let od = ct_find(odiags, CODE_LIMITS_WEAKENED)
+        assert od.severity == .Error
+        assert od.file == "app/routes.blood"
+        assert od.line == ct_line_of(over, "max_body = 1048577")
+        assert ct_contract(od).kind == .Route
+        assert od.hint.is_some()
+        assert od.patch.is_some()
+        assert od.message.contains("exceeds the effective server cap")
+        let over_fixed = ct_apply(over, ct_patch_diff(od))
+        assert !over_fixed.contains("max_body = 1048577")
+        ct_write(root, "app/routes.blood", over_fixed)?
+        assert ct_count(deploy_checks_with(root, cfg, ct_lookups_with_env(ct_deploy_secret()))?, CODE_LIMITS_WEAKENED) == 0
+
+        let zero_body = original.clone()
+        zero_body.push("\nlimits { max_body = 0 }\n")
+        ct_write(root, "app/routes.blood", zero_body)?
+        let zdiags = deploy_checks_with(root, cfg, ct_lookups_with_env(ct_deploy_secret()))?
+        assert ct_count(zdiags, CODE_LIMITS_WEAKENED) == 1
+        let zd = ct_find(zdiags, CODE_LIMITS_WEAKENED)
+        assert zd.message.contains("max_body = 0")
+        let zero_fixed = ct_apply(zero_body, ct_patch_diff(zd))
+        assert !zero_fixed.contains("limits { max_body = 0 }")
+        ct_write(root, "app/routes.blood", zero_fixed)?
+        assert ct_count(deploy_checks_with(root, cfg, ct_lookups_with_env(ct_deploy_secret()))?, CODE_LIMITS_WEAKENED) == 0
+
+        let zero_timeouts = original.clone()
+        zero_timeouts.push("\nlimits { read_progress_ms = 0; write_ms = 0 }\n")
+        ct_write(root, "app/routes.blood", zero_timeouts)?
+        let tdiags = deploy_checks_with(root, cfg, ct_lookups_with_env(ct_deploy_secret()))?
+        assert ct_count(tdiags, CODE_LIMITS_WEAKENED) == 2
+        let td = ct_find(tdiags, CODE_LIMITS_WEAKENED)
+        let t_fixed = ct_apply(zero_timeouts, ct_patch_diff(td))
+        assert !t_fixed.contains("read_progress_ms = 0")
+        ct_write(root, "app/routes.blood", t_fixed)?
+        assert ct_count(deploy_checks_with(root, cfg, ct_lookups_with_env(ct_deploy_secret()))?, CODE_LIMITS_WEAKENED) == 0
+
+        let group_routes = original.clone()
+        group_routes.push("\ngroup \"/admin\" {\n    limits { max_body = 2097152 }\n    get \"/admin/dash\" => health\n}\n")
+        ct_write(root, "app/routes.blood", group_routes)?
+        let gdiags = deploy_checks_with(root, cfg, ct_lookups_with_env(ct_deploy_secret()))?
+        assert ct_count(gdiags, CODE_LIMITS_WEAKENED) == 1
+        let gd = ct_find(gdiags, CODE_LIMITS_WEAKENED)
+        assert gd.line == ct_line_of(group_routes, "max_body = 2097152")
+        let g_fixed = ct_apply(group_routes, ct_patch_diff(gd))
+        assert !g_fixed.contains("max_body = 2097152")
+        assert g_fixed.contains("get \"/admin/dash\" => health")
+        ct_write(root, "app/routes.blood", g_fixed)?
+        assert ct_count(deploy_checks_with(root, cfg, ct_lookups_with_env(ct_deploy_secret()))?, CODE_LIMITS_WEAKENED) == 0
+
+        let spool_routes = original.clone()
+        spool_routes.push("\ngroup \"/sp\" {\n    limits { body_plan = \"spool\"; body_spool_bytes = 0 }\n    get \"/sp/up\" => health\n}\n")
+        ct_write(root, "app/routes.blood", spool_routes)?
+        let own = own_checks(root, cfg)?
+        let spool_diag = ct_dummy_diag()
+        for d in own.clone() {
+            if d.code == CODE_ROUTE_INVALID_LIMITS && d.message.contains("requires a positive body_spool_bytes") {
+                spool_diag = d.clone()
+            }
+        }
+        assert spool_diag.code == CODE_ROUTE_INVALID_LIMITS
+        assert spool_diag.patch.is_some()
+        let spool_fixed = ct_apply(spool_routes, ct_patch_diff(spool_diag))
+        assert !spool_fixed.contains("body_spool_bytes = 0")
+        ct_write(root, "app/routes.blood", spool_fixed)?
+        let own_after = own_checks(root, cfg)?
+        assert ct_count(own_after, CODE_ROUTE_INVALID_LIMITS) == 0
+
+        let unknown_routes = original.clone()
+        unknown_routes.push("\nlimits { unknown_key = 1 }\n")
+        ct_write(root, "app/routes.blood", unknown_routes)?
+        let own_unknown = own_checks(root, cfg)?
+        let ud = ct_find(own_unknown, CODE_ROUTE_INVALID_LIMITS)
+        assert ud.message.contains("unknown limits key")
+        assert ud.patch.is_some()
+        let unknown_fixed = ct_apply(unknown_routes, ct_patch_diff(ud))
+        assert !unknown_fixed.contains("unknown_key = 1")
+        ct_write(root, "app/routes.blood", unknown_fixed)?
+        assert ct_count(own_checks(root, cfg)?, CODE_ROUTE_INVALID_LIMITS) == 0
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "effective prod profile merges nested overrides and isolates profiles" {
+    let text = "[app]\nname = \"m\"\nmode = \"fullstack\"\nprofile = \"dev\"\nbase_url = \"https://app.example.test\"\n\n[server]\ntls = \"proxy\"\nbind = \"127.0.0.1:4000\"\n\n[server.limits]\nmax_body = 1048576\nidle_ms = 60000\n\n[security]\ncookie_secure = true\nsecret_refs = []\n\n[profiles.prod]\ntls = \"direct-dev\"\n\n[profiles.prod.server]\nbind = \"0.0.0.0:4000\"\n\n[profiles.prod.server.limits]\nidle_ms = 30000\nmax_body = 524288\n\n[profiles.prod.security]\ncookie_secure = false\n\n[profiles.prod.channels]\nmode = \"basic\"\n\n[profiles.test]\nbind = \"0.0.0.0:4000\"\ntls = \"direct-dev\"\n"
+    let prod_eff = parse_effective_config(text, .Some("prod"))?
+    assert prod_eff.server.tls == "direct-dev"
+    assert prod_eff.server.bind == "0.0.0.0:4000"
+    assert prod_eff.limits.idle_ms == 30000u64
+    assert prod_eff.limits.max_body == 524288u64
+    assert !prod_eff.security.cookie_secure
+    assert prod_eff.channels.mode == "basic"
+
+    let dev_eff = parse_effective_config(text, .Some("dev"))?
+    assert dev_eff.server.tls == "proxy"
+    assert dev_eff.server.bind == "127.0.0.1:4000"
+    assert dev_eff.limits.idle_ms == 60000u64
+    assert dev_eff.limits.max_body == 1048576u64
+    assert dev_eff.security.cookie_secure
+}

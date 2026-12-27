@@ -632,7 +632,10 @@ priv fn ck_limits_issue_diag(original: str, rel: str, issue: LimitIssue) -> Diag
     message.push(issue.message)
     let found: Vec<str> = [issue.message.clone()]
     let unexpected: Vec<str> = [issue.message.clone()]
-    let patch = ck_remove_line_patch(original, issue.line, rel)
+    let patch = match ck_remove_line_patch(original, issue.line, rel) {
+        .Some(p) => Option.Some(p),
+        .None => ck_block_removal_patch(original, issue.line, rel),
+    }
     ck_diag_patch(
         CODE_ROUTE_INVALID_LIMITS.clone(),
         message,
@@ -670,10 +673,11 @@ priv fn ck_limits_target_diag(original: str, rel: str, block: LimitBlock, count:
     )
 }
 
-priv fn ck_limits_spool_diag(rel: str, line: u64) -> Diagnostic {
+priv fn ck_limits_spool_diag(original: str, rel: str, line: u64) -> Diagnostic {
     let message = "limits override body_plan \"spool\" requires a positive body_spool_bytes bound"
     let missing: Vec<str> = ["body_spool_bytes"]
     let found: Vec<str> = ["body_plan \"spool\" without body_spool_bytes"]
+    let patch = ck_block_removal_patch(original, line, rel)
     ck_diag_patch(
         CODE_ROUTE_INVALID_LIMITS.clone(),
         message,
@@ -681,7 +685,7 @@ priv fn ck_limits_spool_diag(rel: str, line: u64) -> Diagnostic {
         line,
         .Some(ck_contract(.Route, ["positive body_spool_bytes with body_plan \"spool\""], found, missing, [])),
         .Some("Set body_spool_bytes to a positive byte count, or choose body_plan \"buffer\", \"pipe\" or \"worker\"."),
-        .None,
+        patch,
     )
 }
 
@@ -2347,8 +2351,608 @@ priv fn ck_security_basics(text: str, eff: EffectiveConfig) -> Vec<Diagnostic> {
     out
 }
 
-priv fn ck_deploy_policy_diagnostics(root: str, text: str, eff: EffectiveConfig, lookups: DeployLookups) -> Vec<Diagnostic> fails { CliError, std.sys.IoError } {
-    let _ = root
+priv fn ck_host_entry_valid(raw: str) -> bool {
+    let t = raw.trim().clone()
+    if t.is_empty() || t.contains("*") || t.contains("/") || t.contains("://") || t.contains("@") || t.contains(" ") || t.contains("\t") {
+        return false
+    }
+    if t.starts_with(":") {
+        return false
+    }
+    if t.contains(":") && !t.starts_with("[") {
+        let at = try {
+            t.rfind(":")?
+        } catch {
+            NotFound { .. } => t.len(),
+        }
+        if at >= t.len() {
+            return false
+        }
+        let port = t[at + 1u64..].clone()
+        if port.is_empty() {
+            return false
+        }
+        for c in port.chars() {
+            if c < 48 || c > 57 {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn ck_origin_entry_valid(raw: str) -> bool {
+    let t = raw.trim().clone()
+    if t.is_empty() || t.contains("*") || t.contains(" ") || t.contains("\t") || t.contains("?") || t.contains("#") {
+        return false
+    }
+    let rest = ""
+    if t.starts_with("https://") {
+        rest = t[8..].clone()
+    } else if t.starts_with("http://") {
+        rest = t[7..].clone()
+    } else {
+        return false
+    }
+    if rest.is_empty() || rest.contains("/") || rest.starts_with(":") {
+        return false
+    }
+    true
+}
+
+priv fn ck_base_url_valid(raw: str) -> bool {
+    let t = raw.trim().clone()
+    if t.is_empty() || t.contains("*") || t.contains(" ") || t.contains("\t") {
+        return false
+    }
+    let rest = ""
+    if t.starts_with("https://") {
+        rest = t[8..].clone()
+    } else if t.starts_with("http://") {
+        rest = t[7..].clone()
+    } else {
+        return false
+    }
+    if rest.is_empty() || rest.starts_with("/") || rest.starts_with(":") {
+        return false
+    }
+    let cut = rest.len()
+    let i: u64 = 0
+    while i < rest.len() {
+        let b = rest.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            cut = i
+            break
+        }
+        i += 1u64
+    }
+    if cut == 0u64 {
+        return false
+    }
+    let host = rest[0..cut].clone()
+    !host.is_empty() && !host.starts_with(":")
+}
+
+priv fn ck_trusted_proxy_entry_ok(raw: str) -> bool {
+    let t = raw.trim().clone()
+    if t.is_empty() || t.len() > 64u64 || t.contains("*") || t.contains(" ") || t.contains("\t") {
+        return false
+    }
+    let addr = t.clone()
+    let slash = try {
+        t.find("/")?
+    } catch {
+        NotFound { .. } => 999999999u64,
+    }
+    let prefix_opt: Option<u64> = .None
+    if slash < t.len() {
+        addr = t[0..slash].clone()
+        let ps = t[slash + 1u64..].clone()
+        if ps.is_empty() || ps.contains("/") {
+            return false
+        }
+        let parsed = try {
+            (std.num.parse_u64(ps)?, true)
+        } catch {
+            std.Malformed { .. } => (0u64, false),
+            std.Overflow { .. } => (0u64, false),
+        }
+        if !parsed.1 {
+            return false
+        }
+        prefix_opt = .Some(parsed.0)
+    }
+    let max_prefix: u64 = if addr.contains(":") { 128u64 } else { 32u64 }
+    match prefix_opt {
+        .Some(p) => {
+            if p == 0u64 || p > max_prefix {
+                return false
+            }
+        },
+        .None => {},
+    }
+    match http.parse_ip(addr) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn ck_toml_array_raw(items: Vec<str>) -> str {
+    let out = "["
+    let i: u64 = 0
+    while i < items.len() {
+        if i > 0u64 {
+            out.push(", ")
+        }
+        let item = items.get_cloned(i) ?? ""
+        out.push("\"")
+        let k: u64 = 0
+        while k < item.len() {
+            let b = item.byte(k)
+            if b == '\\' || b == '"' {
+                out.push("\\")
+            }
+            out.push(item[k..k + 1u64].clone())
+            k += 1u64
+        }
+        out.push("\"")
+        i += 1u64
+    }
+    out.push("]")
+    out
+}
+
+priv fn ck_array_patch(text: str, site: TomlKeySite, key_name: str, items: Vec<str>) -> Option<Patch> {
+    if !site.found {
+        return .None
+    }
+    let raw = ck_toml_array_raw(items)
+    match toml_edit_raw_value(text, site.path, raw) {
+        .Some(edited) => make_verified_patch(text, edited, "kardio.toml"),
+        .None => {
+            let line = key_name.clone()
+            line.push(" = ")
+            line.push(raw)
+            match ck_replace_toml_line(text, site.line, line) {
+                .Some(edited) => make_verified_patch(text, edited, "kardio.toml"),
+                .None => .None,
+            }
+        },
+    }
+}
+
+priv fn ck_base_url_diags(text: str, eff: EffectiveConfig) -> Vec<Diagnostic> {
+    let out: Vec<Diagnostic> = []
+    let site = toml_key_site(text, prod_key_paths("app", "base_url"))
+    let site_found = site.found
+    let line = site.line
+    let value = eff.base_url.clone()
+    if site_found && ck_base_url_valid(value) {
+        return out
+    }
+    let patch: Option<Patch> = if site_found {
+        ck_patch_string_site(text, site, "https://127.0.0.1:4000")
+    } else {
+        match toml_insert_assignment(text, "app.base_url", "base_url = \"https://127.0.0.1:4000\"") {
+            .Some(edited) => make_verified_patch(text, edited, "kardio.toml"),
+            .None => Option.None,
+        }
+    }
+    let message = if site_found {
+        "production profile [app] base_url is not an absolute http(s) URL"
+    } else {
+        "production profile is missing [app] base_url"
+    }
+    let found: Vec<str> = if !site_found {
+        ["missing"]
+    } else if value.trim().is_empty() {
+        ["empty"]
+    } else {
+        [value.clone()]
+    }
+    out.push(ck_deploy_diag(
+        CODE_SECURITY_HOST_ORIGIN_MISSING.clone(),
+        message,
+        "kardio.toml",
+        line,
+        .Tls,
+        ["absolute http(s) base_url"],
+        found,
+        "Set [app] base_url to the public absolute http(s) URL used for production Host/Origin validation (replace the placeholder host).",
+        patch,
+    ))
+    out
+}
+
+priv fn ck_allowed_list_diags(text: str, eff: EffectiveConfig) -> Vec<Diagnostic> {
+    let out: Vec<Diagnostic> = []
+    let hosts = eff.server.allowed_hosts.clone()
+    if !hosts.is_empty() {
+        let site = toml_key_site(text, prod_key_paths("server", "allowed_hosts"))
+        let line = site.line
+        let wild: Vec<str> = []
+        let invalid: Vec<str> = []
+        let keep: Vec<str> = []
+        for h in hosts.clone() {
+            let t = h.trim().clone()
+            if t.contains("*") {
+                wild.push(h.clone())
+            } else if !ck_host_entry_valid(h) {
+                invalid.push(h.clone())
+            } else {
+                keep.push(h.clone())
+            }
+        }
+        if !wild.is_empty() {
+            let patch = ck_array_patch(text, site, "allowed_hosts", keep)
+            out.push(ck_deploy_diag(
+                CODE_SECURITY_CORS_WILDCARD.clone(),
+                "production [server] allowed_hosts contains a wildcard entry",
+                "kardio.toml",
+                line,
+                .Tls,
+                ["explicit host allowlist entries"],
+                wild,
+                "Remove wildcard entries from [server] allowed_hosts; list exact hosts or leave the list empty to derive from [app] base_url.",
+                patch,
+            ))
+        }
+        if !invalid.is_empty() {
+            let patch = ck_array_patch(text, site, "allowed_hosts", keep)
+            out.push(ck_deploy_diag(
+                CODE_SECURITY_HOST_ORIGIN_MISSING.clone(),
+                "production [server] allowed_hosts contains an empty or invalid host entry",
+                "kardio.toml",
+                line,
+                .Tls,
+                ["host or host:port entries"],
+                invalid,
+                "List exact host or host:port entries in [server] allowed_hosts; remove empty/invalid entries.",
+                patch,
+            ))
+        }
+    }
+    let origins = eff.server.allowed_origins.clone()
+    if !origins.is_empty() {
+        let site = toml_key_site(text, prod_key_paths("server", "allowed_origins"))
+        let line = site.line
+        let wild: Vec<str> = []
+        let invalid: Vec<str> = []
+        let keep: Vec<str> = []
+        for o in origins.clone() {
+            let t = o.trim().clone()
+            if t.contains("*") {
+                wild.push(o.clone())
+            } else if !ck_origin_entry_valid(o) {
+                invalid.push(o.clone())
+            } else {
+                keep.push(o.clone())
+            }
+        }
+        if !wild.is_empty() {
+            let patch = ck_array_patch(text, site, "allowed_origins", keep)
+            out.push(ck_deploy_diag(
+                CODE_SECURITY_CORS_WILDCARD.clone(),
+                "production [server] allowed_origins contains a wildcard origin",
+                "kardio.toml",
+                line,
+                .Tls,
+                ["explicit origin allowlist entries"],
+                wild,
+                "Remove wildcard origins from [server] allowed_origins; CORS is deny-by-default and never wildcard in production.",
+                patch,
+            ))
+        }
+        if !invalid.is_empty() {
+            let patch = ck_array_patch(text, site, "allowed_origins", keep)
+            out.push(ck_deploy_diag(
+                CODE_SECURITY_HOST_ORIGIN_MISSING.clone(),
+                "production [server] allowed_origins contains an empty or invalid origin",
+                "kardio.toml",
+                line,
+                .Tls,
+                ["absolute http(s) origin entries"],
+                invalid,
+                "List exact absolute http(s) origins in [server] allowed_origins; remove empty/invalid entries.",
+                patch,
+            ))
+        }
+    }
+    out
+}
+
+priv fn ck_trusted_proxy_diags(text: str, eff: EffectiveConfig) -> Vec<Diagnostic> {
+    let out: Vec<Diagnostic> = []
+    let list = eff.server.trusted_proxy_cidrs.clone()
+    if list.is_empty() {
+        return out
+    }
+    let site = toml_key_site(text, prod_key_paths("server", "trusted_proxy_cidrs"))
+    let line = site.line
+    let bad: Vec<str> = []
+    let keep: Vec<str> = []
+    for raw in list.clone() {
+        if ck_trusted_proxy_entry_ok(raw) {
+            keep.push(raw.clone())
+        } else {
+            bad.push(raw.clone())
+        }
+    }
+    if !bad.is_empty() {
+        let patch = ck_array_patch(text, site, "trusted_proxy_cidrs", keep)
+        out.push(ck_deploy_diag(
+            CODE_SECURITY_TRUSTED_PROXY_INVALID.clone(),
+            "production [server] trusted_proxy_cidrs contains an invalid or overly broad CIDR",
+            "kardio.toml",
+            line,
+            .Tls,
+            ["explicit CIDR ranges narrower than /0"],
+            bad,
+            "List explicit proxy CIDR ranges (for example 10.0.0.0/8); invalid entries and 0.0.0.0/0 or ::/0 are rejected in production.",
+            patch,
+        ))
+    }
+    out
+}
+
+@derive(Show, Eq)
+priv struct CkDeployLimitRule {
+    key: str,
+    value: u64,
+    default_value: u64,
+    max_value: u64,
+    zero_disallowed: bool,
+}
+
+priv fn ck_server_limit_diags(text: str, eff: EffectiveConfig) -> Vec<Diagnostic> {
+    let out: Vec<Diagnostic> = []
+    let d: kardio.ServerLimits = kardio.ServerLimits {}
+    let rules: Vec<CkDeployLimitRule> = [
+        CkDeployLimitRule { key: "max_head", value: eff.limits.max_head, default_value: d.max_head, max_value: 65_536u64, zero_disallowed: true },
+        CkDeployLimitRule { key: "max_headers", value: eff.limits.max_headers, default_value: d.max_headers, max_value: 256u64, zero_disallowed: true },
+        CkDeployLimitRule { key: "max_body", value: eff.limits.max_body, default_value: d.max_body, max_value: 1_073_741_824u64, zero_disallowed: true },
+        CkDeployLimitRule { key: "max_chunked_wire", value: eff.limits.max_chunked_wire, default_value: d.max_chunked_wire, max_value: 16_777_216u64, zero_disallowed: true },
+        CkDeployLimitRule { key: "idle_ms", value: eff.limits.idle_ms, default_value: d.idle_ms, max_value: 600_000u64, zero_disallowed: true },
+        CkDeployLimitRule { key: "read_progress_ms", value: eff.limits.read_progress_ms, default_value: d.read_progress_ms, max_value: 600_000u64, zero_disallowed: true },
+        CkDeployLimitRule { key: "write_ms", value: eff.limits.write_ms, default_value: d.write_ms, max_value: 600_000u64, zero_disallowed: true },
+        CkDeployLimitRule { key: "compress_max_ratio", value: eff.limits.compress_max_ratio, default_value: d.compress_max_ratio, max_value: 1_000u64, zero_disallowed: true },
+        CkDeployLimitRule { key: "ws_max_frame_bytes", value: eff.limits.ws_max_frame_bytes, default_value: d.ws_max_frame_bytes, max_value: 16_777_216u64, zero_disallowed: true },
+        CkDeployLimitRule { key: "ws_max_message_bytes", value: eff.limits.ws_max_message_bytes, default_value: d.ws_max_message_bytes, max_value: 67_108_864u64, zero_disallowed: true },
+        CkDeployLimitRule { key: "ws_max_queue_bytes", value: eff.limits.ws_max_queue_bytes, default_value: d.ws_max_queue_bytes, max_value: 16_777_216u64, zero_disallowed: true },
+        CkDeployLimitRule { key: "sse_max_queue_bytes", value: eff.limits.sse_max_queue_bytes, default_value: d.sse_max_queue_bytes, max_value: 16_777_216u64, zero_disallowed: true },
+        CkDeployLimitRule { key: "sse_heartbeat_ms", value: eff.limits.sse_heartbeat_ms, default_value: d.sse_heartbeat_ms, max_value: 600_000u64, zero_disallowed: true },
+        CkDeployLimitRule { key: "h2_max_streams", value: eff.limits.h2_max_streams, default_value: d.h2_max_streams, max_value: 4_096u64, zero_disallowed: true },
+        CkDeployLimitRule { key: "h2_max_body", value: eff.limits.h2_max_body, default_value: d.h2_max_body, max_value: 1_073_741_824u64, zero_disallowed: true },
+        CkDeployLimitRule { key: "h2_max_buffered", value: eff.limits.h2_max_buffered, default_value: d.h2_max_buffered, max_value: 1_073_741_824u64, zero_disallowed: true },
+    ]
+    for rule in rules {
+        if !rule.zero_disallowed && rule.value == 0u64 {
+            continue
+        }
+        if rule.value != 0u64 && rule.value <= rule.max_value {
+            continue
+        }
+        let site = toml_key_site(text, prod_key_paths("limits", rule.key.clone()))
+        let line = site.line
+        let found_text = ck_u64_text(rule.value)
+        let expected = "1..="
+        std.text.push_u64(mut expected, rule.max_value)
+        let message = if rule.value == 0u64 {
+            let m = "production [server.limits] `"
+            m.push(rule.key)
+            m.push("` is 0 (explicitly disabled/unbounded)")
+            m
+        } else {
+            let m = "production [server.limits] `"
+            m.push(rule.key)
+            m.push("` = ")
+            m.push(found_text)
+            m.push(" exceeds the safe maximum ")
+            std.text.push_u64(mut m, rule.max_value)
+            m
+        }
+        let hint = "Set `"
+        hint.push(rule.key)
+        hint.push("` to a positive bounded value such as ")
+        std.text.push_u64(mut hint, rule.default_value)
+        hint.push(" in [server.limits] (the template default).")
+        let patch = ck_patch_raw_site(text, site, ck_u64_text(rule.default_value))
+        out.push(ck_deploy_diag(
+            CODE_LIMITS_WEAKENED.clone(),
+            message,
+            "kardio.toml",
+            line,
+            .Tls,
+            [expected],
+            [found_text.clone()],
+            hint,
+            patch,
+        ))
+    }
+    out
+}
+
+priv fn ck_route_cap(server_value: u64, safe_max: u64) -> u64 {
+    if server_value > 0u64 && server_value < safe_max {
+        server_value
+    } else {
+        safe_max
+    }
+}
+
+priv fn ck_remove_lines_patch(original: str, start_line: u64, end_line: u64, rel: str) -> Option<Patch> {
+    let lines = original.split("\n")
+    if start_line == 0u64 || end_line < start_line || start_line > lines.len() || end_line > lines.len() {
+        return .None
+    }
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < lines.len() {
+        let line_no = i + 1u64
+        if line_no >= start_line && line_no <= end_line {
+            i += 1u64
+            continue
+        }
+        out.push(lines.get_cloned(i) ?? "")
+        i += 1u64
+    }
+    make_verified_patch(original, std.text.join(out, "\n"), rel)
+}
+
+priv fn ck_block_removal_patch(original: str, line: u64, rel: str) -> Option<Patch> {
+    let lines = original.split("\n")
+    if line == 0u64 || line > lines.len() {
+        return .None
+    }
+    let start_idx = line - 1u64
+    let raw = lines.get_cloned(start_idx) ?? ""
+    if raw.contains("{") && raw.contains("}") {
+        return ck_remove_lines_patch(original, line, line, rel)
+    }
+    if !raw.contains("{") {
+        return .None
+    }
+    let depth: u64 = 0
+    let j = start_idx
+    while j < lines.len() {
+        let l = lines.get_cloned(j) ?? ""
+        let k: u64 = 0
+        while k < l.len() {
+            let b = l.byte(k)
+            if b == '{' {
+                depth += 1u64
+            } else if b == '}' {
+                if depth > 0u64 {
+                    depth -= 1u64
+                }
+            }
+            k += 1u64
+        }
+        if depth == 0u64 && j >= start_idx {
+            return ck_remove_lines_patch(original, line, j + 1u64, rel)
+        }
+        j += 1u64
+    }
+    .None
+}
+
+priv fn ck_route_limit_diags(root: str, eff: EffectiveConfig) -> Vec<Diagnostic> needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+    let out: Vec<Diagnostic> = []
+    let text = match ck_read(root, "app/routes.blood")? {
+        .Some(t) => t,
+        .None => return out,
+    }
+    let scan = match ck_try_route_scan(text) {
+        .Some(s) => s,
+        .None => return out,
+    }
+    let max_body_cap = ck_route_cap(eff.limits.max_body, 1_073_741_824u64)
+    let chunked_cap = ck_route_cap(eff.limits.max_chunked_wire, 16_777_216u64)
+    for b in scan.blocks.clone() {
+        let line = b.line
+        let vals = b.values.clone()
+        let patch = ck_block_removal_patch(text, line, "app/routes.blood")
+        match vals.max_body {
+            .Some(v) => {
+                if v == 0u64 || v > max_body_cap {
+                    let expected = "0 < max_body <= "
+                    std.text.push_u64(mut expected, max_body_cap)
+                    let message = if v == 0u64 {
+                        "production route/group limits override max_body = 0 disables the body cap"
+                    } else {
+                        let m = "production route/group limits override max_body = "
+                        std.text.push_u64(mut m, v)
+                        m.push(" exceeds the effective server cap ")
+                        std.text.push_u64(mut m, max_body_cap)
+                        m
+                    }
+                    let hint = "Remove the weakened limits override in app/routes.blood or keep max_body at or below "
+                    std.text.push_u64(mut hint, max_body_cap)
+                    hint.push(".")
+                    out.push(ck_deploy_diag(
+                        CODE_LIMITS_WEAKENED.clone(),
+                        message,
+                        "app/routes.blood",
+                        line,
+                        .Route,
+                        [expected],
+                        [ck_u64_text(v)],
+                        hint,
+                        patch,
+                    ))
+                }
+            },
+            .None => {},
+        }
+        match vals.max_chunked_wire {
+            .Some(v) => {
+                if v == 0u64 || v > chunked_cap {
+                    let expected = "0 < max_chunked_wire <= "
+                    std.text.push_u64(mut expected, chunked_cap)
+                    let message = if v == 0u64 {
+                        "production route/group limits override max_chunked_wire = 0 disables the chunked-wire cap"
+                    } else {
+                        let m = "production route/group limits override max_chunked_wire = "
+                        std.text.push_u64(mut m, v)
+                        m.push(" exceeds the effective server cap ")
+                        std.text.push_u64(mut m, chunked_cap)
+                        m
+                    }
+                    let hint = "Remove the weakened limits override in app/routes.blood or keep max_chunked_wire at or below "
+                    std.text.push_u64(mut hint, chunked_cap)
+                    hint.push(".")
+                    out.push(ck_deploy_diag(
+                        CODE_LIMITS_WEAKENED.clone(),
+                        message,
+                        "app/routes.blood",
+                        line,
+                        .Route,
+                        [expected],
+                        [ck_u64_text(v)],
+                        hint,
+                        patch,
+                    ))
+                }
+            },
+            .None => {},
+        }
+        match vals.read_progress_ms {
+            .Some(0u64) => {
+                out.push(ck_deploy_diag(
+                    CODE_LIMITS_WEAKENED.clone(),
+                    "production route/group limits override read_progress_ms = 0 disables the read-progress timeout",
+                    "app/routes.blood",
+                    line,
+                    .Route,
+                    ["read_progress_ms > 0"],
+                    ["0"],
+                    "Remove the override or set read_progress_ms to a positive timeout in app/routes.blood.",
+                    patch,
+                ))
+            },
+            _ => {},
+        }
+        match vals.write_ms {
+            .Some(0u64) => {
+                out.push(ck_deploy_diag(
+                    CODE_LIMITS_WEAKENED.clone(),
+                    "production route/group limits override write_ms = 0 disables the write timeout",
+                    "app/routes.blood",
+                    line,
+                    .Route,
+                    ["write_ms > 0"],
+                    ["0"],
+                    "Remove the override or set write_ms to a positive timeout in app/routes.blood.",
+                    patch,
+                ))
+            },
+            _ => {},
+        }
+    }
+    out
+}
+
+priv fn ck_deploy_policy_diagnostics(root: str, text: str, eff: EffectiveConfig, lookups: DeployLookups) -> Vec<Diagnostic> needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
     let out: Vec<Diagnostic> = []
     for d in tls_diagnostics_from(text, eff, .Error) {
         out.push(d.clone())
@@ -2360,6 +2964,21 @@ priv fn ck_deploy_policy_diagnostics(root: str, text: str, eff: EffectiveConfig,
         out.push(d.clone())
     }
     for d in ck_security_basics(text, eff) {
+        out.push(d.clone())
+    }
+    for d in ck_base_url_diags(text, eff) {
+        out.push(d.clone())
+    }
+    for d in ck_allowed_list_diags(text, eff) {
+        out.push(d.clone())
+    }
+    for d in ck_trusted_proxy_diags(text, eff) {
+        out.push(d.clone())
+    }
+    for d in ck_server_limit_diags(text, eff) {
+        out.push(d.clone())
+    }
+    for d in ck_route_limit_diags(root, eff)? {
         out.push(d.clone())
     }
     out
@@ -2924,7 +3543,7 @@ pub fn own_checks(root: str, config: ProjectConfig) -> Vec<Diagnostic> needs { s
             let src = ck_spool_block_source(blocks, r.method, r.path, r.line)
             if !spool_lines.contains(src) {
                 spool_lines.push(src)
-                diags.push(ck_limits_spool_diag("app/routes.blood", src))
+                diags.push(ck_limits_spool_diag(routes_text, "app/routes.blood", src))
             }
         }
     }
@@ -2934,7 +3553,7 @@ pub fn own_checks(root: str, config: ProjectConfig) -> Vec<Diagnostic> needs { s
             let src = ck_spool_block_source(blocks, "CHANNEL", c.path, c.line)
             if !spool_lines.contains(src) {
                 spool_lines.push(src)
-                diags.push(ck_limits_spool_diag("app/routes.blood", src))
+                diags.push(ck_limits_spool_diag(routes_text, "app/routes.blood", src))
             }
         }
     }
@@ -2944,7 +3563,7 @@ pub fn own_checks(root: str, config: ProjectConfig) -> Vec<Diagnostic> needs { s
             let src = ck_spool_block_source(blocks, "STREAM", st.path, st.line)
             if !spool_lines.contains(src) {
                 spool_lines.push(src)
-                diags.push(ck_limits_spool_diag("app/routes.blood", src))
+                diags.push(ck_limits_spool_diag(routes_text, "app/routes.blood", src))
             }
         }
     }
@@ -2953,7 +3572,7 @@ pub fn own_checks(root: str, config: ProjectConfig) -> Vec<Diagnostic> needs { s
             if b.values.body_plan == .Some("spool") && (b.values.body_spool_bytes.is_none() || b.values.body_spool_bytes == .Some(0)) {
                 if !spool_lines.contains(b.line) {
                     spool_lines.push(b.line)
-                    diags.push(ck_limits_spool_diag("app/routes.blood", b.line))
+                    diags.push(ck_limits_spool_diag(routes_text, "app/routes.blood", b.line))
                 }
             }
         }

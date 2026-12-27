@@ -223,3 +223,41 @@ test "run check on prod direct tls app is ok with warnings" {
         // temp dir cleaned by the deferred close above
     }
 }
+
+test "deploy check escalates prod tls warnings to errors" {
+    provide { ToolRunner.Live, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-tls")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = tt_new_app(t.path(), "prod", "direct-dev", "127.0.0.1:4000")?
+        let cfg = load_config(root)?
+        let normal = run_check(root, cfg, .None, false)?
+        assert normal.ok
+        assert normal.summary.errors == 0
+        let normal_diag = tt_find(normal.diagnostics, CODE_TLS_DIRECT_IN_PROD)
+        assert normal_diag.severity == .Warning
+        let deploy = run_check(root, cfg, .None, true)?
+        assert !deploy.ok
+        let deploy_diag = tt_find(deploy.diagnostics, CODE_TLS_DIRECT_IN_PROD)
+        assert deploy_diag.severity == .Error
+        assert deploy_diag.code == CODE_TLS_DIRECT_IN_PROD
+        assert deploy_diag.file == "kardio.toml"
+        assert deploy_diag.hint == .Some("Set tls = \"proxy\" in [profiles.prod] and terminate TLS at the reverse proxy.")
+        assert tt_contract(deploy_diag).kind == .Tls
+        assert deploy_diag.patch.is_some()
+        let original = tt_read(root, "kardio.toml")?
+        let applied = tt_apply(original, tt_patch_diff(deploy_diag))
+        assert tt_count_occurrences(applied, "tls = \"proxy\"") == 2
+        assert deploy.summary.errors >= 1
+
+        let root2 = tt_new_app(std.path.join(t.path(), "b"), "prod", "direct-dev", "0.0.0.0:4000")?
+        let cfg2 = load_config(root2)?
+        let deploy2 = run_check(root2, cfg2, .None, true)?
+        assert !deploy2.ok
+        let both = tt_find(deploy2.diagnostics, CODE_TLS_DIRECT_IN_PROD)
+        let bind_err = tt_find(deploy2.diagnostics, CODE_TLS_NONLOOPBACK_BIND)
+        assert both.severity == .Error
+        assert bind_err.severity == .Error
+        assert bind_err.patch.is_some()
+        // temp dir cleaned by the deferred close above
+    }
+}
