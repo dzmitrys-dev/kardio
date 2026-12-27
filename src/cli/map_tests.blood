@@ -37,12 +37,38 @@ priv struct MtMapChannel {
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
+priv struct MtForeignKey {
+    pub model: str,
+    pub field: str,
+    pub on_delete: str,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct MtRelation {
+    pub kind: str,
+    pub target: str,
+    pub foreign_key: str,
+    pub on_delete: str,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
 priv struct MtMapField {
     pub name: str,
     pub type: str,
+    @std.Json(omit_empty)
     pub refinement: Option<str>,
     pub nullable: bool,
     pub primary_key: bool,
+    @std.Json(omit_empty)
+    pub foreign_key: Option<MtForeignKey>,
+    @std.Json(omit_empty)
+    pub indexes: Vec<str>,
+    @std.Json(omit_empty)
+    pub enum_values: Option<Vec<str>>,
+    @std.Json(omit_empty)
+    pub default: Option<str>,
 }
 
 @derive(std.Json)
@@ -52,6 +78,10 @@ priv struct MtMapModel {
     pub table: str,
     pub file: str,
     pub fields: Vec<MtMapField>,
+    @std.Json(omit_empty)
+    pub relations: Vec<MtRelation>,
+    @std.Json(omit_empty)
+    pub primary_keys: Vec<str>,
 }
 
 @derive(std.Json)
@@ -665,4 +695,31 @@ test "map channel contract reads lifecycle module once without route edits" {
 
 priv fn mt_read_routes(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     std.sys.Fs.read_text(std.path.join(root, "app/routes.blood"))?
+}
+
+test "map exposes MOD-04 metadata from the single model declaration" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-map")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = mt_make_fixture(t.path())?
+        mt_write(root, "app/models/invoice.blood", "@derive(std.Json, kardio.Table(name: \"invoices\"))\nstruct Invoice {\n    pub id: u64,\n    pub customer_id: u64 foreign_key=Customer(id) on_delete=cascade,\n    pub email: Email refined=email unique,\n    pub status: Status enum=Draft|Open|Closed default=Draft,\n    pub title: str,\n    belongs_to Customer via customer_id on_delete=cascade,\n}\n")?
+        let cfg = load_config(root)?
+        let result = build_map_result(analyze_project(root, cfg)?)
+        assert mt_conforms(result)
+        let invoice = result.models[2].clone()
+        assert invoice.name == "Invoice"
+        assert invoice.fields[1].foreign_key == .Some(ForeignKey { model: "Customer", field: "id", on_delete: "cascade" })
+        assert invoice.fields[2].refinement == .Some("email")
+        assert invoice.fields[2].indexes == ["unique_email"]
+        assert invoice.fields[3].enum_values == .Some(["Draft", "Open", "Closed"])
+        assert invoice.fields[3].default == .Some("Draft")
+        assert invoice.relations.len() == 1
+        assert invoice.relations[0].kind == "belongs_to"
+        assert invoice.relations[0].target == "Customer"
+        // Composite primary keys surface as primary_keys, in declaration order.
+        mt_write(root, "app/models/invoice.blood", "@derive(std.Json, kardio.Table(name: \"invoices\"))\nstruct Invoice {\n    pub order_id: u64 primary_key,\n    pub position: u64 primary_key,\n    pub title: str,\n}\n")?
+        let composite = build_map_result(analyze_project(root, cfg)?).models[2].clone()
+        assert composite.primary_keys == ["order_id", "position"]
+        // temp dir cleaned by the deferred close above
+    }
 }

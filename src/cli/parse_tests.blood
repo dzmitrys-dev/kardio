@@ -714,6 +714,45 @@ test "parse_model_declarations parses foreign keys enums defaults and timestamps
     assert round[0].fields[2].enum_values == .Some(["Draft", "Open", "Closed"])
 }
 
+test "parse_model_declarations parses index declarations json and arrays" {
+    let text = "@derive(std.Json, kardio.Table(name: \"posts\"))\nstruct Post {\n    pub id: u64,\n    pub author_id: u64,\n    pub title: str,\n    pub body: JsonValue,\n    pub tags: Vec<str>,\n    pub meta: Option<JsonValue>,\n    index idx_posts_author_title unique (author_id, title),\n    index idx_posts_title (title),\n}\n"
+    let parsed = parse_model_declarations("app/models/post.blood", text)?
+    assert parsed.len() == 1
+    assert parsed[0].fields[3].type_name == "JsonValue"
+    assert parsed[0].fields[4].type_name == "Vec<str>"
+    assert parsed[0].fields[5].nullable
+    assert parsed[0].fields[5].type_name == "JsonValue"
+    assert parsed[0].indexes.len() == 2
+    assert parsed[0].indexes[0].name == "idx_posts_author_title"
+    assert parsed[0].indexes[0].unique
+    assert parsed[0].indexes[0].columns == ["author_id", "title"]
+    assert !parsed[0].indexes[1].unique
+    let round = parse_model_declarations("app/models/post.blood", model_declaration_text(parsed[0].clone()))?
+    assert round[0].indexes[0].columns == ["author_id", "title"]
+    assert round[0].fields[4].type_name == "Vec<str>"
+    // An empty-metadata model lowers with empty lists, not missing fields.
+    let plain = parse_model_declarations("app/models/plain.blood", "@derive(std.Json, kardio.Table(name: \"plains\"))\nstruct Plain {\n    pub id: u64,\n    pub label: str,\n}\n")?
+    assert plain[0].relations.is_empty()
+    assert plain[0].indexes.is_empty()
+    assert plain[0].enums.is_empty()
+    assert !plain[0].timestamps
+}
+
+test "parse_model_declarations parses standalone enum declarations and has_many" {
+    let text = "@derive(std.Json, kardio.Table(name: \"orders\"))\nstruct Order {\n    pub id: u64,\n    pub user_id: u64,\n    pub status: Status,\n    enum Status = Draft|Open|Closed,\n    has_many LineItem via order_id on_delete=cascade,\n}\n"
+    let parsed = parse_model_declarations("app/models/order.blood", text)?
+    assert parsed.len() == 1
+    assert parsed[0].enums.len() == 1
+    assert parsed[0].enums[0].name == "Status"
+    assert parsed[0].enums[0].values == ["Draft", "Open", "Closed"]
+    assert parsed[0].relations.len() == 1
+    assert parsed[0].relations[0].kind == "has_many"
+    assert parsed[0].relations[0].target == "LineItem"
+    let round = parse_model_declarations("app/models/order.blood", model_declaration_text(parsed[0].clone()))?
+    assert round[0].enums[0].values == ["Draft", "Open", "Closed"]
+    assert round[0].relations[0].kind == "has_many"
+}
+
 test "parse_model_declarations parses composite primary keys and relations" {
     let text = "@derive(std.Json, kardio.Table(name: \"line_items\"))\nstruct LineItem {\n    pub order_id: u64 primary_key foreign_key=Order(id) on_delete=cascade,\n    pub position: u64 primary_key,\n    pub title: str,\n    belongs_to Order via order_id on_delete=cascade,\n}\n"
     let parsed = parse_model_declarations("app/models/line_item.blood", text)?

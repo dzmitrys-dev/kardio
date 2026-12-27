@@ -217,6 +217,27 @@ test "lower_db_ops emits five Db methods for a refined model" {
     assert !models_lowered.contains("kardio.Table")
 }
 
+test "lower_models and lower_db_ops emit full MOD-04 metadata" {
+    let text = "@derive(std.Json, kardio.Table(name: \"posts\"))\nstruct Post {\n    pub id: u64,\n    pub author_id: u64 foreign_key=Author(id) on_delete=cascade,\n    pub title: str,\n    pub status: Status enum=Draft|Open|Closed default=Draft,\n    pub body: JsonValue,\n    pub tags: Vec<str>,\n    index idx_posts_author_title unique (author_id, title),\n    enum Status = Draft|Open|Closed,\n    has_many Comment via post_id on_delete=cascade,\n}\n"
+    let parsed = parse_model_declarations("app/models/post.blood", text)?
+    let lowered = lower_models(parsed)
+    assert lowered.contains("pub struct Post")
+    assert lowered.contains("// relation has_many Comment via post_id on_delete=cascade")
+    assert lowered.contains("// index idx_posts_author_title unique (author_id, title)")
+    assert lowered.contains("// enum Status = Draft|Open|Closed")
+    assert lowered.contains("// field status: Status enum=Draft|Open|Closed default=Draft")
+    assert lowered.contains("// field author_id: u64 foreign_key=Author(id) on_delete=cascade")
+    assert !lowered.contains("@kardio.")
+    assert !lowered.contains("kardio.Table")
+    let db = lower_db_ops(parsed)
+    assert db.contains("// relation has_many Comment via post_id on_delete=cascade")
+    assert db.contains("// index idx_posts_author_title unique (author_id, title)")
+    assert db.contains("pub fn Db.insert_post(body: app.Post)")
+    assert db.contains("pub fn Db.query_post(fragment: PostQueryFragment)")
+    // Enum model: query fragment keeps the enum type for status.
+    assert db.contains("pub status: Option<Status>")
+}
+
 test "lower_db_ops keys composite primary keys by the full tuple" {
     let text = "@derive(std.Json, kardio.Table(name: \"line_items\"))\nstruct LineItem {\n    pub order_id: u64 primary_key foreign_key=Order(id) on_delete=cascade,\n    pub position: u64 primary_key,\n    pub title: str,\n}\n"
     let parsed = parse_model_declarations("app/models/line_item.blood", text)?
