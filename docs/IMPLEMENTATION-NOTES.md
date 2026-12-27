@@ -567,6 +567,22 @@ environment error envelope with exit `2`.
   values with `kardio::config::invalid`; the generated `kardio.toml` template
   explicitly writes `mode = "realtime"`, so generated apps enabling channels default to
   the realtime gate.
+- **Channel generator and templates (Plan 02-15, RT-01).** `kardio gen channel <Name>`
+  now writes the arrow marker `channel "/<snake>" => <snake>` in `app/routes.blood` (never
+  a second signature or an `app/actions/` placeholder), a manifest-tracked
+  `app/channels/<snake>.blood` module (`kardio.ChannelParams`/`ChannelCtx`,
+  `State`/`ClientEvent`/`ServerEvent`, explicit `connect`/`handle_event`/`disconnect`
+  with `needs`/`fails`, `kardio.ChannelOutcome` replies/close and `close_for_error` over
+  `kardio.channel_error_close`), and a manifest-tracked companion
+  `tests/channels/<snake>_model_tests.blood` using real `pkg/verify`
+  `verify.Model`/`verify.spec<M, S, A>` bound to `app.channels.<snake>.State`,
+  `.ClientEvent` and `.ServerEvent` (deterministic `explore`, `conform` and
+  `try_liveness` checks). Both generator-created channel files are generator-owned:
+  user edits are refused without `--force`; `app/routes.blood` stays user-owned.
+  `templates/SKILLS.md` and its embedded mirror document the channel contract,
+  close-code mapping and `[channels] mode` gate; `sync` routes output includes the
+  channel module path (`CHANNEL /chat -> chat (app/channels/chat.blood)`). The
+  `gen.schema.json` shape is unchanged.
 
 ## Verification
 

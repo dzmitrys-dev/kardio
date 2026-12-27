@@ -86,6 +86,17 @@ stream "/orders/:id/events" => order_events
 - Legacy `@kardio.<verb>("...") fn ...`, `@kardio.channel(...) fn ...` and
   `@kardio.stream(...) fn ...` declarations are a `kardio check` error with a verified patch
   converting them to the arrow form.
+- Channel modules (`app/channels/<name>.blood`) declare `pub struct State`, `@derive(std.Json)`
+  `ClientEvent`/`ServerEvent` enums, and explicit `connect`/`handle_event`/`disconnect`
+  lifecycle functions with their own `needs`/`fails`; `handle_event` returns
+  `kardio.ChannelOutcome<State, ServerEvent>` with direct replies, next state and optional
+  `kardio.ChannelClose`. Broadcasts to other connections require explicit `needs { kardio.Hub }`
+  (no ambient writer). Lifecycle failures map to stable codes/close codes (auth/policy -> 1008,
+  validation -> 4400, internal -> 1011; no stack traces). `[channels] mode = "realtime"` requires
+  a companion `pkg/verify` spec at `tests/channels/<name>_model_tests.blood` bound to the
+  channel's `app.channels.<name>.State`/`ClientEvent`/`ServerEvent` types; `"basic"` allows
+  channels without specs. Absent `mode` resolves to `"basic"`; generated `kardio.toml` selects
+  `mode = "realtime"`.
 - `[server.limits]` holds framework hardening defaults; optional `limits { ... }` blocks inside
   groups and targeted `limits <verb> "<path>" { ... }` blocks override them per route. For every
   numeric cap/timeout, `0` means explicitly disabled/unbounded, never a hidden default.

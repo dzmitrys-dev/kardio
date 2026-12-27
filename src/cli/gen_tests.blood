@@ -590,7 +590,20 @@ test "gen job scaffolds declaration and refreshes lowered jobs" {
     }
 }
 
-test "gen channel scaffolds module route marker and lowered routes" {
+/// Prepare a generated app for real Blood check/test: copy the shared kardio
+/// channel contract files into `src/`, add the pinned `verify` test dependency
+/// and lock, and keep template route/model/job files unloaded as generated.
+priv fn gt_prepare_channel_check(root: str) -> () needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let types_text = std.sys.Fs.read_text("src/types.blood")?
+    gt_write(root, "src/kardio_types.blood", types_text)?
+    let channel_text = std.sys.Fs.read_text("src/http/channel.blood")?
+    gt_write(root, "src/kardio_channel.blood", channel_text)?
+    let lock_text = std.sys.Fs.read_text("tests/fixtures/verify_app/package.lock")?
+    gt_write(root, "package.lock", lock_text)?
+    gt_write(root, "package.blood", "Package {\n    name: \"seeded\"\n    version: \"0.1.0\"\n    unloaded: [\"app/routes.blood\", \"app/models\", \"app/jobs\", \"app/generated/routes.blood\"]\n    test_deps: [Dep { name: \"verify\", source: .Blood }]\n}\n")?
+}
+
+test "gen channel scaffolds module companion verify spec and lowered routes" {
     provide { ToolRunner.Live, std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("kardio-gen")?
         defer std.r#test.TempDir.close_quiet(move t)
@@ -603,22 +616,36 @@ test "gen channel scaffolds module route marker and lowered routes" {
         assert gt_find(dry.files, "app/channels/chat_room.blood").diff.contains("pub struct State {")
         assert gt_find(dry.files, "app/channels/chat_room.blood").diff.contains("@derive(std.Json)")
         assert gt_find(dry.files, "app/channels/chat_room.blood").diff.contains("pub fn handle_event")
+        assert gt_find(dry.files, "app/channels/chat_room.blood").diff.contains("kardio.ChannelOutcome<State, ServerEvent>")
+        assert gt_find(dry.files, "tests/channels/chat_room_model_tests.blood").diff.contains("verify.Model<app.channels.chat_room.State, app.channels.chat_room.ClientEvent>")
+        assert gt_find(dry.files, "tests/channels/chat_room_model_tests.blood").diff.contains("verify.spec<ChannelModel, app.channels.chat_room.State, app.channels.chat_room.ClientEvent>")
         assert gt_find(dry.files, "app/actions/chat_room.blood").path == ""
         assert gt_find(dry.files, "app/routes.blood").action == .Update
         assert !gt_exists(root, "app/channels/chat_room.blood")?
+        assert !gt_exists(root, "tests/channels/chat_room_model_tests.blood")?
         let real = run_gen(root, cfg, .Channel, "ChatRoom", .None, false, false)?
         assert real.generator == "channel"
         let module = gt_read(root, "app/channels/chat_room.blood")?
         assert module.contains("namespace app.channels.chat_room")
-        assert module.contains("pub struct State {")
+        assert module.contains("@derive(Eq, Hash)\npub struct State {")
         assert module.contains("pub enum ClientEvent {")
         assert module.contains("pub enum ServerEvent {")
-        assert module.contains("pub fn connect(connection_id: str) -> State")
-        assert module.contains("pub fn handle_event(move state: State, event: ClientEvent) -> ChannelOutcome")
-        assert module.contains("pub fn disconnect(move state: State) -> ()")
+        assert module.contains("pub fn connect(params: kardio.ChannelParams, ctx: kardio.ChannelCtx) -> State")
+        assert module.contains("pub fn handle_event(move state: State, event: ClientEvent, ctx: kardio.ChannelCtx) -> kardio.ChannelOutcome<State, ServerEvent>")
+        assert module.contains("pub fn disconnect(move state: State, ctx: kardio.ChannelCtx) -> ()")
+        assert module.contains("fails { kardio.ChannelError }")
+        assert module.contains("pub fn close_for_error(err: kardio.ChannelError) -> kardio.ChannelClose")
         assert module.split("pub fn connect(").len() == 2
         assert module.split("pub fn handle_event(").len() == 2
         assert module.split("pub fn disconnect(").len() == 2
+        let spec = gt_read(root, "tests/channels/chat_room_model_tests.blood")?
+        assert spec.contains("namespace app.tests.channels.chat_room")
+        assert spec.contains("impl verify.Model<app.channels.chat_room.State, app.channels.chat_room.ClientEvent> for ChannelModel")
+        assert spec.contains("verify.spec<ChannelModel, app.channels.chat_room.State, app.channels.chat_room.ClientEvent>")
+        assert spec.contains("app.channels.chat_room.ServerEvent")
+        assert spec.contains(".explore(.{ name: \"chat_room\", deadlock: false })")
+        assert spec.contains(".conform(space.clone(), mut sut, .{ name: \"chat_room\" })")
+        assert spec.contains(".try_liveness(space.clone(), .{ name: \"chat_room\" })")
         assert !gt_exists(root, "app/actions/chat_room.blood")?
         let routes_text = gt_read(root, "app/routes.blood")?
         gt_assert_arrow_only_routes(routes_text)
@@ -635,10 +662,27 @@ test "gen channel scaffolds module route marker and lowered routes" {
         assert lowered.contains("path: \"/mine\"")
         let manifest = load_manifest(root)?
         assert manifest_hash(manifest, "app/channels/chat_room.blood") == .Some(sha256_hex(module))
+        assert manifest_hash(manifest, "tests/channels/chat_room_model_tests.blood") == .Some(sha256_hex(spec))
         assert manifest_hash(manifest, "app/routes.blood").is_none()
+        gt_prepare_channel_check(root)?
         let check = gt_run_blood(root, ["check", "--json"])?
         assert check.code == 0
         assert check.stdout.contains("\"ok\":true")
+        let tested = gt_run_blood(root, ["test", "--json"])?
+        assert tested.code == 0
+        assert tested.stdout.contains("\"ok\":true")
+        assert tested.stdout.contains("channel model explores")
+        let edited_module = module.clone()
+        edited_module.push("\n// manual edit\n")
+        gt_write(root, "app/channels/chat_room.blood", edited_module)?
+        let err = gt_run_error_full(root, .Fullstack, .Channel, "ChatRoom", .None, false, false)?
+        assert err.code == CODE_GEN_USER_EDITED
+        assert err.message == "refusing to overwrite user-edited generated file app/channels/chat_room.blood"
+        assert gt_read(root, "app/channels/chat_room.blood")? == edited_module
+        let forced = run_gen(root, cfg, .Channel, "ChatRoom", .None, false, true)?
+        assert gt_find(forced.files, "app/channels/chat_room.blood").action == .Update
+        assert gt_read(root, "app/channels/chat_room.blood")? == module
+        assert gt_read(root, "tests/channels/chat_room_model_tests.blood")? == spec
         // temp dir cleaned by the deferred close above
     }
 }
