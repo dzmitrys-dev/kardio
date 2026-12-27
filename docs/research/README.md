@@ -20,5 +20,7 @@ Code samples are sketches and have not been compiled, unless a note marks them a
 | [Jobs and messaging](jobs-and-messaging.md) | Job queue backends, events and message brokers |
 | [Local development and deployment](local-development.md) | Whether Kardio needs an analogue of .NET Aspire, and what must never run in production |
 | [Cloud patterns](cloud-patterns.md) | What to borrow from Spring Cloud, Consul and similar systems, and which batteries are missing |
+| [Presenting Kardio and linq](presentation.md) | How to write a README, a site and release notes that people trust and find |
+| [Agent playbooks](agent-playbooks.md) | How to write rules and skills that coding agents really follow |
 | [Microservices](microservices.md) | Moving a module out of the monolith by configuration |
 | [Virtual actors](virtual-actors.md) | Whether Kardio needs an analogue of Microsoft Orleans |

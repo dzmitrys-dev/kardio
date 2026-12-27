@@ -1,4 +1,6 @@
 // The single list of what works and what does not. Update it in the same commit as the code.
+export const summary = 'You can create, check and test an app. You cannot serve it yet: the HTTP server is planned.';
+
 export const works = [
   '`kardio new` creates a fullstack or API app',
   '`kardio gen` writes actions, models, jobs, channels and resources',

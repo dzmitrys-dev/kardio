@@ -1,4 +1,4 @@
-// Fails the build when a page links to a local file, page or heading that does not exist.
+// Fails the build when a local link is broken, or when a page has no title and description of its own.
 import { readdir, readFile, stat } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -32,8 +32,19 @@ for (const [file, text] of read) {
   }
 }
 
+const seen = new Map();
+for (const [file, text] of read) {
+  if (!file.endsWith('.html') || file === '404.html') continue;
+  for (const [what, found] of [['title', text.match(/<title>([^<]+)</)], ['description', text.match(/<meta name="description" content="([^"]+)"/)]]) {
+    if (!found) { problems.push(`${file}: no ${what}`); continue; }
+    const key = `${what} ${found[1]}`;
+    if (seen.has(key)) problems.push(`${file}: the same ${what} as ${seen.get(key)}`);
+    seen.set(key, file);
+  }
+}
+
 if (problems.length) {
   console.error(problems.join('\n'));
   process.exit(1);
 }
-console.log(`${checked} local links are valid`);
+console.log(`${checked} local links are valid, titles and descriptions are unique`);

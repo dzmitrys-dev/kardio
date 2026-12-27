@@ -18,6 +18,9 @@ blood test
 blood lint
 ```
 
+A change that users can see also changes the texts about it: follow "Keep docs in step" in
+[`AGENTS.md`](AGENTS.md).
+
 ## Ground rules
 
 - Keep the canonical style: explicit `needs` / `fails` contracts, validation in `where` types,

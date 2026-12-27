@@ -1,15 +1,15 @@
 import type { APIRoute } from 'astro';
 import { pages } from '../data/pages';
 import { origin } from '../data/sources';
-import { planned, works } from '../data/status';
+import { planned, summary, works } from '../data/status';
 
 export const GET: APIRoute = async () => {
   const docs = (await pages()).map((p) => `- [${p.data.title}](${origin}/${p.id}.md): ${p.data.description}`);
   return new Response(`# Kardio
 
-> A full-stack web framework for the Blood language. Every function names what it uses (\`needs\`) and how it can fail (\`fails\`), and \`kardio check\` verifies it.
+> A web framework for the Blood language. Every function names what it uses (\`needs\`) and how it can fail (\`fails\`), and \`kardio check\` verifies it.
 
-Kardio is pre-alpha. An app can be created, checked and tested, but not served: there is no HTTP server yet. Do not use it in production. TLS is the job of the web server in front of Kardio. Blood's TLS and cryptography are unaudited.
+Kardio is pre-alpha. ${summary} Do not use it in production. TLS is the job of the web server in front of Kardio. Blood's TLS and cryptography are unaudited.
 
 ## Works today
 

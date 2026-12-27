@@ -24,10 +24,12 @@ The order of work is in [`.planning/ROADMAP.md`](../.planning/ROADMAP.md).
 
 Design inputs:
 
-- **Rails** — conventions, fixed layout, resource generators.
-- **Laravel** — expressive DX, queues, validation, jobs.
-- **Phoenix** — realtime channels, fault isolation, structured concurrency.
-- **Loco** — one binary with migrations and CLI built in.
+| Source | What Kardio takes | How it changes for Blood |
+|---|---|---|
+| Rails | Conventions, fixed layout, resource generators | `--dry-run --json`, generated `SKILLS.md`, no lazy loading or callbacks |
+| Laravel | Expressive code, queues, validation, jobs | Validation rules live in `where` types; queues are declared in `needs` |
+| Phoenix | Realtime channels, fault isolation | Structured concurrency; broadcasts through `needs`; channel state is model-checked |
+| Loco | One binary with migrations and CLI built in | Borrowed `view` slices; tests through `provide` instead of outside services |
 
 Without: a runtime DI container, hidden global state, runtime reflection, hand-written DTOs,
 lifetime annotations in handler signatures, or replacing Caddy/nginx with unaudited TLS.
