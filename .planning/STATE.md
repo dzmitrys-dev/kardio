@@ -1,19 +1,19 @@
 ---
 gsd_state_version: "1.0"
 milestone: v0.4.1
-current_phase: "2.1"
+current_phase: "02.1"
 current_phase_name: CLI Output and Questions
 status: executing
-stopped_at: Phase 2 complete, ready to plan Phase 2.1
-last_updated: "2026-12-27T19:26:21.492Z"
+stopped_at: Completed 02.1-01-PLAN.md
+last_updated: "2026-12-27T19:38:45.440Z"
 last_activity: 2026-12-27
-last_activity_desc: Phase 2 complete, transitioned to Phase 2.1
-state_head: 3d1a2a817fae4b2b400106a001ca15047c98cead
+last_activity_desc: Phase 02.1 execution started
+state_head: 3b543c25bfad092640834263ec5659d24b5925f5
 progress:
   total_phases: 17
   completed_phases: 2
   total_plans: 51
-  completed_plans: 37
+  completed_plans: 38
 ---
 
 # Project State
@@ -23,14 +23,14 @@ progress:
 See: .planning/PROJECT.md (updated 2026-12-27)
 
 **Core value:** A developer or coding agent can scaffold, check, test, and ship a full-stack Blood web app through one canonical layout and a stable machine-readable CLI, with every effect and failure declared in the function signature.
-**Current focus:** Phase 2.1 — CLI Output and Questions
+**Current focus:** Phase 02.1 — CLI Output and Questions
 
 ## Current Position
 
-Phase: 2.1 (CLI Output and Questions) — READY TO EXECUTE
-Plan: Not started
+Phase: 02.1 (CLI Output and Questions) — EXECUTING
+Plan: 2 of 8
 Status: Ready to execute
-Last activity: 2026-12-27 — Phase 2 complete, transitioned to Phase 2.1
+Last activity: 2026-12-27 — Phase 02.1 execution started
 
 Progress: [█░░░░░░░░░] 12%
 Also planned: Phase 3 (Models, Migrations, and Database) — 6 plans
@@ -88,6 +88,7 @@ Also planned: Phase 3 (Models, Migrations, and Database) — 6 plans
 | Phase 02 P28 | 6 min | 3 tasks | 8 files |
 | Phase 02 P29 | 6 min | 2 tasks | 2 files |
 | Phase 02 P30 | checkpointed multi-session | 3 tasks | 6 files |
+| Phase 02.1 P01 | 11 min | 3 tasks | 8 files |
 
 ## Accumulated Context
 
@@ -194,6 +195,10 @@ Recent decisions affecting current work:
 - [Phase 02 gap closure]: All 9 verification gaps closed by plans 02-21..02-30; re-verification passed 111/111 (PASS_WITH_DISCLOSED_DEBT); security threats_open 0 (114 closed incl. gap T-02-99..113)
 - [Phase 02]: Graceful drain order — readiness flips first, admitted work (broker jobs, SSE streams, realtime connections) drains up to drain_ms, only then listeners shut down; live /health/ready 503 observable during drain (fix e547a6d + WR-02 in 729c07e; supersedes the 02-30 Task 3 not-observed disposition above)
 - [Phase 02]: Duplicate detection keys on normalized param-erased shape + cross-method param-slot registry; reserved health routes tested on normalized path (e26a4f6, CR-01/CR-02); spool in-flight token map deleted as dead code — dispatch cleans its own spool file (61a88c3, WR-04)
+- [Phase 02.1]: Corpus home confirmed as tests/corpus/ in the main kardio package (spike item e); default blood test lane discovers it
+- [Phase 02.1]: Split layout fixed for Plan 05: root workspace.blood members [".", "cli"], single root lock, entry kardio_cli.cli.main, ffi: Ffi {} in CLI manifest only
+- [Phase 02.1]: No tui.printer at Blood 0.0.25; Wave 5 printed blocks build over tui.Runtime.new/render and tui.TestApp
+- [Phase 02.1]: Criterion 9 budget gate measures child CPU time median (not wall clock); thresholds +1 ms / 1 MB unchanged
 
 ### Roadmap Evolution
 
@@ -226,8 +231,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-27T18:31:14Z
-Stopped at: Phase 2 complete (gap closure verified 111/111), ready to plan Phase 2.1
+Last session: 2026-12-27T19:38:44.842Z
+Stopped at: Completed 02.1-01-PLAN.md
 Resume file: None
 
 ## Rebuild Log
