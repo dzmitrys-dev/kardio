@@ -1,0 +1,568 @@
+namespace kardio
+
+// Phase 2 Plan 10 telemetry tests: events/spans/counters, deterministic
+// Memory/JSON/pretty sinks, source-level redaction, request IDs and W3C trace
+// context helpers.
+
+priv fn tt_empty_request() -> http.Request {
+    let empty: std.bytes.Bytes = std.bytes.Bytes.new()
+    let sp: std.bytes.Span = std.bytes.Span { off: 0u32, len: 0u32 }
+    let head: http.RequestHead = http.RequestHead {
+        method: http.Method.Get,
+        target: sp,
+        path_len: 0u32,
+        minor: 1u8,
+        headers: sp,
+        header_count: 0u32,
+        content_length: 0u64,
+        chunked: false,
+        keep_alive: false,
+    }
+    http.Request.from_wire(http.WireRequest { head, body: sp, trailers: sp }, move empty)
+}
+
+priv fn tt_parse_request(raw: str) -> http.Request {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    rx.push_str(raw)
+    let scan: u64 = 0u64
+    match http.next_request(rx.view_of(), mut scan, rx.len()) {
+        http.Parsed.Whole { req } => http.Request.from_wire(req, move rx),
+        _ => {
+            assert false
+            tt_empty_request()
+        },
+    }
+}
+
+priv fn tt_list_contains(items: Vec<str>, needle: str) -> bool {
+    for item in items {
+        if item == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn tt_no_control_bytes(text: str) -> bool {
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        if b == 27u8 || b == 13u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn tt_sample_event(move name: str, ts: u64, move fields: Vec<TelemetryField>) -> TelemetryEvent {
+    TelemetryEvent {
+        kind: "request",
+        name,
+        level: TelemetryLevel.Info,
+        message: "sample message",
+        timestamp_ns: ts,
+        request_id: .Some("req-sample"),
+        trace_id: .Some("trace-sample"),
+        span_id: .Some("span-sample"),
+        fields,
+    }
+}
+
+test "telemetry memory sink stores events spans counters in deterministic order" {
+    provide { Telemetry.Memory } {
+        let f1: Vec<TelemetryField> = [
+            TelemetryField { name: "method", value: "GET" },
+            TelemetryField { name: "path", value: "/a" },
+        ]
+        Telemetry.emit(tt_sample_event("first", 100u64, move f1))
+        Telemetry.emit(tt_sample_event("second", 200u64, []))
+        Telemetry.record_span(SpanRecord {
+            name: "http.request",
+            trace_id: "trace-1",
+            span_id: "span-1",
+            parent_span_id: .None,
+            start_ns: 10u64,
+            end_ns: 20u64,
+            status: SpanStatus.Ok,
+            fields: [TelemetryField { name: "status", value: "200" }],
+        })
+        Telemetry.add_counter("http.server.requests", 1u64, [TelemetryField { name: "method", value: "GET" }])
+
+        let events: Vec<TelemetryEvent> = Telemetry.events()
+        assert events.len() == 2u64
+        assert events[0].name == "first"
+        assert events[1].name == "second"
+        assert events[0].fields.len() == 2u64
+        assert events[0].fields[0].name == "method"
+        assert events[0].fields[0].value == "GET"
+        assert events[0].fields[1].name == "path"
+        assert events[0].fields[1].value == "/a"
+        assert events[0].timestamp_ns == 100u64
+        let spans: Vec<SpanRecord> = Telemetry.spans()
+        assert spans.len() == 1u64
+        assert spans[0].name == "http.request"
+        assert spans[0].status == SpanStatus.Ok
+        assert spans[0].start_ns == 10u64
+        assert spans[0].end_ns == 20u64
+        let counters: Vec<CounterEvent> = Telemetry.counters()
+        assert counters.len() == 1u64
+        assert counters[0].name == "http.server.requests"
+        assert counters[0].delta == 1u64
+        let snap: TelemetrySnapshot = Telemetry.snapshot()
+        assert snap.events.len() == 2u64
+        assert snap.spans.len() == 1u64
+        assert snap.counters.len() == 1u64
+        assert snap.dropped == 0u64
+
+        Telemetry.clear()
+        assert Telemetry.events().len() == 0u64
+        assert Telemetry.spans().len() == 0u64
+        assert Telemetry.counters().len() == 0u64
+        assert Telemetry.snapshot().dropped == 0u64
+    }
+}
+
+test "telemetry bounded memory sink drops oldest deterministically and counts drops" {
+    provide { Telemetry.MemoryBounded(2u64) } {
+        Telemetry.emit(tt_sample_event("e1", 1u64, []))
+        Telemetry.emit(tt_sample_event("e2", 2u64, []))
+        Telemetry.emit(tt_sample_event("e3", 3u64, []))
+        let events: Vec<TelemetryEvent> = Telemetry.events()
+        assert events.len() == 2u64
+        assert events[0].name == "e2"
+        assert events[1].name == "e3"
+        assert Telemetry.snapshot().dropped == 1u64
+
+        Telemetry.record_span(SpanRecord {
+            name: "s1", trace_id: "t", span_id: "s", parent_span_id: .None,
+            start_ns: 0u64, end_ns: 1u64, status: SpanStatus.Unset, fields: [],
+        })
+        Telemetry.record_span(SpanRecord {
+            name: "s2", trace_id: "t", span_id: "s", parent_span_id: .None,
+            start_ns: 0u64, end_ns: 1u64, status: SpanStatus.Unset, fields: [],
+        })
+        Telemetry.record_span(SpanRecord {
+            name: "s3", trace_id: "t", span_id: "s", parent_span_id: .None,
+            start_ns: 0u64, end_ns: 1u64, status: SpanStatus.Unset, fields: [],
+        })
+        let spans: Vec<SpanRecord> = Telemetry.spans()
+        assert spans.len() == 2u64
+        assert spans[0].name == "s2"
+        assert spans[1].name == "s3"
+        assert Telemetry.snapshot().dropped == 2u64
+
+        Telemetry.add_counter("c", 1u64, [])
+        Telemetry.add_counter("c", 1u64, [])
+        Telemetry.add_counter("c", 1u64, [])
+        assert Telemetry.counters().len() == 2u64
+        assert Telemetry.snapshot().dropped == 3u64
+    }
+}
+
+test "telemetry json sink encodes deterministic json lines redacts and escapes" {
+    provide { Telemetry.Json, std.sys.Stdio.Capture } {
+        let event: TelemetryEvent = TelemetryEvent {
+            kind: "request",
+            name: "request_start",
+            level: TelemetryLevel.Info,
+            message: "quote \"ok\"",
+            timestamp_ns: 42u64,
+            request_id: .Some("req-1"),
+            trace_id: .Some("trace-1"),
+            span_id: .Some("span-1"),
+            fields: [
+                TelemetryField { name: "method", value: "GET" },
+                TelemetryField { name: "authorization", value: "Bearer JSON_SECRET_MARKER" },
+                TelemetryField { name: "note", value: "safe \"value\"" },
+            ],
+        }
+        Telemetry.emit(event)
+        let out: str = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert out.contains("\"kind\":\"request\"")
+        assert out.contains("\"name\":\"request_start\"")
+        assert out.contains("\"level\":\"info\"")
+        assert out.contains("\"message\":\"quote \\\"ok\\\"\"")
+        assert out.contains("\"timestamp_ns\":42")
+        assert out.contains("\"request_id\":\"req-1\"")
+        assert out.contains("\"trace_id\":\"trace-1\"")
+        assert out.contains("\"span_id\":\"span-1\"")
+        assert out.contains("\"value\":\"[redacted]\"")
+        assert out.contains("\"value\":\"safe \\\"value\\\"\"")
+        assert !out.contains("JSON_SECRET_MARKER")
+        // Deterministic declaration order: kind before name before level
+        // before fields, and method before authorization before note.
+        let p_kind: u64 = out.find("\"kind\"") ?? 0u64
+        let p_name: u64 = out.find("\"name\"") ?? 0u64
+        let p_level: u64 = out.find("\"level\"") ?? 0u64
+        let p_msg: u64 = out.find("\"message\"") ?? 0u64
+        let p_fields: u64 = out.find("\"fields\"") ?? 0u64
+        let p_method: u64 = out.find("\"method\"") ?? 0u64
+        let p_auth: u64 = out.find("\"authorization\"") ?? 0u64
+        let p_note: u64 = out.find("\"note\"") ?? 0u64
+        assert p_kind < p_name
+        assert p_name < p_level
+        assert p_level < p_msg
+        assert p_msg < p_fields
+        assert p_fields < p_method
+        assert p_method < p_auth
+        assert p_auth < p_note
+        // JSON-lines: single trailing newline, no raw newline inside record.
+        let lines: Vec<str> = out.split("\n")
+        assert lines.len() == 2u64
+        assert lines[1] == ""
+        assert Telemetry.snapshot().events.len() == 0u64
+    }
+}
+
+test "telemetry pretty sink renders readable lines without ansi and redacts" {
+    provide { Telemetry.Pretty, std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.set_tty(false)
+        Telemetry.emit(TelemetryEvent {
+            kind: "request",
+            name: "request_start",
+            level: TelemetryLevel.Warn,
+            message: "hello",
+            timestamp_ns: 7u64,
+            request_id: .Some("req-7"),
+            trace_id: .Some("trace-7"),
+            span_id: .Some("span-7"),
+            fields: [
+                TelemetryField { name: "cookie", value: "session=PRETTY_SECRET_MARKER" },
+                TelemetryField { name: "path", value: "/orders" },
+            ],
+        })
+        Telemetry.record_span(SpanRecord {
+            name: "http.request",
+            trace_id: "trace-7",
+            span_id: "span-7",
+            parent_span_id: .Some("parent-7"),
+            start_ns: 1u64,
+            end_ns: 9u64,
+            status: SpanStatus.Ok,
+            fields: [TelemetryField { name: "password", value: "SPAN_SECRET_MARKER" }],
+        })
+        Telemetry.add_counter("http.server.requests", 3u64, [TelemetryField { name: "token", value: "COUNTER_SECRET" }])
+        let out: str = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert tt_no_control_bytes(out)
+        assert out.contains("ts=7 level=warn kind=request name=request_start request_id=req-7 trace_id=trace-7 span_id=span-7 msg=\"hello\"")
+        assert out.contains("cookie=\"[redacted]\"")
+        assert out.contains("path=\"/orders\"")
+        assert out.contains("span name=http.request trace_id=trace-7 span_id=span-7 parent_span_id=parent-7 start_ns=1 end_ns=9 status=ok")
+        assert out.contains("password=\"[redacted]\"")
+        assert out.contains("counter name=http.server.requests delta=3 token=\"[redacted]\"")
+        assert !out.contains("PRETTY_SECRET_MARKER")
+        assert !out.contains("SPAN_SECRET_MARKER")
+        assert !out.contains("COUNTER_SECRET")
+
+        // Even in TTY mode the pretty sink stays plain (no ANSI codes).
+        std.sys.Stdio.Capture.set_tty(true)
+        std.sys.Stdio.Capture.clear_stderr()
+        Telemetry.emit(tt_sample_event("tty", 1u64, []))
+        let out_tty: str = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert tt_no_control_bytes(out_tty)
+    }
+}
+
+test "telemetry redaction names fields and values at the source" {
+    assert redact_name("Cookie")
+    assert redact_name("set-cookie")
+    assert redact_name("Authorization")
+    assert redact_name("proxy-authorization")
+    assert redact_name("access_token")
+    assert redact_name("password")
+    assert redact_name("user_passwd")
+    assert redact_name("client_secret")
+    assert redact_name("csrf_token")
+    assert redact_name("session_id")
+    assert redact_name("api_key")
+    assert redact_name("x-api-key")
+    assert redact_name("request.nested.authorization")
+    assert !redact_name("method")
+    assert !redact_name("path")
+    assert !redact_name("status")
+    assert !redact_name("")
+
+    let fields: Vec<TelemetryField> = [
+        TelemetryField { name: "Authorization", value: "Bearer REDACT_SECRET_1" },
+        TelemetryField { name: "cookie", value: "sid=REDACT_SECRET_2" },
+        TelemetryField { name: "password", value: "REDACT_SECRET_3" },
+        TelemetryField { name: "safe", value: "visible-value" },
+        TelemetryField { name: "note", value: "line1\nline2" },
+    ]
+    let redacted: Vec<TelemetryField> = redact_fields(fields)
+    assert redacted.len() == 5u64
+    assert redacted[0].value == "[redacted]"
+    assert redacted[1].value == "[redacted]"
+    assert redacted[2].value == "[redacted]"
+    assert redacted[3].value == "visible-value"
+    assert redacted[4].value == "line1\\nline2"
+
+    provide { Telemetry.Memory } {
+        Telemetry.emit(TelemetryEvent {
+            kind: "test",
+            name: "redact",
+            level: TelemetryLevel.Info,
+            message: "ok",
+            timestamp_ns: 1u64,
+            request_id: .None,
+            trace_id: .None,
+            span_id: .None,
+            fields: [
+                TelemetryField { name: "authorization", value: "Bearer MEMORY_SECRET_MARKER" },
+                TelemetryField { name: "safe", value: "kept" },
+            ],
+        })
+        let snap: TelemetrySnapshot = Telemetry.snapshot()
+        let events: Vec<TelemetryEvent> = snap.events
+        assert events.len() == 1u64
+        assert events[0].fields[0].value == "[redacted]"
+        assert events[0].fields[1].value == "kept"
+        let encoded: str = std.json.encode(snap)
+        assert !encoded.contains("MEMORY_SECRET_MARKER")
+        assert encoded.contains("[redacted]")
+    }
+}
+
+test "telemetry request ids sanitize strictly and generate deterministic hex" {
+    assert sanitize_request_id("abc-123_X.Y") == .Some("abc-123_X.Y")
+    assert sanitize_request_id("a") == .Some("a")
+    assert sanitize_request_id("") == .None
+    assert sanitize_request_id("has space") == .None
+    assert sanitize_request_id("bad\nline") == .None
+    assert sanitize_request_id("bad\rline") == .None
+    assert sanitize_request_id("bad;char") == .None
+    assert sanitize_request_id("bad/slash") == .None
+    assert sanitize_request_id("bad<tag>") == .None
+    let long: str = ""
+    for _ in 0..129u64 {
+        long.push("a")
+    }
+    assert sanitize_request_id(long) == .None
+    let ok128: str = ""
+    for _ in 0..128u64 {
+        ok128.push("b")
+    }
+    assert sanitize_request_id(ok128) is .Some(_)
+
+    let first: str = ""
+    provide { Crypto.Memory, std.sys.Clock.Fixed } {
+        first = generate_request_id()
+        let second: str = generate_request_id()
+        assert first.len() == 32u64
+        assert second.len() == 32u64
+        assert first != second
+        for i in 0..first.len() {
+            let b: u8 = first.byte(i)
+            assert (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        }
+    }
+    provide { Crypto.Memory, std.sys.Clock.Fixed } {
+        let again: str = generate_request_id()
+        assert again == first
+    }
+
+    let sanitize_check: Option<str> = sanitize_request_id("abc-123_X.Y")
+    match sanitize_check {
+        .Some(clean) => assert clean == "abc-123_X.Y",
+        .None => assert false,
+    }
+}
+
+test "telemetry request context accepts valid trusted inputs and ignores untrusted ones" {
+    let parent_text = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    let parent_opt: Option<std.log.SpanContext> = std.log.SpanContext.parse_traceparent(parent_text)
+    let parent: std.log.SpanContext = match parent_opt {
+        .Some(p) => p,
+        .None => assert false,
+    }
+    provide { Crypto.Memory, std.sys.Clock.Fixed } {
+        let trusted_ok: RequestContext = new_request_context(.Some("client-req-1"), .Some(parent), true)
+        assert trusted_ok.request_id == "client-req-1"
+        assert trace_id_hex(trusted_ok.span_context.trace_id) == "4bf92f3577b34da6a3ce929d0e0e4736"
+        assert span_id_hex(trusted_ok.span_context.span_id) != "00f067aa0ba902b7"
+        assert trusted_ok.span_context.span_id.as_u64() != 0u64
+
+        let trusted_bad: RequestContext = new_request_context(.Some("bad id<script>"), .Some(parent), true)
+        assert trusted_bad.request_id != "bad id<script>"
+        assert trusted_bad.request_id.len() == 32u64
+        assert trace_id_hex(trusted_bad.span_context.trace_id) == "4bf92f3577b34da6a3ce929d0e0e4736"
+
+        let untrusted: RequestContext = new_request_context(.Some("attacker-id"), .Some(parent), false)
+        assert untrusted.request_id != "attacker-id"
+        assert untrusted.request_id.len() == 32u64
+        assert trace_id_hex(untrusted.span_context.trace_id) != "4bf92f3577b34da6a3ce929d0e0e4736"
+        assert span_id_hex(untrusted.span_context.span_id) != "00f067aa0ba902b7"
+
+        let root: RequestContext = new_request_context(.None, .None, true)
+        assert root.request_id.len() == 32u64
+        assert trace_id_hex(root.span_context.trace_id).len() == 32u64
+        assert span_id_hex(root.span_context.span_id).len() == 16u64
+        assert std.log.SpanContext.is_sampled(root.span_context)
+    }
+}
+
+test "telemetry traceparent parsing validates w3c format and ignores duplicates" {
+    let valid: str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    let single: http.Request = tt_parse_request("GET /x HTTP/1.1\r\nHost: localhost\r\ntraceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\n\r\n")
+    let parsed: Option<std.log.SpanContext> = parse_traceparent_header(request_from_http(single))
+    match parsed {
+        .Some(p) => {
+            assert trace_id_hex(p.trace_id) == "4bf92f3577b34da6a3ce929d0e0e4736"
+            assert span_id_hex(p.span_id) == "00f067aa0ba902b7"
+            assert p.is_remote
+        },
+        .None => assert false,
+    }
+    let duplicate: http.Request = tt_parse_request("GET /x HTTP/1.1\r\nHost: localhost\r\ntraceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\ntraceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\n\r\n")
+    assert parse_traceparent_header(request_from_http(duplicate)) is .None
+    let malformed: http.Request = tt_parse_request("GET /x HTTP/1.1\r\nHost: localhost\r\ntraceparent: not-a-traceparent\r\n\r\n")
+    assert parse_traceparent_header(request_from_http(malformed)) is .None
+    let absent: http.Request = tt_parse_request("GET /x HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    assert parse_traceparent_header(request_from_http(absent)) is .None
+
+    provide { Crypto.Memory, std.sys.Clock.Fixed } {
+        let parent_opt: Option<std.log.SpanContext> = std.log.SpanContext.parse_traceparent(valid)
+        let parent: std.log.SpanContext = match parent_opt {
+            .Some(p) => p,
+            .None => assert false,
+        }
+        let child: std.log.SpanContext = child_span_context(parent)
+        assert trace_id_hex(child.trace_id) == "4bf92f3577b34da6a3ce929d0e0e4736"
+        assert span_id_hex(child.span_id) != "00f067aa0ba902b7"
+        let traceparent: str = std.log.SpanContext.to_traceparent(child)
+        assert traceparent.starts_with("00-4bf92f3577b34da6a3ce929d0e0e4736-")
+        assert traceparent.ends_with("-01")
+    }
+}
+
+test "telemetry build request trace context honors trusted flag and timestamps" {
+    let raw: str = "GET /orders/42 HTTP/1.1\r\nHost: localhost\r\nX-Request-ID: trusted-req-9\r\ntraceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\n\r\n"
+    let req: http.Request = tt_parse_request(raw)
+    let kreq: Request = request_from_http(req)
+    provide { Crypto.Memory, std.sys.Clock.Fixed } {
+        let trusted: RequestTraceContext = build_request_trace_context(kreq, 7u64, true)
+        assert trusted.request_id == "trusted-req-9"
+        assert trusted.trace_id == "4bf92f3577b34da6a3ce929d0e0e4736"
+        assert trusted.span_id != "00f067aa0ba902b7"
+        assert trusted.parent_span_id == .Some("00f067aa0ba902b7")
+        assert trusted.method == "GET"
+        assert trusted.path == "/orders/42"
+        assert trusted.route_id == 7u64
+        assert trusted.start_ns == 0u64
+        match trusted.traceparent {
+            .Some(tp) => assert tp.starts_with("00-4bf92f3577b34da6a3ce929d0e0e4736-"),
+            .None => assert false,
+        }
+        let untrusted: RequestTraceContext = build_request_trace_context(kreq, 7u64, false)
+        assert untrusted.request_id != "trusted-req-9"
+        assert untrusted.request_id.len() == 32u64
+        assert untrusted.trace_id != "4bf92f3577b34da6a3ce929d0e0e4736"
+        assert untrusted.parent_span_id is .None
+    }
+}
+
+priv fn tt_emit_parallel(seq: u64) -> str needs { Crypto, Telemetry, std.sys.Clock } {
+    let ctx: RequestContext = new_request_context(.None, .None, false)
+    let id: str = ctx.request_id.clone()
+    let ev: TelemetryEvent = telemetry_event("test", "parallel", TelemetryLevel.Info, "parallel", seq)
+    let with_ctx: TelemetryEvent = telemetry_event_with_context(
+        ev,
+        .Some(id.clone()),
+        .Some(trace_id_hex(ctx.span_context.trace_id)),
+        .Some(span_id_hex(ctx.span_context.span_id)),
+    )
+    Telemetry.emit(with_ctx)
+    id
+}
+
+test "telemetry sink and request ids are thread safe under deterministic concurrent tasks" {
+    provide { Telemetry.Memory, Crypto.Memory, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic } {
+        let ids = all {
+            tt_emit_parallel(1u64),
+            tt_emit_parallel(2u64),
+            tt_emit_parallel(3u64),
+            tt_emit_parallel(4u64),
+        }
+        let unique: Vec<str> = [ids.0.clone(), ids.1.clone(), ids.2.clone(), ids.3.clone()]
+        assert unique.len() == 4u64
+        for i in 0..unique.len() {
+            assert unique[i].len() == 32u64
+            for j in 0..unique.len() {
+                if i != j {
+                    assert unique[i] != unique[j]
+                }
+            }
+        }
+        let events: Vec<TelemetryEvent> = Telemetry.events()
+        assert events.len() == 4u64
+        for i in 0..events.len() {
+            match events[i].request_id {
+                .Some(rid) => assert tt_list_contains(unique, rid),
+                .None => assert false,
+            }
+            assert events[i].trace_id is .Some(_)
+            assert events[i].span_id is .Some(_)
+        }
+    }
+}
+
+test "telemetry profile maps to JSON pretty and memory sinks with helpers" {
+    assert telemetry_sink_for_profile(SecurityProfile.Prod) == TelemetrySink.JsonLines
+    assert telemetry_sink_for_profile(SecurityProfile.Dev) == TelemetrySink.Pretty
+    assert telemetry_sink_for_profile(SecurityProfile.Test) == TelemetrySink.Memory
+    assert telemetry_level_name(TelemetryLevel.Debug) == "debug"
+    assert telemetry_level_name(TelemetryLevel.Info) == "info"
+    assert telemetry_level_name(TelemetryLevel.Warn) == "warn"
+    assert telemetry_level_name(TelemetryLevel.Error) == "error"
+    assert span_status_name(SpanStatus.Unset) == "unset"
+    assert span_status_name(SpanStatus.Ok) == "ok"
+    assert span_status_name(SpanStatus.Error) == "error"
+
+    let ev: TelemetryEvent = telemetry_event("custom", "thing", TelemetryLevel.Error, "failed", 12u64)
+    assert ev.kind == "custom"
+    assert ev.name == "thing"
+    assert ev.fields.len() == 0u64
+    let with_fields: TelemetryEvent = telemetry_event_with_fields(
+        "custom",
+        "thing2",
+        TelemetryLevel.Warn,
+        "warned",
+        13u64,
+        [telemetry_field("k", "v")],
+    )
+    assert with_fields.fields.len() == 1u64
+    let with_ctx: TelemetryEvent = telemetry_event_with_context(with_fields, .Some("r"), .Some("t"), .Some("s"))
+    assert with_ctx.request_id == .Some("r")
+    assert with_ctx.trace_id == .Some("t")
+    assert with_ctx.span_id == .Some("s")
+    let sr: SpanRecord = span_record("n", "t", "s", .None, 1u64, 2u64, SpanStatus.Ok, [])
+    assert sr.name == "n"
+    assert sr.status == SpanStatus.Ok
+    let ce: CounterEvent = counter_event("c", 5u64, [])
+    assert ce.name == "c"
+    assert ce.delta == 5u64
+}
+
+test "telemetry json sink round trips encode decode and sanitizes control characters" {
+    let event: TelemetryEvent = TelemetryEvent {
+        kind: "test",
+        name: "ctrl",
+        level: TelemetryLevel.Debug,
+        message: "a\nb\tc",
+        timestamp_ns: 9u64,
+        request_id: .None,
+        trace_id: .None,
+        span_id: .None,
+        fields: [TelemetryField { name: "value", value: "x\ny" }],
+    }
+    let clean: TelemetryEvent = redact_event(event)
+    assert clean.message == "a\\nb\\tc"
+    assert clean.fields[0].value == "x\\ny"
+    let encoded: str = telemetry_json_line(clean)
+    assert !encoded.contains("\n")
+    assert encoded.contains("\\n")
+    assert encoded.contains("\\t")
+    assert encoded.contains("\"request_id\"") == false
+    assert encoded.contains("\"fields\"")
+    let snap: TelemetrySnapshot = TelemetrySnapshot { events: [], spans: [], counters: [], dropped: 0u64 }
+    assert std.json.encode(snap).contains("\"dropped\":0")
+}

@@ -1,0 +1,1449 @@
+namespace kardio
+
+// ---------------------------------------------------------------------------
+// Telemetry contract (D-24/D-25, OBS-01).
+//
+// Structured events, spans and counters cross an explicit shareable service
+// boundary. Values are cloned into owned strings and redacted at the source
+// (before any sink enqueue) so borrowed request views never escape and secret
+// material never reaches a sink. OTLP export (Phase 7) plugs into the same
+// contract without changing it.
+// ---------------------------------------------------------------------------
+
+/// Severity of a structured telemetry event.
+@derive(Copy, Show, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum TelemetryLevel {
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+/// Completion status of a telemetry span.
+@derive(Copy, Show, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum SpanStatus {
+    Unset,
+    Ok,
+    Error,
+}
+
+/// One owned key/value field on an event, span or counter label. Values are
+/// cloned and sanitized before enqueue (never borrowed request views).
+@derive(Show, Eq, std.Json)
+pub struct TelemetryField {
+    pub name: str,
+    pub value: str,
+}
+
+/// Structured telemetry event. `fields` keeps insertion order (deterministic
+/// encoding order); all strings are owned.
+@derive(Show, Eq, std.Json)
+pub struct TelemetryEvent {
+    pub kind: str,
+    pub name: str,
+    pub level: TelemetryLevel,
+    pub message: str,
+    pub timestamp_ns: u64,
+    @std.Json(omit_empty) pub request_id: Option<str> = .None,
+    @std.Json(omit_empty) pub trace_id: Option<str> = .None,
+    @std.Json(omit_empty) pub span_id: Option<str> = .None,
+    pub fields: Vec<TelemetryField>,
+}
+
+/// Completed span record with hex trace/span identifiers.
+@derive(Show, Eq, std.Json)
+pub struct SpanRecord {
+    pub name: str,
+    pub trace_id: str,
+    pub span_id: str,
+    @std.Json(omit_empty) pub parent_span_id: Option<str> = .None,
+    pub start_ns: u64,
+    pub end_ns: u64,
+    pub status: SpanStatus,
+    pub fields: Vec<TelemetryField>,
+}
+
+/// Counter increment with bounded labels.
+@derive(Show, Eq, std.Json)
+pub struct CounterEvent {
+    pub name: str,
+    pub delta: u64,
+    pub labels: Vec<TelemetryField>,
+}
+
+/// Snapshot of a bounded in-memory sink. `dropped` counts records evicted by
+/// the ring (drop-oldest; deterministic).
+@derive(Show, Eq, std.Json)
+pub struct TelemetrySnapshot {
+    pub events: Vec<TelemetryEvent>,
+    pub spans: Vec<SpanRecord>,
+    pub counters: Vec<CounterEvent>,
+    pub dropped: u64,
+}
+
+/// Default bounded capacities for the memory sink ring buffers.
+pub const TELEMETRY_MEMORY_MAX_EVENTS: u64 = 256u64
+pub const TELEMETRY_MEMORY_MAX_SPANS: u64 = 256u64
+pub const TELEMETRY_MEMORY_MAX_COUNTERS: u64 = 256u64
+/// Maximum concurrent in-flight request contexts stored by a sink.
+pub const TELEMETRY_CONTEXT_CAPACITY: u64 = 1024u64
+/// Bounded text sizes for events/fields (DoS protection, T-02-44).
+pub const TELEMETRY_MAX_KIND_LEN: u64 = 64u64
+pub const TELEMETRY_MAX_NAME_LEN: u64 = 128u64
+pub const TELEMETRY_MAX_MESSAGE_LEN: u64 = 1024u64
+pub const TELEMETRY_MAX_FIELD_NAME_LEN: u64 = 128u64
+pub const TELEMETRY_MAX_FIELD_VALUE_LEN: u64 = 512u64
+pub const TELEMETRY_MAX_PATH_LEN: u64 = 512u64
+pub const TELEMETRY_MAX_REQUEST_ID_LEN: u64 = 128u64
+pub const TELEMETRY_MAX_FIELDS: u64 = 32u64
+/// Placeholder written where a sensitive field value was redacted.
+pub const TELEMETRY_REDACTED: str = "[redacted]"
+
+/// Sink selected by an application profile: prod JSON-lines, dev pretty
+/// human, test deterministic memory.
+@derive(Copy, Show, Eq)
+pub enum TelemetrySink {
+    Memory,
+    JsonLines,
+    Pretty,
+}
+
+/// Profile-to-sink mapping used by generated bootstrap/profile wiring.
+pub fn telemetry_sink_for_profile(profile: SecurityProfile) -> TelemetrySink {
+    match profile {
+        SecurityProfile.Dev => TelemetrySink.Pretty,
+        SecurityProfile.Test => TelemetrySink.Memory,
+        SecurityProfile.Prod => TelemetrySink.JsonLines,
+    }
+}
+
+/// Lowercase level name for JSON/pretty output.
+pub fn telemetry_level_name(level: TelemetryLevel) -> str {
+    match level {
+        TelemetryLevel.Debug => "debug",
+        TelemetryLevel.Info => "info",
+        TelemetryLevel.Warn => "warn",
+        TelemetryLevel.Error => "error",
+    }
+}
+
+/// Status name for pretty span output.
+pub fn span_status_name(status: SpanStatus) -> str {
+    match status {
+        SpanStatus.Unset => "unset",
+        SpanStatus.Ok => "ok",
+        SpanStatus.Error => "error",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Request/trace identifiers (D-25).
+// ---------------------------------------------------------------------------
+
+/// Validated request context created at the request boundary: an external
+/// request ID plus the request's own W3C span context.
+@derive(Show, Eq)
+pub struct RequestContext {
+    pub request_id: str,
+    pub span_context: std.log.SpanContext,
+}
+
+/// Runtime-owned request trace record stored between `check_head` and
+/// `on_send`/`on_close`. All strings are owned hex/text values.
+@derive(Show, Eq)
+pub struct RequestTraceContext {
+    pub request_id: str,
+    pub trace_id: str,
+    pub span_id: str,
+    pub parent_span_id: Option<str>,
+    pub method: str,
+    pub path: str,
+    pub route_id: u64,
+    pub start_ns: u64,
+    /// W3C traceparent for the request's child span (response trace header).
+    pub traceparent: Option<str>,
+}
+
+/// In-flight request context key. `start_ns` distinguishes repeated exchange
+/// sessions that reuse a small request id.
+@derive(Copy, Show, Eq)
+pub struct RequestTraceKey {
+    pub conn_id: u64,
+    pub request_id: u64,
+    pub start_ns: u64,
+}
+
+/// Builds the context key from `pkg/http` request metadata.
+pub fn request_trace_key(meta: http.RequestMeta) -> RequestTraceKey {
+    RequestTraceKey {
+        conn_id: meta.conn_id.raw(),
+        request_id: meta.request_id,
+        start_ns: meta.start_ns,
+    }
+}
+
+/// Accepts an inbound `X-Request-ID`/`traceparent` only from configured
+/// trusted-proxy ranges or the explicit profile opt-in (`trust_inbound_ids`).
+pub fn inbound_request_context_trusted(settings: SecuritySettings, peer_ip: Option<str>) -> bool {
+    if settings.trust_inbound_ids {
+        return true
+    }
+    match peer_ip {
+        .Some(ip) => peer_is_trusted_proxy(settings, ip),
+        .None => false,
+    }
+}
+
+/// Replaces ASCII control bytes with escapes/`?` and truncates to `max_len`
+/// bytes on a UTF-8 boundary, preventing log injection.
+pub fn sanitize_telemetry_text(raw: str, max_len: u64) -> str {
+    let limit: u64 = if raw.len() > max_len {
+        raw.floor_char_boundary(max_len)
+    } else {
+        raw.len()
+    }
+    let out: str = ""
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < limit {
+        let b: u8 = raw.byte(i)
+        if b < 32u8 || b == 127u8 {
+            if i > start {
+                out.push(raw[start..i].clone())
+            }
+            if b == 10u8 {
+                out.push("\\n")
+            } else if b == 13u8 {
+                out.push("\\r")
+            } else if b == 9u8 {
+                out.push("\\t")
+            } else {
+                out.push("?")
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if limit > start {
+        out.push(raw[start..limit].clone())
+    }
+    out
+}
+
+priv fn sanitize_optional_id(move id: Option<str>) -> Option<str> {
+    match move id {
+        .Some(raw) => .Some(sanitize_telemetry_text(raw, TELEMETRY_MAX_REQUEST_ID_LEN)),
+        .None => .None,
+    }
+}
+
+/// Strict request ID syntax `[A-Za-z0-9._-]{1,128}`; anything else (newlines,
+/// spaces, punctuation, empty, overlong) is rejected.
+pub fn sanitize_request_id(raw: str) -> Option<str> {
+    if raw.len() == 0u64 || raw.len() > TELEMETRY_MAX_REQUEST_ID_LEN {
+        return .None
+    }
+    for i in 0..raw.len() {
+        let b: u8 = raw.byte(i)
+        let ok: bool = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '.'
+            || b == '_'
+            || b == '-'
+        if !ok {
+            return .None
+        }
+    }
+    .Some(raw.clone())
+}
+
+/// 16 CSPRNG bytes as 32 lowercase hex chars. Deterministic under
+/// `Crypto.Memory`; falls back to a clock-derived value if the CSPRNG errors
+/// (request IDs are correlation identifiers, never secrets).
+pub fn generate_request_id() -> str needs { Crypto, std.sys.Clock } {
+    let bytes: Vec<u8> = try {
+        Crypto.random_bytes(16u64)?
+    } catch {
+        CryptoError { .. } => Vec.new<u8>(),
+    }
+    if bytes.len() == 16u64 {
+        return std.enc.hex_str(bytes)
+    }
+    let fallback: str = "reqf"
+    std.text.push_hex_u64(mut fallback, std.sys.Clock.now(), 16u64)
+    fallback
+}
+
+priv fn telemetry_random_u64() -> u64 needs { Crypto } {
+    let bytes: Vec<u8> = try {
+        Crypto.random_bytes(8u64)?
+    } catch {
+        CryptoError { .. } => Vec.new<u8>(),
+    }
+    if bytes.len() != 8u64 {
+        return 0u64
+    }
+    let r: std.bytes.Reader = std.bytes.Reader.new(bytes)
+    r.u64_be() ?? 0u64
+}
+
+/// Non-zero 64-bit span id value; deterministic under `Crypto.Memory`.
+pub fn generate_span_id_value() -> u64 needs { Crypto } {
+    let raw: u64 = telemetry_random_u64()
+    if raw == 0u64 {
+        1u64
+    } else {
+        raw
+    }
+}
+
+priv fn new_span_id() -> std.log.SpanId needs { Crypto } {
+    let raw: u64 = generate_span_id_value()
+    match std.log.SpanId.from_u64(raw) {
+        .Some(id) => id,
+        .None => assert false,
+    }
+}
+
+priv fn new_trace_id() -> std.log.TraceId needs { Crypto } {
+    let bytes: Vec<u8> = try {
+        Crypto.random_bytes(16u64)?
+    } catch {
+        CryptoError { .. } => Vec.new<u8>(),
+    }
+    let hi: u64 = 0u64
+    let lo: u64 = 0u64
+    if bytes.len() == 16u64 {
+        let r: std.bytes.Reader = std.bytes.Reader.new(bytes)
+        hi = r.u64_be() ?? 0u64
+        lo = r.u64_be() ?? 0u64
+    }
+    let hi_nonzero: u64 = if hi == 0u64 && lo == 0u64 { 1u64 } else { hi }
+    match std.log.TraceId.from_u64s(hi_nonzero, lo) {
+        .Some(id) => id,
+        .None => assert false,
+    }
+}
+
+/// Fresh root span context (sampled, non-zero trace/span ids).
+pub fn generate_root_span_context() -> std.log.SpanContext needs { Crypto } {
+    std.log.SpanContext {
+        trace_id: new_trace_id(),
+        span_id: new_span_id(),
+        flags: 1u8,
+        is_remote: false,
+    }
+}
+
+/// Child span inheriting `parent`'s trace id with a fresh span id.
+pub fn child_span_context(parent: std.log.SpanContext) -> std.log.SpanContext needs { Crypto } {
+    std.log.SpanContext.child(parent, new_span_id())
+}
+
+/// Creates the boundary request context. Inbound `existing`/`trace` values
+/// are used only when `trusted`; existing IDs must pass `sanitize_request_id`
+/// and a trusted trace parent becomes a child span. Untrusted or absent
+/// values generate fresh IDs/trace context.
+pub fn new_request_context(
+    existing: Option<str>,
+    trace: Option<std.log.SpanContext>,
+    trusted: bool,
+) -> RequestContext needs { Crypto, std.sys.Clock } {
+    let request_id: str = if trusted {
+        match existing {
+            .Some(raw) => match sanitize_request_id(raw) {
+                .Some(safe) => safe,
+                .None => generate_request_id(),
+            },
+            .None => generate_request_id(),
+        }
+    } else {
+        generate_request_id()
+    }
+    let span_context: std.log.SpanContext = if trusted {
+        match trace {
+            .Some(parent) => child_span_context(parent),
+            .None => generate_root_span_context(),
+        }
+    } else {
+        generate_root_span_context()
+    }
+    RequestContext { request_id, span_context }
+}
+
+/// Parses the single `traceparent` header; duplicate or absent headers yield
+/// `None` (0.0.24 behavior) and malformed values fail validation.
+pub fn parse_traceparent_header(req: Request) -> Option<std.log.SpanContext> {
+    let count: u64 = 0u64
+    let first: Option<str> = .None
+    for pair in Request.headers(req) {
+        if pair.0.eq_ignore_ascii_case("traceparent") {
+            count += 1u64
+            if count == 1u64 {
+                first = .Some(pair.1.clone())
+            }
+        }
+    }
+    if count != 1u64 {
+        return .None
+    }
+    let raw: str = match first {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    std.log.SpanContext.parse_traceparent(raw)
+}
+
+/// Request path text (never the query string) for lifecycle events.
+pub fn request_path_text(req: Request) -> str {
+    let raw: [u8] = Request.path_bytes(req)
+    try {
+        std.bytes.to_str(raw)?
+    } catch {
+        std.Malformed { .. } => "/",
+    }
+}
+
+/// Builds the runtime trace record for a request: validates trusted inbound
+/// headers, advances the trace context and snapshots method/path/start time.
+pub fn build_request_trace_context(
+    req: Request,
+    route_id: u64,
+    trusted: bool,
+) -> RequestTraceContext needs { Crypto, std.sys.Clock } {
+    let existing: Option<str> = if trusted {
+        Request.header(req, "X-Request-ID")
+    } else {
+        .None
+    }
+    let parent: Option<std.log.SpanContext> = if trusted {
+        parse_traceparent_header(req)
+    } else {
+        .None
+    }
+    let ctx: RequestContext = new_request_context(existing, parent, trusted)
+    let parent_span_id: Option<str> = match parent {
+        .Some(p) => .Some(p.span_id.to_hex()),
+        .None => .None,
+    }
+    RequestTraceContext {
+        request_id: ctx.request_id.clone(),
+        trace_id: ctx.span_context.trace_id.to_hex(),
+        span_id: ctx.span_context.span_id.to_hex(),
+        parent_span_id,
+        method: sanitize_telemetry_text(Request.method(req), 32u64),
+        path: sanitize_telemetry_text(request_path_text(req), TELEMETRY_MAX_PATH_LEN),
+        route_id,
+        start_ns: std.sys.Clock.now(),
+        traceparent: .Some(std.log.SpanContext.to_traceparent(ctx.span_context)),
+    }
+}
+
+/// Trace id hex helper.
+pub fn trace_id_hex(id: std.log.TraceId) -> str {
+    id.to_hex()
+}
+
+/// Span id hex helper.
+pub fn span_id_hex(id: std.log.SpanId) -> str {
+    id.to_hex()
+}
+
+// ---------------------------------------------------------------------------
+// Source-level redaction (T-02-42).
+// ---------------------------------------------------------------------------
+
+/// Deny-list check on a field name (ASCII case-insensitive substring match):
+/// cookies, Authorization, tokens, passwords, secrets, CSRF, sessions and API
+/// keys are sensitive.
+pub fn redact_name(name: str) -> bool {
+    let lower: str = std.text.ascii_lower_str(name.trim())
+    if lower.len() == 0u64 {
+        return false
+    }
+    lower.contains("cookie")
+        || lower.contains("authorization")
+        || lower.contains("token")
+        || lower.contains("password")
+        || lower.contains("passwd")
+        || lower.contains("secret")
+        || lower.contains("csrf")
+        || lower.contains("session")
+        || lower.contains("api_key")
+        || lower.contains("api-key")
+        || lower.contains("apikey")
+        || lower.contains("credential")
+        || lower.contains("private_key")
+        || lower.contains("private-key")
+}
+
+/// Clones and sanitizes fields into owned strings; sensitive values become
+/// `[redacted]` and are never stored. Field count and size are bounded.
+pub fn redact_fields(fields: Vec<TelemetryField>) -> Vec<TelemetryField> {
+    let out: Vec<TelemetryField> = []
+    let count: u64 = 0u64
+    for field in fields {
+        if count >= TELEMETRY_MAX_FIELDS {
+            break
+        }
+        let name: str = sanitize_telemetry_text(field.name, TELEMETRY_MAX_FIELD_NAME_LEN)
+        let value: str = if redact_name(name) {
+            TELEMETRY_REDACTED.clone()
+        } else {
+            sanitize_telemetry_text(field.value, TELEMETRY_MAX_FIELD_VALUE_LEN)
+        }
+        out.push(TelemetryField { name, value })
+        count += 1u64
+    }
+    out
+}
+
+/// Redacts and sanitizes an event into owned storage before enqueue.
+pub fn redact_event(move event: TelemetryEvent) -> TelemetryEvent {
+    let TelemetryEvent {
+        kind,
+        name,
+        level,
+        message,
+        timestamp_ns,
+        request_id,
+        trace_id,
+        span_id,
+        fields,
+    } = move event
+    TelemetryEvent {
+        kind: sanitize_telemetry_text(kind, TELEMETRY_MAX_KIND_LEN),
+        name: sanitize_telemetry_text(name, TELEMETRY_MAX_NAME_LEN),
+        level,
+        message: sanitize_telemetry_text(message, TELEMETRY_MAX_MESSAGE_LEN),
+        timestamp_ns,
+        request_id: sanitize_optional_id(move request_id),
+        trace_id: sanitize_optional_id(move trace_id),
+        span_id: sanitize_optional_id(move span_id),
+        fields: redact_fields(fields),
+    }
+}
+
+/// Redacts and sanitizes a span record into owned storage before enqueue.
+pub fn redact_span(move span: SpanRecord) -> SpanRecord {
+    let SpanRecord {
+        name,
+        trace_id,
+        span_id,
+        parent_span_id,
+        start_ns,
+        end_ns,
+        status,
+        fields,
+    } = move span
+    SpanRecord {
+        name: sanitize_telemetry_text(name, TELEMETRY_MAX_NAME_LEN),
+        trace_id: sanitize_telemetry_text(trace_id, 64u64),
+        span_id: sanitize_telemetry_text(span_id, 64u64),
+        parent_span_id: sanitize_optional_id(move parent_span_id),
+        start_ns,
+        end_ns,
+        status,
+        fields: redact_fields(fields),
+    }
+}
+
+/// Builds a redacted, sanitized counter event.
+pub fn redact_counter(move name: str, delta: u64, labels: Vec<TelemetryField>) -> CounterEvent {
+    CounterEvent {
+        name: sanitize_telemetry_text(name, TELEMETRY_MAX_NAME_LEN),
+        delta,
+        labels: redact_fields(labels),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Constructors.
+// ---------------------------------------------------------------------------
+
+/// One telemetry field (sanitized and redacted at emit time).
+pub fn telemetry_field(move name: str, move value: str) -> TelemetryField {
+    TelemetryField { name, value }
+}
+
+/// Event with no fields.
+pub fn telemetry_event(
+    move kind: str,
+    move name: str,
+    level: TelemetryLevel,
+    move message: str,
+    timestamp_ns: u64,
+) -> TelemetryEvent {
+    TelemetryEvent {
+        kind,
+        name,
+        level,
+        message,
+        timestamp_ns,
+        request_id: .None,
+        trace_id: .None,
+        span_id: .None,
+        fields: [],
+    }
+}
+
+/// Event with fields.
+pub fn telemetry_event_with_fields(
+    move kind: str,
+    move name: str,
+    level: TelemetryLevel,
+    move message: str,
+    timestamp_ns: u64,
+    move fields: Vec<TelemetryField>,
+) -> TelemetryEvent {
+    TelemetryEvent {
+        kind,
+        name,
+        level,
+        message,
+        timestamp_ns,
+        request_id: .None,
+        trace_id: .None,
+        span_id: .None,
+        fields,
+    }
+}
+
+/// Copies request/trace correlation IDs onto an existing event.
+pub fn telemetry_event_with_context(
+    move event: TelemetryEvent,
+    move request_id: Option<str>,
+    move trace_id: Option<str>,
+    move span_id: Option<str>,
+) -> TelemetryEvent {
+    let TelemetryEvent {
+        kind,
+        name,
+        level,
+        message,
+        timestamp_ns,
+        request_id: _,
+        trace_id: _,
+        span_id: _,
+        fields,
+    } = move event
+    TelemetryEvent { kind, name, level, message, timestamp_ns, request_id, trace_id, span_id, fields }
+}
+
+/// Span record constructor.
+pub fn span_record(
+    move name: str,
+    move trace_id: str,
+    move span_id: str,
+    move parent_span_id: Option<str>,
+    start_ns: u64,
+    end_ns: u64,
+    status: SpanStatus,
+    move fields: Vec<TelemetryField>,
+) -> SpanRecord {
+    SpanRecord { name, trace_id, span_id, parent_span_id, start_ns, end_ns, status, fields }
+}
+
+/// Counter event constructor.
+pub fn counter_event(move name: str, delta: u64, move labels: Vec<TelemetryField>) -> CounterEvent {
+    CounterEvent { name, delta, labels }
+}
+
+// ---------------------------------------------------------------------------
+// Request lifecycle events/spans/counters (runtime auto-emission).
+// ---------------------------------------------------------------------------
+
+fn request_route_field(ctx: RequestTraceContext) -> Option<TelemetryField> {
+    if ctx.route_id == 0u64 {
+        return .None
+    }
+    let text: str = ""
+    std.text.push_u64(mut text, ctx.route_id)
+    .Some(TelemetryField { name: "route_id", value: text })
+}
+
+/// `request_start` event: method, path, route id when matched, request id and
+/// trace/span ids. Never includes headers, cookies or body.
+pub fn request_start_event(ctx: RequestTraceContext) -> TelemetryEvent {
+    let fields: Vec<TelemetryField> = [
+        TelemetryField { name: "method", value: ctx.method.clone() },
+        TelemetryField { name: "path", value: ctx.path.clone() },
+    ]
+    match request_route_field(ctx) {
+        .Some(route_field) => fields.push(route_field),
+        .None => (),
+    }
+    TelemetryEvent {
+        kind: "request",
+        name: "request_start",
+        level: TelemetryLevel.Info,
+        message: "request started",
+        timestamp_ns: ctx.start_ns,
+        request_id: .Some(ctx.request_id.clone()),
+        trace_id: .Some(ctx.trace_id.clone()),
+        span_id: .Some(ctx.span_id.clone()),
+        fields,
+    }
+}
+
+/// `request_end` event with deterministic duration fields, status and outcome
+/// (`completed`, `cancelled`, `drained`); cancellation/drain carries a reason.
+pub fn request_end_event(
+    ctx: RequestTraceContext,
+    status: u16,
+    end_ns: u64,
+    outcome: str,
+    reason: Option<str>,
+) -> TelemetryEvent {
+    let fields: Vec<TelemetryField> = [
+        TelemetryField { name: "method", value: ctx.method.clone() },
+        TelemetryField { name: "path", value: ctx.path.clone() },
+    ]
+    match request_route_field(ctx) {
+        .Some(route_field) => fields.push(route_field),
+        .None => (),
+    }
+    let status_text: str = ""
+    std.text.push_u64(mut status_text, status.to_u64())
+    fields.push(TelemetryField { name: "status", value: status_text })
+    let duration_ns: u64 = if end_ns >= ctx.start_ns { end_ns - ctx.start_ns } else { 0u64 }
+    let duration_text: str = ""
+    std.text.push_u64(mut duration_text, duration_ns)
+    fields.push(TelemetryField { name: "duration_ns", value: duration_text })
+    fields.push(TelemetryField { name: "outcome", value: outcome.clone() })
+    match reason {
+        .Some(text) => fields.push(TelemetryField { name: "reason", value: text.clone() }),
+        .None => (),
+    }
+    let level: TelemetryLevel = if outcome == "cancelled" || outcome == "drained" {
+        TelemetryLevel.Warn
+    } else if status >= 500u16 {
+        TelemetryLevel.Error
+    } else if status >= 400u16 {
+        TelemetryLevel.Warn
+    } else {
+        TelemetryLevel.Info
+    }
+    let message: str = if outcome == "cancelled" {
+        "request cancelled"
+    } else if outcome == "drained" {
+        "request drained"
+    } else {
+        "request completed"
+    }
+    TelemetryEvent {
+        kind: "request",
+        name: "request_end",
+        level,
+        message,
+        timestamp_ns: end_ns,
+        request_id: .Some(ctx.request_id.clone()),
+        trace_id: .Some(ctx.trace_id.clone()),
+        span_id: .Some(ctx.span_id.clone()),
+        fields,
+    }
+}
+
+/// Span record for one request lifecycle.
+pub fn request_span_record(
+    ctx: RequestTraceContext,
+    end_ns: u64,
+    status: u16,
+    failed: bool,
+) -> SpanRecord {
+    let fields: Vec<TelemetryField> = [
+        TelemetryField { name: "method", value: ctx.method.clone() },
+        TelemetryField { name: "path", value: ctx.path.clone() },
+    ]
+    let status_text: str = ""
+    std.text.push_u64(mut status_text, status.to_u64())
+    fields.push(TelemetryField { name: "status", value: status_text })
+    SpanRecord {
+        name: "http.request",
+        trace_id: ctx.trace_id.clone(),
+        span_id: ctx.span_id.clone(),
+        parent_span_id: ctx.parent_span_id.clone(),
+        start_ns: ctx.start_ns,
+        end_ns,
+        status: if failed { SpanStatus.Error } else { SpanStatus.Ok },
+        fields,
+    }
+}
+
+/// Counter labels for one request (`method`, `status`).
+pub fn request_counter_labels(ctx: RequestTraceContext, status: u16) -> Vec<TelemetryField> {
+    let labels: Vec<TelemetryField> = [
+        TelemetryField { name: "method", value: ctx.method.clone() },
+    ]
+    let status_text: str = ""
+    std.text.push_u64(mut status_text, status.to_u64())
+    labels.push(TelemetryField { name: "status", value: status_text })
+    labels
+}
+
+/// `worker_offload` event emitted when a request is dispatched to a worker.
+pub fn worker_offload_event(ctx: RequestTraceContext, timestamp_ns: u64) -> TelemetryEvent {
+    let fields: Vec<TelemetryField> = [
+        TelemetryField { name: "method", value: ctx.method.clone() },
+        TelemetryField { name: "path", value: ctx.path.clone() },
+    ]
+    TelemetryEvent {
+        kind: "worker",
+        name: "worker_offload",
+        level: TelemetryLevel.Debug,
+        message: "request offloaded to worker",
+        timestamp_ns,
+        request_id: .Some(ctx.request_id.clone()),
+        trace_id: .Some(ctx.trace_id.clone()),
+        span_id: .Some(ctx.span_id.clone()),
+        fields,
+    }
+}
+
+/// `worker_overload` event when admission gate rejects a request.
+pub fn worker_overload_event(
+    ctx: Option<RequestTraceContext>,
+    timestamp_ns: u64,
+    in_flight: u64,
+    max_in_flight: u64,
+) -> TelemetryEvent {
+    let in_text: str = ""
+    std.text.push_u64(mut in_text, in_flight)
+    let max_text: str = ""
+    std.text.push_u64(mut max_text, max_in_flight)
+    let fields: Vec<TelemetryField> = [
+        TelemetryField { name: "in_flight", value: in_text },
+        TelemetryField { name: "max_in_flight", value: max_text },
+    ]
+    match ctx {
+        .Some(c) => TelemetryEvent {
+            kind: "worker",
+            name: "worker_overload",
+            level: TelemetryLevel.Warn,
+            message: "worker admission overloaded",
+            timestamp_ns,
+            request_id: .Some(c.request_id.clone()),
+            trace_id: .Some(c.trace_id.clone()),
+            span_id: .Some(c.span_id.clone()),
+            fields,
+        },
+        .None => TelemetryEvent {
+            kind: "worker",
+            name: "worker_overload",
+            level: TelemetryLevel.Warn,
+            message: "worker admission overloaded",
+            timestamp_ns,
+            request_id: .None,
+            trace_id: .None,
+            span_id: .None,
+            fields,
+        },
+    }
+}
+
+/// Runtime drain lifecycle event (`drain_start` / `drain_stop`).
+pub fn runtime_drain_event(
+    move phase: str,
+    timestamp_ns: u64,
+    duration_ns: u64,
+    timed_out: bool,
+) -> TelemetryEvent {
+    let fields: Vec<TelemetryField> = []
+    if phase == "drain_stop" {
+        let duration_text: str = ""
+        std.text.push_u64(mut duration_text, duration_ns)
+        fields.push(TelemetryField { name: "duration_ns", value: duration_text })
+        fields.push(TelemetryField {
+            name: "outcome",
+            value: if timed_out { "timed_out" } else { "completed" },
+        })
+    }
+    TelemetryEvent {
+        kind: "runtime",
+        name: sanitize_telemetry_text(phase, TELEMETRY_MAX_NAME_LEN),
+        level: TelemetryLevel.Info,
+        message: if timed_out { "runtime drain timed out" } else { "runtime drain" },
+        timestamp_ns,
+        request_id: .None,
+        trace_id: .None,
+        span_id: .None,
+        fields,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Telemetry service.
+// ---------------------------------------------------------------------------
+
+/// Structured observability boundary (D-24). Shareable so runtime lifecycle
+/// events can be emitted from reactor/worker threads. Handlers that emit
+/// custom telemetry declare `needs { kardio.Telemetry }`; runtime lifecycle
+/// auto-events do not require handler needs.
+pub shareable service Telemetry default Telemetry.None {
+    /// Emits a redacted/sanitized event.
+    fn emit(move event: TelemetryEvent)
+    /// Records a completed span.
+    fn record_span(move span: SpanRecord)
+    /// Increments a named counter with redacted labels.
+    fn add_counter(move name: str, delta: u64, move labels: Vec<TelemetryField>)
+    /// Captured events in emission order (empty for non-memory sinks).
+    fn events() -> Vec<TelemetryEvent>
+    /// Captured spans in emission order (empty for non-memory sinks).
+    fn spans() -> Vec<SpanRecord>
+    /// Captured counters in emission order (empty for non-memory sinks).
+    fn counters() -> Vec<CounterEvent>
+    /// Combined captured snapshot (bounded memory sink).
+    fn snapshot() -> TelemetrySnapshot
+    /// Clears captured records and in-flight context entries.
+    fn clear()
+    /// Registers in-flight request context for response header/lifecycle hooks.
+    fn put_context(key: RequestTraceKey, move value: RequestTraceContext)
+    /// Removes and returns a request context (response boundary).
+    fn take_context(key: RequestTraceKey) -> Option<RequestTraceContext>
+    /// Peeks a request context without removing it (worker dispatch).
+    fn peek_context(key: RequestTraceKey) -> Option<RequestTraceContext>
+}
+
+// --- Shared in-flight request context store ---------------------------------
+
+priv struct TelemetryContextEntry {
+    key: RequestTraceKey,
+    value: RequestTraceContext,
+}
+
+priv struct TelemetryContextState {
+    entries: Vec<TelemetryContextEntry>,
+}
+
+priv fn new_telemetry_context_state() -> std.sync.Mutex<TelemetryContextState> {
+    std.sync.Mutex.new(TelemetryContextState { entries: Vec.new<TelemetryContextEntry>() })
+}
+
+priv fn telemetry_context_put(
+    state: std.sync.Mutex<TelemetryContextState>,
+    key: RequestTraceKey,
+    move value: RequestTraceContext,
+) {
+    state.with { mut s =>
+        s.entries.push(TelemetryContextEntry { key, value })
+        while s.entries.len() > TELEMETRY_CONTEXT_CAPACITY {
+            s.entries.drop_front(1u64)
+        }
+    }
+}
+
+priv fn telemetry_context_take(
+    state: std.sync.Mutex<TelemetryContextState>,
+    key: RequestTraceKey,
+) -> Option<RequestTraceContext> {
+    state.with { mut s =>
+        let found: Option<u64> = .None
+        for i in 0..s.entries.len() {
+            if s.entries[i].key == key {
+                found = .Some(i)
+                break
+            }
+        }
+        match found {
+            .Some(idx) => {
+                let removed: Option<TelemetryContextEntry> = try {
+                    .Some(s.entries.remove(idx)?)
+                } catch {
+                    std.NotFound { .. } => .None,
+                }
+                match removed {
+                    .Some(entry) => {
+                        let TelemetryContextEntry { key: _, value } = entry
+                        .Some(value)
+                    },
+                    .None => .None,
+                }
+            },
+            .None => .None,
+        }
+    }
+}
+
+priv fn telemetry_context_peek(
+    state: std.sync.Mutex<TelemetryContextState>,
+    key: RequestTraceKey,
+) -> Option<RequestTraceContext> {
+    state.with { s =>
+        for i in 0..s.entries.len() {
+            if s.entries[i].key == key {
+                return .Some(s.entries[i].value.clone())
+            }
+        }
+        .None
+    }
+}
+
+priv fn telemetry_context_clear(state: std.sync.Mutex<TelemetryContextState>) {
+    state.with { mut s => s.entries.clear() }
+}
+
+// --- Memory sink helpers ----------------------------------------------------
+
+priv struct TelemetryMemoryState {
+    events: Vec<TelemetryEvent>,
+    spans: Vec<SpanRecord>,
+    counters: Vec<CounterEvent>,
+    dropped: u64,
+}
+
+priv fn new_telemetry_memory_state() -> std.sync.Mutex<TelemetryMemoryState> {
+    std.sync.Mutex.new(TelemetryMemoryState {
+        events: Vec.new<TelemetryEvent>(),
+        spans: Vec.new<SpanRecord>(),
+        counters: Vec.new<CounterEvent>(),
+        dropped: 0u64,
+    })
+}
+
+priv fn telemetry_memory_emit(
+    state: std.sync.Mutex<TelemetryMemoryState>,
+    cap: u64,
+    move event: TelemetryEvent,
+) {
+    let clean: TelemetryEvent = redact_event(move event)
+    state.with { mut s =>
+        if cap == 0u64 {
+            s.dropped += 1u64
+            return
+        }
+        s.events.push(move clean)
+        if s.events.len() > cap {
+            let excess: u64 = s.events.len() - cap
+            s.events.drop_front(excess)
+            s.dropped += excess
+        }
+    }
+}
+
+priv fn telemetry_memory_record_span(
+    state: std.sync.Mutex<TelemetryMemoryState>,
+    cap: u64,
+    move span: SpanRecord,
+) {
+    let clean: SpanRecord = redact_span(move span)
+    state.with { mut s =>
+        if cap == 0u64 {
+            s.dropped += 1u64
+            return
+        }
+        s.spans.push(move clean)
+        if s.spans.len() > cap {
+            let excess: u64 = s.spans.len() - cap
+            s.spans.drop_front(excess)
+            s.dropped += excess
+        }
+    }
+}
+
+priv fn telemetry_memory_add_counter(
+    state: std.sync.Mutex<TelemetryMemoryState>,
+    cap: u64,
+    move name: str,
+    delta: u64,
+    labels: Vec<TelemetryField>,
+) {
+    let clean: CounterEvent = redact_counter(move name, delta, labels)
+    state.with { mut s =>
+        if cap == 0u64 {
+            s.dropped += 1u64
+            return
+        }
+        s.counters.push(move clean)
+        if s.counters.len() > cap {
+            let excess: u64 = s.counters.len() - cap
+            s.counters.drop_front(excess)
+            s.dropped += excess
+        }
+    }
+}
+
+priv fn telemetry_memory_events(state: std.sync.Mutex<TelemetryMemoryState>) -> Vec<TelemetryEvent> {
+    state.with { s => s.events.clone() }
+}
+
+priv fn telemetry_memory_spans(state: std.sync.Mutex<TelemetryMemoryState>) -> Vec<SpanRecord> {
+    state.with { s => s.spans.clone() }
+}
+
+priv fn telemetry_memory_counters(state: std.sync.Mutex<TelemetryMemoryState>) -> Vec<CounterEvent> {
+    state.with { s => s.counters.clone() }
+}
+
+priv fn telemetry_memory_snapshot(state: std.sync.Mutex<TelemetryMemoryState>) -> TelemetrySnapshot {
+    state.with { s => TelemetrySnapshot {
+        events: s.events.clone(),
+        spans: s.spans.clone(),
+        counters: s.counters.clone(),
+        dropped: s.dropped,
+    } }
+}
+
+priv fn telemetry_memory_clear(state: std.sync.Mutex<TelemetryMemoryState>) {
+    state.with { mut s =>
+        s.events.clear()
+        s.spans.clear()
+        s.counters.clear()
+        s.dropped = 0u64
+    }
+}
+
+/// Deterministic bounded in-memory sink (drop-oldest ring, capacity
+/// `TELEMETRY_MEMORY_MAX_*`, overflow counted in `snapshot().dropped`).
+/// Timestamps come from the caller's injected `std.sys.Clock`, never a wall
+/// clock inside the sink.
+pub layer Telemetry.Memory: Telemetry {
+    let state: std.sync.Mutex<TelemetryMemoryState> = new_telemetry_memory_state()
+    let contexts: std.sync.Mutex<TelemetryContextState> = new_telemetry_context_state()
+
+    fn emit(move event: TelemetryEvent) {
+        telemetry_memory_emit(state, TELEMETRY_MEMORY_MAX_EVENTS, move event)
+    }
+
+    fn record_span(move span: SpanRecord) {
+        telemetry_memory_record_span(state, TELEMETRY_MEMORY_MAX_SPANS, move span)
+    }
+
+    fn add_counter(move name: str, delta: u64, move labels: Vec<TelemetryField>) {
+        telemetry_memory_add_counter(state, TELEMETRY_MEMORY_MAX_COUNTERS, move name, delta, labels)
+    }
+
+    fn events() -> Vec<TelemetryEvent> {
+        telemetry_memory_events(state)
+    }
+
+    fn spans() -> Vec<SpanRecord> {
+        telemetry_memory_spans(state)
+    }
+
+    fn counters() -> Vec<CounterEvent> {
+        telemetry_memory_counters(state)
+    }
+
+    fn snapshot() -> TelemetrySnapshot {
+        telemetry_memory_snapshot(state)
+    }
+
+    fn clear() {
+        telemetry_memory_clear(state)
+        telemetry_context_clear(contexts)
+    }
+
+    fn put_context(key: RequestTraceKey, move value: RequestTraceContext) {
+        telemetry_context_put(contexts, key, move value)
+    }
+
+    fn take_context(key: RequestTraceKey) -> Option<RequestTraceContext> {
+        telemetry_context_take(contexts, key)
+    }
+
+    fn peek_context(key: RequestTraceKey) -> Option<RequestTraceContext> {
+        telemetry_context_peek(contexts, key)
+    }
+}
+
+/// Bounded memory sink with an explicit per-buffer capacity (deterministic
+/// overflow tests; drop-oldest with `dropped` count).
+pub layer Telemetry.MemoryBounded(max_records: u64): Telemetry {
+    let state: std.sync.Mutex<TelemetryMemoryState> = new_telemetry_memory_state()
+    let contexts: std.sync.Mutex<TelemetryContextState> = new_telemetry_context_state()
+
+    fn emit(move event: TelemetryEvent) {
+        telemetry_memory_emit(state, max_records, move event)
+    }
+
+    fn record_span(move span: SpanRecord) {
+        telemetry_memory_record_span(state, max_records, move span)
+    }
+
+    fn add_counter(move name: str, delta: u64, move labels: Vec<TelemetryField>) {
+        telemetry_memory_add_counter(state, max_records, move name, delta, labels)
+    }
+
+    fn events() -> Vec<TelemetryEvent> {
+        telemetry_memory_events(state)
+    }
+
+    fn spans() -> Vec<SpanRecord> {
+        telemetry_memory_spans(state)
+    }
+
+    fn counters() -> Vec<CounterEvent> {
+        telemetry_memory_counters(state)
+    }
+
+    fn snapshot() -> TelemetrySnapshot {
+        telemetry_memory_snapshot(state)
+    }
+
+    fn clear() {
+        telemetry_memory_clear(state)
+        telemetry_context_clear(contexts)
+    }
+
+    fn put_context(key: RequestTraceKey, move value: RequestTraceContext) {
+        telemetry_context_put(contexts, key, move value)
+    }
+
+    fn take_context(key: RequestTraceKey) -> Option<RequestTraceContext> {
+        telemetry_context_take(contexts, key)
+    }
+
+    fn peek_context(key: RequestTraceKey) -> Option<RequestTraceContext> {
+        telemetry_context_peek(contexts, key)
+    }
+}
+
+// --- JSON-lines and pretty human sinks --------------------------------------
+
+/// Deterministic JSON-lines encoding: struct declaration field order, field
+/// list insertion order, `std.json` string escaping, one line per record.
+pub fn telemetry_json_line(event: TelemetryEvent) -> str {
+    std.json.encode(event)
+}
+
+/// Deterministic single-line human rendering; never contains ANSI escape
+/// codes (safe for pipes, CI and non-TTY output).
+pub fn telemetry_format_pretty_event(event: TelemetryEvent) -> str {
+    let out: str = "ts="
+    std.text.push_u64(mut out, event.timestamp_ns)
+    out.push(" level=")
+    out.push(telemetry_level_name(event.level))
+    out.push(" kind=")
+    out.push(event.kind)
+    out.push(" name=")
+    out.push(event.name)
+    match event.request_id {
+        .Some(id) => {
+            out.push(" request_id=")
+            out.push(id)
+        },
+        .None => (),
+    }
+    match event.trace_id {
+        .Some(id) => {
+            out.push(" trace_id=")
+            out.push(id)
+        },
+        .None => (),
+    }
+    match event.span_id {
+        .Some(id) => {
+            out.push(" span_id=")
+            out.push(id)
+        },
+        .None => (),
+    }
+    out.push(" msg=")
+    out.push(std.json.encode(event.message))
+    for field in event.fields {
+        out.push(" ")
+        out.push(field.name)
+        out.push("=")
+        out.push(std.json.encode(field.value))
+    }
+    out
+}
+
+/// Deterministic single-line pretty rendering for a span.
+pub fn telemetry_format_pretty_span(span: SpanRecord) -> str {
+    let out: str = "span name="
+    out.push(span.name)
+    out.push(" trace_id=")
+    out.push(span.trace_id)
+    out.push(" span_id=")
+    out.push(span.span_id)
+    match span.parent_span_id {
+        .Some(id) => {
+            out.push(" parent_span_id=")
+            out.push(id)
+        },
+        .None => (),
+    }
+    out.push(" start_ns=")
+    std.text.push_u64(mut out, span.start_ns)
+    out.push(" end_ns=")
+    std.text.push_u64(mut out, span.end_ns)
+    out.push(" status=")
+    out.push(span_status_name(span.status))
+    for field in span.fields {
+        out.push(" ")
+        out.push(field.name)
+        out.push("=")
+        out.push(std.json.encode(field.value))
+    }
+    out
+}
+
+/// Deterministic single-line pretty rendering for a counter.
+pub fn telemetry_format_pretty_counter(counter: CounterEvent) -> str {
+    let out: str = "counter name="
+    out.push(counter.name)
+    out.push(" delta=")
+    std.text.push_u64(mut out, counter.delta)
+    for label in counter.labels {
+        out.push(" ")
+        out.push(label.name)
+        out.push("=")
+        out.push(std.json.encode(label.value))
+    }
+    out
+}
+
+/// JSON-lines sink writing to stderr (one JSON object per line). Profile
+/// mapping selects it for production; `std.sys.Stdio` is shareable.
+pub layer Telemetry.Json: Telemetry needs { std.sys.Stdio } {
+    let contexts: std.sync.Mutex<TelemetryContextState> = new_telemetry_context_state()
+
+    fn emit(move event: TelemetryEvent) {
+        let clean: TelemetryEvent = redact_event(move event)
+        std.sys.Stdio.eprintln(telemetry_json_line(clean))
+    }
+
+    fn record_span(move span: SpanRecord) {
+        let clean: SpanRecord = redact_span(move span)
+        std.sys.Stdio.eprintln(std.json.encode(clean))
+    }
+
+    fn add_counter(move name: str, delta: u64, move labels: Vec<TelemetryField>) {
+        let clean: CounterEvent = redact_counter(move name, delta, labels)
+        std.sys.Stdio.eprintln(std.json.encode(clean))
+    }
+
+    fn events() -> Vec<TelemetryEvent> {
+        []
+    }
+
+    fn spans() -> Vec<SpanRecord> {
+        []
+    }
+
+    fn counters() -> Vec<CounterEvent> {
+        []
+    }
+
+    fn snapshot() -> TelemetrySnapshot {
+        TelemetrySnapshot { events: [], spans: [], counters: [], dropped: 0u64 }
+    }
+
+    fn clear() {
+        telemetry_context_clear(contexts)
+    }
+
+    fn put_context(key: RequestTraceKey, move value: RequestTraceContext) {
+        telemetry_context_put(contexts, key, move value)
+    }
+
+    fn take_context(key: RequestTraceKey) -> Option<RequestTraceContext> {
+        telemetry_context_take(contexts, key)
+    }
+
+    fn peek_context(key: RequestTraceKey) -> Option<RequestTraceContext> {
+        telemetry_context_peek(contexts, key)
+    }
+}
+
+/// Pretty human sink writing plain text lines to stderr. Profile mapping
+/// selects it for dev; it never emits ANSI escape sequences.
+pub layer Telemetry.Pretty: Telemetry needs { std.sys.Stdio } {
+    let contexts: std.sync.Mutex<TelemetryContextState> = new_telemetry_context_state()
+
+    fn emit(move event: TelemetryEvent) {
+        let clean: TelemetryEvent = redact_event(move event)
+        std.sys.Stdio.eprintln(telemetry_format_pretty_event(clean))
+    }
+
+    fn record_span(move span: SpanRecord) {
+        let clean: SpanRecord = redact_span(move span)
+        std.sys.Stdio.eprintln(telemetry_format_pretty_span(clean))
+    }
+
+    fn add_counter(move name: str, delta: u64, move labels: Vec<TelemetryField>) {
+        let clean: CounterEvent = redact_counter(move name, delta, labels)
+        std.sys.Stdio.eprintln(telemetry_format_pretty_counter(clean))
+    }
+
+    fn events() -> Vec<TelemetryEvent> {
+        []
+    }
+
+    fn spans() -> Vec<SpanRecord> {
+        []
+    }
+
+    fn counters() -> Vec<CounterEvent> {
+        []
+    }
+
+    fn snapshot() -> TelemetrySnapshot {
+        TelemetrySnapshot { events: [], spans: [], counters: [], dropped: 0u64 }
+    }
+
+    fn clear() {
+        telemetry_context_clear(contexts)
+    }
+
+    fn put_context(key: RequestTraceKey, move value: RequestTraceContext) {
+        telemetry_context_put(contexts, key, move value)
+    }
+
+    fn take_context(key: RequestTraceKey) -> Option<RequestTraceContext> {
+        telemetry_context_take(contexts, key)
+    }
+
+    fn peek_context(key: RequestTraceKey) -> Option<RequestTraceContext> {
+        telemetry_context_peek(contexts, key)
+    }
+}
+
+/// No-op sink. Lifecycle events/spans/counters are discarded, but in-flight
+/// request contexts are still tracked so responses always carry a validated
+/// `X-Request-ID`.
+pub layer Telemetry.None: Telemetry {
+    let contexts: std.sync.Mutex<TelemetryContextState> = new_telemetry_context_state()
+
+    fn emit(move _event: TelemetryEvent) {}
+
+    fn record_span(move _span: SpanRecord) {}
+
+    fn add_counter(move _name: str, _delta: u64, move _labels: Vec<TelemetryField>) {}
+
+    fn events() -> Vec<TelemetryEvent> {
+        []
+    }
+
+    fn spans() -> Vec<SpanRecord> {
+        []
+    }
+
+    fn counters() -> Vec<CounterEvent> {
+        []
+    }
+
+    fn snapshot() -> TelemetrySnapshot {
+        TelemetrySnapshot { events: [], spans: [], counters: [], dropped: 0u64 }
+    }
+
+    fn clear() {
+        telemetry_context_clear(contexts)
+    }
+
+    fn put_context(key: RequestTraceKey, move value: RequestTraceContext) {
+        telemetry_context_put(contexts, key, move value)
+    }
+
+    fn take_context(key: RequestTraceKey) -> Option<RequestTraceContext> {
+        telemetry_context_take(contexts, key)
+    }
+
+    fn peek_context(key: RequestTraceKey) -> Option<RequestTraceContext> {
+        telemetry_context_peek(contexts, key)
+    }
+}
