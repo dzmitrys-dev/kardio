@@ -4,16 +4,16 @@ milestone: v0.4.1
 current_phase: 2
 current_phase_name: HTTP, Routing, and Channels
 status: executing
-stopped_at: Completed 02-21-PLAN.md
-last_updated: "2026-12-27T16:51:32.163Z"
+stopped_at: Completed 02-22-PLAN.md
+last_updated: "2026-12-27T16:57:20.581Z"
 last_activity: 2026-12-27
 last_activity_desc: Phase 2 execution started
-state_head: b52b3662f9de34941cb5de817f8493138ba56de3
+state_head: 93dfde46afb484cdd20868bdae30589af19060c8
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 43
-  completed_plans: 28
+  completed_plans: 29
 ---
 
 # Project State
@@ -28,7 +28,7 @@ See: .planning/PROJECT.md (updated 2026-12-26)
 ## Current Position
 
 Phase: 2 (HTTP, Routing, and Channels) — EXECUTING
-Plan: 22 of 30
+Plan: 23 of 30
 Status: Ready to execute
 Last activity: 2026-12-27 — Phase 2 execution started
 
@@ -78,6 +78,7 @@ Progress: [█░░░░░░░░░] 6%
 | Phase 02 P19 | 41 min | 3 tasks | 30 files |
 | Phase 02 P20 | 45 min | 3 tasks | 73 files |
 | Phase 02 P21 | 8 min | 3 tasks | 2 files |
+| Phase 02 P22 | 4 min | 3 tasks | 2 files |
 
 ## Accumulated Context
 
@@ -163,6 +164,9 @@ Recent decisions affecting current work:
 - [Phase 02]: Pending Session.revoke is applied on 5xx (clear-cookie attached) and Abort (server-side) via SessionStore.is_revoked; non-revoked 5xx/Abort discard unchanged (02-21)
 - [Phase 02]: cookie_deny is total: a full 1024-entry denylist evicts the smallest expires_ns entry (tie lowest index) instead of returning false (02-21)
 - [Phase 02]: Rotation retains the first superseded id within a request; stale loaded drafts whose entry/jti vanished cannot resurrect a revoked session at finish (02-21)
+- [Phase 02]: Realtime flush keeps per-connection outbound_offset: peek suffix, loop send_from from offset, WouldBlock/EINTR waits writable, only genuine errors close (02-22, CR-01)
+- [Phase 02]: Poller registration identity is fd + write-interest; rt_poll_reconcile deregisters closed fds and modifies on interest change via std.sys.Poll.modify (02-22, WR-12)
+- [Phase 02]: WS decoder cap 0 means unbounded (rt_cap_exceeded/rt_projected_exceeds/rt_frame_cap); positive-cap enforcement unchanged (02-22, WR-02 WS part)
 
 ### Roadmap Evolution
 
@@ -194,8 +198,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-27T16:51:31.955Z
-Stopped at: Completed 02-21-PLAN.md
+Last session: 2026-12-27T16:57:20.364Z
+Stopped at: Completed 02-22-PLAN.md
 Resume file: None
 
 ## Rebuild Log
