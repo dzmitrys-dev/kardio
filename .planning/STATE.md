@@ -21,10 +21,10 @@ progress:
 
 ## Project Reference
 
-See: .planning/PROJECT.md (updated 2026-12-26)
+See: .planning/PROJECT.md (updated 2026-12-27)
 
 **Core value:** A developer or coding agent can scaffold, check, test, and ship a full-stack Blood web app through one canonical layout and a stable machine-readable CLI, with every effect and failure declared in the function signature.
-**Current focus:** Phase 2 — HTTP, Routing, and Channels
+**Current focus:** Phase 2.1 — CLI Output and Questions
 
 ## Current Position
 
@@ -192,6 +192,9 @@ Recent decisions affecting current work:
 - [Phase 02]: Worker spool token: shard-less spooling layers pass a Crypto-seeded monotonic counter token in the spool_file_name shard slot (lazy-once seed on first draw); configured exchanges remember it in an in-flight map so on_close removes only its own file (02-29, WR-04)
 - [Phase 02]: 02-07 T1 disposition: live bind/SO_REUSEPORT/Unix/PoolTasks/drain-deadline verified live by manual smoke; externally-visible /health/ready 503 flip during SIGTERM drain NOT observed (listeners close at drain start) - recorded as deviation for verifier/human follow-up, not passed (02-30 Task 3)
 - [Phase 02]: Assumption-delta scan detected:true on word second (DX-01 no second copy sentence) is a false positive; no contract change, no assumption_delta_decision block (02-30)
+- [Phase 02 gap closure]: All 9 verification gaps closed by plans 02-21..02-30; re-verification passed 111/111 (PASS_WITH_DISCLOSED_DEBT); security threats_open 0 (114 closed incl. gap T-02-99..113)
+- [Phase 02]: Graceful drain order — readiness flips first, admitted work (broker jobs, SSE streams, realtime connections) drains up to drain_ms, only then listeners shut down; live /health/ready 503 observable during drain (fix e547a6d + WR-02 in 729c07e; supersedes the 02-30 Task 3 not-observed disposition above)
+- [Phase 02]: Duplicate detection keys on normalized param-erased shape + cross-method param-slot registry; reserved health routes tested on normalized path (e26a4f6, CR-01/CR-02); spool in-flight token map deleted as dead code — dispatch cleans its own spool file (61a88c3, WR-04)
 
 ### Roadmap Evolution
 
@@ -212,6 +215,7 @@ Recent decisions affecting current work:
 
 - Open questions from docs/SPEC.md §9: `kardio.Table` as compiler derive vs codegen step; `kardio check --json` envelope shape; pin `linq` version/API and resolve `kardio.Db` vs `sql.Db` bridge plus join/preload coverage before Phase 4; documented `Db.Memory` parity subset; hub browser-client packaging/presence semantics; channel/hub model-spec format; WASM packaging for pure routes.
 - Blood 0.0.24 limitations (no package-defined attributes on functions, `sql.Table` refuses refined fields, no generic CRUD service op) must be handled by codegen/plain wrappers.
+- [Phase 2 disclosed debt] Body-WR warnings remain open for re-verification: WR-01 telemetry shard key, WR-06 profile fail-open, WR-07 placeholder secret, WR-08 health Clock.sleep reactor blocking, WR-11/WR-18 asset edges, WR-15 scaffold mime, WR-16 pending WS upgrade leak; code-review IN-04 (SSE activate/open_descriptor dedupe) deferred; non-empty middleware `needs` fn-pointer limitation (pre-existing disclosed).
 
 ## Deferred Items
 
@@ -223,8 +227,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-27T18:00:12.581Z
-Stopped at: Phase 2 complete, ready to plan Phase 2.1
+Last session: 2026-12-27T18:31:14Z
+Stopped at: Phase 2 complete (gap closure verified 111/111), ready to plan Phase 2.1
 Resume file: None
 
 ## Rebuild Log
