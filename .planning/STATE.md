@@ -4,16 +4,16 @@ milestone: v0.4.1
 current_phase: 2
 current_phase_name: HTTP, Routing, and Channels
 status: executing
-stopped_at: Completed 02-24-PLAN.md
-last_updated: "2026-12-27T17:13:08.375Z"
+stopped_at: Completed 02-25-PLAN.md
+last_updated: "2026-12-27T17:18:17.557Z"
 last_activity: 2026-12-27
 last_activity_desc: Phase 2 execution started
-state_head: 8ab46e0311aeafbaff2989fa09f4e0ac785efc65
+state_head: 84e0e2d8d14670a61679d9d11e3f35ff2a8e49fc
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 43
-  completed_plans: 31
+  completed_plans: 32
 ---
 
 # Project State
@@ -28,11 +28,12 @@ See: .planning/PROJECT.md (updated 2026-12-26)
 ## Current Position
 
 Phase: 2 (HTTP, Routing, and Channels) — EXECUTING
-Plan: 25 of 30
+Plan: 26 of 30
 Status: Ready to execute
 Last activity: 2026-12-27 — Phase 2 execution started
 
 Progress: [█░░░░░░░░░] 6%
+Also planned: Phase 3 (Models, Migrations, and Database) — 6 plans
 
 ## Performance Metrics
 
@@ -81,6 +82,7 @@ Progress: [█░░░░░░░░░] 6%
 | Phase 02 P22 | 4 min | 3 tasks | 2 files |
 | Phase 02 P23 | 6 min | 2 tasks | 4 files |
 | Phase 02 P24 | 8 min | 3 tasks | 9 files |
+| Phase 02 P25 | 5 min | 2 tasks | 2 files |
 
 ## Accumulated Context
 
@@ -171,6 +173,9 @@ Recent decisions affecting current work:
 - [Phase 02]: WS decoder cap 0 means unbounded (rt_cap_exceeded/rt_projected_exceeds/rt_frame_cap); positive-cap enforcement unchanged (02-22, WR-02 WS part)
 - [Phase 02]: Generated handle_event adapters clone-before-move and restore state via state_put in every event catch arm (scoped to fallible channels), so fatal failures run disconnect(state) exactly once with final state (WR-05 closed)
 - [Phase 02]: Http.run needs Health with no internal provide; generated server selects Health.Custom in the Http.run provide (instantiation-site binding), resolved after Startup.configure
+- [Phase 02]: normalize_route_pattern rejects any // before stripping one trailing slash, so /api/ canonicalizes to /api while // and /api// stay invalid_pattern (WR-17, D-06/D-34)
+- [Phase 02]: decl_join_path root branch strips prefix trailing slashes instead of appending one; grouped get / under /api joins to /api, prefix / still returns /
+- [Phase 02]: Runtime kardio.normalize_route_pattern copy (src/http/routes.blood:149) left unedited per revised plan confinement; recorded in WINDOWS.md as deviation follow-up since generated RouteSpec patterns are pre-normalized by lowering
 
 ### Roadmap Evolution
 
@@ -202,8 +207,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-27T17:13:08.163Z
-Stopped at: Completed 02-24-PLAN.md
+Last session: 2026-12-27T17:18:17.345Z
+Stopped at: Completed 02-25-PLAN.md
 Resume file: None
 
 ## Rebuild Log
