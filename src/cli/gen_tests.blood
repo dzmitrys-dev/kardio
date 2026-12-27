@@ -479,18 +479,19 @@ test "gen refuses unmanifested user created whole file targets" {
 }
 
 test "marker blocks preserve user routes and replace only their region" {
-    let existing = "@kardio.get(\"/mine\")\nfn mine() -> str\n\n// BEGIN GENERATED: resource Invoice\nold generated line\n// END GENERATED: resource Invoice\n\n@kardio.get(\"/after\")\nfn after() -> str\n"
-    let updated = apply_marker_block(existing, "resource Invoice", "@kardio.get(\"/invoices/:id\")\nfn get_invoice() -> app.Invoice")
-    assert updated.contains("@kardio.get(\"/mine\")\nfn mine() -> str\n")
-    assert updated.contains("fn get_invoice() -> app.Invoice")
+    let existing = "get \"/mine\" => mine\n\n// BEGIN GENERATED: resource Invoice\nold generated line\n// END GENERATED: resource Invoice\n\nget \"/after\" => after\n"
+    let updated = apply_marker_block(existing, "resource Invoice", "get \"/invoices/:id\" => get_invoice\npost \"/invoices\" => create_invoice")
+    assert updated.contains("get \"/mine\" => mine\n")
+    assert updated.contains("get \"/invoices/:id\" => get_invoice")
+    assert updated.contains("post \"/invoices\" => create_invoice")
     assert !updated.contains("old generated line")
-    assert updated.contains("@kardio.get(\"/after\")\nfn after() -> str\n")
-    assert updated.contains("@kardio.get(\"/mine\")")
-    let again = apply_marker_block(updated, "resource Invoice", "@kardio.get(\"/invoices/:id\")\nfn get_invoice() -> app.Invoice")
+    assert updated.contains("get \"/after\" => after\n")
+    assert updated.contains("get \"/mine\" => mine")
+    let again = apply_marker_block(updated, "resource Invoice", "get \"/invoices/:id\" => get_invoice\npost \"/invoices\" => create_invoice")
     assert again == updated
-    let appended = apply_marker_block("@kardio.get(\"/only\")\nfn only() -> str\n", "channel Chat", "@kardio.channel(\"/chat\")\nfn chat(id: str) -> ChatEvent")
-    assert appended.starts_with("@kardio.get(\"/only\")\nfn only() -> str\n")
-    assert appended.contains("// BEGIN GENERATED: channel Chat\n@kardio.channel(\"/chat\")")
+    let appended = apply_marker_block("get \"/only\" => only\n", "channel Chat", "channel \"/chat\" => chat")
+    assert appended.starts_with("get \"/only\" => only\n")
+    assert appended.contains("// BEGIN GENERATED: channel Chat\nchannel \"/chat\" => chat")
     assert appended.contains("// END GENERATED: channel Chat\n")
     let from_empty = apply_marker_block("", "channel Chat", "inner")
     assert from_empty == "// BEGIN GENERATED: channel Chat\ninner\n// END GENERATED: channel Chat\n"
@@ -569,35 +570,48 @@ test "gen job scaffolds declaration and refreshes lowered jobs" {
     }
 }
 
-test "gen channel scaffolds handler route marker and lowered routes" {
+test "gen channel scaffolds module route marker and lowered routes" {
     provide { ToolRunner.Live, std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("kardio-gen")?
         defer std.r#test.TempDir.close_quiet(move t)
         let root = gt_new_project(t.path(), .Fullstack)?
-        gt_append_text(root, "app/routes.blood", "\n@kardio.get(\"/mine\")\nfn mine() -> str\n")?
+        gt_append_text(root, "app/routes.blood", "\nget \"/mine\" => mine\n")?
+        gt_write(root, "app/actions/mine.blood", "namespace app.actions\n\npub fn mine() -> str {\n    \"mine\"\n}\n")?
         let cfg = load_config(root)?
         let dry = run_gen(root, cfg, .Channel, "ChatRoom", .None, true, false)?
         assert gt_conforms(dry)
-        assert gt_find(dry.files, "app/actions/chat_room.blood").diff.contains("pub struct ChatRoomEvent {")
+        assert gt_find(dry.files, "app/channels/chat_room.blood").diff.contains("pub struct State {")
+        assert gt_find(dry.files, "app/channels/chat_room.blood").diff.contains("@derive(std.Json)")
+        assert gt_find(dry.files, "app/channels/chat_room.blood").diff.contains("pub fn handle_event")
+        assert gt_find(dry.files, "app/actions/chat_room.blood").path == ""
         assert gt_find(dry.files, "app/routes.blood").action == .Update
-        assert !gt_exists(root, "app/actions/chat_room.blood")?
+        assert !gt_exists(root, "app/channels/chat_room.blood")?
         let real = run_gen(root, cfg, .Channel, "ChatRoom", .None, false, false)?
         assert real.generator == "channel"
-        let handler = gt_read(root, "app/actions/chat_room.blood")?
-        assert handler.contains("pub fn chat_room(id: str) -> ChatRoomEvent")
+        let module = gt_read(root, "app/channels/chat_room.blood")?
+        assert module.contains("namespace app.channels.chat_room")
+        assert module.contains("pub struct State {")
+        assert module.contains("pub enum ClientEvent {")
+        assert module.contains("pub enum ServerEvent {")
+        assert module.contains("pub fn connect(connection_id: str) -> State")
+        assert module.contains("pub fn handle_event(move state: State, event: ClientEvent) -> ChannelOutcome")
+        assert module.contains("pub fn disconnect(move state: State) -> ()")
+        assert module.split("pub fn connect(").len() == 2
+        assert !gt_exists(root, "app/actions/chat_room.blood")?
         let routes_text = gt_read(root, "app/routes.blood")?
         assert routes_text.contains("// BEGIN GENERATED: channel ChatRoom")
-        assert routes_text.contains("@kardio.channel(\"/chat_room\")")
-        assert routes_text.contains("fn chat_room(id: str) -> ChatRoomEvent")
+        assert routes_text.contains("channel \"/chat_room\" => chat_room")
+        assert !routes_text.contains("@kardio.channel(")
+        assert !routes_text.contains("fn chat_room")
         assert routes_text.contains("// END GENERATED: channel ChatRoom")
-        assert routes_text.contains("@kardio.get(\"/mine\")")
+        assert routes_text.contains("get \"/mine\" => mine")
         assert routes_text.contains("get \"/health\" => health")
         let lowered = gt_read(root, "app/generated/routes.blood")?
         assert lowered.contains("method: \"CHANNEL\"")
         assert lowered.contains("path: \"/chat_room\"")
         assert lowered.contains("path: \"/mine\"")
         let manifest = load_manifest(root)?
-        assert manifest_hash(manifest, "app/actions/chat_room.blood") == .Some(sha256_hex(handler))
+        assert manifest_hash(manifest, "app/channels/chat_room.blood") == .Some(sha256_hex(module))
         assert manifest_hash(manifest, "app/routes.blood").is_none()
         let check = gt_run_blood(root, ["check", "--json"])?
         assert check.code == 0
@@ -611,7 +625,8 @@ test "gen resource fullstack scaffolds everything and passes blood check and tes
         let t = std.r#test.TempDir.with_prefix("kardio-gen")?
         defer std.r#test.TempDir.close_quiet(move t)
         let root = gt_new_project(t.path(), .Fullstack)?
-        gt_append_text(root, "app/routes.blood", "\n@kardio.get(\"/mine\")\nfn mine() -> str\n")?
+        gt_append_text(root, "app/routes.blood", "\nget \"/mine\" => mine\n")?
+        gt_write(root, "app/actions/mine.blood", "namespace app.actions\n\npub fn mine() -> str {\n    \"mine\"\n}\n")?
         let cfg = load_config(root)?
         assert cfg.mode == .Fullstack
         let result = run_gen(root, cfg, .Resource, "Invoice", .Some("title:str,total:u64"), false, false)?
@@ -622,12 +637,22 @@ test "gen resource fullstack scaffolds everything and passes blood check and tes
         }
         let routes_text = gt_read(root, "app/routes.blood")?
         assert routes_text.contains("// BEGIN GENERATED: resource Invoice")
-        assert routes_text.contains("@kardio.get(\"/invoices/:id\")")
-        assert routes_text.contains("fn get_invoice() -> app.Invoice")
-        assert routes_text.contains("@kardio.post(\"/invoices\")")
-        assert routes_text.contains("fn create_invoice(body: app.Invoice) -> app.Invoice")
+        assert routes_text.contains("get \"/invoices/:id\" => get_invoice")
+        assert routes_text.contains("post \"/invoices\" => create_invoice")
+        assert !routes_text.contains("@kardio.get(")
+        assert !routes_text.contains("@kardio.post(")
+        assert !routes_text.contains("fn get_invoice")
+        assert !routes_text.contains("fn create_invoice")
+        assert !routes_text.contains("needs {")
+        assert !routes_text.contains("fails {")
         assert routes_text.contains("// END GENERATED: resource Invoice")
-        assert routes_text.contains("@kardio.get(\"/mine\")")
+        assert routes_text.contains("get \"/mine\" => mine")
+        let get_action = gt_read(root, "app/actions/get_invoice.blood")?
+        assert get_action.contains("pub fn get_invoice(id: u64) -> app.Invoice")
+        assert get_action.split("pub fn get_invoice").len() == 2
+        let create_action = gt_read(root, "app/actions/create_invoice.blood")?
+        assert create_action.contains("pub fn create_invoice(body: app.Invoice) -> app.Invoice")
+        assert create_action.split("pub fn create_invoice").len() == 2
         let view = gt_read(root, "app/views/invoice.blood")?
         assert view.contains("namespace app.views.invoice")
         assert view.contains("pub const PAGE_TITLE: str = \"Invoice - Kardio\"")
@@ -636,7 +661,7 @@ test "gen resource fullstack scaffolds everything and passes blood check and tes
         assert view.contains("pub fn render() -> str")
         let test_text = gt_read(root, "tests/invoice_tests.blood")?
         assert test_text.contains("std.tape.fresh(42)")
-        assert test_text.contains("app.actions.get_invoice()")
+        assert test_text.contains("app.actions.get_invoice(0)")
         let manifest = load_manifest(root)?
         for path in ["app/models/invoice.blood", "migrations/0002_create_invoices.sql", "app/actions/get_invoice.blood", "app/actions/create_invoice.blood", "tests/invoice_tests.blood", "app/views/invoice.blood", "app/generated/models.blood", "app/generated/routes.blood", "app/generated/jobs.blood"] {
             let current = gt_read(root, path)?
@@ -768,7 +793,8 @@ test "gen resource force rerun preserves other marker blocks and user routes" {
         let t = std.r#test.TempDir.with_prefix("kardio-gen")?
         defer std.r#test.TempDir.close_quiet(move t)
         let root = gt_new_project(t.path(), .Fullstack)?
-        gt_append_text(root, "app/routes.blood", "\n@kardio.get(\"/mine\")\nfn mine() -> str\n")?
+        gt_append_text(root, "app/routes.blood", "\nget \"/mine\" => mine\n")?
+        gt_write(root, "app/actions/mine.blood", "namespace app.actions\n\npub fn mine() -> str {\n    \"mine\"\n}\n")?
         let cfg = load_config(root)?
         let _ = run_gen(root, cfg, .Resource, "Invoice", .Some("title:str,total:u64"), false, false)?
         let _ = run_gen(root, cfg, .Resource, "Customer", .Some("name:str"), false, false)?
@@ -778,7 +804,7 @@ test "gen resource force rerun preserves other marker blocks and user routes" {
         let _ = run_gen(root, cfg, .Resource, "Invoice", .Some("title:str,total:u64,note:str"), false, true)?
         let after = gt_read(root, "app/routes.blood")?
         assert after.contains(customer_block)
-        assert after.contains("@kardio.get(\"/mine\")")
+        assert after.contains("get \"/mine\" => mine")
         assert after.contains("// BEGIN GENERATED: resource Invoice")
         let get_action = gt_read(root, "app/actions/get_invoice.blood")?
         assert get_action.contains("note: \"\"")
