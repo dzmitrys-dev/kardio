@@ -936,97 +936,115 @@ Generated `app/generated/server.blood` includes `app.startup.Layers` in its `pro
 | A14 | Blood 0.0.24 `pkg/http` runtime behavior for sharded/per-shard Exchange + worker broker has not been exercised end-to-end (only signatures/source/unit APIs inspected); runtime prototype may uncover hidden constraints (e.g., `Exchange` service per-task `provide`, `PoolTasks` carrier lending, worker capture rules) | Pattern 2, Open Questions | Rework of shard/worker design; schedule risk; may require simpler single-shard or per-shard pool fallback with documented deviation |
 | A15 | Proposed schema evolution (`check.schema.json` `contract.kind` extension/additional properties or `schema_version` bump, assets schema) can be chosen by planner without breaking stable-contract requirement; DOCS-01 is first plan and locks decisions | Pitfall 3, Open Questions, DOCS-01 | Schema validation/tests/agent clients break; map/routes consumers disagree; need version bump and migration notes |
 
-## Open Questions
+## Open Questions (RESOLVED)
 
 1. **How should multi-shard Exchange run given 0.0.24 has no sharded Exchange entrypoint?**
    - What we know: `serve_sharded_until<H: Handler>` is Handler-only; `serve_exchange`/`BoundServer.run` are single-reactor; `Exchange` is non-shareable; `BoundServer.bind` has `reuseport`; `ServerHandle`/`Signals` support drain; worker/hub single-reactor ownership. `[VERIFIED: 0.0.24 pkg.sig/source]`
    - What's unclear: whether per-shard `Exchange` layers provided inside forked tasks + `BoundServer.bind(reuseport: true)` works smoothly with `PoolTasks` carrier limits and solver ownership; whether an upstream `serve_sharded_exchange_until` is preferable.
    - Recommendation: Wave 0 prototype per-shard `BoundServer` tasks + shared `Routes`/broker/SSE adapter; if constraints bite, propose/land upstream sharded Exchange entrypoint or document single-shard default with per-shard worker pools/limits clearly (do not silently violate D-23).
+   - **RESOLVED: Plan 02-07 Task 1 implements one `BoundServer.bind` reactor per logical-core shard with `reuseport: true`, a per-shard `kardio.HttpExchange`, and a shared worker broker/`OffloadGate`; any verified compiler constraint is surfaced with a documented `WorkerLane.FromPool` fallback rather than a silent single-reactor default (D-23; assumptions A2/A14).**
 
 2. **Global worker pool semantics and `workers` sizing across shards**
    - What we know: `http.WorkerPool`/`WorkerLane.FromPool` are single-reactor-owned; `OffloadGate` is shareable and dormant `Task`s/PoolTasks can be forked; current template `workers = "auto"`, `max_in_flight = 64`.
    - What's unclear: exact capacity of `PoolTasks` carriers when shard reactor tasks block in `Poll.wait` vs worker tasks; whether a custom broker can meet Blood 0.0.24 solver/ownership and be race-free; whether `workers` means total handler tasks or per-shard.
    - Recommendation: implement/benchmark global broker (`OffloadGate` + per-shard queues/wakers + `WorkerHandler` shareable layer) and define `workers` as total handler worker tasks; document deterministic `Tasks.Deterministic` tests for queue/broker logic.
+   - **RESOLVED: Plan 02-07 Task 1 defines `[server] workers = "auto" | N` as the total handler-worker count (`auto` = logical cores, never shard count) with shared `OffloadGate` (`max_in_flight` overload 503 + `Retry-After`) and deterministic broker tests; `Workers` sizing never creates reactors (D-23).**
 
 3. **Hub-backed multi-shard `SseHub` adapter and ConnId isolation**
    - What we know: `ConnId` is reactor-local `(slot, gen)`; `SseHub.Memory` is single-reactor owned and keyed by `ConnId`; `Exchange.on_send`/`on_close` invoke SseHub hooks; `Hub.Memory` Phase 2 must fan out in-process; `SseConfig.heartbeat_ms=0` disables heartbeats by default.
    - What's unclear: exact internal shard key encoding for `SseHub.subscribe/publish/drain_pending`, wake handle installation per shard, and overflow/slow-consumer close behavior through custom hub; how `Http.Hub` subscriptions from handlers (worker thread) reach the shard owning `ConnId`.
    - Recommendation: design a `kardio.Hub` registry with per-shard subscription tables keyed by `(shard_id, conn)` and `OffloadWake`; verify with multi-shard unit/adapter tests before wiring reactor; set explicit heartbeat/config defaults.
+   - **RESOLVED: Plans 02-14 Tasks 1-2 and 02-16 Tasks 1-2 define `kardio.Hub`/`Hub.Memory` with keys including `(shard_id, conn)` and a Hub-backed `http.SseHub` adapter honoring `subscribe`/`unsubscribe`/`publish`/`push_to`/`drain_pending`/`claim_reactor`/`release_reactor`, positive heartbeat from limits, overflow close, and multi-shard isolation tests; single-reactor `SseHub.Memory` is not shared (D-16/D-17/D-22; A3).**
 
 4. **`kardio` dependency resolution for generated apps before publication**
    - What we know: `.Path` deps require a workspace member; symlinks refused; workspace root owns one `package.lock`; fetched packages need consumer caps/grants; `kardio` package is not yet published/tagged; Phase 2 templates need `Dep { name: "kardio", ... }` and `test_deps` `verify`.
    - What's unclear: whether to (a) keep generated apps in a workspace fixture with copied `kardio` in repo tests and document workspace dev, (b) publish a Git tag early, or (c) use a local `.Git` file URL with lock (offline behavior untested); exact `Dep` caps/grants list printed after adding deps.
    - Recommendation: in-repo tests use a workspace fixture with a real copy of `kardio` (no symlink) + root lock; generated app template uses a pinned `.Git` tag/commit placeholder documented by DOCS-01; run `blood pkg add kardio` output into template/caps tests.
+   - **RESOLVED: Plan 02-20 Task 1 commits the `tests/fixtures/app_workspace/` workspace fixture (real copy of `kardio`, no symlinks, one root v0.0.24 lock generated/verified) and generated apps use the workspace/`.Path` dep pattern documented by DOCS-01 (Plan 02-02) and Plan 02-01's v0.0.24 lock; `blood pkg add` output stays authoritative for caps/grants (A1).**
 
 5. **Spool/multipart/streaming upload transport gap**
    - What we know: `pkg/http` 0.0.24 `CompletedBody.Spooled` not produced (`Spool` arrives `Buffered` under cap); no multipart parser; `http.BodyIO`/`BodyReader` exist but Exchange completes body before `handle`; `http.serve_file` covers Range/ETag/static but not variants/SRI/manifest.
    - What's unclear: whether Phase 2 acceptance allows bounded in-memory upload transport + Kardio `BodyStore` temp-file spill/cleanup above `Exchange` or requires true streaming upload (which may need pkg/http change/custom lower-level handler).
    - Recommendation: implement `kardio.upload` over bounded body bytes with `BodyStore` (Memory/Spool using `std.sys.Fs`/`MemFs` + cleanup on all exits) and asset manifest selector; document pkg/http limitation in `IMPLEMENTATION-NOTES` and revisit upstream; test size/MIME/cancel/cleanup deterministically.
+   - **RESOLVED: Plan 02-13 Tasks 1-2 implement bounded `BodyPlan`/`BodyStore` spool + cleanup and a multipart parser over bounded bodies wired through Exchange and `kardio.Http.Memory`; the pkg/http 0.0.24 `CompletedBody.Spooled`/no-multipart-parser gap is documented in `docs/IMPLEMENTATION-NOTES.md` (D-26/HTTP-13; A8).**
 
 6. **HTTP/2 server scope**
    - What we know: `pkg/http` exposes `H2Config`, `H2Socket`, `accept_tls`, HTTP/2 caps; `BoundServer.run_tls`/`serve_exchange` are HTTP/1.1; TLS direct is dev-only/proxy default.
    - What's unclear: does HTTP-10 “HTTP/2 stream caps” require serving H2 in Phase 2 or only exposing/validating `H2Config` limits for future/optional transport?
    - Recommendation: wire `[server.limits.http2]` config into `http.H2Config` + deploy checks now; document H2 server transport as optional/not on the default `Exchange` path unless planner adds a dedicated H2 integration (avoid claiming H2 served without tests).
+   - **RESOLVED: Plan 02-13 Task 1 maps `[server.limits]`/`H2Config` stream/body/buffered caps and Plan 02-18 deploy checks validate them, while no plan claims HTTP/2 is served on the default Exchange path; this is documented in `docs/IMPLEMENTATION-NOTES.md` (HTTP-10/D-19).**
 
 7. **Zero-copy raw `view str` vs `view [u8]` gap**
    - What we know: `pkg/http` exposes zero-copy `[u8]` body/path/query slices and `view str` route pattern; `Request.header/Request.param` return owned `str`; no public `[u8] -> view str`; D-02 locks borrowed `view str`/`view [u8]` opt-in.
    - What's unclear: whether `view str` header/path params must be truly zero-copy in Phase 2 or can be a borrowed view over a validated temporary; whether to add a compiler/pkg helper for zero-copy UTF-8 view over `[u8]` (needs ownership/lifetime guard).
    - Recommendation: ship zero-copy `view [u8]` raw opt-in first; document `view str` borrow-over-decoded-value semantics and open upstream helper request; don't misrepresent header zero-copy; test lifetimes with 0.0.24 borrow checker.
+   - **RESOLVED: Plan 02-05 Task 2 ships the zero-copy raw `view [u8]` opt-in and borrows validated temporaries for `view str` header/path params with the ownership limitation documented; no compiler/pkg helper is planned in Phase 2 (D-02; flagged assumption HTTP-03 unclassified; the info observation remains a documented limitation).**
 
 8. **`kardio.Routes` / wrapper type public API and generated-app dependency boundary**
    - What we know: app package can depend on `kardio`; `http.Exchange` non-shareable; services monomorphic; generated code must call action functions and produce responses/outcomes; generated apps should not need direct `pkg/http` dep ideally.
    - What's unclear: exact wrapper types/method names (`kardio.Request`/`Response`/`Outcome`/`RouteTable`), whether `Routes` service can be `shareable service` implemented by generated layer with plain functions, and whether generated code can construct `http.ResponseHead` ordering without direct `http` dependency (runtime conversion solves).
    - Recommendation: define minimal Kardio wrapper contract in Wave 0 prototype; keep `pkg/http` types private to kardio runtime; generate adapters against kardio wrappers; document mapping table.
+   - **RESOLVED: Plans 02-05 Tasks 1-3 define `kardio.Routes`/`RouteSpec`/`HttpOutcome`/`HttpExchange` and generated dispatch so `pkg/http` types stay inside the runtime and generated apps depend on `kardio` only (D-01/D-02/D-34; A4).**
 
 9. **`kardio.Next` continuation semantics under Blood 0.0.24**
    - What we know: stored function pointers `fn(...) -> ...` work; capturing closures cannot be stored; services monomorphic; middleware can have before/after behavior; function pointer signatures do not encode `needs`/`fails`? Need prototype.
    - What's unclear: exact `Next` representation (function pointer vs route/step id + dispatch service), whether `next.run(req)` can take/mutate request, how middleware `fails` are caught/mapped, how after-step response modifications work, and handshake/SSE middleware chain semantics.
    - Recommendation: prototype function-pointer chain (static generated continuations) and test `needs`/`fails` compiler behavior; if type/effect constraints fail, use a `kardio.Dispatch` service + generated concrete methods; lock API in Wave 0 and document in SPEC.
+   - **RESOLVED: Plan 02-09 Task 1 uses statically generated continuation functions/step ids plus `kardio.Next.run` (no capturing closures), verifies the Blood 0.0.24 construct, and reuses the same chain once at upgrade/SSE handshake boundaries in declaration order (D-06/D-07/D-08).**
 
 10. **`Http.Memory` typed helper placement/cookie behavior/socket-less channel-SSE testing**
     - What we know: D-12 requires generated typed helpers sharing cookie jar/session state + generic `call`; `http.TestServer`/`call_exchange` are single-shot, `SseHub.None`, no live SSE `on_close`; `CookieOptions` secure default true; `std.sys.Unix.pair` exists.
     - What's unclear: generated helper file/namespace vs methods on `kardio.Http.Memory` (services non-generic so generated free functions likely); how to test `Set-Cookie` Secure over memory http; how to exercise live SSE/WS/worker scopes without ports.
     - Recommendation: generate typed free functions in `app/generated/http_helpers.blood` taking a `kardio.TestClient`/session handle; model memory host as https or explicit test cookie policy; add deterministic in-memory transport for channel/SSE adapter tests; document `TestServer` limits.
+   - **RESOLVED: Plan 02-19 Task 3 generates `app/generated/http_helpers.blood` as typed free functions taking a memory test client/session handle sharing cookie jar/session state, with the secure-cookie memory host policy documented; Plans 02-14/02-16 provide deterministic in-memory transports for live SSE/WS adapter tests (D-12; A9/A10).**
 
 11. **Validation boundary refinements/multi-error timing**
     - What we know: `std.json.decode` returns `Bad` for refined fields (probe), `Email.check` unsupported; `ValidationError` currently one field/message; MOD-05 multi-error is Phase 3; HTTP-04 needs decode failures mapped to `ValidationError` not traps; path/query/header wrappers may need generated parsers.
     - What's unclear: whether Phase 2 `kardio.Json<T>` must validate arbitrary refined fields via generated `where` predicates/field errors or simply map decode `Bad` to single field error; exact multi-error shape timing.
     - Recommendation: Phase 2 maps `Bad.field` and validates scalar wrappers/enums; reject/phase-flag complex refinements or generate per-field validation from model metadata where feasible; keep HTTP problem shape stable for Phase 3 multi-error extension.
+   - **RESOLVED: Plan 02-05 Task 2 maps `std.json.Bad.field` to a single `kardio.ValidationError { field, message }` and validates scalar wrappers/enums; multi-error/refined `where` predicates remain Phase 3 MOD-05 while the RFC 9457 problem shape stays stable (HTTP-04/D-05).**
 
 12. **Content negotiation and return-kind defaults**
     - What we know: D-04 requires default representation by declared return kind (data/API JSON, fullstack view HTML), Accept negotiation for JSON/HTML/Markdown on typed structures/errors, 406 problem+json + `Vary: Accept`; pkg/http has no server Accept parser; Phase 1 template routes return `str`; fullstack views are Phase 5.
     - What's unclear: whether to add `kardio.Html` newtype in Phase 2 (and update templates/tests) vs mode heuristic for `str`; Markdown renderer shape; negotiation error details; HTML error page minimal renderer.
     - Recommendation: add minimal `kardio.Html`/response wrapper in Phase 2 (HTML error pages + fullstack index), implement small tested `Accept` parser, update generated templates/tests/docs; document Markdown as typed structure renderer with stable default; avoid mode-based `str` guessing.
+   - **RESOLVED: Plan 02-05 adds `kardio.Html`; Plan 02-08 Tasks 1-2 implement the canonical table, bounded `Accept` parser, JSON/HTML/Markdown renderers, route-kind defaults, and 406 + `Vary: Accept`; Plans 02-02/02-17 document the contract (D-04/D-05/HTTP-11).**
 
 13. **Channel lifecycle/outcome/model-spec exact contract**
     - What we know: D-13..D-18 lock concepts (State, ClientEvent/ServerEvent deriving std.Json, connect/handle_event/disconnect, ChannelOutcome direct replies/next state/close, fatal classification, close codes, companion `pkg/verify` spec at fixed path, `[channels] mode`); `pkg/verify` API verified; current parser has only `event_type`.
     - What's unclear: exact signatures/who supplies `ChannelCtx`/params, how lifecycle `fails` catch arms/fatal classification are represented, how generated model/spec binds types/checks presence without a DSL, Hub topic constructor names/types, how `last_event_id` binds to stream handlers, session/authz context passed.
     - Recommendation: lock a small plain-Blood contract in Wave 0 with generated `ChannelModel`/spec helper; use generated topic value structs/const constructors; test both basic/realtime modes and close/error matrices.
+   - **RESOLVED: Plan 02-15 Tasks 1-3 lock `ChannelOutcome`/`ChannelClose`/State/events/lifecycle contracts, the realtime `tests/channels/<name>_model_tests.blood` type-binding gate and `gen channel` output; Plan 02-16 implements the runtime adapter and close-code mapping (D-13..D-15/D-18).**
 
 14. **Hardening defaults, profile merge, trusted proxy/CSP/secret refs, deploy exit policy**
     - What we know: pkg/http defaults/template values verified; profile merge absent in `load_config`; D-19/D-20/D-21/D-22/D-25/D-29 list required controls; `check --deploy` fail closed vs normal `check` warning exit 0.
     - What's unclear: exact numeric defaults/thresholds/ratios; exact `kardio.toml` key names/nesting and route/group override grammar; trusted proxy CIDR parsing/header precedence; exact CSP/security header strings; `[security]` secret ref keys format; whether `--deploy` errors all run under `check --deploy` exit 1 and how `ok` reports warnings.
     - Recommendation: choose conservative defaults from pkg/http/template + benchmark; centralize effective config merge; implement CIDR allowlist parser/tests; document key names in templates/SPEC and generate patches; test profile merge and exit behavior for dev/test/prod and `--deploy`.
+   - **RESOLVED: Plan 02-02 Task 2 templates use positive safe defaults plus the single zero-meaning contract (`0` = explicitly disabled/unbounded); Plan 02-13 Task 1 builds the effective profile/route-limit resolver; Plan 02-18 implements fail-closed `--deploy` policy; Plans 02-06/02-19 implement `secret_refs` parsing and startup-only resolution into `Crypto.Live` (dev ephemeral warning, prod fail-closed) (D-19/D-20/D-29).**
 
 15. **Schema versioning and DOCS-01 ordering**
     - What we know: `check.schema.json`/`map.schema.json` strict `schema_version: "1"`, limited `contract.kind` enum; `templates_tests` drift; D-33 mandates DOCS-01 first plan; `docs/CLI.md` documents `routes --json` shape; root ROADMAP stale vs `.planning/ROADMAP` per research notes.
     - What's unclear: additive optional fields vs bumping to `schema_version: "2"` for new check/map metadata; exact new `contract.kind` values (`middleware`, `channel`, `realtime`, `health`, `security`, `deprecation`, etc.); assets schema version; how to keep old agent clients.
     - Recommendation: decide in DOCS-01 first plan: either bump version with migration notes for breaking additions (recommended clean for `additionalProperties:false` and enum changes) or document optional additive fields; update schemas/tests/docs/CLI in one commit; include schema validation tests for every output.
+   - **RESOLVED: Plan 02-02 Task 3 keeps `schemas/check.schema.json` and `schemas/map.schema.json` at `schema_version: "1"` with existing `contract.kind` values and no unlisted fields, adds `schemas/assets.schema.json` v1, and records the coordinated bump rule; DOCS-01 runs as Plan 02-02 before runtime work (D-33/D-34).**
 
 16. **Deprecation registry format/timeline and bootstrap hook versioning**
     - What we know: Blood 0.0.24 has no package-API deprecation attribute; `blood rewrite` `.Rename`/`.Note` migration is upstream model; D-32 wants warning vs error transitions; D-31 bootstrap hook exact mechanism is discretion; SemVer/PEP387/Go/Rust guidance followed.
     - What's unclear: exact registry storage/format, whether `kardio.toml` gets `api_version`/template version keys, how removed APIs produce `kardio check` errors alongside compiler errors, how long warnings last pre-1.0, and how `kardio.Startup` hooks are versioned/migrated.
     - Recommendation: ship `kardio` version + template/generated markers + embedded deprecation table; warnings exit 0/errors exit 1; patches via existing verified-diff helper; document policy in SPEC/IMPLEMENTATION-NOTES/UPGRADE; write synthetic warn/remove fixture tests.
+   - **RESOLVED: Plan 02-19 Task 1 defines `kardio.Startup` with `STARTUP_CONTRACT_VERSION` in `src/http/startup.blood` and the `app/startup.blood` template/check; Task 2 defines the versioned deprecation registry in `src/cli/deprecation.blood` (warnings exit 0, removed errors exit 1, verified patches); Plan 02-18 consumes the deploy codes (D-31/D-32).**
 
 17. **Asset manifest/precompressed/SRI details and Range interaction**
     - What we know: D-27 requires `schemas/assets.schema.json` with schema version, logical path → fingerprinted URL, content hash, size, MIME, SRI, precompressed variants; pkg/http `FileOptions`/`open_static_file` supports `SymlinkPolicy`, `cache_control`, `max_buffered_bytes`, `sniff_content_type`; `StaticReply` has `FileHead` with ETag/Last-Modified/Range/Cache-Control/nosniff/head; Phase 5 builds assets.
     - What's unclear: SRI algorithm (SHA-256/384/512?); how precompressed variant selection negotiates `Accept-Encoding`/Vary and ETag variants; whether Range applies to compressed bytes or identity; schema field names/version; manifest embedding mechanism (`@embed`? generated const?) in Phase 2 vs build.
     - Recommendation: define minimal versioned schema with content hash/SRI SHA-384 default (or explicit algorithm field); serve identity Range correctly, only serve precompressed for non-Range/full GET with Vary/ETag variant; load provided/embedded manifest service in Phase 2 tests; Phase 5 fills generation.
+   - **RESOLVED: Plan 02-02 Task 3 defines strict `schemas/assets.schema.json` (`schema_version: "1"`, logical path to `url`/`content_hash`/`size`/`mime`/`sri` plus optional `precompressed` br/gzip/zstd, SRI SHA-384 default); Plan 02-13 Task 3 serves manifest-only assets with identity Range, precompressed only on full GET with `Vary: Accept-Encoding`/variant ETag, SRI exposure, and `SymlinkPolicy` path safety (D-26/D-27).**
 
 18. **Channel/SSE middleware handshake ordering and connection limits**
     - What we know: D-08 middleware blocks wrap WebSocket channels/SSE at handshake/stream-open, reject with normal HTTP statuses; per-message authz stays in lifecycle; D-22 drain signals; RT-03 limits.
     - What's unclear: how generated middleware chain composes with `Outcome.Upgrade`/`Outcome.Sse` (handshake-only vs per-stream opens), whether middleware can add response headers to 101/SSE head, max channels/subscriptions per connection, heartbeat/close code exact event names.
     - Recommendation: compose generated handshake middleware around upgrade/SSE descriptor creation before `Exchange.on_send`; allow header mutation via response head hooks; define typed close/reconnect event names and per-connection caps in config with tests; don't rerun middleware per event.
+   - **RESOLVED: Plans 02-09 Task 3, 02-14 Task 2 and 02-16 Tasks 1-3 run generated handshake middleware once before Upgrade/SSE open, allow response-head header mutation, emit typed server-draining close/reconnect signals, and enforce positive heartbeat/queue/connection caps from limits without rerunning middleware per event (D-08/D-22).**
 
 ## Environment Availability
 
@@ -1047,7 +1065,7 @@ Generated `app/generated/server.blood` includes `app.startup.Layers` in its `pro
 
 **Missing dependencies with no fallback:**
 - None for the research/planning phase itself. For implementation, offline environments without `pkg/http` v0.0.24 package cached would block adding the dependency; prewarm cache or allow `blood pkg fetch` network access.
-- Generated-app `kardio` dependency resolution/tag is unresolved (see Open Questions #4 and A1); without a workspace fixture or published Git tag, generated app `blood check` cannot resolve `kardio`.
+- Generated-app `kardio` dependency resolution/tag is resolved by Plan 02-20's committed `tests/fixtures/app_workspace/` fixture and temp-workspace copy with a root v0.0.24 lock (see Open Questions #4 and A1); until that fixture runs, generated app `blood check` resolves `kardio` from the copied workspace member.
 
 **Missing dependencies with fallback:**
 - Blood 0.0.24 unavailable → 0.0.23 retained locally, but Phase 2 loses `http.Config.max_head/max_headers`/`std.log.SpanContext` alignment; fallback requires docs/API adjustments.

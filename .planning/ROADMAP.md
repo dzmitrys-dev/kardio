@@ -93,55 +93,55 @@ Plans:
 **Wave 1**
 - [ ] 02-01-PLAN.md — TOOL-01: Blood 0.0.24 toolchain migration
 
-**Wave 2** *(blocked on Wave 1)*
+**Wave 2** *(blocked on Wave 1 completion)*
 - [ ] 02-02-PLAN.md — DOCS-01: contract reconciliation, templates/config keys, schemas
 
-**Wave 3** *(blocked on Wave 2)*
+**Wave 3** *(blocked on Wave 2 completion)*
 - [ ] 02-03-PLAN.md — DX-01 core: single-declaration grammar, handler-sourced contracts, legacy diagnostic + patch
 
-**Wave 4** *(blocked on Wave 3)*
+**Wave 4** *(blocked on Wave 3 completion)*
 - [ ] 02-04-PLAN.md — DX-01 generators, templates, introspection fixtures and demo recordings
 
-**Wave 5** *(blocked on Wave 4)*
+**Wave 5** *(blocked on Wave 4 completion)*
 - [ ] 02-05-PLAN.md — HTTP core tracer: kardio.Routes/Exchange/Http.Memory, typed extractors, shareable seed
 - [ ] 02-06-PLAN.md — kardio.Crypto over std.crypto + secret reference validation
 
-**Wave 6** *(blocked on Wave 5)*
+**Wave 6** *(blocked on Wave 5 completion)*
 - [ ] 02-07-PLAN.md — Sharded reactors, bounded worker pool, request scopes, drain
 - [ ] 02-08-PLAN.md — Fails→problem+json mapping, negotiation, sanitization, group mappings
 
-**Wave 7** *(blocked on Wave 6)*
+**Wave 7** *(blocked on Wave 6 completion)*
 - [ ] 02-09-PLAN.md — Middleware groups/kardio.Next and security baseline (CSP/CORS/Host/Origin/proxy)
 
-**Wave 8** *(blocked on Wave 7)*
+**Wave 8** *(blocked on Wave 7 completion)*
 - [ ] 02-10-PLAN.md — Telemetry, request/trace IDs, redaction
 
-**Wave 9** *(blocked on Wave 8)*
+**Wave 9** *(blocked on Wave 8 completion)*
 - [ ] 02-11-PLAN.md — Sessions, flash, CSRF primitives
 
-**Wave 10** *(blocked on Wave 9)*
+**Wave 10** *(blocked on Wave 9 completion)*
 - [ ] 02-12-PLAN.md — Health registry, built-in /health/live and /health/ready, drain readiness
 - [ ] 02-15-PLAN.md — Channel modules, realtime model-spec gate, gen channel tooling
 
-**Wave 11** *(blocked on Wave 10)*
+**Wave 11** *(blocked on Wave 10 completion)*
 - [ ] 02-13-PLAN.md — Hardening limits/config, body plans/uploads, static asset manifest/serving
 
-**Wave 12** *(blocked on Wave 11)*
+**Wave 12** *(blocked on Wave 11 completion)*
 - [ ] 02-14-PLAN.md — Minimal Hub, typed topics, SSE streams
 
-**Wave 13** *(blocked on Wave 12)*
+**Wave 13** *(blocked on Wave 12 completion)*
 - [ ] 02-16-PLAN.md — WebSocket realtime multiplexer, connection scopes, drain
 
-**Wave 14** *(blocked on Wave 13)*
+**Wave 14** *(blocked on Wave 13 completion)*
 - [ ] 02-17-PLAN.md — Phase 2 static checks and introspection
 
-**Wave 15** *(blocked on Wave 14)*
+**Wave 15** *(blocked on Wave 14 completion)*
 - [ ] 02-18-PLAN.md — kardio check --deploy and effective config policy
 
-**Wave 16** *(blocked on Wave 15)*
+**Wave 16** *(blocked on Wave 15 completion)*
 - [ ] 02-19-PLAN.md — Generated server/bootstrap, Startup hook, Http.Memory helpers, deprecation registry
 
-**Wave 17** *(blocked on Wave 16)*
+**Wave 17** *(blocked on Wave 16 completion)*
 - [ ] 02-20-PLAN.md — Workspace fixture, scaffold sync, Phase 2 acceptance gate
 
 **UI hint**: no
