@@ -48,19 +48,45 @@ same route/action/model/job layout, effects, tests, and CLI. Refuses to overwrit
 directory. With `--dry-run --json` returns the planned files (shape:
 [`../schemas/gen.schema.json`](../schemas/gen.schema.json) with `generator: "new"`).
 
-### `kardio check [PATH] [--json]`
+### `kardio check [PATH] [--deploy] [--json]`
 
-Incremental check:
+Incremental, scope-aware check:
 
 - Blood type/ownership check (`blood check` under the hood);
-- route table validity and hub/channel stream declarations;
-- SQL fragments, data-access style, and schema against `migrations/` (planned);
+- route table validity (`app/routes.blood` is the only route table; DX-01 single-declaration entries,
+  `group`/`middleware` order, resolved handler contracts, built-in `/health/live`/`/health/ready`
+  reservation) and hub/channel stream declarations;
+- SQL fragments, data-access style, and schema against `migrations/` (planned for Phases 3/5);
 - `needs` / `fails` contracts of handlers, jobs and models;
-- TLS boundary warnings for production profiles;
-- layout conventions (handlers in `app/actions/`, routes only in `app/routes.blood`, mode-specific
-  layout);
+- layout conventions (handlers in `app/actions/`, middleware in `app/middleware/`, channels in
+  `app/channels/`, routes only in `app/routes.blood`, generated files under `app/generated/`,
+  mode-specific layout);
 - fullstack view, form/session, and SEO metadata checks when `mode = "fullstack"`;
-- rejection of fullstack-only artifacts in `mode = "api"` apps.
+- rejection of fullstack-only artifacts in `mode = "api"` apps;
+- `[security] secret_refs` reference syntax (`"env:VAR"`/`"file:/path"` only; literal or invalid
+  references are errors);
+- TLS boundary warnings for production profiles and DX-01 legacy route declarations.
+
+Scope behavior:
+
+- **Normal `kardio check`** reports findings for every scope it can see (types, routes, contracts,
+  layout, mode artifacts, view/SEO scaffolds, secret_refs syntax, TLS warnings). Warnings exit `0`;
+  any `severity: "error"` diagnostic exits `1`. Legacy inline route/channel/stream declarations
+  (`@kardio.<verb>("...") fn ...`, `@kardio.channel(...) fn ...`, `@kardio.stream(...) fn ...`) are
+  a stable error `kardio::route::legacy_signature` (exit `1`) with a verified unified-diff patch
+  rewriting the entry to the DX-01 arrow form.
+- **`kardio check --deploy`** evaluates the effective production profile (base tables plus
+  `[profiles.prod]` nested overrides) and fails closed with `severity: "error"` (exit `1`) on
+  insecure production/security/limits defaults — placeholder/missing/unresolved production secrets
+  (the template prod profile references `env:KARDIO_SECRET_KEY`, which must be set to a
+  non-placeholder value of 32+ bytes; pristine/unconfigured prod fails closed with
+  `kardio::security::secret_missing`), `[security] crypto = "memory"` (test-only layer rejected for
+  prod), insecure cookie/CSP/CSRF/CORS/Host/Origin/trusted-proxy settings, zero/disabled
+  security-relevant `[server.limits]` caps or timeouts, and direct TLS without the explicit
+  override. Each finding carries a stable code and a verified `kardio.toml` patch.
+- **Scope-aware results**: diagnostics carry the scope they apply to (layout, routes, contracts,
+  mode, security, TLS, deploy) and commands analyse only the files reachable from the requested
+  `PATH` or project root, keeping output deterministic and sorted by `(file, line, column, code)`.
 
 Phase 1 scope boundary: the SQL-fragment, data-access-style, and schema-vs-`migrations/` checks
 above are planned with Phases 3/5; Phase 1 `check` covers types, route/layout validity,
@@ -70,7 +96,9 @@ contract/hint/patch; other Blood errors keep file/line/column/message under `kar
 with no patch). `ok` is true iff there are zero `severity: "error"` diagnostics; warnings alone
 (including TLS warnings) exit `0`.
 
-Output shape: [`../schemas/check.schema.json`](../schemas/check.schema.json).
+Output shape: [`../schemas/check.schema.json`](../schemas/check.schema.json). Phase 2 keeps
+`schema_version: "1"`: new diagnostics reuse the existing `contract.kind` values and add no
+unlisted fields; a truly new field requires a coordinated `"2"` bump, mirror-test and docs update.
 
 Example:
 
@@ -229,8 +257,11 @@ optional supplementary compiler data and may be absent when `blood` fails.
 ### `kardio routes [--json]`
 
 Lists routes, channels, and hub stream declarations as compiled: method/stream, path, handler,
-input/output type, `needs`, `fails`, mode metadata, and middleware. Like `map` and `sync`, it is
-built from static analysis with `blood map --json` as optional supplementary data.
+input/output type, `needs`, `fails`, mode metadata, and middleware. Under DX-01 every contract is
+read once from the resolved handler module (`app/actions/<handler>.blood` or
+`app/channels/<handler>.blood`), never from a duplicated signature in `app/routes.blood`. Like
+`map` and `sync`, it is built from static analysis with `blood map --json` as optional
+supplementary data.
 
 `routes --json` shape (no JSON-schema file; documented here as the contract):
 
@@ -246,6 +277,7 @@ built from static analysis with `blood map --json` as optional supplementary dat
       "path": "/health",
       "handler": "app.health",
       "file": "app/actions/health.blood",
+      "builtin": true,
       "input_type": null,
       "output_type": "Health",
       "needs": [],
@@ -267,13 +299,26 @@ built from static analysis with `blood map --json` as optional supplementary dat
     }
   ],
   "streams": [
-    { "path": "chat.messages", "handler": "app.chat", "file": "app/channels/chat.blood", "event_type": null, "mode": "fullstack" }
+    {
+      "path": "/chat/messages",
+      "handler": "app.chat_events",
+      "file": "app/actions/chat_events.blood",
+      "event_type": null,
+      "needs": [],
+      "fails": [],
+      "middleware": [],
+      "mode": "fullstack"
+    }
   ]
 }
 ```
 
-Every route, channel, and stream item carries the selected app `mode`; channels keep their sorted
-`middleware` list (unlike `map --json` channels, which stay schema-strict without it).
+Every route, channel, and stream item carries the selected app `mode`. `routes --json` always
+exposes the built-in `/health/live` and `/health/ready` routes with `"builtin": true` (user
+declarations of those paths are rejected by `kardio check`); it is a CLI-shape field only, so
+`schemas/map.schema.json` stays strict and unchanged. Channels keep their declaration-order
+`middleware` list, and streams include `needs`/`fails`/`middleware` read from the handler contract
+where implemented; `map --json` channels remain schema-strict without `middleware`.
 
 ### `kardio dev [--port N] [--profile dev]`
 
@@ -283,23 +328,33 @@ Interactive development loop:
 2. only when the check is green, rebuild and restart the server;
 3. print the TLS boundary warning if the profile requests direct TLS in production.
 
-### `kardio build --release [--target wasm32] [--out PATH]`
+### `kardio build --release [--target wasm32] [--allow-direct-tls] [--out PATH]`
 
-Builds the app into a single release binary (or a `.wasm` module for pure handlers). Embeds
-migrations and fingerprinted fullstack assets (views, assets, and SEO metadata). Refuses production
-builds that enable direct TLS while Blood's TLS is unaudited, unless an explicit override is passed.
+Builds the app into a single release binary (or a `.wasm` module for pure handlers when
+`--target wasm32` is passed; the artifact target remains `wasm32-unknown-unknown`). Embeds migrations
+and fingerprinted fullstack assets (views, assets, and SEO metadata). Refuses production builds that
+enable direct TLS while Blood's TLS is unaudited, unless the explicit `--allow-direct-tls` override
+is passed.
 
 ## Later-phase commands and flags (Phase 2+)
 
 None of these is implemented in Phase 1. They were added by the batteries-included research and
-belong to roadmap phases 2–9.
+belong to roadmap Phases 2–12 (12-phase order: Phase 6 login and access rules, Phase 7 jobs, OTel
+and build, Phase 9 Hub and browser client, Phase 10 admin, Phase 12 hardening, API and benchmarks).
 
 ### `kardio check [--deploy] [--json]`
 
 Adds security/scope diagnostics: sharing/worker-reachable effects, auth/authz guards, CSRF/security
-headers, rate limits on auth routes, worker scope checks, and docs/schema contract checks. `--deploy`
-fails closed on insecure production defaults (placeholder secrets, insecure cookie/TLS/proxy
-settings, missing CSP/rate limits, weak crypto config) with stable codes and patch hints.
+headers, rate limits on auth routes, worker scope checks, and docs/schema contract checks. The
+effective production profile (`[profiles.prod]` nested overrides over the base tables) is evaluated
+in `--deploy` mode: warnings stay exit `0` on normal `check`, while `--deploy` emits `severity:
+"error"` (exit `1`) diagnostics with stable codes and verified `kardio.toml` patches for insecure
+production defaults — placeholder/missing/unresolved secrets (`env:VAR`/`file:/path` references
+only; the template prod profile references `env:KARDIO_SECRET_KEY`, which must be set to a
+non-placeholder value; pristine prod fails closed with `kardio::security::secret_missing`),
+`[security] crypto = "memory"` (test-only layer rejected for prod), insecure cookie/CSP/CSRF/CORS/
+Host/Origin/trusted-proxy settings, zero/disabled security-relevant `[server.limits]` caps or
+timeouts, and missing CSP/rate limits or weak crypto config.
 
 ### `kardio gen auth` / `kardio gen client ts`
 
@@ -345,7 +400,8 @@ read-only MCP server over `map`/`check`/`routes`/`db status`/`query`/`explain`/t
 Explicit production override for direct TLS when the production profile sets `tls = "direct-dev"`/direct
 TLS; without it `kardio build --release` refuses (TLS-01/BUILD-03). Proxy-terminated TLS stays the
 default. `--target wasm32` names the pure-handler WASM build consistently (artifact target
-`wasm32-unknown-unknown`).
+`wasm32-unknown-unknown`). `--allow-direct-tls` and `--target wasm32` are the canonical flag
+spellings in `kardio build --release` and the `check --deploy` patch hints.
 
 ### `kardio openapi` / `kardio ci`
 

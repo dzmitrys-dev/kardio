@@ -77,7 +77,9 @@ planned. See [`ROADMAP.md`](ROADMAP.md) and the GSD plan in
 is stated once and Kardio derives the rest at build time. Any behaviour can be inspected with a
 command and replaced piece by piece. A convenience that costs speed is off until you turn it on. This
 is the goal for the whole framework, and most of it is still planned
-([full list](docs/SPEC.md#20-ideology)).
+([full list](docs/SPEC.md#20-ideology)). Background research lives in
+[`docs/research/README.md`](docs/research/README.md); the DX-01 rationale for stating a signature
+once is in [`docs/research/magic-and-performance.md`](docs/research/magic-and-performance.md).
 
 1. **No hidden dependencies.** Handlers, jobs and models name database, clock, queue and network
    access in `needs { ... }`; domain failures go in `fails { ... }`. The first line of a function is
@@ -101,16 +103,23 @@ is the goal for the whole framework, and most of it is still planned
 Fixed and flat, so a person or an agent finds any entry point in one tree read:
 
 ```text
-kardio.toml          app config, app mode (fullstack default | api), environment profiles, capabilities
+kardio.toml          app config: [app] base_url/profile, [server] runtime/limits, [security] secret_refs/crypto,
+                     [channels] mode/adapter, [admin], [capabilities], [profiles.<profile>] overrides
 SKILLS.md            compact agent guide generated and refreshed by `kardio sync`
-app/routes.blood     single route table: HTTP routes, WebSocket channels, middleware
-app/actions/         handlers, one scenario per file (no fat controllers)
+app/routes.blood     single route table: routes, channels, streams, groups, middleware
+app/actions/         handlers, one scenario per file; signature, needs and fails live here
+app/channels/        WebSocket channel modules (State, events, lifecycle)
+app/middleware/      named middleware modules (kardio.Next)
+app/startup.blood    user-owned kardio.Startup extension layer
+app/generated/       generated runtime entry, routes and Http.Memory helpers
 app/models/          data structures, refinement rules, SQL mapping via @derive
 app/jobs/            background tasks and schedules
 app/views/           fullstack only: typed HTML views over pkg/html
-app/assets/          fullstack only: static assets
+app/assets/          fullstack only: static assets and app/assets/kardio-client.js (Phase 9)
+app/admin/           fullstack only: admin resource/widget/action config (Phase 10)
 migrations/          ordered SQL migrations, schema checked by `kardio check`
 tests/               fast integration and property tests with substituted effects
+tests/channels/      realtime mode: <name>_model_tests.blood pkg/verify companion specs
 ```
 
 Fullstack is the default `kardio new` mode (HTML views, assets, forms/sessions, SEO primitives).
@@ -118,6 +127,23 @@ Fullstack is the default `kardio new` mode (HTML views, assets, forms/sessions, 
 and CLI. Data access defaults to the typed mapper; an optional `active_record` style over Blood's
 `pkg/sql` adds model-centric queries with explicit preloads/transactions and no lazy loading or
 callbacks.
+
+Config contract (planned runtime keys): `[server] runtime = "generated" | "custom"` selects the
+generated runtime entry (`app/generated/server.blood`, default) or a custom one, and
+`app/startup.blood` is the user-owned `kardio.Startup` extension layer. `[server]` allowlists are
+`allowed_hosts = []`, `allowed_origins = []` and `trusted_proxy_cidrs = []` (empty by default;
+production derives Host/Origin from `[app] base_url` plus explicit lists). `[server.limits]`
+holds the positive safe-default hardening caps/timeouts (`0` means explicitly disabled/unbounded,
+never a hidden default). `[channels] mode = "basic" | "realtime"` gates companion channel model
+specs, and production sets `[profiles.prod.channels]` (`channels.adapter = "postgres"`).
+`[security]` uses
+`crypto = "live"` (default) or `"memory"` (test only; rejected in prod) and `secret_refs` entries
+must be `"env:VAR"` or `"file:/path"` references — literal secrets are rejected;
+`[profiles.prod.security] secret_refs = ["env:KARDIO_SECRET_KEY"]` documents
+`KARDIO_SECRET_KEY` as the production environment variable (unset/placeholder fails deploy
+preflight). Capability flags live in `[capabilities]`, profile overrides in
+`[profiles.<profile>]`, and the automatic admin panel in `[admin]`/`app/admin/` (Phase 10,
+fullstack only).
 
 ## Programming model
 
@@ -150,11 +176,15 @@ Instead of hand-written DTOs, validators, serializers and lifetime annotations, 
 refinement types (`where`), `@derive`, borrowed `view` slices and structured effects.
 
 > [!NOTE]
-> Routes that only name their handler and `@derive(kardio.Table)` are the **planned** surface, so the
-> compilable seed in [`src/`](src) uses plain Blood services, layers and functions. `kardio gen` / `kardio check` lower
-> route, job and model declarations to those constructs. Blood 0.0.24 does let a package define its
-> own derive, so whether `kardio.Table` becomes a derive or stays generated code is an open decision.
-> Details and gaps are tracked in [`docs/IMPLEMENTATION-NOTES.md`](docs/IMPLEMENTATION-NOTES.md).
+> The single-declaration route table (`get "/users/:id" => get_user`,
+> `channel "/rooms/:room_id" => room`, `stream "/orders/:id/events" => order_events`; handler
+> parameters/result/`needs`/`fails` written once in `app/actions/<handler>.blood` or
+> `app/channels/<handler>.blood`) and `@derive(kardio.Table)` are the **planned** surface, so the
+> compilable seed in [`src/`](src) uses plain Blood services, layers and functions. `kardio gen` /
+> `kardio check` lower route, job and model declarations to those constructs. Blood 0.0.24 does let
+> a package define its own derive, so whether `kardio.Table` becomes a derive or stays generated
+> code is an open decision. Details and gaps are tracked in
+> [`docs/IMPLEMENTATION-NOTES.md`](docs/IMPLEMENTATION-NOTES.md).
 
 ## Application batteries
 
@@ -174,13 +204,15 @@ for `provide { ... }` → app-owned generated Blood code → `kardio check`/`che
   tenant/ownership scopes checked by `kardio check`, shared across
   actions, jobs, hub and admin.
 - **Crypto & security posture.** `kardio.Crypto` wraps Blood `std.crypto` (Argon2id, AES-GCM/
-  ChaCha20-Poly1305, HMAC/HKDF, SHA-2/3, `ct_eq`, CSPRNG/Wipe); secrets load at startup, key
-  rotation/encrypted fields; sessions/CSRF/security headers/CSP/CORS/trusted proxy; `check --deploy`
-  fails closed on insecure production defaults.
-- **Mail, notifications, storage, cache, rate limits.** Typed `kardio.Mail` (Memory/Log/SMTP/API,
-  dev mailbox, queued delivery), typed notifications (db/hub/mail), `kardio.Storage` (Memory/Local/
-  S3, signed URLs, streaming uploads, image variants via queue), `kardio.Cache` (TTL/tags, HTTP
-  caching), `kardio.RateLimit` (`429 + Retry-After`).
+  ChaCha20-Poly1305, HMAC/HKDF, SHA-2/3, `ct_eq`, CSPRNG/Wipe); `[security] secret_refs`
+  (`env:VAR`/`file:/path` only; literal secrets rejected) load at startup, key rotation/encrypted
+  fields; `crypto = "live"` (or test-only `"memory"`, rejected in prod); sessions/CSRF/security
+  headers/CSP/CORS/trusted proxy/Host/Origin allowlists (`allowed_hosts`/`allowed_origins`/
+  `trusted_proxy_cidrs`); `check --deploy` fails closed on insecure production defaults.
+- **Mail, notifications, storage, cache, rate limits.** Typed `kardio.Mail`/`kardio.MailError`
+  (Memory/Log/SMTP/API, dev mailbox, queued delivery; Phase 5), typed notifications (db/hub/mail),
+  `kardio.Storage` (Memory/Local/S3, signed URLs, streaming uploads, image variants via queue),
+  `kardio.Cache` (TTL/tags, HTTP caching), `kardio.RateLimit` (`429 + Retry-After`).
 - **Jobs & operations.** Durable queue on PostgreSQL or SQLite, optional Redis/Valkey,
   `kardio worker`/`schedule`/`jobs`, failed jobs,
   retries/timeouts/heartbeat, unique jobs/idempotency/routing, continuations, transactional outbox,
@@ -188,9 +220,13 @@ for `provide { ... }` → app-owned generated Blood code → `kardio check`/`che
   deploy artifacts.
 - **Events & microservices.** Typed events over the app database, RabbitMQ or Kafka; moving a module
   to its own process with one line in `kardio.toml`. Both optional.
-- **Realtime & admin.** SSE/WebSocket route kinds, Action Cable-style `kardio.Hub` with presence,
-  authorization, catch-up cursors/limits/outbox-backed events; automatic Alpine.js admin panel with
-  CSP-safe runtime, default-deny auth/CSRF/masking/audit and ops cards.
+- **Realtime & admin.** SSE/WebSocket route kinds and a minimal in-process `kardio.Hub` core in
+  Phase 2; Phase 9 adds the full Action Cable-style hub with presence, authorization, Postgres
+  `LISTEN/NOTIFY` adapter, catch-up cursors/limits/outbox-backed events, notifications and the
+  generated browser client at `app/assets/kardio-client.js`. Phase 10 ships the automatic Alpine.js
+  admin panel: auto-discovered `kardio.Table` resources configured via `[admin]` and `app/admin/`,
+  embedded assets with no Node build step, CSP-safe runtime, default-deny auth/CSRF/masking/audit
+  and ops cards.
 - **API & agent surfaces.** Compile-time OpenAPI 3.1, typed TypeScript client, `kardio query
   --read-only --json`, read-only `kardio mcp`, `AGENTS.md`/`llms.txt`.
 
@@ -216,8 +252,15 @@ These are design targets for the HTTP runtime, which is not implemented yet. No 
 - **Fast check loop, slower link.** Blood's incremental type and ownership check takes a fraction of
   a second while a full binary rebuild is slower. `kardio dev` separates `blood check` on every save
   from hot rebuilds only when the check is green.
+- **Bounded by default.** `[server.limits]` supplies positive safe defaults for header/body caps,
+  timeouts, compression ratio and HTTP/2, WebSocket and SSE limits, overridable per profile and per
+  route/group `limits` block; `0` means explicitly disabled/unbounded, never a hidden default, and
+  `kardio check --deploy` rejects weakened production values. Production validates Host/Origin
+  against `[app] base_url` plus `allowed_hosts`/`allowed_origins` and trusts `X-Forwarded-*` only
+  from configured `trusted_proxy_cidrs` (empty by default).
 - **Optional WASM target.** Pure handlers without system `needs` compile to a compact `.wasm`
-  module for edge runtimes and browser workers.
+  module with `kardio build --release --target wasm32` (target `wasm32-unknown-unknown`) for edge
+  runtimes and browser workers.
 
 ## Built for coding agents
 
@@ -246,7 +289,7 @@ The implemented CLI commands work this way today; HTTP routes, OpenAPI, `query` 
 | Command | Status | Purpose |
 |---|---|---|
 | `kardio new <app> [--mode fullstack\|api]` | works | Create a project (fullstack by default), `SKILLS.md`, initial migration and smoke test. |
-| `kardio check [--deploy] [--json]` | works; SQL, schema, scope checks and `--deploy` planned | Incremental check of types, routes, SQL, schema, `needs`/`fails`, security/scope; `--deploy` fails closed on insecure prod defaults. |
+| `kardio check [--deploy] [--json]` | works; SQL, schema, scope-aware diagnostics and `--deploy` planned | Incremental check of types, routes, SQL, schema, `needs`/`fails`, security/scope; DX-01 legacy declarations are errors with a verified patch; `--deploy` evaluates the effective prod profile and fails closed on insecure defaults. |
 | `kardio test [--changed] [--json]` | works | Run tests (targets forwarded to `blood test`), `--changed` selective runs from the green baseline, plus invariant model checking. |
 | `kardio gen <action\|model\|job\|channel\|resource\|auth\|client> ...` | works; `auth`, `client` planned | Generate code from the single project template; supports `--dry-run --json`. |
 | `kardio db <migrate\|rollback\|status\|seed\|validate\|diff\|squash>` | planned | Apply/rollback migrations, seeds/factories, schema drift/integrity. |
@@ -259,8 +302,8 @@ The implemented CLI commands work this way today; HTTP routes, OpenAPI, `query` 
 | `kardio openapi` / `kardio gen client ts` | planned | Compile-time OpenAPI 3.1 and typed TypeScript client. |
 | `kardio ci` | planned | Local pipeline: check, test --changed, lint, drift, security audit, seed-smoke. |
 | `kardio dev` | planned | Check on every save; rebuild and restart only when the check is green. |
-| `kardio build --release` | planned | Build a single release binary embedding migrations/assets/admin. |
-| `kardio sync [--json]` | works | Refresh `SKILLS.md` (and generated browser client when channels are declared). |
+| `kardio build --release [--target wasm32] [--allow-direct-tls]` | planned | Build a single release binary embedding migrations/assets/admin, or a pure-handler WASM module (`--target wasm32`); direct TLS needs the explicit override. |
+| `kardio sync [--json]` | works | Refresh `SKILLS.md` (and `app/assets/kardio-client.js` when channels are declared, Phase 9). |
 
 Later-phase commands and flags are marked in [`docs/CLI.md`](docs/CLI.md). Full flags, exit codes and
 stable JSON shapes are defined there and in [`schemas/`](schemas).
@@ -326,8 +369,11 @@ template DSL), fingerprinted assets, forms/sessions/CSRF, and typed SEO metadata
 
 ## Roadmap
 
-See [`ROADMAP.md`](ROADMAP.md). Phase 0 (the seed) is in place; Phase 1, the `kardio` CLI and stable
-JSON output, is in progress.
+See [`ROADMAP.md`](ROADMAP.md) for the 12-phase roadmap (and the detailed GSD plan in
+[`.planning/ROADMAP.md`](.planning/ROADMAP.md)). Phase 0 (the seed) and Phase 1 (the `kardio` CLI
+and stable JSON output) are in place; Phase 2 (HTTP, routing and channels) is in progress. The
+contract docs and templates were reconciled for the 12-phase numbering, DX-01 single-declaration
+routes, TOOL-01 (Blood 0.0.24) and DOCS-01 before runtime work.
 
 ## License
 
