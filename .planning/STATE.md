@@ -3,16 +3,16 @@ gsd_state_version: "1.0"
 current_phase: 02
 current_phase_name: HTTP, Routing, and Channels
 status: executing
-stopped_at: Completed 02-01-PLAN.md
-last_updated: "2026-12-27T05:35:41.093Z"
+stopped_at: Completed 02-02-PLAN.md
+last_updated: "2026-12-27T05:45:12.734Z"
 last_activity: 2026-12-27
 last_activity_desc: Phase 02 execution started
-state_head: 40e468dac2b932eac36a5ca19d5e6fc1c02f181e
+state_head: 4a821cd68d84eabbaeaee52a4ad1fc2854d4b834
 progress:
   total_phases: 12
   completed_phases: 1
   total_plans: 27
-  completed_plans: 8
+  completed_plans: 9
   percent: 8
 ---
 
@@ -28,7 +28,7 @@ See: .planning/PROJECT.md (updated 2026-12-26)
 ## Current Position
 
 Phase: 02 (HTTP, Routing, and Channels) — EXECUTING
-Plan: 2 of 20
+Plan: 3 of 20
 Status: Ready to execute
 Last activity: 2026-12-27 — Phase 02 execution started
 
@@ -58,6 +58,7 @@ Progress: [█░░░░░░░░░] 8%
 | Plan | Duration | Tasks | Files |
 |------|----------|-------|-------|
 | Phase 02 P01 | 7min | 3 tasks | 17 files |
+| Phase 02 P02 | 9min | 3 tasks | 14 files |
 
 ## Accumulated Context
 
@@ -78,6 +79,10 @@ Recent decisions affecting current work:
 - [Phase 02]: SUPPORTED_BLOOD_VERSION = "0.0.24" is the single CLI constant behind the Blood-missing hint
 - [Phase 02]: Observed Blood 0.0.24 blood lint --json uses numeric schema_version/counts and findings with rule/severity/message (no code field); decoded by LintReport/LintFinding/lint_report_ok
 - [Phase 02]: site/src/data/status.ts had no target-version literal, so the Blood 0.0.24 bump left it unchanged
+- [Phase 02]: Frozen schemas stay schema_version 1 (check/map) with existing contract.kind values and strict additionalProperties false; any new field requires a coordinated v2 bump with mirror tests and docs in the same commit
+- [Phase 02]: templates/kardio.toml locks Phase 2 keys: [channels] mode=realtime, [server] runtime=generated + allowlists + [server.limits] safe defaults with zero-meaning contract, [security] crypto=live + secret_refs=[], [profiles.prod.security] secret_refs=["env:KARDIO_SECRET_KEY"], no literal secrets
+- [Phase 02]: Effective profile resolution = base tables + selected [profiles.<profile>] nested overrides; one shared resolver for runtime startup, kardio check and check --deploy
+- [Phase 02]: templates/kardio.toml and templates/SKILLS.md are mirrored byte-for-byte into KARDIO_TOML/SKILLS_MD with drift assertions; SPEC §4.4 locks DX-01 grammar and handler-owned signatures
 
 ### Roadmap Evolution
 
@@ -105,8 +110,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-27T05:35:41.025Z
-Stopped at: Completed 02-01-PLAN.md
+Last session: 2026-12-27T05:45:12.663Z
+Stopped at: Completed 02-02-PLAN.md
 Resume file: None
 
 ## Rebuild Log
