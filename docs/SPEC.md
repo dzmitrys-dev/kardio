@@ -1,7 +1,7 @@
 # Kardio specification
 
 Status: **WIP (pre-alpha)**. This document describes the intended architecture and target surface.
-The compilable v0 seed in `src/` implements the first slice with plain Blood 0.0.23 constructs; see
+The compilable v0 seed in `src/` implements the first slice with plain Blood 0.0.24 constructs; see
 [`IMPLEMENTATION-NOTES.md`](IMPLEMENTATION-NOTES.md) for the gap list.
 
 ## 1. What Kardio is
@@ -178,7 +178,7 @@ without async/await syntax, colored functions or thread-management boilerplate i
   `shareable service` with thread-safe state (`std.sync.Shared`/`Mutex`/`Atomic`/`Channel`, pools).
   `kardio.Db`, `kardio.Queue`, and `kardio.Hub` — including their `Memory`/`Inline` test layers — are
   shareable by contract, and `kardio check` rejects worker-reachable effects that are not. In Blood
-  0.0.23 `std.sys.Clock/Fs/Net/Random` are shareable, while `std.sys.Env` and `sql.Db` are not:
+  0.0.24 `std.sys.Clock/Fs/Net/Random` are shareable, while `std.sys.Env` and `sql.Db` are not:
   Kardio reads environment configuration at startup into layer state and owns shareable pool wrappers
   for SQL drivers instead of exposing `sql.Db` in handler `needs`.
 - **Graceful lifecycle.** `http.BoundServer`/`ServerHandle` and signal handling stop accepting on
@@ -655,9 +655,9 @@ Detailed command contract: [`CLI.md`](CLI.md).
 | `kardio dev` | Save loop: check always, rebuild on green. |
 | `kardio build --release` | Single release binary (embeds migrations/assets/admin). |
 
-## 8. Compatibility with Blood 0.0.23
+## 8. Compatibility with Blood 0.0.24
 
-Already available in Blood 0.0.23 and used by the seed:
+Already available in Blood 0.0.24 and used by the seed:
 
 - `where` refinements on types;
 - `needs { ... }` and `fails { ... }` function rows with compiler checking;
@@ -681,7 +681,7 @@ Not yet in Blood, therefore provided by codegen or deferred (see `IMPLEMENTATION
 ## 9. Open questions
 
 - Whether `kardio.Table` should be a package-defined derive or stay a `kardio gen` codegen step.
-  Blood 0.0.23 supports package derives through `@deriver`, and a trial `Table` derive with field
+  Blood 0.0.24 supports package derives through `@deriver`, and a trial `Table` derive with field
   attributes compiled and passed its test on 2026-12-26. Relations and row decoding are untested.
   Compare both before Phase 3.
 - Exact stable schema for the `kardio check --json` contract envelope vs wrapping Blood's native

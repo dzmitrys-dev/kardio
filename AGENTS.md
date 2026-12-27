@@ -1,13 +1,13 @@
 # Kardio agent notes
 
 Kardio is a Blood web framework. The compilable seed is in `src/`; the target design is
-`docs/SPEC.md`, the CLI contract is `docs/CLI.md`, and current Blood 0.0.23 limitations are in
+`docs/SPEC.md`, the CLI contract is `docs/CLI.md`, and current Blood 0.0.24 limitations are in
 `docs/IMPLEMENTATION-NOTES.md`.
 
 ## Workflow
 
 - Before editing Blood code, read Blood's built-in skill:
-  `~/.blood/toolchains/v0.0.23/share/skill/SKILL.md` (or run `blood guide language`,
+  `~/.blood/toolchains/v0.0.24/share/skill/SKILL.md` (or run `blood guide language`,
   `blood guide effects`, `blood guide testing`).
 - Every UI task — UI-SPEC, admin panel, fullstack views, CLI presentation, design review — loads
   `ui-ux-pro-max`: `/home/dzmitry/Coding/softchat/.claude/skills/ui-ux-pro-max/SKILL.md`; run its
@@ -20,7 +20,7 @@ Kardio is a Blood web framework. The compilable seed is in `src/`; the target de
 - Keep one canonical style: explicit `needs` / `fails`, validation through `where` refinements,
   services/layers instead of global state, tests through `provide { ... }`.
 - Do not put `@kardio.*` or `@derive(kardio.Table)` in `src/`; those are target-surface examples in
-  docs only. Blood 0.0.23 does support package-defined derives (`@deriver`), but derive versus
+  docs only. Blood 0.0.24 does support package-defined derives (`@deriver`), but derive versus
   codegen for `kardio.Table` is an open decision (`docs/SPEC.md` §9): do not switch without approval.
 - JSON schemas in `schemas/` are stable contracts; bump `schema_version` for breaking changes.
 

@@ -1,6 +1,6 @@
 # Less code to write: boilerplate, magic and performance in Kardio
 
-Research note, 2026-12-27. Nothing was compiled or benchmarked for it. Versions: Blood 0.0.23 (the project's target) and 0.0.24. Labels: **[F]** verified fact, with a source; **[I]** inference; **[N]** not verified.
+Research note, 2026-12-27. Nothing was compiled or benchmarked for it. Versions: Blood 0.0.23 (the version the note was researched against) and 0.0.24 (the project's target). Labels: **[F]** verified fact, with a source; **[I]** inference; **[N]** not verified.
 
 ## Summary
 

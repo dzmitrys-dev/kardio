@@ -6,7 +6,7 @@ Kardio is early WIP. Issues and small focused pull requests are welcome.
 
 Requirements:
 
-- Blood 0.0.23+ (`blood --version`) and Clang 16+ for builds;
+- Blood 0.0.24+ (`blood --version`) and Clang 16+ for builds;
 - read Blood's built-in skill (`skills/blood/SKILL.md` in the Blood repository) or run
   `blood guide` before changing Blood code.
 

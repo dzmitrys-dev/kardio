@@ -1,8 +1,50 @@
-# Implementation notes: Blood 0.0.23
+# Implementation notes: Blood 0.0.24
 
 Kardio's spec is the target. This file records what the installed Blood toolchain
-(`blood 0.0.23`, skill snapshot in `~/.blood/toolchains/v0.0.23/share/skill/`) supports today and
-how the seed works around gaps.
+(`blood 0.0.24`, skill snapshot in `~/.blood/toolchains/v0.0.24/share/skill/`) supports today and
+how the seed works around gaps. Kardio, its templates, CI and fixtures target Blood 0.0.24.
+
+## Blood 0.0.24 target
+
+- **Single target version:** `SUPPORTED_BLOOD_VERSION` in `src/cli/tools.blood` is the one
+  `"0.0.24"` constant behind the Blood-missing hint; `package.lock` and the verify fixture pin
+  v0.0.24 at commit `41b020de0f8213cccfbd1d538d937ca0eb4b9c1a`, and CI's
+  `.github/actions/setup-blood/action.yml` installs `VERSION: 0.0.24` with the verified release
+  archive SHA-256 `e17a873659d8efbc8b772a50fdfda5d4caa34918f03d69b7bbc519028aceda94`. No generated
+  `package.blood` gets `toolchain: "0.0.24"` by default: Blood refuses silent auto-downloads in
+  CI/agents, so apps document requiring 0.0.24 instead.
+- **Compiler JSON on 0.0.24:** `blood check --json` (`ok`/`diagnostics`), `blood map --json`
+  (outline/deps/module fields) and `blood test --json` (`ok`, `exit_code`, `picked`, `passed`,
+  `failed`, `skipped`, `choices`, `refusals`) remain compatible with the Phase 1 normalizers.
+  `blood lint --json` changed shape to
+  `{"schema_version":1,"count":0,"errors":0,"warnings":0,"advice":0,"findings":[]}`: numeric
+  `schema_version`/counts and a `findings` array, with no `diagnostics` field. Unknown
+  `blood-lint.json` keys exit 2 and `is_and_fallthrough` is retired. `kardio` consumers decode this
+  shape, never the retired `diagnostics` field.
+- **`http.Config` header limits:** 0.0.24 gains `max_head` and `max_headers` (defaults
+  `MAX_HEAD = 8192`, `MAX_HEADERS = 32`) beside `max_body`, `max_chunked_wire`, `idle_ms`,
+  `read_progress_ms`, `write_ms`, `linger_ms`, `linger_max_bytes`, `max_requests` and
+  `queue_at_cap`; `[server.limits]` can map header caps per server.
+- **`std.log` trace context:** `http.RequestMeta.trace` is `Option<std.log.SpanContext>`;
+  `std.log.SpanContext`/`TraceId`/`SpanId` expose `from_u64s`/`from_bytes`/`from_hex`,
+  `to_bytes`/`to_hex`/`as_u64`, `parse_traceparent([u8])`, `to_traceparent()` and `child(...)`.
+  Duplicate `traceparent` headers decode to `.None`.
+- **Removed HTTP client helpers:** `http.Pool`, `http.FetchRequest`, `http.FetchReply`,
+  `http.FETCH_*` and `http.from_fetch_headers` are gone; redirect callers match
+  `http.RequestError` variants and future generated clients target `http.Client`/
+  `ClientRequest`/`ClientReactorConfig`.
+- **Raw `std.tasks.Tasks` lifecycle restricted:** raw lifecycle operations
+  (`scope_enter`/`scope_exit`/`fork`/`join_raw`) require `std`/compiler or a local `ffi` package
+  with `needs { std.Unsafe }`; Kardio code uses the high-level `scope {}`, `fork {}`,
+  `with_timeout` and `CancelSource`/`CancelToken` API.
+- **Ownership and read-only slices:** taking an owning/linear part from a borrowed value needs
+  `.clone()`; writing through a returned read-only slice is refused (use `.view_of_mut()` on owned
+  buffers); generic `mut` root clones keep wrapped views read-only. Extractors own values they
+  store and keep borrowed `view` slices only for the call.
+- **`blood rewrite` migration model:** `blood rewrite --to X --from Y [--json]` previews versioned
+  migration rules (here `to-0.0.24.blood`); on this repository the preview reports
+  `applied:false`, `files:[]`. `blood --frozen` now means `--locked` + `--offline` with caching;
+  use `--read-only-store` for a read-only store.
 
 ## Supported today (used by the seed)
 
@@ -31,9 +73,9 @@ how the seed works around gaps.
 
 ## Gaps versus the target surface
 
-| Target | Gap in Blood 0.0.23 | Current approach |
+| Target | Gap in Blood 0.0.24 | Current approach |
 |---|---|---|
-| `@kardio.post` / `@kardio.job` attributes | A package cannot add its own attributes to a plain function, but it can offer a derive for one: `@derive(http.Route)` on functions is tested in Blood 0.0.23 (`pkg/http/route_derive_tests.blood`). Not tried in Kardio | `kardio` parsers read route/job/main declarations from `app/routes.blood` and `app/jobs/` and lower them to plain Blood wrappers under `app/generated/`; seed uses plain functions |
+| `@kardio.post` / `@kardio.job` attributes | A package cannot add its own attributes to a plain function, but it can offer a derive for one: `@derive(http.Route)` on functions is tested in Blood 0.0.24 (`pkg/http/route_derive_tests.blood`). Not tried in Kardio | `kardio` parsers read route/job/main declarations from `app/routes.blood` and `app/jobs/` and lower them to plain Blood wrappers under `app/generated/`; seed uses plain functions |
 | `@derive(kardio.Table)` | None known for the derive itself; relations and row decoding are untested | Generate typed SQL wrappers from model declarations in `kardio gen` / `kardio check`; derive versus codegen is an open decision (SPEC §9) |
 | Generic `kardio.Db.insert<T>` | Generic CRUD ops are not expressible as a simple service op | Seed uses concrete typed ops (`insert_user`, `get_user`); per-model generated layers planned |
 | `std.sys.MemFs` in tests | Supported (`provide { std.sys.MemFs }`) | Used directly |
@@ -60,8 +102,8 @@ how the seed works around gaps.
 
 The `kardio` binary is Blood code in this package: entrypoint `kardio.cli.main`
 (`bin/kardio.blood`), implementation in `src/cli/`. `package.lock` pins the first-party
-dependencies `toml` and `diff` to the v0.0.23 tag commit
-`f3fc22cb0beab5bef698feaf274a7d472deb61af`; `blood-lint.json` carries the repo lint allow-list.
+dependencies `toml`, `diff` and `http` (with its grants and transitive packages) to the v0.0.24 tag commit
+`41b020de0f8213cccfbd1d538d937ca0eb4b9c1a`; `blood-lint.json` carries the repo lint allow-list.
 There is no version check on the external `blood` binary in `PATH`; a missing `blood` is an
 environment error envelope with exit `2`.
 
@@ -79,7 +121,7 @@ environment error envelope with exit `2`.
 - **Lowering layout.** Generated apps keep target-surface declarations `unloaded` in
   `package.blood` (`app/routes.blood`, `app/models`, `app/jobs`); `kardio gen`/`kardio check`
   lower them to plain Blood under `app/generated/{models,routes,jobs}.blood` so the app passes
-  `blood check`/`blood test`/`blood lint` on Blood 0.0.23. Generated apps are stdlib-only and do
+  `blood check`/`blood test`/`blood lint` on Blood 0.0.24. Generated apps are stdlib-only and do
   not depend on the `kardio` package yet (D-05; the dependency arrives with Phase 2+ handlers or
   package publication). Whether `kardio.Table` becomes a package derive (`@deriver`) or stays
   codegen remains an open decision (SPEC §9) — neither is settled.
@@ -96,7 +138,7 @@ environment error envelope with exit `2`.
   suite; zero-change `--changed` returns `selected: 0` without invoking `blood`. Dirty files are
   collected with `git status --porcelain --untracked-files=all` so new files in brand-new
   directories are fingerprinted instead of collapsing to a `dir/` entry; `app/jobs/**` edits
-  widen to a full run because job declarations lower into generated code. Observed Blood 0.0.23
+  widen to a full run because job declarations lower into generated code. Observed Blood 0.0.24
   `blood test --json` shapes handled by the mapper: `observation: null` on refused choices,
   `[check]` refusals duplicated in both `choices` and `refusals` (deduplicated), and
   seeded-tape/`verify.property` failures whose detail carries no path (locations come from the
@@ -122,7 +164,7 @@ environment error envelope with exit `2`.
   migrations checks land with Phases 3/5. `map`/`routes`/`sync` use Kardio's static analysis as
   the primary source and `blood map --json` only as optional supplementary compiler data.
 - **Verify fixture.** `tests/fixtures/verify_app/` is a minimal offline Blood package with a
-  pinned first-party `verify` test_dep (`package.lock` at the v0.0.23 commit above) and one
+  pinned first-party `verify` test_dep (`package.lock` at the v0.0.24 commit above) and one
   deterministic `verify.property` invariant spec; it runs through both `blood test --json` and
   the built `kardio test --json` with no Docker, ports, or network.
 

@@ -15,7 +15,7 @@ Explicit `needs` / `fails` contracts · borrowed `view` without lifetimes · age
 [Website](https://dzmitrys-dev.github.io/kardio/) · [Quickstart](https://dzmitrys-dev.github.io/kardio/docs/quickstart/) · [Docs](https://dzmitrys-dev.github.io/kardio/docs/) · [What works today](https://dzmitrys-dev.github.io/kardio/docs/status/)
 
 [![Status: WIP](https://img.shields.io/badge/status-WIP-orange)](#status)
-[![Blood](https://img.shields.io/badge/Blood-0.0.23-b31b1b)](https://github.com/anomalyco/blood)
+[![Blood](https://img.shields.io/badge/Blood-0.0.24-b31b1b)](https://github.com/anomalyco/blood)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
 </div>
@@ -54,7 +54,7 @@ the whole contract on the first line of the function.
 
 ## Status
 
-**WIP — a tested Blood 0.0.23 seed and the first `kardio` CLI commands. There is no HTTP server yet.**
+**WIP — a tested Blood 0.0.24 seed and the first `kardio` CLI commands. There is no HTTP server yet.**
 
 The seed in [`src/`](src) compiles, passes `blood check`, `blood test` and `blood lint`:
 
@@ -65,7 +65,7 @@ The seed in [`src/`](src) compiles, passes `blood check`, `blood test` and `bloo
 - integration tests wired with `provide { ... }` — no mocks, no Docker, no network.
 
 The full architecture and target surface are specified in [`docs/SPEC.md`](docs/SPEC.md), the CLI
-contract in [`docs/CLI.md`](docs/CLI.md), and Blood 0.0.23 implementation notes in
+contract in [`docs/CLI.md`](docs/CLI.md), and Blood 0.0.24 implementation notes in
 [`docs/IMPLEMENTATION-NOTES.md`](docs/IMPLEMENTATION-NOTES.md). The `kardio` CLI already runs `new`,
 `gen`, `check`, `map`, `routes`, `sync` and `test`; the [CLI surface](#cli-surface) table marks what is still
 planned. See [`ROADMAP.md`](ROADMAP.md) and the GSD plan in
@@ -152,7 +152,7 @@ refinement types (`where`), `@derive`, borrowed `view` slices and structured eff
 > [!NOTE]
 > Routes that only name their handler and `@derive(kardio.Table)` are the **planned** surface, so the
 > compilable seed in [`src/`](src) uses plain Blood services, layers and functions. `kardio gen` / `kardio check` lower
-> route, job and model declarations to those constructs. Blood 0.0.23 does let a package define its
+> route, job and model declarations to those constructs. Blood 0.0.24 does let a package define its
 > own derive, so whether `kardio.Table` becomes a derive or stays generated code is an open decision.
 > Details and gaps are tracked in [`docs/IMPLEMENTATION-NOTES.md`](docs/IMPLEMENTATION-NOTES.md).
 
@@ -303,7 +303,7 @@ The seed library exports:
 ├── docs/
 │   ├── SPEC.md                full architecture and target surface
 │   ├── CLI.md                 commands, flags, exit codes, JSON contract
-│   ├── IMPLEMENTATION-NOTES.md  what Blood 0.0.23 supports today and current gaps
+│   ├── IMPLEMENTATION-NOTES.md  what Blood 0.0.24 supports today and current gaps
 │   └── assets/                logo and mark SVGs for light and dark backgrounds
 ├── schemas/                   JSON Schemas for machine-readable CLI output
 ├── templates/                 SKILLS.md and kardio.toml templates for generated apps
