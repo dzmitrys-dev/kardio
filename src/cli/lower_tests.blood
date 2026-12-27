@@ -205,7 +205,7 @@ test "lower_db_ops emits five Db methods for a refined model" {
     assert lowered.contains("pub fn Db.get_user(id: u64) -> app.User needs { kardio.Db } fails { kardio.DbError }")
     assert lowered.contains("pub fn Db.update_user(id: u64, record: app.User) -> app.User needs { kardio.Db } fails { kardio.ValidationErrors, kardio.DbError }")
     assert lowered.contains("pub fn Db.delete_user(id: u64) -> () needs { kardio.Db } fails { kardio.DbError }")
-    assert lowered.contains("pub fn Db.query_user(fragment: QueryUser) -> Vec<app.User> needs { kardio.Db } fails { kardio.ValidationErrors, kardio.DbError }")
+    assert lowered.contains("pub fn Db.query_user(fragment: QueryUser, params: kardio.PageParams) -> kardio.Page<app.User> needs { kardio.Db } fails { kardio.ValidationErrors, kardio.DbError }")
     assert lowered.contains("pub struct QueryUser")
     assert lowered.contains("// parse boundary: email refined=email")
     assert !lowered.contains("@kardio.")
@@ -233,7 +233,7 @@ test "lower_models and lower_db_ops emit full MOD-04 metadata" {
     assert db.contains("// relation has_many Comment via post_id on_delete=cascade")
     assert db.contains("// index idx_posts_author_title unique (author_id, title)")
     assert db.contains("pub fn Db.insert_post(body: app.Post)")
-    assert db.contains("pub fn Db.query_post(fragment: PostQueryFragment)")
+    assert db.contains("pub fn Db.query_post(fragment: PostQueryFragment, params: kardio.PageParams)")
     // Enum model: query fragment keeps the enum type for status.
     assert db.contains("pub status: Option<Status>")
 }
@@ -246,5 +246,19 @@ test "lower_db_ops keys composite primary keys by the full tuple" {
     assert lowered.contains("pub fn Db.delete_line_item(order_id: u64, position: u64) -> ()")
     assert lowered.contains("pub fn Db.update_line_item(order_id: u64, position: u64, record: app.LineItem)")
     assert lowered.contains("pub fn Db.insert_line_item(body: app.LineItem)")
-    assert lowered.contains("pub fn Db.query_line_item(fragment: LineItemQueryFragment)")
+    assert lowered.contains("pub fn Db.query_line_item(fragment: LineItemQueryFragment, params: kardio.PageParams)")
+}
+
+
+
+test "lower_db_ops query returns Page<Model> with PageParams and validates before side effects" {
+    let text = "@derive(std.Json, kardio.Table(name: \"users\"))\nstruct User {\n    pub id: u64,\n    pub email: Email refined=email unique,\n    pub name: str,\n}\n"
+    let parsed = parse_model_declarations("app/models/user.blood", text)?
+    let lowered = lower_db_ops(parsed)
+    assert lowered.contains("pub fn Db.query_user(fragment: QueryUser, params: kardio.PageParams) -> kardio.Page<app.User>")
+    assert lowered.contains("// validate PageParams (including max limit) before any side effect; deterministic (sort_key, id) ordering")
+    assert lowered.contains("kardio.Page { items: [], next_cursor: .None, has_more: false, limit: params.limit, effective_limit: params.limit }")
+    let post_text = "@derive(std.Json, kardio.Table(name: \"posts\"))\nstruct Post {\n    pub id: u64,\n    pub title: str,\n}\n"
+    let post_parsed = parse_model_declarations("app/models/post.blood", post_text)?
+    assert lower_db_ops(post_parsed).contains("pub fn Db.query_post(fragment: PostQueryFragment, params: kardio.PageParams) -> kardio.Page<app.Post>")
 }

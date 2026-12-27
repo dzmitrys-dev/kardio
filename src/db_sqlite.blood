@@ -22,6 +22,25 @@ pub fn sqlite_lock_mode() -> str {
     "immediate"
 }
 
+/// Whether `email` is already taken by a stored user other than
+/// `exclude`. Mirrors `email_taken` in effects.blood so Db.Sqlite
+/// reports the same `kardio::db::unique_violation` as Db.Memory.
+priv fn sqlite_email_taken(users: [User], email: str, exclude: Option<u64>) -> bool {
+    for user in users {
+        if user.email == email {
+            match exclude {
+                .Some(id) => {
+                    if user.id != id {
+                        return true
+                    }
+                },
+                .None => return true,
+            }
+        }
+    }
+    false
+}
+
 priv fn new_bridge_state(config: DbConfig) -> std.sync.Mutex<BridgeState> {
     std.sync.Mutex.new(BridgeState {
         dialect: .Sqlite,
@@ -40,11 +59,15 @@ priv fn new_bridge_state(config: DbConfig) -> std.sync.Mutex<BridgeState> {
 
 /// Db.Sqlite: typed per-model CRUD + bridge transactions,
 /// outbox and lock-update over the shared bridge helpers.
-pub layer Db.Sqlite(config: DbConfig): Db, DbBridge {
+pub layer Db.Sqlite(config: DbConfig): Db, DbBridge, DbPaged {
     let state: std.sync.Mutex<BridgeState> = new_bridge_state(config)
 
     fn insert_user(body: NewUser) -> User fails { ValidationErrors, DbError } {
         validate_new_user(body)?
+        let taken: bool = state.with { mut s => sqlite_email_taken(s.users, body.email, .None) }
+        if taken {
+            fail ValidationErrors { errors: [ValidationError { field: "email", code: "kardio::db::unique_violation", message: "must be unique" }] }
+        }
         state.with { mut s => bridge_insert_user(mut s, body.clone()) }
     }
 
@@ -58,6 +81,10 @@ pub layer Db.Sqlite(config: DbConfig): Db, DbBridge {
 
     fn update_user(id: u64, body: NewUser) -> User fails { ValidationErrors, DbError } {
         validate_new_user(body)?
+        let taken: bool = state.with { mut s => sqlite_email_taken(s.users, body.email, .Some(id)) }
+        if taken {
+            fail ValidationErrors { errors: [ValidationError { field: "email", code: "kardio::db::unique_violation", message: "must be unique" }] }
+        }
         let updated: Option<User> = state.with { mut s => bridge_update_user(mut s, id, body.clone()) }
         match updated {
             .Some(user) => user,
@@ -75,6 +102,17 @@ pub layer Db.Sqlite(config: DbConfig): Db, DbBridge {
 
     fn query_user(q: QueryUser) -> Vec<User> {
         state.with { mut s => bridge_query_user(s, q.clone()) }
+    }
+
+    fn query_user_page(q: QueryUser, params: PageParams) -> Page<User> fails { ValidationErrors, DbError } {
+        // Typed fragment filter first, then the same (sort_key, id)
+        // deterministic ordering as Db.Memory before paginating.
+        let filtered: Vec<User> = state.with { mut s => bridge_query_user(s, q.clone()) }
+        let result: Result<Page<User>, ValidationError> = try paginate_users(filtered, params)
+        match result {
+            .Ok(page) => page,
+            .Err(err) => fail ValidationErrors { errors: [err] },
+        }
     }
 
     fn user_count() -> u64 {

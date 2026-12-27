@@ -22,6 +22,16 @@ pub shareable service Db {
     fn user_count() -> u64
 }
 
+/// Paginated query face (DB-04 / D-20): generated `query_<model>`
+/// operations return `Page<Model>` over the same typed fragments.
+/// `Db.Memory` and `Db.Sqlite` implement it; the `Db` service
+/// itself keeps the unpaginated `query_user` for Phase 2 callers.
+/// Layers sort filtered results by (sort_key, id) before
+/// paginating, so insertion order is never the page order.
+pub shareable service DbPaged {
+    fn query_user_page(q: QueryUser, params: PageParams) -> Page<User> fails { ValidationErrors, DbError }
+}
+
 priv struct DbState {
     next_id: u64,
     users: Vec<User>,
@@ -66,12 +76,36 @@ priv fn validate_new_user(body: NewUser) -> () fails { ValidationErrors } {
     fail_if_errors(move errors)?
 }
 
+/// Whether `email` is already taken by a stored user other than
+/// `exclude` (the record being updated). Email is the unique
+/// field of the seed User model; a duplicate fails with the same
+/// `kardio::db::unique_violation` ValidationError on every layer.
+priv fn email_taken(users: [User], email: str, exclude: Option<u64>) -> bool {
+    for user in users {
+        if user.email == email {
+            match exclude {
+                .Some(id) => {
+                    if user.id != id {
+                        return true
+                    }
+                },
+                .None => return true,
+            }
+        }
+    }
+    false
+}
+
 /// In-memory `Db` layer for deterministic tests and local prototypes.
-pub layer Db.Memory: Db {
+pub layer Db.Memory: Db, DbPaged {
     let state: std.sync.Mutex<DbState> = new_db_state()
 
     fn insert_user(body: NewUser) -> User fails { ValidationErrors, DbError } {
         validate_new_user(body)?
+        let taken: bool = state.with { mut s => email_taken(s.users, body.email, .None) }
+        if taken {
+            fail ValidationErrors { errors: [ValidationError { field: "email", code: "kardio::db::unique_violation", message: "must be unique" }] }
+        }
         state.with { mut s =>
             let id = s.next_id
             s.next_id += 1
@@ -92,6 +126,10 @@ pub layer Db.Memory: Db {
 
     fn update_user(id: u64, body: NewUser) -> User fails { ValidationErrors, DbError } {
         validate_new_user(body)?
+        let taken: bool = state.with { mut s => email_taken(s.users, body.email, .Some(id)) }
+        if taken {
+            fail ValidationErrors { errors: [ValidationError { field: "email", code: "kardio::db::unique_violation", message: "must be unique" }] }
+        }
         let updated = User { id, email: Email(body.email.clone()), name: body.name.clone() }
         let index = state.with { mut s =>
             for i in 0..s.users.len() {
@@ -167,6 +205,32 @@ pub layer Db.Memory: Db {
 
     fn user_count() -> u64 {
         state.with { mut s => s.users.len() }
+    }
+
+    fn query_user_page(q: QueryUser, params: PageParams) -> Page<User> fails { ValidationErrors, DbError } {
+        let snapshot: Vec<User> = state.with { mut s => s.users.clone() }
+        let filtered: Vec<User> = []
+        for user in snapshot {
+            let email_ok = match q.email {
+                .Some(want) => user.email == want,
+                .None => true,
+            }
+            let name_ok = match q.name {
+                .Some(want) => match user.name { .Some(n) => n == want, .None => false },
+                .None => true,
+            }
+            if email_ok && name_ok {
+                filtered.push(user.clone())
+            }
+        }
+        // Sort by (sort_key, id) before paginating (never insertion
+        // order); paginate_users validates PageParams (max limit)
+        // before producing a page.
+        let result: Result<Page<User>, ValidationError> = try paginate_users(filtered, params)
+        match result {
+            .Ok(page) => page,
+            .Err(err) => fail ValidationErrors { errors: [err] },
+        }
     }
 }
 
