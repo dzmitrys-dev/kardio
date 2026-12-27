@@ -5,134 +5,79 @@ titles: json
 findings:
   - id: CR-01
     severity: critical
-    disposition: open
-    title: "Live WebSocket flush drops partially sent bytes and treats backpressure as a fatal I/O error"
+    disposition: fixed
+    title: "Duplicate-route detection keys on the raw declared path, not the normalized, param-name-erased shape pkg/http compiles"
   - id: CR-02
     severity: critical
-    disposition: open
-    title: "`Session.rotate()` followed by `Session.revoke()` leaves the previous session valid"
-  - id: CR-03
-    severity: critical
-    disposition: open
-    title: "SSE staged descriptor key is not shard-qualified, allowing cross-shard stream takeover"
+    disposition: fixed
+    title: "Reserved health-route check is bypassed by a trailing slash the new normalization accepts"
   - id: WR-01
     severity: warning
     disposition: open
-    title: "Telemetry request context key is not shard-qualified, mixing trace contexts across shards"
+    title: "`route_policy_for`/`select_body_plan` silently map unknown body plans to Worker/auto instead of returning the new error"
   - id: WR-02
     severity: warning
     disposition: open
-    title: "The documented “0 = disabled/unbounded” limits contract is broken for pkg/http and SSE/WS/upload mappings"
+    title: "Drain deferral (e547a6d) only waits for broker and realtime work — SSE streams and inline reactor requests still hit immediate listener shutdown"
   - id: WR-03
     severity: warning
     disposition: open
-    title: "Explicit `body_plan = \"buffer\"` discards `body_buffer_bytes` cap"
+    title: "SSE staging-cap rejection silently opens a dead 200 stream instead of aborting"
   - id: WR-04
     severity: warning
     disposition: open
-    title: "Worker spool paths hardcode `shard_id = 0`, causing cross-shard temp-file collisions"
+    title: "Spool-token in-flight map and on_close cleanup can never fire (necessity)"
   - id: WR-05
     severity: warning
     disposition: open
-    title: "Generated channel adapters consume state before `handle_event`, so failed events skip `disconnect` cleanup"
+    title: "`discard_staged` after a failed SSE open is always a no-op (necessity)"
   - id: WR-06
     severity: warning
     disposition: open
-    title: "Unknown profiles fail open to the development ephemeral-key path"
+    title: "Poll modify-failure drops bookkeeping, wedging the fd on the Register path"
   - id: WR-07
     severity: warning
-    disposition: open
-    title: "Placeholder-secret detection comparisons are unreachable and accept padded placeholders"
-  - id: WR-08
-    severity: warning
-    disposition: open
-    title: "Readiness checks block the reactor thread with `Clock.sleep`"
-  - id: WR-09
-    severity: warning
-    disposition: open
-    title: "`[server] health_details_token` is parsed but never wired; `Http.run` also shadows custom `Health` layers"
-  - id: WR-10
-    severity: warning
-    disposition: open
-    title: "`kardio check` duplicate-route validation misses cross-kind `GET` collisions"
-  - id: WR-11
-    severity: warning
-    disposition: open
-    title: "Asset content negotiation ignores explicit `q=0` when a wildcard accepts the encoding"
-  - id: WR-12
-    severity: warning
-    disposition: open
-    title: "Live realtime poller never deregisters closed fds and never updates interest"
-  - id: WR-13
-    severity: warning
-    disposition: open
-    title: "SSE runtime replacement clears newly added hub subscriptions, and staged descriptors are never discarded on failure"
-  - id: WR-14
-    severity: warning
-    disposition: open
-    title: "Session revocation is lost on 5xx/Abort and can silently fail when the cookie denylist is full"
-  - id: WR-15
-    severity: warning
-    disposition: open
-    title: "Generated fullstack scaffold HTML is served as `text/plain`"
-  - id: WR-16
-    severity: warning
-    disposition: open
-    title: "Pending WebSocket upgrades are never cleaned up when `on_upgrade` is not invoked"
-  - id: WR-17
-    severity: warning
-    disposition: open
-    title: "Group-root routes (`group \"/api\" { get \"/\" ... }`) are rejected by the pattern normalizer"
-  - id: WR-18
-    severity: warning
-    disposition: open
-    title: "Asset conditional requests re-check `If-Match`/`If-Range` against a different file ETag"
+    disposition: fixed
+    title: "Two `normalize_route_pattern` implementations diverge after the trailing-slash change"
   - id: IN-01
     severity: info
     disposition: open
-    title: "Binary channel frames reject valid UTF-8 because decoding uses `to_str_ascii`"
+    title: "`rt_io_error_is_would_block` is dead in production code; the classifier duplicates its match"
   - id: IN-02
     severity: info
     disposition: open
-    title: "`accept_encoding_rank` assigns duplicate wildcard score to `best` instead of `wildcard`"
+    title: "`spool_cap`'s second zero check is unreachable"
   - id: IN-03
     severity: info
     disposition: open
-    title: "Topic keys silently truncate at 256 bytes and can collide distinct channels"
-open: 24
-total: 24
-recorded: 2026-12-27T15:50:18.480Z
+    title: "Zero-timeout positive-value assertion in limits tests is vacuous for three of four fields"
+  - id: IN-04
+    severity: info
+    disposition: open
+    title: "`SseRuntime.Memory.activate` and `open_descriptor` are ~80-line duplicate bodies"
+  - id: IN-05
+    severity: info
+    disposition: open
+    title: "Spool-token seeding silently degenerates to a shared counter starting at 1 when Crypto fails"
 ---
 
-# Phase 02: Code Review Disposition
+# Phase 02 — Review Disposition (gap-closure review, 2026-12-27)
 
-| Finding | Severity | Disposition | Source |
-|---------|----------|-------------|--------|
-| CR-01 | critical | open | - |
-| CR-02 | critical | open | - |
-| CR-03 | critical | open | - |
-| WR-01 | warning | open | - |
-| WR-02 | warning | open | - |
-| WR-03 | warning | open | - |
-| WR-04 | warning | open | - |
-| WR-05 | warning | open | - |
-| WR-06 | warning | open | - |
-| WR-07 | warning | open | - |
-| WR-08 | warning | open | - |
-| WR-09 | warning | open | - |
-| WR-10 | warning | open | - |
-| WR-11 | warning | open | - |
-| WR-12 | warning | open | - |
-| WR-13 | warning | open | - |
-| WR-14 | warning | open | - |
-| WR-15 | warning | open | - |
-| WR-16 | warning | open | - |
-| WR-17 | warning | open | - |
-| WR-18 | warning | open | - |
-| IN-01 | info | open | - |
-| IN-02 | info | open | - |
-| IN-03 | info | open | - |
+Scope: `02-REVIEW.md` gap-scope review (diff 427276e..HEAD, plans 02-21..02-30 + drain fix e547a6d). This ledger supersedes the baseline disposition (same filename/IDs reused by the new review for different findings — title-matching rule applies). Baseline findings fixed by gap plans: CR-01..03, WR-02..05, WR-09, WR-10, WR-12..14, WR-17. Baseline findings still open and carried forward as disclosed warnings (see 02-30 body-WR ledger): WR-01 telemetry shard key, WR-06 profile fail-open, WR-07 placeholder secret, WR-08 health Clock.sleep, WR-11/WR-18 asset edges, WR-15 scaffold mime, WR-16 pending upgrade leak. Baseline review text remains in git history.
 
-Dispositions: `open` (recorded, not yet triaged), `fixed`, `skipped`, `deferred`.
-Set `deferred` by hand and put the reason in the Source cell; both are preserved. A `|` in the reason is kept as prose and escaped on the next run.
-Re-running the gate keeps every row it can. A row the current review no longer reports is kept and its Source cell flagged, so a finding does not leave this record silently. ONE exception: when a finding id is REUSED by a different finding, the earlier decision cannot keep a row — the id is taken — and it is dropped. A RECORDED decision (anything but `open`) is named on the console when that happens; a row still at `open` is replaced silently, because `open` records no decision to lose.
+| ID | Severity | Disposition | Source |
+|----|----------|-------------|--------|
+| CR-01 | critical | fixed | ck_route_shape + param-slot registry in checks.blood; tests checks_phase2_tests (trailing-slash, param-rename, cross-method slot) |
+| CR-02 | critical | fixed | health_route_reserved against normalized path at all 3 sites; test reserved trailing slash |
+| WR-01 | warning | open | gap review |
+| WR-02 | warning | open | gap review |
+| WR-03 | warning | open | gap review |
+| WR-04 | warning | open | gap review (necessity) |
+| WR-05 | warning | open | gap review (necessity) |
+| WR-06 | warning | open | gap review |
+| WR-07 | warning | fixed | routes.blood normalize mirrors cli trailing-slash// rule; runtime_tests cases |
+| IN-01 | info | open | gap review |
+| IN-02 | info | open | gap review |
+| IN-03 | info | open | gap review |
+| IN-04 | info | open | gap review |
+| IN-05 | info | open | gap review |

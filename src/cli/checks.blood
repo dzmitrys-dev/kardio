@@ -320,6 +320,76 @@ priv fn ck_effective_route_key(effective_method: str, path: str) -> str {
     key
 }
 
+// Duplicate-detection shape (CR-01): the normalized pattern with param names
+// erased (`{name}` -> `{}`, terminal `*name` -> `{*}`), matching how pkg/http
+// compiles routes — same-method routes differing only in param name are
+// compile-time Duplicates there. Invalid patterns fall back to the raw path
+// (already diagnosed as invalid separately).
+priv fn ck_route_shape(path: str) -> str {
+    let normalized: str = normalize_route_pattern(path) ?? path.clone()
+    if normalized.len() < 2u64 {
+        return normalized
+    }
+    let body = normalized[1..].clone()
+    let segs = body.split("/")
+    let shape = ""
+    for seg in segs.clone() {
+        shape.push("/")
+        if seg.starts_with("{") {
+            shape.push("{}")
+        } else if seg.starts_with("*") {
+            shape.push("{*}")
+        } else {
+            shape.push(seg)
+        }
+    }
+    shape
+}
+
+// Param-slot entries for CR-01's cross-method AmbiguousParam guard: one
+// "prefix_shape|index|kind|name" entry per param segment of the normalized
+// pattern. The slot registry compares (prefix, index, kind) across every
+// route/channel/stream regardless of method — pkg/http's trie has one
+// method-agnostic param slot per position.
+priv fn ck_param_slots(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let normalized: str = normalize_route_pattern(path) ?? path.clone()
+    if normalized.len() < 2u64 {
+        return out
+    }
+    let body = normalized[1..].clone()
+    let segs = body.split("/")
+    let count = segs.len()
+    let prefix = ""
+    let idx: u64 = 0
+    while idx < count {
+        let seg = segs.get_cloned(idx) ?? ""
+        if seg.starts_with("{") {
+            let name = seg[1..seg.len() - 1].clone()
+            let entry = prefix.clone()
+            entry.push("|")
+            entry.push(ck_u64_text(idx))
+            entry.push("|:|")
+            entry.push(name)
+            out.push(entry)
+            prefix.push("/{}")
+        } else if seg.starts_with("*") {
+            let entry = prefix.clone()
+            entry.push("|")
+            entry.push(ck_u64_text(idx))
+            entry.push("|*|")
+            entry.push(seg[1..].clone())
+            out.push(entry)
+            prefix.push("/{*}")
+        } else {
+            prefix.push("/")
+            prefix.push(seg)
+        }
+        idx += 1
+    }
+    out
+}
+
 priv fn ck_u64_text(n: u64) -> str {
     let out = ""
     std.text.push_u64(mut out, n)
@@ -3447,13 +3517,16 @@ pub fn own_checks(root: str, config: ProjectConfig) -> Vec<Diagnostic> needs { s
     }
 
     let seen_keys: Vec<str> = []
+    let slot_entries: Vec<str> = []
     let handler_names: Vec<str> = []
     let channel_handlers: Vec<str> = []
 
     for r in routes.clone() {
         let effective_method = if r.method == "HEAD" { "GET" } else { r.method.clone() }
-        let token = ck_effective_route_key(effective_method, r.path)
+        let token = ck_effective_route_key(effective_method, ck_route_shape(r.path.clone()))
+        let token_dup: bool = false
         if seen_keys.contains(token.clone()) {
+            token_dup = true
             let message = "duplicate route "
             message.push(token)
             diags.push(ck_diag(
@@ -3467,7 +3540,37 @@ pub fn own_checks(root: str, config: ProjectConfig) -> Vec<Diagnostic> needs { s
         } else {
             seen_keys.push(token.clone())
         }
-        if kardio.health_route_reserved(r.method, r.path) {
+        for slot_entry in ck_param_slots(r.path.clone()) {
+            let last_pipe: u64 = 0u64
+            for i in 0..slot_entry.len() {
+                if slot_entry.byte(i) == '|' {
+                    last_pipe = i
+                }
+            }
+            let slot_prefix = slot_entry[0..last_pipe + 1].clone()
+            let slot_conflict: bool = false
+            for seen_entry in slot_entries.clone() {
+                if seen_entry.starts_with(slot_prefix.clone()) && seen_entry != slot_entry {
+                    slot_conflict = true
+                }
+            }
+            if slot_conflict && !token_dup {
+                let message = "duplicate route "
+                message.push(token)
+                diags.push(ck_diag(
+                    CODE_ROUTE_DUPLICATE.clone(),
+                    message,
+                    "app/routes.blood",
+                    r.line,
+                    .Some(ck_contract(.Route, ["unique method+path"], [token.clone()], [], [token.clone()])),
+                    .Some("Remove or rename the duplicate route in app/routes.blood."),
+                ))
+            } else if !slot_entries.contains(slot_entry.clone()) {
+                slot_entries.push(slot_entry.clone())
+            }
+        }
+        let normalized_path: str = normalize_route_pattern(r.path.clone()) ?? r.path.clone()
+        if kardio.health_route_reserved(r.method, normalized_path.clone()) {
             diags.push(ck_health_reserved_diag(routes_text, "route", r.method, r.path, r.line))
         }
         if !handler_names.contains(r.handler.clone()) {
@@ -3528,8 +3631,10 @@ pub fn own_checks(root: str, config: ProjectConfig) -> Vec<Diagnostic> needs { s
     }
 
     for c in channels.clone() {
-        let token = ck_effective_route_key("GET", c.path)
+        let token = ck_effective_route_key("GET", ck_route_shape(c.path.clone()))
+        let token_dup: bool = false
         if seen_keys.contains(token.clone()) {
+            token_dup = true
             let message = "duplicate route "
             message.push(token)
             diags.push(ck_diag(
@@ -3543,7 +3648,37 @@ pub fn own_checks(root: str, config: ProjectConfig) -> Vec<Diagnostic> needs { s
         } else {
             seen_keys.push(token.clone())
         }
-        if kardio.health_route_reserved("GET", c.path) {
+        for slot_entry in ck_param_slots(c.path.clone()) {
+            let last_pipe: u64 = 0u64
+            for i in 0..slot_entry.len() {
+                if slot_entry.byte(i) == '|' {
+                    last_pipe = i
+                }
+            }
+            let slot_prefix = slot_entry[0..last_pipe + 1].clone()
+            let slot_conflict: bool = false
+            for seen_entry in slot_entries.clone() {
+                if seen_entry.starts_with(slot_prefix.clone()) && seen_entry != slot_entry {
+                    slot_conflict = true
+                }
+            }
+            if slot_conflict && !token_dup {
+                let message = "duplicate route "
+                message.push(token)
+                diags.push(ck_diag(
+                    CODE_ROUTE_DUPLICATE.clone(),
+                    message,
+                    "app/routes.blood",
+                    c.line,
+                    .Some(ck_contract(.Route, ["unique method+path"], [token.clone()], [], [token.clone()])),
+                    .Some("Remove or rename the duplicate route in app/routes.blood."),
+                ))
+            } else if !slot_entries.contains(slot_entry.clone()) {
+                slot_entries.push(slot_entry.clone())
+            }
+        }
+        let normalized_channel_path: str = normalize_route_pattern(c.path.clone()) ?? c.path.clone()
+        if kardio.health_route_reserved("GET", normalized_channel_path.clone()) {
             diags.push(ck_health_reserved_diag(routes_text, "channel", "GET", c.path, c.line))
         }
         if !channel_handlers.contains(c.handler.clone()) {
@@ -3628,8 +3763,10 @@ pub fn own_checks(root: str, config: ProjectConfig) -> Vec<Diagnostic> needs { s
     }
 
     for st in streams.clone() {
-        let token = ck_effective_route_key("GET", st.path)
+        let token = ck_effective_route_key("GET", ck_route_shape(st.path.clone()))
+        let token_dup: bool = false
         if seen_keys.contains(token.clone()) {
+            token_dup = true
             let message = "duplicate route "
             message.push(token)
             diags.push(ck_diag(
@@ -3643,7 +3780,37 @@ pub fn own_checks(root: str, config: ProjectConfig) -> Vec<Diagnostic> needs { s
         } else {
             seen_keys.push(token.clone())
         }
-        if kardio.health_route_reserved("GET", st.path) {
+        for slot_entry in ck_param_slots(st.path.clone()) {
+            let last_pipe: u64 = 0u64
+            for i in 0..slot_entry.len() {
+                if slot_entry.byte(i) == '|' {
+                    last_pipe = i
+                }
+            }
+            let slot_prefix = slot_entry[0..last_pipe + 1].clone()
+            let slot_conflict: bool = false
+            for seen_entry in slot_entries.clone() {
+                if seen_entry.starts_with(slot_prefix.clone()) && seen_entry != slot_entry {
+                    slot_conflict = true
+                }
+            }
+            if slot_conflict && !token_dup {
+                let message = "duplicate route "
+                message.push(token)
+                diags.push(ck_diag(
+                    CODE_ROUTE_DUPLICATE.clone(),
+                    message,
+                    "app/routes.blood",
+                    st.line,
+                    .Some(ck_contract(.Route, ["unique method+path"], [token.clone()], [], [token.clone()])),
+                    .Some("Remove or rename the duplicate route in app/routes.blood."),
+                ))
+            } else if !slot_entries.contains(slot_entry.clone()) {
+                slot_entries.push(slot_entry.clone())
+            }
+        }
+        let normalized_stream_path: str = normalize_route_pattern(st.path.clone()) ?? st.path.clone()
+        if kardio.health_route_reserved("GET", normalized_stream_path.clone()) {
             diags.push(ck_health_reserved_diag(routes_text, "stream", "GET", st.path, st.line))
         }
         if !handler_names.contains(st.handler.clone()) {

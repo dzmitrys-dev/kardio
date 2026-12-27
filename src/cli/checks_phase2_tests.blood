@@ -341,10 +341,41 @@ test "phase2 distinct effective methods and patterns are not duplicates at check
         let t = std.r#test.TempDir.with_prefix("kardio-phase2")?
         defer std.r#test.TempDir.close_quiet(move t)
         let root = p2_base_project(t.path(), false)?
-        p2_append(root, "app/routes.blood", "post \"/items\" => list_items\nget \"/items2\" => list_items\nchannel \"/a/:id\" => room\nstream \"/a/:other\" => item_events\n")?
+        p2_append(root, "app/routes.blood", "post \"/items\" => list_items\nget \"/items2\" => list_items\nget \"/things/:id\" => view_item\npost \"/things/:id\" => view_item\n")?
         let cfg = load_config(root)?
         let diags = own_checks(root, cfg)?
         assert p2_count(diags, CODE_ROUTE_DUPLICATE) == 0
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "phase2 trailing-slash duplicate and param-rename collisions rejected at check" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-phase2")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = p2_base_project(t.path(), false)?
+        p2_append(root, "app/routes.blood", "get \"/items/\" => list_items\nchannel \"/a/:id\" => room\nstream \"/a/:other\" => item_events\nget \"/users/:id\" => view_item\npost \"/users/:user_id\" => view_item\n")?
+        let cfg = load_config(root)?
+        let diags = own_checks(root, cfg)?
+        assert p2_count(diags, CODE_ROUTE_DUPLICATE) == 3
+        let slash = p2_find(diags, CODE_ROUTE_DUPLICATE)
+        assert slash.message == "duplicate route GET /items"
+        let routes_text = p2_read(root, "app/routes.blood")?
+        assert slash.line == p2_line_of(routes_text, "get \"/items/\"")
+        assert p2_count(diags, CODE_ROUTE_HEALTH_RESERVED) == 0
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "phase2 reserved health route with trailing slash rejected at check" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-phase2")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = p2_base_project(t.path(), false)?
+        p2_append(root, "app/routes.blood", "get \"/health/live/\" => list_items\ngroup \"/health\" {\n    channel \"/ready/\" => room\n}\n")?
+        let cfg = load_config(root)?
+        let diags = own_checks(root, cfg)?
+        assert p2_count(diags, CODE_ROUTE_HEALTH_RESERVED) == 2
         // temp dir cleaned by the deferred close above
     }
 }
@@ -360,13 +391,13 @@ test "phase2 group-prefixed get and channel duplicate rejected at check" {
         assert p2_count(diags, CODE_ROUTE_DUPLICATE) == 1
         let duplicate = p2_find(diags, CODE_ROUTE_DUPLICATE)
         assert duplicate.code == CODE_ROUTE_DUPLICATE
-        assert duplicate.message == "duplicate route GET /api/rooms/:id"
+        assert duplicate.message == "duplicate route GET /api/rooms/{}"
         let routes_text = p2_read(root, "app/routes.blood")?
         assert duplicate.line == p2_line_of(routes_text, "channel \"/api/rooms/:id\"")
         let contract = p2_contract(duplicate)
         assert contract.kind == .Route
         assert contract.expected == ["unique method+path"]
-        assert contract.found == ["GET /api/rooms/:id"]
+        assert contract.found == ["GET /api/rooms/{}"]
         // temp dir cleaned by the deferred close above
     }
 }
@@ -382,13 +413,13 @@ test "phase2 grouped channel and stream duplicate rejected at check" {
         assert p2_count(diags, CODE_ROUTE_DUPLICATE) == 1
         let duplicate = p2_find(diags, CODE_ROUTE_DUPLICATE)
         assert duplicate.code == CODE_ROUTE_DUPLICATE
-        assert duplicate.message == "duplicate route GET /api/live/:id"
+        assert duplicate.message == "duplicate route GET /api/live/{}"
         let routes_text = p2_read(root, "app/routes.blood")?
         assert duplicate.line == p2_line_of(routes_text, "stream \"/api/live/:id\"")
         let contract = p2_contract(duplicate)
         assert contract.kind == .Route
         assert contract.expected == ["unique method+path"]
-        assert contract.found == ["GET /api/live/:id"]
+        assert contract.found == ["GET /api/live/{}"]
         // temp dir cleaned by the deferred close above
     }
 }
