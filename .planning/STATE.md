@@ -4,16 +4,16 @@ milestone: v0.4.1
 current_phase: 02
 current_phase_name: HTTP, Routing, and Channels
 status: executing
-stopped_at: Completed 02-17-PLAN.md
-last_updated: "2026-12-27T12:58:47.241Z"
+stopped_at: Completed 02-18-PLAN.md
+last_updated: "2026-12-27T13:30:37.342Z"
 last_activity: 2026-12-27
 last_activity_desc: Phase 02 execution started
-state_head: 08c209600c07e9937dbbba46b4deb61cf2545a38
+state_head: 617c2c2436def569f5a23ba19fc2bd12c735e078
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 27
-  completed_plans: 24
+  completed_plans: 25
 ---
 
 # Project State
@@ -28,7 +28,7 @@ See: .planning/PROJECT.md (updated 2026-12-26)
 ## Current Position
 
 Phase: 02 (HTTP, Routing, and Channels) — EXECUTING
-Plan: 18 of 20
+Plan: 19 of 20
 Status: Ready to execute
 Last activity: 2026-12-27 — Phase 02 execution started
 
@@ -74,6 +74,7 @@ Progress: [█░░░░░░░░░] 6%
 | Phase 02 P14 | 13min | 3 tasks | 23 files |
 | Phase 02 P16 | 26min | 3 tasks | 24 files |
 | Phase 02 P17 | 19min | 3 tasks | 16 files |
+| Phase 02 P18 | 32 min | 3 tasks | 17 files |
 
 ## Accumulated Context
 
@@ -146,6 +147,8 @@ Recent decisions affecting current work:
 - [Phase 02]: Built-in health routes are part of ProjectGraph.routes (builtin=true, route_kind=reply, file=kardio) sorted by (path, method, handler); routes --json exposes builtin/route_kind/limits/channel lifecycle metadata while map --json stays strict schema v1.
 - [Phase 02]: Phase 2 diagnostics use stable codes/contracts with verified patches (health line removal, sql.Db -> kardio.Db, legacy arrow rewrite, empty secret-ref removal) and normal check rejects literal/invalid secret_refs with redacted messages.
 - [Phase 02]: Worker-reachable needs accept known kardio/std shareable services, app shareable services and plain app services with Mutex/Shared/Atomic/Channel/Semaphore layer state; Env/Process/sql.Db/unknown/non-shareable are rejected.
+- [Phase 02]: kardio check --deploy forces the effective prod profile, emits fail-closed security/secrets/crypto/cookie/CSP/CSRF/TLS/allowlist/proxy/limits diagnostics with stable codes, .Tls/.Route contracts and verified patches, and preserves normal check warning exit-0/schema v1 semantics
+- [Phase 02]: Deploy secret resolution mirrors startup via parse_secret_ref/resolve_secret_ref_with with live or injected env/file lookups (never echoing values); route/group limit overrides use .Route removal patches and server limits use safe maxima with template-default patches
 
 ### Roadmap Evolution
 
@@ -177,8 +180,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-27T12:58:47.129Z
-Stopped at: Completed 02-17-PLAN.md
+Last session: 2026-12-27T13:30:37.116Z
+Stopped at: Completed 02-18-PLAN.md
 Resume file: None
 
 ## Rebuild Log
