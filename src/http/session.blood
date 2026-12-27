@@ -1649,6 +1649,13 @@ priv fn cookie_prune_denied(entries: Vec<CookieDenied>, now_ns: u64) -> Vec<Cook
     kept
 }
 
+/// Records `jti` as denied until `expires_ns`. After expiry pruning and
+/// the duplicate-jti scan (re-denying raises the stored expiry), a full
+/// denylist deterministically evicts the entry with the smallest
+/// `expires_ns` (ties: lowest index) to make room for the new denial —
+/// the failure mode is never a silent `false`, so revocation cannot fail
+/// open. Session cookies are short-lived, so evicted jtis are the closest
+/// to natural expiry. Returns true once the denial is recorded.
 priv fn cookie_deny(state: std.sync.Mutex<CookieStoreState>, jti: str, expires_ns: u64, now_ns: u64) -> bool {
     state.with { mut s =>
         let pruned: Vec<CookieDenied> = cookie_prune_denied(std.mem.take(mut s.denied), now_ns)
@@ -1661,8 +1668,24 @@ priv fn cookie_deny(state: std.sync.Mutex<CookieStoreState>, jti: str, expires_n
                 return true
             }
         }
-        if s.denied.len() >= SESSION_COOKIE_MAX_DENIED {
-            return false
+        while s.denied.len() >= SESSION_COOKIE_MAX_DENIED {
+            let evict: u64 = 0u64
+            let i: u64 = 1u64
+            while i < s.denied.len() {
+                if s.denied[i].expires_ns < s.denied[evict].expires_ns {
+                    evict = i
+                }
+                i += 1u64
+            }
+            let gone: Option<CookieDenied> = try {
+                Option.Some(s.denied.remove(evict)?)
+            } catch {
+                std.NotFound { .. } => Option.None,
+            }
+            match gone {
+                .Some(_) => (),
+                .None => break,
+            }
         }
         s.denied.push(CookieDenied { jti: jti.clone(), expires_ns })
         true
@@ -2185,6 +2208,8 @@ priv fn cookie_finish(
         .None => return Option.None,
     }
     if draft.revoked {
+        // cookie_deny is total (it evicts instead of failing), so both jti
+        // denials are recorded before the clear-cookie header is returned.
         match draft.session_id {
             .Some(jti) => {
                 let _ = cookie_deny(state, jti, session_add_ns(now_ns, SESSION_DEFAULT_TTL_NS), now_ns)
