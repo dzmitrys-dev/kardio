@@ -37,6 +37,34 @@ priv fn lower_sorted_names(names: Vec<str>) -> Vec<str> {
     sorted
 }
 
+priv fn lower_names_add(base: Vec<str>, extra: Vec<str>) -> Vec<str> {
+    let out = base.clone()
+    for n in extra {
+        if !out.contains(n.clone()) {
+            out.push(n.clone())
+        }
+    }
+    out
+}
+
+/// Render a ` needs { a, b }` clause, or the empty string when `names` is empty.
+priv fn lower_needs_clause(names: Vec<str>) -> str {
+    if names.is_empty() {
+        return ""
+    }
+    let out: str = " needs { "
+    let first: bool = true
+    for n in names {
+        if !first {
+            out.push(", ")
+        }
+        first = false
+        out.push(n)
+    }
+    out.push(" }")
+    out
+}
+
 priv fn lower_u64_text(n: u64) -> str {
     let out = ""
     std.text.push_u64(mut out, n)
@@ -609,7 +637,13 @@ priv fn lower_middleware_wrapper(
     out.push(lower_u64_text(id))
     out.push("_after_")
     out.push(lower_u64_text(index))
-    out.push("(req: view kardio.Request, mut slot: kardio.HttpOutcome) {\n")
+    out.push("(req: view kardio.Request, mut slot: kardio.HttpOutcome)")
+    let mw_needs: Vec<str> = match sig_opt.clone() {
+        .Some(sig) => sig.needs.clone(),
+        .None => [],
+    }
+    out.push(lower_needs_clause(mw_needs))
+    out.push(" {\n")
     out.push("    let next: kardio.Next = kardio.Next.from_advance(")
     out.push(next_advance)
     out.push(")\n")
@@ -624,7 +658,7 @@ priv fn lower_middleware_wrapper(
         }
         out.push("    let outcome: kardio.HttpOutcome = try {\n        app.middleware.")
         out.push(name)
-        out.push(".run(req, next)\n    } catch {\n")
+        out.push(".run(req, next)?\n    } catch {\n")
         let unique: Vec<str> = []
         for fail_type in sig.fails.clone() {
             if !unique.contains(fail_type) {
@@ -635,9 +669,7 @@ priv fn lower_middleware_wrapper(
             out.push(lower_catch_arm(fail_type, mapping, sig.file))
             out.push(",\n")
         }
-        out.push("        _ => kardio.middleware_unexpected_outcome(kardio.default_problem_profile(), .Some(\"")
-        out.push(lower_escape(sig.file))
-        out.push("\")),\n    }\n    slot = outcome\n")
+        out.push("    }\n    slot = outcome\n")
     } else {
         out.push("    slot = app.middleware.")
         out.push(name)
@@ -752,7 +784,7 @@ priv fn lower_topic_constructor(ts: kardio.TopicSpec, streams: Vec<StreamDecl>, 
         }
         seg_idx += 1u64
     }
-    out.push("    kardio.topic_from_key(move key)\n}\n")
+    out.push("    kardio.topic_from_key(key)\n}\n")
     out
 }
 
@@ -846,10 +878,6 @@ priv fn lower_channel_catch_arms(kind: str, fails: Vec<str>, indent: str, mut ou
         }
         out.push(",\n")
     }
-    out.push(indent)
-    out.push("_ => return ")
-    out.push(lower_channel_fail_result(kind, "kardio.channel_failure_internal()"))
-    out.push(",\n")
 }
 
 priv fn lower_channel_call(
@@ -873,7 +901,7 @@ priv fn lower_channel_call(
         out.push(indent)
         out.push("    ")
         out.push(call)
-        out.push("\n")
+        out.push("?\n")
         out.push(indent)
         out.push("} catch {\n")
         let arm_indent = indent.clone()
@@ -903,7 +931,7 @@ priv fn lower_channel_call(
     out.push(indent)
     out.push("    ")
     out.push(call)
-    out.push("\n")
+    out.push("?\n")
     out.push(indent)
     out.push("} catch {\n")
     let arm_indent = indent.clone()
@@ -1050,7 +1078,7 @@ priv fn lower_channel_event_arms(adapters: Vec<LowerChannelAdapter>, mut out: st
         out.push(lower_u64_text(a.route_id))
         out.push("u64 => {\n                let event: ")
         out.push(a.client_type)
-        out.push(" = match try {\n                    std.json.decode<")
+        out.push(" = try {\n                    std.json.decode<")
         out.push(a.client_type)
         out.push(">(event_json)?\n                } catch {\n                    std.json.Bad { .. } => return kardio.realtime_event_decode_failed(),\n                }\n                let state_opt: Option<")
         out.push(a.state_type)
@@ -1082,7 +1110,7 @@ priv fn lower_channel_event_arms(adapters: Vec<LowerChannelAdapter>, mut out: st
         out.push(pfx)
         out.push("state_put(")
         out.push(var)
-        out.push(", connection_id.clone(), move next_state)\n                kardio.realtime_event_ok(move encoded, close)\n            },\n")
+        out.push(", connection_id, move next_state)\n                kardio.realtime_event_ok(move encoded, close)\n            },\n")
     }
 }
 
@@ -1258,6 +1286,7 @@ pub fn lower_routes_with_channel_modules(
     let any_session: bool = lower_entries_have_session(entries, handlers)
     let adapters: Vec<LowerChannelAdapter> = []
     let channel_needs: Vec<str> = []
+    let route_needs: Vec<str> = []
     let rid: u64 = 0
     for e in entries.clone() {
         rid += 1u64
@@ -1301,21 +1330,48 @@ pub fn lower_routes_with_channel_modules(
                 .None => (),
             }
         }
+        let entry_needs: Vec<str> = []
+        match find_handler_sig(handlers, e.handler) {
+            .Some(sig) => {
+                for n in sig.needs.clone() {
+                    if !entry_needs.contains(n.clone()) {
+                        entry_needs.push(n.clone())
+                    }
+                }
+            },
+            .None => (),
+        }
+        if lower_entry_has_session(e, handlers) && !entry_needs.contains("kardio.SessionStore") {
+            entry_needs.push("kardio.SessionStore")
+        }
+        for mw_name in e.middleware.clone() {
+            match lower_middleware_sig(middleware_sigs, mw_name) {
+                .Some(ms) => {
+                    for n in ms.needs.clone() {
+                        if !route_needs.contains(n.clone()) {
+                            route_needs.push(n.clone())
+                        }
+                    }
+                },
+                .None => (),
+            }
+        }
+        for n in entry_needs.clone() {
+            if !route_needs.contains(n.clone()) {
+                route_needs.push(n.clone())
+            }
+        }
         out.push("\npriv fn route_")
         out.push(lower_u64_text(rid))
         out.push("_dispatch(req: kardio.Request) -> kardio.HttpOutcome")
-        if lower_entry_has_session(e, handlers) {
-            out.push(" needs { kardio.SessionStore }")
-        }
+        out.push(lower_needs_clause(entry_needs))
         out.push(" {\n")
         lower_arm(e, rid, handlers, error_maps, mut out)
         out.push("}\n")
         out.push("\npriv fn route_")
         out.push(lower_u64_text(rid))
         out.push("_dispatch_advance(req: view kardio.Request, mut slot: kardio.HttpOutcome)")
-        if lower_entry_has_session(e, handlers) {
-            out.push(" needs { kardio.SessionStore }")
-        }
+        out.push(lower_needs_clause(entry_needs))
         out.push(" {\n    slot = route_")
         out.push(lower_u64_text(rid))
         out.push("_dispatch(req)\n}\n")
@@ -1369,8 +1425,9 @@ pub fn lower_routes_with_channel_modules(
     if any_session {
         needs_parts.push("kardio.SessionStore")
     }
-    let sorted_channel_needs: Vec<str> = lower_sorted_names(channel_needs)
-    for n in sorted_channel_needs {
+    let all_route_needs: Vec<str> = lower_names_add(route_needs, channel_needs)
+    let sorted_route_needs: Vec<str> = lower_sorted_names(all_route_needs)
+    for n in sorted_route_needs {
         if !needs_parts.contains(n.clone()) {
             needs_parts.push(n.clone())
         }

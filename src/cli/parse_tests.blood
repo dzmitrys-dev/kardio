@@ -502,10 +502,35 @@ test "lowering maps declared middleware fails at the chain boundary" {
     }
     let lowered = lower_routes(scan.routes, scan.channels, scan.streams, scan.blocks, [], [], [mw_sig])
     assert lowered.contains("let outcome: kardio.HttpOutcome = try {")
-    assert lowered.contains("app.middleware.auth.run(req, next)")
+    assert lowered.contains("app.middleware.auth.run(req, next)?")
     assert lowered.contains("kardio.ValidationError { field, message } => kardio.HttpOutcome.Reply(kardio.problem_response_for_mapping(kardio.default_problem_profile(), \"kardio.ValidationError\", 422u16, \"validation_error\"")
-    assert lowered.contains("_ => kardio.middleware_unexpected_outcome(kardio.default_problem_profile(), .Some(\"app/middleware/auth.blood\"))")
+    assert !lowered.contains("middleware_unexpected_outcome")
     assert lowered.contains("slot = outcome")
+}
+
+test "lowering propagates handler and middleware needs into route and layer clauses" {
+    let text = "middleware \"auth\" {\npost \"/users\" => create_user\n}\n"
+    let scan = parse_route_file("app/routes.blood", text)?
+    let create_sig = HandlerSig {
+        name: "create_user",
+        file: "app/actions/create_user.blood",
+        input_type: .None,
+        output_type: "str",
+        needs: ["kardio.Db", "std.sys.Clock"],
+        fails: [],
+        params: [],
+    }
+    let mw_sig = MiddlewareSig {
+        name: "auth",
+        file: "app/middleware/auth.blood",
+        needs: ["kardio.Hub"],
+        fails: [],
+    }
+    let lowered = lower_routes(scan.routes, scan.channels, scan.streams, scan.blocks, [], [create_sig], [mw_sig])
+    assert lowered.contains("priv fn route_1_dispatch(req: kardio.Request) -> kardio.HttpOutcome needs { kardio.Db, std.sys.Clock } {")
+    assert lowered.contains("priv fn route_1_dispatch_advance(req: view kardio.Request, mut slot: kardio.HttpOutcome) needs { kardio.Db, std.sys.Clock } {")
+    assert lowered.contains("priv fn route_1_after_0(req: view kardio.Request, mut slot: kardio.HttpOutcome) needs { kardio.Hub } {")
+    assert lowered.contains("pub layer Routes: kardio.Routes needs { kardio.Db, kardio.Hub, std.sys.Clock } {")
 }
 
 test "lower_routes extracts kardio Session parameter and propagates SessionStore needs" {

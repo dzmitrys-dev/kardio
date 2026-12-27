@@ -1,0 +1,120 @@
+namespace app.tests.channels.room
+
+@derive(Copy)
+priv struct ChannelModel {}
+
+@derive(Eq, Hash, Copy)
+priv enum ChannelPred {
+    Active,
+}
+
+@derive(Eq, Hash, Copy)
+priv enum ChannelLaw {
+    Ping,
+}
+
+priv fn channel_event_name(a: app.channels.room.ClientEvent) -> str {
+    match a {
+        .Ping => "ping",
+    }
+}
+
+priv fn channel_reply_name(e: app.channels.room.ServerEvent) -> str {
+    match e {
+        .Pong => "pong",
+        .Error { code } => {
+            let _ = code
+            "error"
+        },
+    }
+}
+
+impl verify.Named<app.channels.room.ClientEvent> for ChannelModel {
+    fn action_name(_m: Self, a: app.channels.room.ClientEvent) -> str {
+        channel_event_name(a)
+    }
+}
+
+impl verify.Model<app.channels.room.State, app.channels.room.ClientEvent> for ChannelModel {
+    fn init(_m: Self, mut out: Vec<app.channels.room.State>) {
+        out.push(app.channels.room.State { connection_id: "conn-1", handled_events: 0 })
+    }
+    fn actions(_m: Self, s: app.channels.room.State, mut out: Vec<app.channels.room.ClientEvent>) {
+        if s.handled_events < 3u64 {
+            out.push(app.channels.room.ClientEvent.Ping)
+        }
+    }
+    fn step(_m: Self, s: app.channels.room.State, a: app.channels.room.ClientEvent) -> Option<app.channels.room.State> {
+        match a {
+            .Ping => {
+                if s.handled_events >= 3u64 {
+                    return .None
+                }
+                .Some(app.channels.room.State {
+                    connection_id: s.connection_id.clone(),
+                    handled_events: s.handled_events + 1u64,
+                })
+            },
+        }
+    }
+    fn check(_m: Self, s: app.channels.room.State, mut broken: Vec<verify.FailureId>) {
+        if s.handled_events > 3u64 {
+            broken.push(verify.FailureId.invariant("handled_events", verify.FailureKind.Custom("channel-state-bound")))
+        }
+    }
+}
+
+impl verify.Temporal<app.channels.room.State, app.channels.room.ClientEvent, ChannelPred, ChannelLaw> for ChannelModel {
+    fn law(_m: Self, a: app.channels.room.ClientEvent) -> Option<ChannelLaw> {
+        match a {
+            .Ping => .Some(ChannelLaw.Ping),
+        }
+    }
+    fn holds(_m: Self, p: ChannelPred, s: app.channels.room.State) -> bool {
+        match p {
+            .Active => s.handled_events <= 3u64,
+        }
+    }
+    fn properties(_m: Self, mut props: Vec<verify.Property<ChannelPred>>, mut fair: Vec<verify.Fairness<ChannelLaw>>) {
+        props.push(verify.Property.Eventually { pred: ChannelPred.Active })
+        fair.push(verify.Fairness.Weak { law: ChannelLaw.Ping })
+    }
+}
+
+priv struct ChannelSut {
+    priv state: app.channels.room.State,
+}
+
+impl verify.Sut<app.channels.room.State, app.channels.room.ClientEvent> for ChannelSut {
+    fn reset(mut sut: Self) {
+        sut.state = app.channels.room.State { connection_id: "conn-1", handled_events: 0 }
+    }
+    fn apply(mut sut: Self, a: app.channels.room.ClientEvent) fails { verify.Refused } {
+        match a {
+            .Ping => {
+                if sut.state.handled_events >= 3u64 {
+                    fail verify.Refused {}
+                }
+                sut.state = app.channels.room.State {
+                    connection_id: sut.state.connection_id.clone(),
+                    handled_events: sut.state.handled_events + 1u64,
+                }
+            },
+        }
+    }
+    fn observe(sut: Self) -> app.channels.room.State {
+        sut.state.clone()
+    }
+}
+
+test "room channel model explores conforms and proves liveness" {
+    let model = ChannelModel {}
+    let sp = verify.spec<ChannelModel, app.channels.room.State, app.channels.room.ClientEvent>(model)
+    let space = sp.explore(.{ name: "room", deadlock: false })
+    assert space.states_len() == 4u64
+    let sut = ChannelSut { state: app.channels.room.State { connection_id: "conn-1", handled_events: 0 } }
+    sp.conform(space.clone(), mut sut, .{ name: "room" })
+    let proof = sp.try_liveness(space.clone(), .{ name: "room" })
+    proof.assert_proved()
+    assert channel_reply_name(app.channels.room.ServerEvent.Pong) == "pong"
+}
