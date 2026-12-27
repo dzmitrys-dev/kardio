@@ -1,0 +1,659 @@
+namespace kardio
+
+// Built-in health and readiness surface (HEALTH-01; D-21, D-22).
+//
+// `kardio.Health` is a shareable service holding the drain flag, serving flag
+// and a bounded registry of named readiness checks (later layers register
+// checks with per-check timeouts; tests inject passing/failing/delayed checks
+// through `Health.Memory`/`Health.Custom` layers, never global state).
+// Readiness is false while draining or stopped and whenever a registered
+// check fails or exceeds its `timeout_ms`; unregistered dependencies have no
+// effect. Liveness stays true while serving (no dependency evaluation).
+//
+// Blood 0.0.24 services cannot store closures, so a registered check is a
+// typed descriptor (`HealthCheck`) and the deterministic delay/timeout bound
+// uses the injected `std.sys.Clock`: `Clock.Test.sleep` advances virtual time
+// instantly (no wall-clock sleeps in tests) and a check whose `delay_ms`
+// exceeds its `timeout_ms` is bounded at the timeout deadline without hanging.
+
+/// Body returned by the built-in `/health/live` and `/health/ready` routes.
+/// Status-only by default; `checks` is added only when a configured
+/// `health_details_token` matches the request header in constant time.
+@derive(Show, Eq, std.Json)
+pub struct HealthBody {
+    pub status: str,
+    @std.Json(omit_empty)
+    pub checks: Option<Vec<HealthCheckDetail>> = .None,
+}
+
+/// One registered check's sanitized name and status (`pass`, `fail`,
+/// `timeout`, or `skipped` while draining/stopped). Never carries error
+/// messages, secrets or environment values.
+@derive(Show, Eq, std.Json)
+pub struct HealthCheckDetail {
+    pub name: str,
+    pub status: str,
+}
+
+/// Registered readiness check descriptor. `timeout_ms` bounds evaluation
+/// (`0` selects `HEALTH_DEFAULT_CHECK_TIMEOUT_MS`, values are capped at
+/// `HEALTH_MAX_CHECK_TIMEOUT_MS`); `delay_ms` simulates slow dependency work
+/// deterministically under the injected clock; `passing` is the check's
+/// verdict when it finishes within its timeout.
+@derive(Show, Eq)
+pub struct HealthCheck {
+    pub name: str,
+    pub timeout_ms: u64 = HEALTH_DEFAULT_CHECK_TIMEOUT_MS,
+    pub delay_ms: u64 = 0u64,
+    pub passing: bool = true,
+}
+
+/// Point-in-time health evaluation shared by `ready`/`snapshot` and the
+/// built-in route response builders.
+@derive(Show, Eq)
+pub struct HealthSnapshot {
+    pub live: bool,
+    pub ready: bool,
+    pub draining: bool,
+    pub checks: Vec<HealthCheckDetail>,
+}
+
+/// Startup-resolved health configuration. `details_token` is the resolved
+/// `[server] health_details_token` secret (`env:`/`file:` reference resolved at
+/// bootstrap or supplied directly); `None` disables detailed diagnostics so
+/// responses stay status-only.
+@derive(Show, Eq)
+pub struct HealthSettings {
+    pub details_token: Option<str> = .None,
+}
+
+pub const HEALTH_DEFAULT_CHECK_TIMEOUT_MS: u64 = 1_000u64
+pub const HEALTH_MAX_CHECK_TIMEOUT_MS: u64 = 30_000u64
+pub const HEALTH_MAX_CHECKS: u64 = 64u64
+pub const HEALTH_MAX_CHECK_NAME_LEN: u64 = 64u64
+pub const HEALTH_MAX_TOKEN_LEN: u64 = 256u64
+pub const HEALTH_MAX_ENV_VAR_LEN: u64 = 128u64
+pub const HEALTH_DETAILS_HEADER: str = "X-Health-Token"
+pub const HEALTH_NO_STORE: str = "no-store"
+pub const HEALTH_LIVE_PATH: str = "/health/live"
+pub const HEALTH_READY_PATH: str = "/health/ready"
+pub const HEALTH_LIVE_HANDLER: str = "health_live"
+pub const HEALTH_READY_HANDLER: str = "health_ready"
+/// Reserved high route ids (below `http.NO_ROUTE = 4294967295`) so generated
+/// user route ids (`1..N`) never collide with framework built-ins.
+pub const HEALTH_LIVE_ROUTE_ID: u64 = 4_294_967_294u64
+pub const HEALTH_READY_ROUTE_ID: u64 = 4_294_967_293u64
+
+@derive(Show, Eq)
+priv struct HealthState {
+    draining: bool,
+    serving: bool,
+    checks: Vec<HealthCheck>,
+}
+
+priv fn new_health_state() -> std.sync.Mutex<HealthState> {
+    std.sync.Mutex.new(HealthState {
+        draining: false,
+        serving: true,
+        checks: [],
+    })
+}
+
+/// Safe status text used by default health bodies.
+pub fn health_status_text(ok: bool) -> str {
+    if ok { "ok" } else { "unavailable" }
+}
+
+priv fn health_detail_status_text(code: u8) -> str {
+    match code {
+        0u8 => "pass",
+        1u8 => "fail",
+        2u8 => "timeout",
+        _ => "skipped",
+    }
+}
+
+priv fn health_check_name_ok(name: str) -> bool {
+    let n: u64 = name.len()
+    if n == 0u64 || n > HEALTH_MAX_CHECK_NAME_LEN {
+        return false
+    }
+    for i in 0..n {
+        let b: u8 = name.byte(i)
+        let ok: bool = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '_'
+            || b == '-'
+            || b == '.'
+            || b == ':'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn health_effective_timeout_ms(timeout_ms: u64) -> u64 {
+    if timeout_ms == 0u64 {
+        HEALTH_DEFAULT_CHECK_TIMEOUT_MS
+    } else {
+        std.num.min<u64>(timeout_ms, HEALTH_MAX_CHECK_TIMEOUT_MS)
+    }
+}
+
+priv fn health_register(
+    state: std.sync.Mutex<HealthState>,
+    name: str,
+    timeout_ms: u64,
+    delay_ms: u64,
+    passing: bool,
+) -> bool {
+    if !health_check_name_ok(name) {
+        return false
+    }
+    let eff_timeout: u64 = health_effective_timeout_ms(timeout_ms)
+    state.with { mut s =>
+        let i: u64 = 0
+        while i < s.checks.len() {
+            if s.checks[i].name == name {
+                // Re-registering an existing name deterministically replaces
+                // the check in place so iteration order stays stable.
+                s.checks[i] = HealthCheck {
+                    name: name.clone(),
+                    timeout_ms: eff_timeout,
+                    delay_ms,
+                    passing,
+                }
+                return true
+            }
+            i += 1u64
+        }
+        if s.checks.len() >= HEALTH_MAX_CHECKS {
+            return false
+        }
+        s.checks.push(HealthCheck {
+            name: name.clone(),
+            timeout_ms: eff_timeout,
+            delay_ms,
+            passing,
+        })
+        true
+    }
+}
+
+priv fn health_step(check: HealthCheck) -> HealthCheckDetail needs { std.sys.Clock } {
+    let timeout_ms: u64 = check.timeout_ms
+    if check.delay_ms > timeout_ms {
+        // Bounded at the timeout deadline: never wait for the full slow
+        // check; under `Clock.Test` this advances only `timeout_ms`.
+        std.sys.Clock.sleep(std.time.millis(timeout_ms.to_i64()))
+        return HealthCheckDetail {
+            name: check.name.clone(),
+            status: health_detail_status_text(2u8),
+        }
+    }
+    if check.delay_ms > 0u64 {
+        std.sys.Clock.sleep(std.time.millis(check.delay_ms.to_i64()))
+    }
+    let code: u8 = if check.passing { 0u8 } else { 1u8 }
+    HealthCheckDetail {
+        name: check.name.clone(),
+        status: health_detail_status_text(code),
+    }
+}
+
+priv fn health_snapshot(state: std.sync.Mutex<HealthState>) -> HealthSnapshot needs { std.sys.Clock } {
+    let taken: (bool, bool, Vec<HealthCheck>) = state.with { s =>
+        (s.draining, s.serving, s.checks.clone())
+    }
+    let draining: bool = taken.0
+    let serving: bool = taken.1
+    let checks: Vec<HealthCheck> = taken.2
+    let details: Vec<HealthCheckDetail> = []
+    if draining || !serving {
+        // Readiness fails fast while draining or stopped without evaluating
+        // checks; details list registered names only with `skipped` status.
+        for c in checks {
+            details.push(HealthCheckDetail {
+                name: c.name.clone(),
+                status: health_detail_status_text(3u8),
+            })
+        }
+        return HealthSnapshot {
+            live: serving,
+            ready: false,
+            draining,
+            checks: move details,
+        }
+    }
+    let all_pass: bool = true
+    for c in checks {
+        let d: HealthCheckDetail = health_step(c)
+        if d.status != "pass" {
+            all_pass = false
+        }
+        details.push(move d)
+    }
+    HealthSnapshot {
+        live: serving,
+        ready: all_pass,
+        draining,
+        checks: move details,
+    }
+}
+
+priv fn health_live_flag(state: std.sync.Mutex<HealthState>) -> bool {
+    state.with { s => s.serving }
+}
+
+priv fn health_draining_flag(state: std.sync.Mutex<HealthState>) -> bool {
+    state.with { s => s.draining }
+}
+
+priv fn health_set_draining_flag(state: std.sync.Mutex<HealthState>, draining: bool) {
+    state.with { mut s => s.draining = draining }
+}
+
+priv fn health_stop_serving(state: std.sync.Mutex<HealthState>) {
+    state.with { mut s => s.serving = false }
+}
+
+priv fn health_check_count_of(state: std.sync.Mutex<HealthState>) -> u64 {
+    state.with { s => s.checks.len() }
+}
+
+priv fn health_clear_registry(state: std.sync.Mutex<HealthState>) {
+    state.with { mut s => s.checks.clear() }
+}
+
+// ---------------------------------------------------------------------------
+// Protected detail diagnostics (T-02-52).
+// ---------------------------------------------------------------------------
+
+/// Whether `token` is a valid health-details token: non-empty, at most
+/// `HEALTH_MAX_TOKEN_LEN` bytes, and free of ASCII control characters.
+pub fn health_token_valid(token: str) -> bool {
+    let n: u64 = token.len()
+    if n == 0u64 || n > HEALTH_MAX_TOKEN_LEN {
+        return false
+    }
+    for i in 0..n {
+        let b: u8 = token.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Constant-time comparison of the configured health-details token and the
+/// presented request header. Untrusted input is bounded and passed first so
+/// `std.crypto.ct_eq` never loops over an unbounded attacker-controlled size;
+/// length mismatches and unset configuration always deny.
+pub fn health_token_matches(configured: Option<str>, presented: Option<str>) -> bool {
+    match configured {
+        .Some(expected) => {
+            if !health_token_valid(expected) {
+                return false
+            }
+            match presented {
+                .Some(got) => {
+                    if got.len() == 0u64 || got.len() > HEALTH_MAX_TOKEN_LEN {
+                        return false
+                    }
+                    let got_bytes: Vec<u8> = std.bytes.of_str(got)
+                    let expected_bytes: Vec<u8> = std.bytes.of_str(expected)
+                    std.crypto.ct_eq(got_bytes, expected_bytes)
+                },
+                .None => false,
+            }
+        },
+        .None => false,
+    }
+}
+
+priv fn health_env_var_valid(name: str) -> bool {
+    let n: u64 = name.len()
+    if n == 0u64 || n > HEALTH_MAX_ENV_VAR_LEN {
+        return false
+    }
+    let b0: u8 = name.byte(0)
+    if !((b0 >= 'A' && b0 <= 'Z') || (b0 >= 'a' && b0 <= 'z') || b0 == '_') {
+        return false
+    }
+    for i in 1..n {
+        let b: u8 = name.byte(i)
+        if !((b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn health_ref_path_valid(path: str) -> bool {
+    if path.trim().is_empty() {
+        return false
+    }
+    let n: u64 = path.len()
+    for i in 0..n {
+        let b: u8 = path.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 {
+            return false
+        }
+    }
+    let normalized: str = std.path.normalize(path)
+    !normalized.is_empty() && normalized != "." && normalized != ".."
+}
+
+/// Resolve the optional `[server] health_details_token` setting. `resolved`
+/// wins when present (a startup-resolved value); otherwise `reference` must
+/// be a secret reference (`env:VAR` or `file:/path`) looked up in the
+/// caller-supplied maps (actual `std.sys.Env`/`std.sys.Fs` reads happen at
+/// bootstrap; tests inject deterministic maps). Literal references, missing
+/// sources and invalid tokens all fail closed to `None`.
+pub fn health_details_token_for(
+    reference: Option<str>,
+    resolved: Option<str>,
+    env_lookup: Map<str, str>,
+    file_lookup: Map<str, Vec<u8>>,
+) -> Option<str> {
+    match resolved {
+        .Some(value) => {
+            if health_token_valid(value) {
+                .Some(value.clone())
+            } else {
+                .None
+            }
+        },
+        .None => match reference {
+            .Some(raw) => health_details_token_from_ref(raw, env_lookup, file_lookup),
+            .None => .None,
+        },
+    }
+}
+
+priv fn health_details_token_from_ref(
+    raw: str,
+    env_lookup: Map<str, str>,
+    file_lookup: Map<str, Vec<u8>>,
+) -> Option<str> {
+    if raw.starts_with("env:") {
+        let var: str = raw[4..].clone()
+        if !health_env_var_valid(var) {
+            return .None
+        }
+        let found: Option<str> = env_lookup.lookup(var)
+        return match found {
+            .Some(value) => {
+                if health_token_valid(value) {
+                    .Some(value.clone())
+                } else {
+                    .None
+                }
+            },
+            .None => .None,
+        }
+    }
+    if raw.starts_with("file:") {
+        let path: str = raw[5..].clone()
+        if !health_ref_path_valid(path) {
+            return .None
+        }
+        let normalized: str = std.path.normalize(path)
+        let found: Option<Vec<u8>> = match file_lookup.lookup(normalized) {
+            .Some(bytes) => .Some(bytes),
+            .None => file_lookup.lookup(path),
+        }
+        return match found {
+            .Some(bytes) => {
+                let text: Option<str> = try {
+                    Option.Some(std.bytes.to_str(bytes)?)
+                } catch {
+                    std.Malformed { .. } => Option.None,
+                }
+                match text {
+                    .Some(t) => {
+                        let trimmed: str = t.trim().clone()
+                        if health_token_valid(trimmed) {
+                            .Some(trimmed)
+                        } else {
+                            .None
+                        }
+                    },
+                    .None => .None,
+                }
+            },
+            .None => .None,
+        }
+    }
+    .None
+}
+
+priv fn health_details_allowed(settings: HealthSettings, token_header: Option<str>) -> bool {
+    let configured: Option<str> = settings.details_token.clone()
+    health_token_matches(configured, token_header)
+}
+
+// ---------------------------------------------------------------------------
+// Service, layers and built-in route surface.
+// ---------------------------------------------------------------------------
+
+/// Shareable health registry service. State lives in `Health.Memory`/
+/// `Health.Custom` layer state (never global): the drain/serving flags and a
+/// bounded registry of named checks. The layer requires the injected clock so
+/// delayed-check evaluation uses deterministic virtual time in tests.
+pub shareable service Health default Health.Memory {
+    /// Register (or replace in place) a named dependency check. Returns false
+    /// for an empty/invalid name or when `HEALTH_MAX_CHECKS` is reached.
+    fn register_check(name: str, timeout_ms: u64, delay_ms: u64, passing: bool) -> bool
+    /// Remove all registered checks.
+    fn clear_checks()
+    /// Number of registered checks.
+    fn check_count() -> u64
+    /// True while the server is serving (no dependency evaluation).
+    fn live() -> bool
+    /// True when serving, not draining, and every registered check passes
+    /// within its per-check timeout.
+    fn ready() -> bool
+    /// Full deterministic evaluation used by `ready` and response builders.
+    fn snapshot() -> HealthSnapshot
+    /// Set the drain flag (idempotent; readiness is false while draining).
+    fn set_draining(draining: bool)
+    fn is_draining() -> bool
+    /// Mark the server stopped surviving work; liveness and readiness become
+    /// false and stay false.
+    fn mark_stopped()
+    /// Whether detailed diagnostics may be returned for `token_header`: only
+    /// when a non-empty `health_details_token` is configured and matches in
+    /// constant time.
+    fn details_allowed(token_header: Option<str>) -> bool
+}
+
+/// Default in-memory `Health` layer with no configured details token.
+/// Deterministic under `std.sys.Clock.Fixed`/`Clock.Test`.
+pub layer Health.Memory: Health needs { std.sys.Clock } {
+    let state: std.sync.Mutex<HealthState> = new_health_state()
+    let settings: HealthSettings = HealthSettings {}
+
+    fn register_check(name: str, timeout_ms: u64, delay_ms: u64, passing: bool) -> bool {
+        health_register(state, name, timeout_ms, delay_ms, passing)
+    }
+
+    fn clear_checks() {
+        health_clear_registry(state)
+    }
+
+    fn check_count() -> u64 {
+        health_check_count_of(state)
+    }
+
+    fn live() -> bool {
+        health_live_flag(state)
+    }
+
+    fn ready() -> bool {
+        let snap: HealthSnapshot = health_snapshot(state)
+        snap.ready
+    }
+
+    fn snapshot() -> HealthSnapshot {
+        health_snapshot(state)
+    }
+
+    fn set_draining(draining: bool) {
+        health_set_draining_flag(state, draining)
+    }
+
+    fn is_draining() -> bool {
+        health_draining_flag(state)
+    }
+
+    fn mark_stopped() {
+        health_stop_serving(state)
+    }
+
+    fn details_allowed(token_header: Option<str>) -> bool {
+        health_details_allowed(settings, token_header)
+    }
+}
+
+/// `Health` layer carrying startup-resolved settings (for example a resolved
+/// `[server] health_details_token`). Safe defaults: no token means details are
+/// always denied and responses are status-only.
+pub layer Health.Custom(settings: HealthSettings): Health needs { std.sys.Clock } {
+    let state: std.sync.Mutex<HealthState> = new_health_state()
+
+    fn register_check(name: str, timeout_ms: u64, delay_ms: u64, passing: bool) -> bool {
+        health_register(state, name, timeout_ms, delay_ms, passing)
+    }
+
+    fn clear_checks() {
+        health_clear_registry(state)
+    }
+
+    fn check_count() -> u64 {
+        health_check_count_of(state)
+    }
+
+    fn live() -> bool {
+        health_live_flag(state)
+    }
+
+    fn ready() -> bool {
+        let snap: HealthSnapshot = health_snapshot(state)
+        snap.ready
+    }
+
+    fn snapshot() -> HealthSnapshot {
+        health_snapshot(state)
+    }
+
+    fn set_draining(draining: bool) {
+        health_set_draining_flag(state, draining)
+    }
+
+    fn is_draining() -> bool {
+        health_draining_flag(state)
+    }
+
+    fn mark_stopped() {
+        health_stop_serving(state)
+    }
+
+    fn details_allowed(token_header: Option<str>) -> bool {
+        health_details_allowed(settings, token_header)
+    }
+}
+
+/// Whether built-in health route metadata is reserved for `method` + `path`.
+/// Plan 02-17 uses this in `kardio check` duplicate/reservation validation.
+pub fn health_route_reserved(method: str, path: str) -> bool {
+    if !method.eq_ignore_ascii_case("GET") && !method.eq_ignore_ascii_case("HEAD") {
+        return false
+    }
+    path == HEALTH_LIVE_PATH || path == HEALTH_READY_PATH
+}
+
+/// Reserved built-in route metadata for `/health/live` and `/health/ready`.
+/// Marked `builtin: true` so `kardio routes --json`/lowered introspection
+/// (Plan 02-17) can list them and checks reject user duplicates.
+pub fn builtin_route_specs() -> Vec<RouteSpec> {
+    [
+        RouteSpec {
+            id: HEALTH_LIVE_ROUTE_ID,
+            method: "GET",
+            kind: RouteKind.Reply,
+            path: HEALTH_LIVE_PATH,
+            pattern: HEALTH_LIVE_PATH,
+            handler: HEALTH_LIVE_HANDLER,
+            middleware: [],
+            limits: RouteLimits {},
+            builtin: true,
+        },
+        RouteSpec {
+            id: HEALTH_READY_ROUTE_ID,
+            method: "GET",
+            kind: RouteKind.Reply,
+            path: HEALTH_READY_PATH,
+            pattern: HEALTH_READY_PATH,
+            handler: HEALTH_READY_HANDLER,
+            middleware: [],
+            limits: RouteLimits {},
+            builtin: true,
+        },
+    ]
+}
+
+/// Whether `route_id` is one of the reserved built-in health route ids.
+pub fn is_builtin_health_route_id(route_id: u64) -> bool {
+    route_id == HEALTH_LIVE_ROUTE_ID || route_id == HEALTH_READY_ROUTE_ID
+}
+
+/// Built-in `/health/live` response: 200 with `{"status":"ok"}` while serving
+/// (no dependency evaluation), 503 `{"status":"unavailable"}` after stop, and
+/// always `Cache-Control: no-store`.
+pub fn health_live_response() -> Response needs { Health } {
+    let live: bool = Health.live()
+    let body: HealthBody = HealthBody {
+        status: health_status_text(live),
+        checks: Option.None,
+    }
+    let status: u16 = if live { 200u16 } else { 503u16 }
+    let res: Response = Response.json(status, body)
+    Response.with_header(res, "Cache-Control", HEALTH_NO_STORE.clone())
+}
+
+/// Built-in `/health/ready` response: 200 when ready, 503 while draining,
+/// stopped, or when any check fails/times out; always `Cache-Control:
+/// no-store`. Status-only by default; check names/statuses are included only
+/// when `details_allowed` matches the configured token from `X-Health-Token`.
+pub fn health_ready_response(req: Request) -> Response needs { Health } {
+    let snap: HealthSnapshot = Health.snapshot()
+    let presented: Option<str> = Request.header(req, HEALTH_DETAILS_HEADER)
+    let allowed: bool = Health.details_allowed(presented)
+    let checks: Option<Vec<HealthCheckDetail>> = if allowed {
+        Option.Some(snap.checks.clone())
+    } else {
+        Option.None
+    }
+    let body: HealthBody = HealthBody {
+        status: health_status_text(snap.ready),
+        checks: move checks,
+    }
+    let status: u16 = if snap.ready { 200u16 } else { 503u16 }
+    let res: Response = Response.json(status, body)
+    Response.with_header(res, "Cache-Control", HEALTH_NO_STORE.clone())
+}
+
+/// Dispatches a reserved built-in health route id to its response builder;
+/// returns `None` for application routes handled by `Routes.dispatch`.
+pub fn health_route_dispatch(route_id: u64, req: Request) -> Option<HttpOutcome> needs { Health } {
+    if route_id == HEALTH_LIVE_ROUTE_ID {
+        Option.Some(HttpOutcome.Reply(health_live_response()))
+    } else if route_id == HEALTH_READY_ROUTE_ID {
+        Option.Some(HttpOutcome.Reply(health_ready_response(req)))
+    } else {
+        Option.None
+    }
+}

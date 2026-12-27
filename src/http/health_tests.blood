@@ -1,0 +1,497 @@
+namespace kardio
+
+// ---------------------------------------------------------------------------
+// kardio.Health registry, built-in /health/live + /health/ready routes,
+// deterministic check timeouts and protected details (HEALTH-01; D-21/D-22).
+// ---------------------------------------------------------------------------
+
+priv layer HealthTestRoutes: Routes {
+    fn route_specs() -> Vec<RouteSpec> {
+        let empty: Vec<RouteSpec> = []
+        empty
+    }
+
+    fn dispatch(route_id: u64, req: Request, _body: BodyState) -> HttpOutcome {
+        let _ = route_id
+        let _ = req
+        HttpOutcome.Reply(Response.problem(404u16, "not_found", "Not Found", "route not found"))
+    }
+}
+
+priv fn ht_detail_by_name(details: Vec<HealthCheckDetail>, name: str) -> Option<str> {
+    for d in details {
+        if d.name == name {
+            return .Some(d.status.clone())
+        }
+    }
+    .None
+}
+
+priv fn ht_ready_call() -> TestResponse needs { Http } {
+    Http.call("GET", "/health/ready", [], b"")
+}
+
+test "health registry evaluates registered checks and replaces duplicates in place" {
+    provide { Health.Memory, std.sys.Clock.Fixed } {
+        assert Health.live()
+        assert Health.ready()
+        assert !Health.is_draining()
+        assert Health.check_count() == 0u64
+        assert !Health.details_allowed(Option.None)
+
+        assert Health.register_check("database", 100u64, 0u64, true)
+        assert Health.check_count() == 1u64
+        assert Health.ready()
+
+        // Duplicate name replaces the check in place (count stable, order kept).
+        assert Health.register_check("cache", 100u64, 0u64, true)
+        assert Health.register_check("database", 250u64, 0u64, false)
+        assert Health.check_count() == 2u64
+        assert !Health.ready()
+        let snap: HealthSnapshot = Health.snapshot()
+        assert !snap.ready
+        assert snap.checks.len() == 2u64
+        assert ht_detail_by_name(snap.checks, "database") == .Some("fail")
+        assert ht_detail_by_name(snap.checks, "cache") == .Some("pass")
+
+        // Invalid names are rejected without mutating the registry.
+        assert !Health.register_check("", 100u64, 0u64, true)
+        assert !Health.register_check("bad name", 100u64, 0u64, true)
+        assert !Health.register_check("bad\nname", 100u64, 0u64, true)
+        let long_name: str = "x"
+        for _ in 0..HEALTH_MAX_CHECK_NAME_LEN {
+            long_name.push("y")
+        }
+        assert long_name.len() == HEALTH_MAX_CHECK_NAME_LEN + 1u64
+        assert !Health.register_check(long_name, 100u64, 0u64, true)
+        assert Health.check_count() == 2u64
+
+        // Clearing removes all registered checks; unregistered dependencies
+        // never affect readiness.
+        Health.clear_checks()
+        assert Health.check_count() == 0u64
+        assert Health.ready()
+
+        // The bounded registry rejects entries beyond HEALTH_MAX_CHECKS.
+        let i: u64 = 0
+        while i < HEALTH_MAX_CHECKS {
+            let nm: str = "check_"
+            std.text.push_u64(mut nm, i)
+            assert Health.register_check(nm, 100u64, 0u64, true)
+            i += 1u64
+        }
+        assert Health.check_count() == HEALTH_MAX_CHECKS
+        assert !Health.register_check("one_too_many", 100u64, 0u64, true)
+        assert Health.check_count() == HEALTH_MAX_CHECKS
+        // Replacing an existing name stays allowed when the registry is full.
+        assert Health.register_check("check_0", 100u64, 0u64, false)
+        assert Health.check_count() == HEALTH_MAX_CHECKS
+        assert !Health.ready()
+    }
+}
+
+test "health delayed checks time out deterministically under the test clock" {
+    provide { Health.Memory, std.sys.Clock.Test } {
+        // A check whose delay exceeds its timeout is bounded at the timeout
+        // deadline: no wall-clock sleep, virtual clock advances by timeout_ms.
+        assert Health.register_check("slow_db", 50u64, 250u64, true)
+        assert !Health.ready()
+        assert std.sys.Clock.now() == 50_000_000u64
+        let snap: HealthSnapshot = Health.snapshot()
+        assert !snap.ready
+        assert ht_detail_by_name(snap.checks, "slow_db") == .Some("timeout")
+
+        Health.clear_checks()
+        std.sys.Clock.Test.reset()
+        // Fits inside the timeout: completes after the deterministic delay.
+        assert Health.register_check("fast_cache", 100u64, 25u64, true)
+        assert Health.ready()
+        assert std.sys.Clock.now() == 25_000_000u64
+        let ok_snap: HealthSnapshot = Health.snapshot()
+        assert ht_detail_by_name(ok_snap.checks, "fast_cache") == .Some("pass")
+
+        std.sys.Clock.Test.reset()
+        // A failing check after its delay flips readiness false.
+        assert Health.register_check("fast_cache", 100u64, 10u64, false)
+        assert !Health.ready()
+        assert std.sys.Clock.now() == 10_000_000u64
+
+        // timeout_ms = 0 selects the documented default timeout (1s).
+        Health.clear_checks()
+        std.sys.Clock.Test.reset()
+        assert Health.register_check("default_timeout", 0u64, 2_000u64, true)
+        assert !Health.ready()
+        assert std.sys.Clock.now() == HEALTH_DEFAULT_CHECK_TIMEOUT_MS * 1_000_000u64
+    }
+}
+
+test "health draining and stopped flags flip readiness while liveness stays true" {
+    provide { Health.Memory, std.sys.Clock.Fixed } {
+        assert Health.live()
+        assert Health.ready()
+        assert !Health.is_draining()
+
+        Health.set_draining(true)
+        assert Health.is_draining()
+        assert !Health.ready()
+        assert Health.live()
+        // Repeated drain stays drained; readiness stays false.
+        Health.set_draining(true)
+        assert Health.is_draining()
+        assert !Health.ready()
+
+        // Draining skips check evaluation (details show skipped, no wait).
+        assert Health.register_check("db", 100u64, 0u64, true)
+        assert !Health.ready()
+        let drained: HealthSnapshot = Health.snapshot()
+        assert drained.draining
+        assert !drained.ready
+        assert drained.live
+        assert ht_detail_by_name(drained.checks, "db") == .Some("skipped")
+
+        Health.set_draining(false)
+        assert Health.ready()
+
+        // Once stopped, liveness and readiness stay false even if the drain
+        // flag is cleared.
+        Health.mark_stopped()
+        assert !Health.live()
+        assert !Health.ready()
+        Health.set_draining(false)
+        assert !Health.live()
+        assert !Health.ready()
+        Health.mark_stopped()
+        assert !Health.live()
+    }
+}
+
+test "health details token resolution requires secret refs or resolved values" {
+    let env: Map<str, str> = Map.new()
+    env.insert("HEALTH_TOKEN", "env-token-0123456789")
+    let files: Map<str, Vec<u8>> = Map.new()
+    files.insert("secrets/health.token", std.bytes.of_str("file-token-0123456789\n"))
+    files.insert("/etc/kardio/health.token", std.bytes.of_str("abs-token-0123456789"))
+    files.insert("secrets/bad.token", [0xffu8, 0xfeu8])
+
+    assert health_details_token_for(Option.None, Option.None, env, files) is Option.None
+    assert health_details_token_for(
+        Option.Some("env:HEALTH_TOKEN"),
+        Option.None,
+        env,
+        files,
+    ) == Option.Some("env-token-0123456789")
+    assert health_details_token_for(
+        Option.Some("file:./secrets/health.token"),
+        Option.None,
+        env,
+        files,
+    ) == Option.Some("file-token-0123456789")
+    assert health_details_token_for(
+        Option.Some("file:/etc/kardio/health.token"),
+        Option.None,
+        env,
+        files,
+    ) == Option.Some("abs-token-0123456789")
+    // A resolved value wins over a reference and may be supplied alone.
+    assert health_details_token_for(
+        Option.Some("env:MISSING"),
+        Option.Some("resolved-token-0123456789"),
+        env,
+        files,
+    ) == Option.Some("resolved-token-0123456789")
+    assert health_details_token_for(
+        Option.None,
+        Option.Some("resolved-token-0123456789"),
+        env,
+        files,
+    ) == Option.Some("resolved-token-0123456789")
+    // Literal references are rejected (secrets are env:/file: or resolved).
+    assert health_details_token_for(
+        Option.Some("literal-secret-value"),
+        Option.None,
+        env,
+        files,
+    ) is Option.None
+    assert health_details_token_for(
+        Option.Some("env:MISSING_TOKEN"),
+        Option.None,
+        env,
+        files,
+    ) is Option.None
+    assert health_details_token_for(
+        Option.Some("env:1BAD"),
+        Option.None,
+        env,
+        files,
+    ) is Option.None
+    assert health_details_token_for(
+        Option.Some("file:./missing/token"),
+        Option.None,
+        env,
+        files,
+    ) is Option.None
+    assert health_details_token_for(
+        Option.Some("file:"),
+        Option.None,
+        env,
+        files,
+    ) is Option.None
+    assert health_details_token_for(
+        Option.Some("file:./secrets/bad.token"),
+        Option.None,
+        env,
+        files,
+    ) is Option.None
+    // Invalid or control-laden resolved values never enable details.
+    assert health_details_token_for(
+        Option.None,
+        Option.Some("bad\ntoken"),
+        env,
+        files,
+    ) is Option.None
+    assert health_details_token_for(
+        Option.None,
+        Option.Some(""),
+        env,
+        files,
+    ) is Option.None
+    // An invalid resolved value does not fall back to the reference.
+    assert health_details_token_for(
+        Option.Some("env:HEALTH_TOKEN"),
+        Option.Some(""),
+        env,
+        files,
+    ) is Option.None
+
+    // Constant-time match predicate cases.
+    assert health_token_matches(Option.Some("tok-123"), Option.Some("tok-123"))
+    assert !health_token_matches(Option.Some("tok-123"), Option.Some("tok-124"))
+    assert !health_token_matches(Option.Some("tok-123"), Option.Some("tok-12"))
+    assert !health_token_matches(Option.Some("tok-123"), Option.Some("tok-1234"))
+    assert !health_token_matches(Option.Some("tok-123"), Option.Some(""))
+    assert !health_token_matches(Option.Some("tok-123"), Option.None)
+    assert !health_token_matches(Option.None, Option.Some("tok-123"))
+    assert !health_token_matches(Option.Some(""), Option.Some(""))
+    assert !health_token_matches(Option.Some("bad\ntok"), Option.Some("bad\ntok"))
+    assert health_token_matches(Option.Some("tok-123"), Option.Some("tok-123"))
+}
+
+test "http memory serves built-in live and ready routes status-only with no-store" {
+    // Reserved metadata is exposed for introspection (Plan 02-17).
+    let specs: Vec<RouteSpec> = builtin_route_specs()
+    assert specs.len() == 2u64
+    assert specs[0].builtin
+    assert specs[0].method == "GET"
+    assert specs[0].path == HEALTH_LIVE_PATH
+    assert specs[0].id == HEALTH_LIVE_ROUTE_ID
+    assert specs[0].kind == RouteKind.Reply
+    assert specs[1].builtin
+    assert specs[1].method == "GET"
+    assert specs[1].path == HEALTH_READY_PATH
+    assert specs[1].id == HEALTH_READY_ROUTE_ID
+    assert is_builtin_health_route_id(HEALTH_LIVE_ROUTE_ID)
+    assert is_builtin_health_route_id(HEALTH_READY_ROUTE_ID)
+    assert !is_builtin_health_route_id(1u64)
+    assert health_route_reserved("GET", "/health/live")
+    assert health_route_reserved("GET", "/health/ready")
+    assert health_route_reserved("head", "/health/ready")
+    assert !health_route_reserved("POST", "/health/ready")
+    assert !health_route_reserved("GET", "/health")
+
+    provide { HealthTestRoutes, Crypto.Memory, Security.Default, Http.Memory, Telemetry.None, std.sys.Clock.Fixed, Health.Memory } {
+        let live: TestResponse = Http.call("GET", "/health/live", [], b"")
+        assert live.status == 200u16
+        assert TestResponse.header(live, "Content-Type") == .Some("application/json")
+        assert TestResponse.header(live, "Cache-Control") == .Some("no-store")
+        assert TestResponse.body_text(live)? == "{\"status\":\"ok\"}"
+
+        let ready: TestResponse = Http.call("GET", "/health/ready", [], b"")
+        assert ready.status == 200u16
+        assert TestResponse.header(ready, "Content-Type") == .Some("application/json")
+        assert TestResponse.header(ready, "Cache-Control") == .Some("no-store")
+        assert TestResponse.body_text(ready)? == "{\"status\":\"ok\"}"
+
+        // Unregistered dependencies do not affect readiness.
+        assert Health.register_check("db", 100u64, 0u64, false)
+        let failed: TestResponse = Http.call("GET", "/health/ready", [], b"")
+        assert failed.status == 503u16
+        assert TestResponse.header(failed, "Cache-Control") == .Some("no-store")
+        let failed_body: str = TestResponse.body_text(failed)?
+        assert failed_body == "{\"status\":\"unavailable\"}"
+        assert !failed_body.contains("db")
+        assert !failed_body.contains("fail")
+        // Liveness stays 200 even while readiness fails.
+        let live_ok: TestResponse = Http.call("GET", "/health/live", [], b"")
+        assert live_ok.status == 200u16
+
+        // Sending a details header without configured token stays status-only.
+        let headers: Vec<(str, str)> = [("X-Health-Token", "not-configured")]
+        let no_leak: TestResponse = Http.call("GET", "/health/ready", headers, b"")
+        assert no_leak.status == 503u16
+        assert TestResponse.body_text(no_leak)? == "{\"status\":\"unavailable\"}"
+
+        Health.clear_checks()
+        let recovered: TestResponse = Http.call("GET", "/health/ready", [], b"")
+        assert recovered.status == 200u16
+
+        // Draining flips readiness to 503 while liveness stays 200.
+        Health.set_draining(true)
+        let draining_ready: TestResponse = Http.call("GET", "/health/ready", [], b"")
+        assert draining_ready.status == 503u16
+        assert TestResponse.header(draining_ready, "Cache-Control") == .Some("no-store")
+        assert TestResponse.body_text(draining_ready)? == "{\"status\":\"unavailable\"}"
+        let draining_live: TestResponse = Http.call("GET", "/health/live", [], b"")
+        assert draining_live.status == 200u16
+        assert TestResponse.body_text(draining_live)? == "{\"status\":\"ok\"}"
+        Health.set_draining(true)
+        assert Http.call("GET", "/health/ready", [], b"").status == 503u16
+        Health.set_draining(false)
+        assert Http.call("GET", "/health/ready", [], b"").status == 200u16
+
+        // Unsupported methods on built-in routes return 405.
+        let post: TestResponse = Http.call("POST", "/health/live", [], b"")
+        assert post.status == 405u16
+    }
+}
+
+test "http memory detailed diagnostics require configured token and leak no secrets" {
+    provide {
+        HealthTestRoutes,
+        Crypto.Memory,
+        Security.Default,
+        Http.Memory,
+        Telemetry.None,
+        std.sys.Clock.Fixed,
+        Health.Custom(HealthSettings { details_token: Option.Some("tok-abc-123") }),
+    } {
+        assert Health.register_check("db", 100u64, 0u64, true)
+        assert Health.register_check("cache", 100u64, 0u64, false)
+
+        let plain: TestResponse = Http.call("GET", "/health/ready", [], b"")
+        assert plain.status == 503u16
+        let plain_body: str = TestResponse.body_text(plain)?
+        assert plain_body == "{\"status\":\"unavailable\"}"
+        assert !plain_body.contains("db")
+        assert !plain_body.contains("cache")
+        assert !plain_body.contains("tok-abc-123")
+
+        let wrong_headers: Vec<(str, str)> = [("X-Health-Token", "wrong-token")]
+        let wrong: TestResponse = Http.call("GET", "/health/ready", wrong_headers, b"")
+        assert wrong.status == 503u16
+        let wrong_body: str = TestResponse.body_text(wrong)?
+        assert wrong_body == "{\"status\":\"unavailable\"}"
+        assert !wrong_body.contains("checks")
+
+        let good_headers: Vec<(str, str)> = [("X-Health-Token", "tok-abc-123")]
+        let detailed: TestResponse = Http.call("GET", "/health/ready", good_headers, b"")
+        assert detailed.status == 503u16
+        assert TestResponse.header(detailed, "Cache-Control") == .Some("no-store")
+        let detailed_body: str = TestResponse.body_text(detailed)?
+        assert detailed_body.contains("\"checks\"")
+        assert detailed_body.contains("\"name\":\"db\"")
+        assert detailed_body.contains("\"status\":\"pass\"")
+        assert detailed_body.contains("\"name\":\"cache\"")
+        assert detailed_body.contains("\"status\":\"fail\"")
+        assert !detailed_body.contains("tok-abc-123")
+        let decoded = std.json.decode<HealthBody>(detailed_body)?
+        assert decoded.status == "unavailable"
+        match decoded.checks {
+            .Some(checks) => {
+                assert checks.len() == 2u64
+                assert ht_detail_by_name(checks, "db") == .Some("pass")
+                assert ht_detail_by_name(checks, "cache") == .Some("fail")
+            },
+            .None => assert false,
+        }
+
+        // Header name matching is case-insensitive; a passing registry returns
+        // 200 with the check details when the token matches.
+        Health.clear_checks()
+        assert Health.register_check("db", 100u64, 0u64, true)
+        let lower_headers: Vec<(str, str)> = [("x-health-token", "tok-abc-123")]
+        let ok_detail: TestResponse = Http.call("GET", "/health/ready", lower_headers, b"")
+        assert ok_detail.status == 200u16
+        assert TestResponse.header(ok_detail, "Cache-Control") == .Some("no-store")
+        let ok_body: str = TestResponse.body_text(ok_detail)?
+        let ok_decoded = std.json.decode<HealthBody>(ok_body)?
+        assert ok_decoded.status == "ok"
+        match ok_decoded.checks {
+            .Some(checks) => {
+                assert checks.len() == 1u64
+                assert ht_detail_by_name(checks, "db") == .Some("pass")
+            },
+            .None => assert false,
+        }
+        assert !ok_body.contains("tok-abc-123")
+    }
+
+    provide {
+        HealthTestRoutes,
+        Crypto.Memory,
+        Security.Default,
+        Http.Memory,
+        Telemetry.None,
+        std.sys.Clock.Fixed,
+        Health.Custom(HealthSettings { details_token: Option.Some("") }),
+    } {
+        assert !Health.details_allowed(Option.Some(""))
+        assert !Health.details_allowed(Option.Some("anything"))
+        let headers: Vec<(str, str)> = [("X-Health-Token", "")]
+        let res: TestResponse = Http.call("GET", "/health/ready", headers, b"")
+        assert res.status == 200u16
+        assert TestResponse.body_text(res)? == "{\"status\":\"ok\"}"
+    }
+}
+
+test "health state is isolated per provide and concurrent probes are deterministic" {
+    provide { Health.Memory, std.sys.Clock.Fixed } {
+        assert Health.register_check("leaked", 100u64, 0u64, false)
+        assert Health.check_count() == 1u64
+        assert !Health.ready()
+    }
+    // A fresh provide starts with an empty registry (no global check leak).
+    provide { Health.Memory, std.sys.Clock.Fixed } {
+        assert Health.check_count() == 0u64
+        assert Health.ready()
+        assert Health.live()
+    }
+
+    provide {
+        HealthTestRoutes,
+        Crypto.Memory,
+        Security.Default,
+        Http.Memory,
+        Telemetry.None,
+        std.sys.Clock.Fixed,
+        Health.Memory,
+        std.tasks.Tasks.Deterministic,
+    } {
+        assert Health.register_check("db", 100u64, 0u64, true)
+        let results = all {
+            ht_ready_call(),
+            ht_ready_call(),
+            ht_ready_call(),
+            ht_ready_call(),
+        }
+        let four: Vec<TestResponse> = [
+            results.0,
+            results.1,
+            results.2,
+            results.3,
+        ]
+        for res in four {
+            assert res.status == 200u16
+            assert TestResponse.header(res, "Cache-Control") == .Some("no-store")
+            assert TestResponse.body_text(res)? == "{\"status\":\"ok\"}"
+        }
+        // Repeated calls are idempotent for unchanged state.
+        let i: u64 = 0
+        while i < 8u64 {
+            let res: TestResponse = Http.call("GET", "/health/ready", [], b"")
+            assert res.status == 200u16
+            assert TestResponse.body_text(res)? == "{\"status\":\"ok\"}"
+            i += 1u64
+        }
+        assert Health.check_count() == 1u64
+    }
+}

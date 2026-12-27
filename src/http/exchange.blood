@@ -26,45 +26,86 @@ priv fn exchange_method(name: str) -> Option<http.Method> {
     }
 }
 
+/// Route policy for reserved built-in health routes: Reply answered inline
+/// on the reactor (`Buffer { max_bytes: 0 }`, never worker-offloaded) so
+/// readiness probes still observe 503 during the pre-stop drain window even
+/// when the worker pool is saturated or closing.
+priv fn exchange_builtin_policy() -> http.RoutePolicy {
+    http.RoutePolicy {
+        route_kind: http.RouteKind.Reply,
+        max_body: Option.Some(0u64),
+        body_plan: http.BodyPlan.Buffer { max_bytes: Option.Some(0u64) },
+    }
+}
+
+priv fn exchange_register_one(
+    mut b: http.RouterBuilder,
+    spec: RouteSpec,
+    index: u64,
+) fails { http.RouteConflict } {
+    let meth: http.Method = match exchange_method(spec.method) {
+        .Some(m) => m,
+        .None => fail http.RouteConflict.InvalidPattern {
+            index,
+            path: spec.path.clone(),
+            reason: "unsupported HTTP method",
+        },
+    }
+    if spec.id >= http.NO_ROUTE.to_u64() {
+        fail http.RouteConflict.InvalidPattern {
+            index,
+            path: spec.path.clone(),
+            reason: "route id out of range",
+        }
+    }
+    if spec.builtin {
+        b.add(meth, spec.pattern, spec.id.to_u32(), exchange_builtin_policy())?
+        return
+    }
+    match spec.kind {
+        RouteKind.Reply => {
+            let policy: http.RoutePolicy = http.RoutePolicy {
+                route_kind: http.RouteKind.Reply,
+                max_body: spec.limits.max_body,
+                body_plan: http.BodyPlan.Worker { max_bytes: spec.limits.max_body },
+            }
+            b.add(meth, spec.pattern, spec.id.to_u32(), policy)?
+        },
+        RouteKind.Sse => {
+            b.add_stream(meth, spec.pattern, spec.id.to_u32())?
+        },
+        RouteKind.Upgrade => {
+            let policy: http.RoutePolicy = http.RoutePolicy {
+                route_kind: http.RouteKind.Upgrade,
+            }
+            b.add(meth, spec.pattern, spec.id.to_u32(), policy)?
+        },
+    }
+}
+
 priv fn exchange_register_routes(mut b: http.RouterBuilder) needs { Routes } fails { http.RouteConflict } {
     let specs: Vec<RouteSpec> = Routes.route_specs()
+    for spec in builtin_route_specs() {
+        specs.push(spec.clone())
+    }
     let index: u64 = 0
     for spec in specs {
-        let meth: http.Method = match exchange_method(spec.method) {
-            .Some(m) => m,
-            .None => fail http.RouteConflict.InvalidPattern {
-                index,
-                path: spec.path.clone(),
-                reason: "unsupported HTTP method",
-            },
-        }
-        if spec.id >= http.NO_ROUTE.to_u64() {
-            fail http.RouteConflict.InvalidPattern {
-                index,
-                path: spec.path.clone(),
-                reason: "route id out of range",
-            }
-        }
-        match spec.kind {
-            RouteKind.Reply => {
-                let policy: http.RoutePolicy = http.RoutePolicy {
-                    route_kind: http.RouteKind.Reply,
-                    max_body: spec.limits.max_body,
-                    body_plan: http.BodyPlan.Worker { max_bytes: spec.limits.max_body },
-                }
-                b.add(meth, spec.pattern, spec.id.to_u32(), policy)?
-            },
-            RouteKind.Sse => {
-                b.add_stream(meth, spec.pattern, spec.id.to_u32())?
-            },
-            RouteKind.Upgrade => {
-                let policy: http.RoutePolicy = http.RoutePolicy {
-                    route_kind: http.RouteKind.Upgrade,
-                }
-                b.add(meth, spec.pattern, spec.id.to_u32(), policy)?
-            },
-        }
+        exchange_register_one(mut b, spec, index)?
         index += 1u64
+    }
+}
+
+/// Dispatches matched route ids: reserved built-in health routes answer
+/// through `kardio.Health`; application route ids go through the generated
+/// `kardio.Routes` layer.
+priv fn exchange_route_dispatch(
+    route_id: u64,
+    req: Request,
+    body: BodyState,
+) -> HttpOutcome needs { Routes, Health } {
+    match health_route_dispatch(route_id, req) {
+        .Some(outcome) => outcome,
+        .None => Routes.dispatch(route_id, req, body),
     }
 }
 
@@ -163,7 +204,7 @@ priv fn exchange_handle_inline(
     meta: http.RequestMeta,
     mut req: http.Request,
     body: http.CompletedBody,
-) -> http.Outcome needs { Routes, Security } {
+) -> http.Outcome needs { Routes, Security, Health } {
     if meta.match_status == 405u16 {
         let allow: str = req.allow.clone()
         let kreq_early: Request = request_from_http(req)
@@ -202,7 +243,7 @@ priv fn exchange_handle_inline(
         let dispatched: HttpOutcome = run_builtin_pipeline(
             kreq,
             default_pipeline_hooks(),
-            { r => Routes.dispatch(route_id, r, kbody.clone()) },
+            { r => exchange_route_dispatch(route_id, r, kbody.clone()) },
         )
         apply_cors_to_outcome(kreq, move dispatched, Security.cors_config())
     }
@@ -228,7 +269,7 @@ priv fn exchange_handle_inline(
 /// `kardio.Routes` route specs and Kardio request/response wrappers to
 /// `pkg/http`. Non-shareable: one instance is provided per reactor/worker
 /// scope, never stored in shared state.
-pub layer HttpExchange: http.Exchange needs { Routes, Security, Telemetry, Crypto, std.sys.Clock } {
+pub layer HttpExchange: http.Exchange needs { Routes, Security, Telemetry, Crypto, Health, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         exchange_register_routes(mut b)?
     }
@@ -253,7 +294,7 @@ pub layer HttpExchange: http.Exchange needs { Routes, Security, Telemetry, Crypt
 /// Per-shard exchange layer carrying the logical shard id used by request
 /// scope keys (and per-shard runtime wiring). Still one non-shareable
 /// instance per reactor; never stored in shared state.
-pub layer HttpExchange.Shard(shard_id: u64): http.Exchange needs { Routes, RequestScopes, Security, Telemetry, Crypto, std.sys.Clock } {
+pub layer HttpExchange.Shard(shard_id: u64): http.Exchange needs { Routes, RequestScopes, Security, Telemetry, Crypto, Health, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let _ = shard_id
         exchange_register_routes(mut b)?
@@ -285,7 +326,7 @@ pub layer HttpExchange.Shard(shard_id: u64): http.Exchange needs { Routes, Reque
 /// Shareable worker handler invoked on broker workers: propagates the request
 /// trace context into worker dispatch (`worker_offload` telemetry), runs the
 /// same `kardio.Routes.dispatch` pipeline and applies CORS.
-pub layer HttpWorkerHandler: http.WorkerHandler needs { Routes, Security, Telemetry, std.sys.Clock } {
+pub layer HttpWorkerHandler: http.WorkerHandler needs { Routes, Security, Telemetry, Crypto, Health, std.sys.Clock } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
         match Telemetry.peek_context(request_trace_key(meta)) {
             .Some(ctx) => {
@@ -296,7 +337,7 @@ pub layer HttpWorkerHandler: http.WorkerHandler needs { Routes, Security, Teleme
         }
         let kreq: Request = request_from_http(req)
         let kbody: BodyState = body_state_from_completed(body)
-        let outcome: HttpOutcome = Routes.dispatch(meta.route_id.to_u64(), kreq, kbody)
+        let outcome: HttpOutcome = exchange_route_dispatch(meta.route_id.to_u64(), kreq, kbody)
         let secured: HttpOutcome = apply_cors_to_outcome(kreq, move outcome, Security.cors_config())
         outcome_to_http(move secured)
     }
