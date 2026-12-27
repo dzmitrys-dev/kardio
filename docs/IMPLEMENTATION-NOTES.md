@@ -195,10 +195,13 @@ environment error envelope with exit `2`.
     `read_progress_ms`, `write_ms`, `linger_ms`, `body_buffer_bytes`, `body_spool_bytes`,
     `compress_max_ratio`, `ws_max_frame_bytes`, `ws_max_message_bytes`, `ws_max_queue_bytes`,
     `sse_max_queue_bytes`, `sse_heartbeat_ms`, `h2_max_streams`, `h2_max_body`, `h2_max_buffered`).
-    Zero-meaning contract: `0` means explicitly disabled/unbounded for every numeric
-    `[server.limits]` cap/timeout (passed through untouched, never a hidden default); the template
-    never uses `0` for security-relevant caps/timeouts and `check --deploy` rejects zero/weakened
-    prod values. Route/group `limits { ... }` and targeted `limits <verb> "<path>" { ... }` blocks
+    Zero-meaning contract (Plan 02-28): `0` for a byte/count cap means explicitly
+    disabled/unbounded, translated at the Kardio mapping layer to that layer's unbounded
+    representation (`None`, `std.u64.MAX`, or a `cap > 0` guard) — never a hidden default and
+    never a literal `0` into a literal-cap target; `0` timeouts (`idle_ms`, `read_progress_ms`,
+    `write_ms`, `linger_ms`) are rejected by name at config load, and `body_plan = "spool"`
+    always requires a positive cap. The template never uses `0` for security-relevant
+    caps/timeouts and `check --deploy` rejects zero/weakened prod values. Route/group `limits { ... }` and targeted `limits <verb> "<path>" { ... }` blocks
     override these per route (D-19).
   - `[security] crypto = "live"` (`live` default | `memory` test only, rejected for production),
     base `secret_refs = []` (`"env:VAR"` / `"file:/path"` references only; literal secrets are
@@ -504,17 +507,22 @@ environment error envelope with exit `2`.
     began (`health_observed_draining()`). `run_drain` ends with
     `RuntimeState.mark_stopped()` then `Health.mark_stopped()`, so readiness
     stays 503 through the drain deadline and liveness stays 200 until listeners
-    stop. `Http.run` provides `Health.Memory`; `HttpExchange`, `HttpExchange.Shard`,
+    stop. `Http.run` needs `Health` and provides no internal `Health` layer
+    (Plan 02-24), so caller/generated `Health.Custom` is never shadowed;
+    `HttpExchange`, `HttpExchange.Shard`,
     `HttpWorkerHandler`, `Http.Memory`, `ListenerSet.Memory` and
     `RuntimeDrain.Live` require `kardio.Health`; existing HTTP test providers
     supply `Health.Memory`.
-  - `Http.run` provides `Health.Memory` inside its internal `provide` frame (no
-    extra caller `needs`); `runtime_start_server` declares `needs { Health }`
-    for the shard exchange/worker layers it provides.
+  - `Http.run` takes `Health` in `needs` with no internal provide (Plan 02-24);
+    the generated server resolves `[server] health_details_token` after
+    `Startup.configure` and provides `Health.Custom(HealthSettings { details_token })`
+    (resolved `None` = status-only) in the same provide that calls `Http.run`.
+    `runtime_start_server` declares `needs { Health }` for the shard
+    exchange/worker layers it provides.
 
 - **Phase 2 effective config and HTTP limits (Plan 02-13, HTTP-10).** `src/cli/project.blood`:
   - One shared effective-config resolver (`resolve_effective_config`/`parse_effective_config`/`load_effective_config`; `parse_prod_effective_config`/`load_prod_effective_config` force the merged `prod` profile for `check --deploy`) implements the documented rule: base tables plus the selected `[profiles.<profile>]` tables with nested overrides (deepest wins, untouched base keys retained). It parses `[server]` (`bind`, `tls`, `runtime` generated|custom, `workers` `"auto"`|N>0, `max_conns`, `max_in_flight`, `drain_ms`, `allowed_hosts`, `allowed_origins`, `trusted_proxy_cidrs`, optional `health_details_token`), all 19 `[server.limits]` keys, `[channels]` (`adapter`, `mode` basic|realtime), `[security]` (`cookie_secure`, optional `cookie_same_site`, `csp` nonce|off, `csrf` token_origin|off, optional `csrf_allow_same_site`, `crypto` live|memory, `secret_refs`, optional `trust_inbound_ids`/`trace_response_header`), `[app] name/profile/base_url`. Negative numbers, wrong types, `max_conns`/`max_in_flight` `0`, invalid `workers`, unknown `crypto`/`csp`/`csrf`/mode/runtime/`cookie_same_site` values fail `kardio::config::invalid`. Profiles are isolated: unselected profile tables never leak. `EffectiveConfig` exposes `zero_flags` (all `[server.limits]` keys set to explicit `0`) for Plan 02-18 deploy checks and helpers `effective_server_settings`/`effective_security_settings` for runtime/security wiring.
-  - Zero meaning is single-valued: `0` for any `[server.limits]` cap/timeout is explicit disabled/unbounded and is passed through literally to `pkg/http` (never replaced by a hidden default). Template defaults stay positive and safe: `max_head 8192`, `max_headers 32`, `max_body 1048576`, `max_chunked_wire 16384`, `idle_ms 60000`, `read_progress_ms 30000`, `write_ms 30000`, `linger_ms 2000`, `body_buffer_bytes 65536`, `body_spool_bytes 1048576`, `compress_max_ratio 100`, `ws_max_frame_bytes 1048576`, `ws_max_message_bytes 4194304`, `ws_max_queue_bytes 262144`, `sse_max_queue_bytes 262144`, `sse_heartbeat_ms 15000`, `h2_max_streams 256`, `h2_max_body 1048576`, `h2_max_buffered 8388608`.
+  - Zero meaning (Plan 02-28): `0` for any byte/count cap is explicit disabled/unbounded, translated at the mapping layer (`None` in `Option` policies, `std.u64.MAX` in plain-u64 `pkg/http` fields, `cap > 0` guards in upload/SSE/WS) — never passed literally into a literal-cap target and never replaced by a hidden default. Zero timeouts are rejected by name at effective-config parse (the deploy-only prod parse stays lenient so `check --deploy` flags them with patches), and spool requires a positive cap at both registration and dispatch. The 19-field disposition table above `zero_limit_flags` in `src/http/limits.blood` is the field-by-field contract. Template defaults stay positive and safe: `max_head 8192`, `max_headers 32`, `max_body 1048576`, `max_chunked_wire 16384`, `idle_ms 60000`, `read_progress_ms 30000`, `write_ms 30000`, `linger_ms 2000`, `body_buffer_bytes 65536`, `body_spool_bytes 1048576`, `compress_max_ratio 100`, `ws_max_frame_bytes 1048576`, `ws_max_message_bytes 4194304`, `ws_max_queue_bytes 262144`, `sse_max_queue_bytes 262144`, `sse_heartbeat_ms 15000`, `h2_max_streams 256`, `h2_max_body 1048576`, `h2_max_buffered 8388608`.
   - `src/cli/tls.blood` now consumes the shared resolver (legacy flatter `[profiles.prod] tls/bind` and nested `[profiles.prod.server]` overrides both work); warning codes/severity/copy/patch text and exit-0 normal-check behavior are unchanged.
   - `src/http/limits.blood` owns the `pkg/http` 0.0.24 mappings: `to_http_config`/`apply_server_limits` -> `http.Config` (all 8 connection fields), `to_server_config`/`to_offload_options` -> `http.ServerConfig`/`http.OffloadOptions`, `to_h2_config` -> `http.H2Config` (streams clamped to `u32.MAX`, body, buffered), `to_sse_config` -> `http.SseConfig` (`max_queue_bytes`, positive default `heartbeat_ms`, `write_timeout_ms = write_ms`), `to_sse_hub_config` -> bounded fixed hub caps (pending/conn 1024, topics 4096, topics/conn 64), `to_ws_limits` (`WsLimits` frame/message/queue), `slow_client_config` (idle/read-progress/write/linger), and `compression_limits` (`compress_max_ratio`, `max_body` output ceiling). `runtime.blood` `ServerSettings.limits: ServerLimits` and `http_config`/`offload_options`/`server_config` delegate to these helpers (no duplicate defaults); `HttpExchange.ShardConfigured(shard_id, limits)` registers routes using `merge_route_limits` + `route_policy_for`.
   - Bounded compression helpers use only `std.compress` + `http.decode_content`: `bounded_decode_content` enforces decoded bytes `<= input * compress_max_ratio` (when nonzero) and `<= max_output_bytes`, mapping bombs to `CompressError.RatioExceeded`/`OutputTooLarge` (413) and malformed/supported errors to `DecodeFailed` (400); `bounded_gzip_encode`/`bounded_deflate_encode`/`bounded_zstd_encode`/`bounded_encode_content` enforce the output cap. `negotiate_compression` picks a deterministic `zstd` > `gzip` > `deflate` preference honoring q-values/`q=0`/`identity` for compressible content `>= 1024` bytes and expects callers to emit `Vary: Accept-Encoding`. Design expectation (no fabricated throughput number): idle/read-progress/write timeouts bound stalled clients, ratio/output caps bound decompression work, and H2/SSE/WS caps bound queues.

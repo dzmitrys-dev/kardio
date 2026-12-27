@@ -418,9 +418,11 @@ limits post "/uploads" { body_plan = "worker"; max_body = 33554432 }
 ```
 
 Nested groups accumulate `limits` outer→inner, and a targeted `limits <verb> "<path>"` block wins
-for its route. For every numeric cap/timeout, `0` means explicitly disabled/unbounded (passed
-through untouched, never a hidden default); templates use positive safe defaults and
-`kardio check --deploy` rejects production zero/disabled security caps.
+for its route. For every numeric cap, `0` means explicitly disabled/unbounded, translated to
+each layer's unbounded representation at the mapping layer (never a hidden default); `0`
+timeouts are rejected by name at config load and a spool plan always requires a positive cap.
+Templates use positive safe defaults and `kardio check --deploy` rejects production
+zero/disabled security caps.
 
 Every app gets HTTP hardening defaults from `[server.limits]`: max header/request-line sizes, body
 caps with Buffer/Spool/Pipe/Worker plans and cleanup, idle/read-progress/write timeouts,
@@ -669,9 +671,10 @@ from `kardio.Debug`/ops APIs; `kardio.toml` `[admin]` and `app/admin/` configure
 - **Hardening limits.** `[server.limits]` supplies safe framework defaults (header/request-line
   caps, body caps and body-plan thresholds, timeouts, compression ratio, HTTP/2/WebSocket/SSE
   queue and frame caps) overridable per `[profiles.<profile>]` and per route/group `limits` blocks.
-  For every numeric cap/timeout `0` means explicitly disabled/unbounded, never a hidden default;
-  templates use positive safe defaults and `kardio check --deploy` rejects prod zero/disabled
-  security caps.
+  For every numeric cap `0` means explicitly disabled/unbounded (translated at the mapping
+  layer, never a hidden default; zero timeouts are rejected by name and spool always needs a
+  positive cap); templates use positive safe defaults and `kardio check --deploy` rejects prod
+  zero/disabled security caps.
 - **Assets.** Static delivery reads the versioned asset manifest `schemas/assets.schema.json` at
   `.kardio/assets.json` (logical path → fingerprinted URL, content hash, size, MIME, SRI, optional
   precompressed `br`/`gzip`/`zstd` variants). Phase 2 loads an embedded/provided manifest once and

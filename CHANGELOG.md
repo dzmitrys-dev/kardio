@@ -39,6 +39,24 @@ What changed for people who use Kardio. There is no release yet, and anything ca
   workspace.
 - The generated `app/generated/server.blood` entry builds with `blood build`, and `package.blood`
   names its real entry `app.generated.main` instead of `app.generated.server.main`.
+- Session revocation is no longer dropped: rotate-then-revoke kills both the old and current
+  session, a pending revoke still applies on 5xx/Abort responses, and a full cookie denylist
+  evicts deterministically instead of silently ignoring the denial.
+- SSE streams from different shards no longer activate or close each other's connections, and a
+  replacement stream keeps its own subscriptions.
+- WebSocket sends no longer lose bytes on partial writes or backpressure, and channel
+  `disconnect(state)` now runs exactly once with the final state even when `handle_event` fails.
+- `[server] health_details_token` now works in generated apps: a request with the configured
+  `X-Health-Token` header sees check details, wrong/missing tokens stay status-only.
+- Zero limits mean what the docs promised. Cap `0` is unbounded at every layer, never a literal
+  `0` cap. Zero timeouts are rejected by name at config load. Explicit buffer plans enforce
+  `body_buffer_bytes`, and spool always needs a positive cap.
+- Worker-spooled request bodies get process-unique temp filenames, so concurrent requests on
+  different shards cannot overwrite each other's spool files.
+- `kardio check` now rejects cross-kind duplicate routes (a `get` and a `channel`/`stream` on
+  the same path) before boot instead of failing at startup.
+- Grouped root routes work: `group "/api" { get "/" => index }` declares `/api`, and a literal
+  trailing slash (`/api/`) canonicalizes to the same route; `//` stays invalid.
 
 ### Not yet
 
