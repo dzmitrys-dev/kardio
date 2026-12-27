@@ -436,6 +436,75 @@ environment error envelope with exit `2`.
     `worker.overloads`; `RuntimeDrain.run_drain` emits `runtime`
     `drain_start`/`drain_stop` events with duration/outcome.
 
+- **Phase 2 health and readiness (Plan 02-12, HEALTH-01).** `src/http/health.blood`:
+  - `kardio.Health` is a shareable service (`default Health.Memory`;
+    `Health.Custom(HealthSettings)` for a startup-resolved
+    `[server] health_details_token`). State is layer-local
+    (`std.sync.Mutex<HealthState>`): `draining`, `serving` and a bounded
+    registry of `HEALTH_MAX_CHECKS = 64` named checks. Blood services cannot
+    store closures, so `register_check(name, timeout_ms, delay_ms, passing)`
+    accepts a typed descriptor: invalid names (empty, >64 bytes, characters
+    outside `[A-Za-z0-9_.:-]`) return `false`, an existing name deterministically
+    replaces in place (order kept), and entries beyond the cap return `false`.
+    `clear_checks`/`check_count` support deterministic tests.
+  - Deterministic per-check timeout: `timeout_ms = 0` selects
+    `HEALTH_DEFAULT_CHECK_TIMEOUT_MS = 1000`, capped at
+    `HEALTH_MAX_CHECK_TIMEOUT_MS = 30000`. `delay_ms > timeout_ms` is bounded
+    at the timeout deadline (status `timeout`, no hang) and advances the
+    injected clock by exactly `timeout_ms`; otherwise `delay_ms` advances the
+    clock and the check yields `pass`/`fail`. Evaluation uses
+    `std.sys.Clock.sleep`/`now` (`Clock.Test` advances virtual time instantly;
+    `Clock.Fixed` is a no-op; no wall-clock sleeps in tests). `std.tasks.with_timeout`
+    was checked in 0.0.24: it needs `std.tasks.Tasks` and native deterministic
+    forks run inline, so a timer task cannot preempt a sleeping check; the
+    explicit deadline bound plus injected clock is deterministic on both VM and
+    native engines.
+  - Readiness: `ready()`/`snapshot()` return false when draining or stopped;
+    otherwise every registered check is evaluated in registration order and any
+    fail/timeout makes readiness false. Unregistered dependencies never affect
+    readiness. While draining/stopped, checks are skipped (`skipped` status in
+    `snapshot().checks`) so probes answer fast. `live()` is true while serving
+    (no dependency evaluation) and false after `mark_stopped()`.
+    `set_draining`/`mark_stopped` are idempotent.
+  - Built-in routes: `builtin_route_specs()` exposes `GET /health/live`
+    (`health_live`, id `HEALTH_LIVE_ROUTE_ID = 4294967294`) and
+    `GET /health/ready` (`health_ready`, id `HEALTH_READY_ROUTE_ID = 4294967293`)
+    with `RouteSpec.builtin = true`; `health_route_reserved(method, path)` and
+    `is_builtin_health_route_id(id)` are exposed for Plan 02-17 `kardio check`/
+    introspection. `Exchange.routes` appends these after application specs with
+    an inline `Buffer { max_bytes: 0 }` policy (never worker-offloaded), so
+    readiness probes observe 503 during the pre-stop drain window and work
+    through `kardio.Http.Memory` with no sockets/ports. Duplicate user
+    declarations conflict at registration and are rejected earlier by
+    `kardio check` (Plan 02-17).
+  - Responses: `/health/live` is 200 `{"status":"ok"}` while serving, 503
+    `{"status":"unavailable"}` after stop; `/health/ready` is 200/503. Both are
+    `application/json`, include `Cache-Control: no-store` (readiness always;
+    live also safe), and are status-only by default. Details are added only
+    when `Health.Custom` has a valid `details_token` and the request header
+    `X-Health-Token` matches in constant time (`std.crypto.ct_eq` with bounded
+    untrusted input first); wrong/missing tokens return the status-only body
+    (no 403, so token existence is not leaked). Details list `{name,status}`
+    only (`pass`/`fail`/`timeout`/`skipped`) and never include the token,
+    errors, secrets or environment values. `health_details_token_for(reference,
+    resolved, env_lookup, file_lookup)` resolves `env:VAR`/`file:/path` or a
+    resolved value (literal references rejected; missing/invalid tokens fail
+    closed) and `health_token_valid`/`health_token_matches` are pure helpers.
+  - Drain wiring (D-21/D-22, T-02-53): `RuntimeDrain.begin_drain` and
+    `run_drain` call `Health.set_draining(true)` before admission stop and
+    `ListenerSet.shutdown_all` (`ServerHandle.shutdown`); `ListenerSet` records
+    whether `Health.is_draining()` was already true when listener shutdown
+    began (`health_observed_draining()`). `run_drain` ends with
+    `RuntimeState.mark_stopped()` then `Health.mark_stopped()`, so readiness
+    stays 503 through the drain deadline and liveness stays 200 until listeners
+    stop. `Http.run` provides `Health.Memory`; `HttpExchange`, `HttpExchange.Shard`,
+    `HttpWorkerHandler`, `Http.Memory`, `ListenerSet.Memory` and
+    `RuntimeDrain.Live` require `kardio.Health`; existing HTTP test providers
+    supply `Health.Memory`.
+  - `Http.run` provides `Health.Memory` inside its internal `provide` frame (no
+    extra caller `needs`); `runtime_start_server` declares `needs { Health }`
+    for the shard exchange/worker layers it provides.
+
 ## Verification
 
 ```sh

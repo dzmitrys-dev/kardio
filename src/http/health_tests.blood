@@ -443,6 +443,62 @@ test "http memory detailed diagnostics require configured token and leak no secr
     }
 }
 
+test "runtime begin_drain flips health readiness before shutdown and drain keeps it not-ready" {
+    provide {
+        HealthTestRoutes,
+        Crypto.Memory,
+        Security.Default,
+        Http.Memory,
+        Telemetry.None,
+        std.sys.Clock.Fixed,
+        Health.Memory,
+        RuntimeState.Memory,
+        ListenerSet.Memory,
+        DrainHooks.None,
+        RequestScopes.Memory,
+        HttpWorkerHandler,
+        WorkerBroker.Live(BrokerConfig { max_in_flight: 2u64, retry_after_secs: 1u64 }),
+        RuntimeDrain.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        assert Health.live()
+        assert Health.ready()
+        assert !RuntimeState.is_draining()
+        assert ListenerSet.shutdown_calls() == 0u64
+
+        assert RuntimeDrain.begin_drain()
+        assert Health.is_draining()
+        assert !Health.ready()
+        assert Health.live()
+        assert RuntimeState.is_draining()
+        assert ListenerSet.shutdown_calls() == 0u64
+        // Probes in the pre-stop drain window observe 503 ready / 200 live.
+        let ready_pre: TestResponse = Http.call("GET", "/health/ready", [], b"")
+        assert ready_pre.status == 503u16
+        assert TestResponse.header(ready_pre, "Cache-Control") == .Some("no-store")
+        assert TestResponse.body_text(ready_pre)? == "{\"status\":\"unavailable\"}"
+        let live_pre: TestResponse = Http.call("GET", "/health/live", [], b"")
+        assert live_pre.status == 200u16
+
+        assert !RuntimeDrain.begin_drain()
+        assert RuntimeDrain.run_drain(0u64) == 0u8
+        assert ListenerSet.health_observed_draining()
+        assert RuntimeState.is_stopped()
+        assert Health.is_draining()
+        assert !Health.ready()
+        assert !Health.live()
+        assert Http.call("GET", "/health/ready", [], b"").status == 503u16
+
+        // Repeated drain stays 503 and keeps stopped liveness false.
+        assert RuntimeDrain.run_drain(0u64) == 0u8
+        assert Health.is_draining()
+        assert !Health.ready()
+        assert !Health.live()
+        assert Http.call("GET", "/health/ready", [], b"").status == 503u16
+        assert Http.call("GET", "/health/live", [], b"").status == 503u16
+    }
+}
+
 test "health state is isolated per provide and concurrent probes are deterministic" {
     provide { Health.Memory, std.sys.Clock.Fixed } {
         assert Health.register_check("leaked", 100u64, 0u64, false)

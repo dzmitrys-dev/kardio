@@ -1228,6 +1228,7 @@ priv struct ListenerState {
     release_called: bool,
     shutdown_calls: u64,
     release_calls: u64,
+    health_observed_draining: bool,
 }
 
 priv fn new_listener_state() -> std.sync.Mutex<ListenerState> {
@@ -1237,6 +1238,7 @@ priv fn new_listener_state() -> std.sync.Mutex<ListenerState> {
         release_called: false,
         shutdown_calls: 0u64,
         release_calls: 0u64,
+        health_observed_draining: false,
     })
 }
 
@@ -1248,6 +1250,7 @@ priv fn listener_state_release(move state: std.sync.Mutex<ListenerState>) {
         release_called: _,
         shutdown_calls: _,
         release_calls: _,
+        health_observed_draining: _,
     } = move st
     for handle in move handles {
         handle.release()
@@ -1277,9 +1280,12 @@ pub shareable service ListenerSet {
     fn release_all() -> u64
     fn shutdown_calls() -> u64
     fn release_calls() -> u64
+    /// Whether `Health.is_draining()` was already true when `shutdown_all`
+    /// began stopping listeners (T-02-53 ordering proof for tests).
+    fn health_observed_draining() -> bool
 }
 
-pub layer ListenerSet.Memory: ListenerSet needs { RuntimeState, std.sys.Clock } {
+pub layer ListenerSet.Memory: ListenerSet needs { RuntimeState, Health, std.sys.Clock } {
     let state: std.sync.Mutex<ListenerState> = new_listener_state()
     defer listener_state_release(move state)
 
@@ -1290,12 +1296,14 @@ pub layer ListenerSet.Memory: ListenerSet needs { RuntimeState, std.sys.Clock } 
     }
 
     fn shutdown_all() -> u64 {
+        let health_draining: bool = Health.is_draining()
         state.with { mut s =>
             if s.shutdown_called {
                 return 0u64
             }
             s.shutdown_called = true
             s.shutdown_calls += 1u64
+            s.health_observed_draining = health_draining
             RuntimeState.mark_listeners_stopping()
             let n: u64 = s.handles.len()
             for handle in s.handles {
@@ -1376,6 +1384,10 @@ pub layer ListenerSet.Memory: ListenerSet needs { RuntimeState, std.sys.Clock } 
 
     fn release_calls() -> u64 {
         state.with { s => s.release_calls }
+    }
+
+    fn health_observed_draining() -> bool {
+        state.with { s => s.health_observed_draining }
     }
 }
 
@@ -1587,6 +1599,7 @@ pub shareable service RuntimeDrain {
 
 pub layer RuntimeDrain.Live: RuntimeDrain needs {
     RuntimeState,
+    Health,
     ListenerSet,
     WorkerBroker,
     RequestScopes,
@@ -1600,6 +1613,9 @@ pub layer RuntimeDrain.Live: RuntimeDrain needs {
         }
         let first: bool = RuntimeState.enter_draining()
         if first {
+            // Readiness flips before listeners stop accepting (D-21/D-22,
+            // T-02-53): Health draining is set before shutdown/admission stop.
+            Health.set_draining(true)
             WorkerBroker.stop_admission()
             DrainHooks.on_drain()
         }
@@ -1615,6 +1631,9 @@ pub layer RuntimeDrain.Live: RuntimeDrain needs {
             WorkerBroker.stop_admission()
             DrainHooks.on_drain()
         }
+        // Idempotent: even when `begin_drain` already ran (or a retry enters
+        // here), readiness is draining before `ServerHandle.shutdown`.
+        Health.set_draining(true)
         let _ = ListenerSet.shutdown_all()
         let start_ns: u64 = std.sys.Clock.now()
         Telemetry.emit(runtime_drain_event("drain_start", start_ns, 0u64, false))
@@ -1645,6 +1664,7 @@ pub layer RuntimeDrain.Live: RuntimeDrain needs {
         let _ = ListenerSet.wait_done(10_000_000u64)
         let _ = ListenerSet.release_all()
         RuntimeState.mark_stopped()
+        Health.mark_stopped()
         0u8
     }
 

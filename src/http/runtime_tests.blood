@@ -338,3 +338,82 @@ test "telemetry lifecycle builders expose deterministic request outcome fields" 
     assert rt_telemetry_field(drain_ev, "duration_ns") == .Some("250")
     assert rt_telemetry_field(drain_ev, "outcome") == .Some("completed")
 }
+
+// ---------------------------------------------------------------------------
+// Health readiness drain integration (Plan 02-12 Task 2; D-21/D-22).
+// ---------------------------------------------------------------------------
+
+priv layer RuntimeHealthRoutes: Routes {
+    fn route_specs() -> Vec<RouteSpec> {
+        let empty: Vec<RouteSpec> = []
+        empty
+    }
+
+    fn dispatch(route_id: u64, req: Request, _body: BodyState) -> HttpOutcome {
+        let _ = route_id
+        let _ = req
+        HttpOutcome.Reply(Response.problem(404u16, "not_found", "Not Found", "route not found"))
+    }
+}
+
+test "runtime drain flips health readiness before listener shutdown and rejects new work" {
+    provide {
+        RuntimeState.Memory,
+        Health.Memory,
+        ListenerSet.Memory,
+        DrainHooks.None,
+        RequestScopes.Memory,
+        HttpWorkerHandler,
+        RuntimeHealthRoutes,
+        Security.Default,
+        Telemetry.None,
+        Crypto.Memory,
+        WorkerBroker.Live(BrokerConfig { max_in_flight: 2u64, retry_after_secs: 1u64 }),
+        RuntimeDrain.Live,
+        Http.Memory,
+        std.sys.Clock.Fixed,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        assert Health.live()
+        assert Health.ready()
+        assert Http.call("GET", "/health/ready", [], b"").status == 200u16
+        assert Http.call("GET", "/health/live", [], b"").status == 200u16
+
+        let first: bool = RuntimeDrain.begin_drain()
+        assert first
+        assert Health.is_draining()
+        assert !Health.ready()
+        assert ListenerSet.shutdown_calls() == 0u64
+        assert WorkerBroker.is_draining()
+        assert !WorkerBroker.is_closed()
+
+        // Pre-stop drain window: health routes stay reachable and ready is 503.
+        let pre_ready: TestResponse = Http.call("GET", "/health/ready", [], b"")
+        assert pre_ready.status == 503u16
+        assert TestResponse.header(pre_ready, "Cache-Control") == .Some("no-store")
+        assert TestResponse.body_text(pre_ready)? == "{\"status\":\"unavailable\"}"
+        let pre_live: TestResponse = Http.call("GET", "/health/live", [], b"")
+        assert pre_live.status == 200u16
+
+        assert RuntimeDrain.run_drain(5u64) == 0u8
+        // Listener shutdown observed Health already draining (ordering proof).
+        assert ListenerSet.health_observed_draining()
+        assert ListenerSet.shutdown_calls() == 1u64
+        assert RuntimeState.is_stopped()
+        assert Health.is_draining()
+        assert !Health.ready()
+        assert !Health.live()
+        // No new/normal work after listener stop: broker closed, scopes empty.
+        assert WorkerBroker.is_closed()
+        assert WorkerBroker.is_draining()
+        assert RequestScopes.active_count() == 0u64
+        assert Http.call("GET", "/health/ready", [], b"").status == 503u16
+
+        // Repeated drain is idempotent and readiness stays 503.
+        assert RuntimeDrain.run_drain(5u64) == 0u8
+        assert ListenerSet.shutdown_calls() == 1u64
+        assert Health.is_draining()
+        assert !Health.ready()
+        assert Http.call("GET", "/health/ready", [], b"").status == 503u16
+    }
+}
