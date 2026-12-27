@@ -1186,3 +1186,96 @@ test "session boundary applies pending revoke on 5xx and abort outcomes directly
         SessionStore.close(check3)
     }
 }
+
+test "session cookie denylist full evicts earliest expiry deterministically" {
+    provide { SessionStore.Cookie, Crypto.Memory, Security.Custom(st_settings_off()), std.sys.Clock.Test } {
+        // Fill the denylist to the cap through real revocations, advancing
+        // the clock 1ns per denial so expiries stagger ascending.
+        let first_cookie: str = ""
+        let second_cookie: str = ""
+        let i: u64 = 0u64
+        while i < SESSION_COOKIE_MAX_DENIED {
+            let s: Session = SessionStore.open_cookie(Option.None)
+            assert Session.set(s, "k", "v")
+            let header: str = SessionStore.finish(s) ?? ""
+            let c: str = st_cookie_value_from_header(header) ?? ""
+            assert c.len() > 32u64
+            if i == 0u64 {
+                first_cookie = c.clone()
+            }
+            if i == 1u64 {
+                second_cookie = c.clone()
+            }
+            let r: Session = SessionStore.open_cookie(Option.Some(c))
+            assert SessionStore.is_loaded(r)
+            assert Session.revoke(r)
+            let clear: str = SessionStore.finish(r) ?? ""
+            assert clear.contains("Max-Age=0")
+            std.sys.Clock.Test.advance(std.time.nanos(1u64))
+            i += 1u64
+        }
+
+        // Revoking one more jti on a full denylist records the new denial
+        // (deterministic earliest-expiry eviction) instead of failing open.
+        let s2: Session = SessionStore.open_cookie(Option.None)
+        assert Session.set(s2, "k", "v")
+        let header2: str = SessionStore.finish(s2) ?? ""
+        let new_cookie: str = st_cookie_value_from_header(header2) ?? ""
+        assert new_cookie.len() > 32u64
+        let r2: Session = SessionStore.open_cookie(Option.Some(new_cookie.clone()))
+        assert SessionStore.is_loaded(r2)
+        assert Session.revoke(r2)
+        let clear2: str = SessionStore.finish(r2) ?? ""
+        assert clear2.contains("Max-Age=0")
+
+        let check_new: Session = SessionStore.open_cookie(Option.Some(new_cookie.clone()))
+        assert !SessionStore.is_loaded(check_new)
+        SessionStore.close(check_new)
+
+        // The evicted entry is the earliest expiring one (the first denial):
+        // its cookie is accepted again, newer denials still hold.
+        let check_first: Session = SessionStore.open_cookie(Option.Some(first_cookie.clone()))
+        assert SessionStore.is_loaded(check_first)
+        assert Session.get(check_first, "k") == Option.Some("v")
+        SessionStore.close(check_first)
+
+        let check_second: Session = SessionStore.open_cookie(Option.Some(second_cookie.clone()))
+        assert !SessionStore.is_loaded(check_second)
+        SessionStore.close(check_second)
+    }
+}
+
+test "session cookie deny on full denylist evicts smallest expiry and duplicate raises expiry" {
+    let state: std.sync.Mutex<CookieStoreState> = new_cookie_store_state()
+    let i: u64 = 0u64
+    while i < SESSION_COOKIE_MAX_DENIED {
+        let jti: str = "jti_"
+        std.text.push_u64(mut jti, i)
+        // Descending expiries: the earliest expiry is the last inserted.
+        assert cookie_deny(state, jti, 200000u64 - i, 1000u64)
+        i += 1u64
+    }
+    let full_len: u64 = state.with { s => s.denied.len() }
+    assert full_len == SESSION_COOKIE_MAX_DENIED
+
+    // Re-denying an already-denied jti on a full list raises its expiry
+    // and still returns true without changing the length.
+    assert cookie_deny(state, "jti_0", 400000u64, 1000u64)
+    let dup_len: u64 = state.with { s => s.denied.len() }
+    assert dup_len == SESSION_COOKIE_MAX_DENIED
+
+    // A new denial on the full list evicts the smallest expires_ns
+    // (jti_1023, not the first inserted) and is recorded.
+    assert cookie_deny(state, "jti_new", 500000u64, 1000u64)
+    let after_len: u64 = state.with { s => s.denied.len() }
+    assert after_len == SESSION_COOKIE_MAX_DENIED
+    let new_denied: bool = state.with { s => cookie_is_denied(s.denied, "jti_new") }
+    assert new_denied
+    let first_denied: bool = state.with { s => cookie_is_denied(s.denied, "jti_0") }
+    assert first_denied
+    let evicted_denied: bool = state.with { s => cookie_is_denied(s.denied, "jti_1023") }
+    assert !evicted_denied
+
+    let final_state: CookieStoreState = std.sync.Mutex.into_inner(move state)
+    let CookieStoreState { next_handle: _, drafts: _, denied: _, epochs: _ } = move final_state
+}
