@@ -927,6 +927,22 @@ priv fn eff_read_u64(val: Option<toml.Value>, key: str, fallback: u64) -> u64 fa
     }
 }
 
+/// Reads a timeout limit. Explicit `0` is rejected by name when
+/// `require_positive` (pkg/http timeouts have no disabled representation, so
+/// literal 0 would be an instant timeout); absent keys keep the positive
+/// fallback. The deploy-only prod parse passes `false` so `check --deploy`
+/// can flag zero timeouts as weakened limits with a patch instead.
+priv fn eff_read_timeout(val: Option<toml.Value>, key: str, fallback: u64, require_positive: bool) -> u64 fails { CliError } {
+    let v: u64 = eff_read_u64(val, key, fallback)?
+    if require_positive && v == 0u64 {
+        let m = "`"
+        m.push(key)
+        m.push("` must be positive (0 timeout is not a supported disabled representation; omit the key for the default)")
+        fail eff_invalid(m)
+    }
+    v
+}
+
 priv fn eff_read_str_list(val: Option<toml.Value>, key: str, fallback: Vec<str>) -> Vec<str> fails { CliError } {
     match val {
         .None => fallback.clone(),
@@ -1010,6 +1026,7 @@ priv fn eff_read_limits(
     prof_server_limits: Option<toml.Value>,
     prof_root_limits: Option<toml.Value>,
     base_limits: Option<toml.Value>,
+    allow_zero_timeouts: bool,
 ) -> kardio.ServerLimits fails { CliError } {
     let d: kardio.ServerLimits = kardio.ServerLimits {}
     kardio.ServerLimits {
@@ -1017,10 +1034,10 @@ priv fn eff_read_limits(
         max_headers: eff_read_u64(eff_limits_get(prof_server_limits, prof_root_limits, base_limits, "max_headers"), "max_headers", d.max_headers)?,
         max_body: eff_read_u64(eff_limits_get(prof_server_limits, prof_root_limits, base_limits, "max_body"), "max_body", d.max_body)?,
         max_chunked_wire: eff_read_u64(eff_limits_get(prof_server_limits, prof_root_limits, base_limits, "max_chunked_wire"), "max_chunked_wire", d.max_chunked_wire)?,
-        idle_ms: eff_read_u64(eff_limits_get(prof_server_limits, prof_root_limits, base_limits, "idle_ms"), "idle_ms", d.idle_ms)?,
-        read_progress_ms: eff_read_u64(eff_limits_get(prof_server_limits, prof_root_limits, base_limits, "read_progress_ms"), "read_progress_ms", d.read_progress_ms)?,
-        write_ms: eff_read_u64(eff_limits_get(prof_server_limits, prof_root_limits, base_limits, "write_ms"), "write_ms", d.write_ms)?,
-        linger_ms: eff_read_u64(eff_limits_get(prof_server_limits, prof_root_limits, base_limits, "linger_ms"), "linger_ms", d.linger_ms)?,
+        idle_ms: eff_read_timeout(eff_limits_get(prof_server_limits, prof_root_limits, base_limits, "idle_ms"), "idle_ms", d.idle_ms, !allow_zero_timeouts)?,
+        read_progress_ms: eff_read_timeout(eff_limits_get(prof_server_limits, prof_root_limits, base_limits, "read_progress_ms"), "read_progress_ms", d.read_progress_ms, !allow_zero_timeouts)?,
+        write_ms: eff_read_timeout(eff_limits_get(prof_server_limits, prof_root_limits, base_limits, "write_ms"), "write_ms", d.write_ms, !allow_zero_timeouts)?,
+        linger_ms: eff_read_timeout(eff_limits_get(prof_server_limits, prof_root_limits, base_limits, "linger_ms"), "linger_ms", d.linger_ms, !allow_zero_timeouts)?,
         body_buffer_bytes: eff_read_u64(eff_limits_get(prof_server_limits, prof_root_limits, base_limits, "body_buffer_bytes"), "body_buffer_bytes", d.body_buffer_bytes)?,
         body_spool_bytes: eff_read_u64(eff_limits_get(prof_server_limits, prof_root_limits, base_limits, "body_spool_bytes"), "body_spool_bytes", d.body_spool_bytes)?,
         compress_max_ratio: eff_read_u64(eff_limits_get(prof_server_limits, prof_root_limits, base_limits, "compress_max_ratio"), "compress_max_ratio", d.compress_max_ratio)?,
@@ -1038,8 +1055,13 @@ priv fn eff_read_limits(
 /// Resolves the effective config from an already-parsed `kardio.toml` tree.
 /// `profile_override` (for example `Some("prod")` in `check --deploy`) wins
 /// over `[app] profile`. Only the selected profile's tables are merged; other
-/// profiles (`dev`/`test`/`prod`) stay isolated.
+/// profiles (`dev`/`test`/`prod`) stay isolated. Explicit zero timeouts are
+/// rejected by name.
 pub fn resolve_effective_config(parsed: toml.Value, profile_override: Option<str>) -> EffectiveConfig fails { CliError } {
+    resolve_effective_config_mode(parsed, profile_override, false)?
+}
+
+priv fn resolve_effective_config_mode(parsed: toml.Value, profile_override: Option<str>, allow_zero_timeouts: bool) -> EffectiveConfig fails { CliError } {
     let app_table: Option<toml.Value> = parsed.get_table("app")
     let base_server: Option<toml.Value> = parsed.get_table("server")
     let base_limits: Option<toml.Value> = eff_get(base_server, "limits")
@@ -1120,7 +1142,7 @@ pub fn resolve_effective_config(parsed: toml.Value, profile_override: Option<str
     )?
     let health_details_token: Option<str> = eff_read_token(eff_pick3(profile_server, profile_root, base_server, "health_details_token"))?
 
-    let limits: kardio.ServerLimits = eff_read_limits(profile_server_limits, profile_root_limits, base_limits)?
+    let limits: kardio.ServerLimits = eff_read_limits(profile_server_limits, profile_root_limits, base_limits, allow_zero_timeouts)?
     let zero_flags: Vec<str> = kardio.zero_limit_flags(limits)
 
     let channels_adapter: str = eff_read_str(
@@ -1241,18 +1263,26 @@ pub fn resolve_effective_config(parsed: toml.Value, profile_override: Option<str
 /// Parses `kardio.toml` text and resolves the effective config for the
 /// selected profile (`profile_override` wins over `[app] profile`).
 pub fn parse_effective_config(text: str, profile_override: Option<str>) -> EffectiveConfig fails { CliError } {
+    parse_effective_config_mode(text, profile_override, false)?
+}
+
+priv fn parse_effective_config_mode(text: str, profile_override: Option<str>, allow_zero_timeouts: bool) -> EffectiveConfig fails { CliError } {
     let parsed: toml.Value = try {
         toml.parse(text)?
     } catch {
         toml.Error { .. } => fail eff_invalid("kardio.toml is not valid TOML"),
     }
-    resolve_effective_config(parsed, profile_override)?
+    resolve_effective_config_mode(parsed, profile_override, allow_zero_timeouts)?
 }
 
 /// Loads `kardio.toml` under `root` and resolves the effective config for the
 /// selected profile. Missing or malformed files fail with the stable config
 /// codes (exit 2).
 pub fn load_effective_config(root: str, profile_override: Option<str>) -> EffectiveConfig needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+    load_effective_config_mode(root, profile_override, false)?
+}
+
+priv fn load_effective_config_mode(root: str, profile_override: Option<str>, allow_zero_timeouts: bool) -> EffectiveConfig needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
     let config_path: str = std.path.join(root, "kardio.toml")
     if !std.sys.Fs.exists(config_path)? {
         fail config_missing_error()
@@ -1263,17 +1293,20 @@ pub fn load_effective_config(root: str, profile_override: Option<str>) -> Effect
         std.Malformed { .. } => fail eff_invalid("kardio.toml is not valid UTF-8"),
         _ => ?,
     }
-    parse_effective_config(text, profile_override)?
+    parse_effective_config_mode(text, profile_override, allow_zero_timeouts)?
 }
 
 /// `check --deploy` helper: parse text and force the merged `prod` profile.
+/// Zero timeouts stay permitted here (unlike the strict effective parse) so
+/// deploy checks flag them as weakened limits with patches via `zero_flags`
+/// instead of failing before diagnostics can fire.
 pub fn parse_prod_effective_config(text: str) -> EffectiveConfig fails { CliError } {
-    parse_effective_config(text, Option.Some("prod"))?
+    parse_effective_config_mode(text, Option.Some("prod"), true)?
 }
 
 /// `check --deploy` helper: load `kardio.toml` and force the merged `prod` profile.
 pub fn load_prod_effective_config(root: str) -> EffectiveConfig needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
-    load_effective_config(root, Option.Some("prod"))?
+    load_effective_config_mode(root, Option.Some("prod"), true)?
 }
 
 /// Location of an effective-config key inside `kardio.toml`: the winning
