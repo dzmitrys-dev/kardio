@@ -522,3 +522,329 @@ test "phase2 normal check validates secret refs syntax without echoing literals"
         // temp dir cleaned by the deferred close above
     }
 }
+
+priv fn p2_e2e_project(tpath: str) -> str needs { std.sys.Fs } fails { CliError, std.sys.IoError, std.Malformed } {
+    let root = p2_base_project(tpath, true)?
+    p2_write(root, "app/middleware/audit.blood", "namespace app.middleware.audit\n\npub fn run(req: kardio.Request, next: kardio.Next) -> kardio.HttpOutcome\n    needs { std.sys.Clock }\n    fails { kardio.ValidationError }\n{\n    next.run(req)\n}\n")?
+    p2_write(root, "app/actions/create_order.blood", "namespace app.actions\n\npub fn create_order(body: kardio.Json<app.Item>) -> kardio.Created<app.Item>\n    needs { app.Items, kardio.Db, std.sys.Clock }\n    fails { kardio.ValidationError }\n{\n    kardio.Created { value: body.value }\n}\n")?
+    p2_write(root, "app/actions/get_order.blood", "namespace app.actions\n\npub fn get_order(id: u64) -> app.Item\n    needs { app.Items }\n    fails { kardio.NotFound }\n{\n    app.Item { id: id }\n}\n")?
+    p2_write(root, "app/actions/order_page.blood", "namespace app.actions\n\npub fn order_page(id: u64) -> kardio.Html\n    needs { app.Items }\n    fails { kardio.NotFound }\n{\n    let _ = id\n    kardio.Html { body: \"<h1>Order</h1>\" }\n}\n")?
+    p2_append(root, "app/routes.blood", "group \"/shop\" {\n    limits { max_body = 8192; body_plan = \"buffer\" }\n    group \"/v1\" {\n        middleware \"auth\" {\n            middleware \"audit\" {\n                post \"/orders\" => create_order\n                get \"/orders/:id\" => get_order\n                get \"/orders/:id/page\" => order_page\n            }\n        }\n    }\n}\n")?
+    root
+}
+
+priv fn p2_diag_before(a: Diagnostic, b: Diagnostic) -> bool {
+    if a.file != b.file {
+        return a.file < b.file
+    }
+    if a.line != b.line {
+        return a.line < b.line
+    }
+    if a.column != b.column {
+        return a.column < b.column
+    }
+    a.code <= b.code
+}
+
+test "phase2 end-to-end fixture passes checks and introspection metadata" {
+    provide { ToolRunner.Fake, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-phase2")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = p2_e2e_project(t.path())?
+        let cfg = load_config(root)?
+        let own = own_checks(root, cfg)?
+        assert own.is_empty()
+        p2_queue_blood_ok(root)
+        let checked = run_check(root, cfg, .None)?
+        assert checked.ok
+        assert checked.schema_version == "1"
+        assert checked.summary.errors == 0u64
+        assert checked.summary.warnings == 0u64
+        assert checked.diagnostics.is_empty()
+
+        let graph = analyze_project(root, cfg)?
+        let i: u64 = 1u64
+        while i < graph.routes.len() {
+            let prev = graph.routes.get_cloned(i - 1u64) ?? RouteInfo {
+                method: "", path: "", handler: "", file: "", input_type: .None, output_type: .None,
+                needs: [], fails: [], tables: [], jobs: [], middleware: [],
+                limits: empty_limit_overrides(), error_mappings: kardio.fails_mapping_new(),
+            }
+            let cur = graph.routes.get_cloned(i) ?? prev.clone()
+            if prev.path == cur.path {
+                if prev.method == cur.method {
+                    assert prev.handler <= cur.handler
+                } else {
+                    assert prev.method < cur.method
+                }
+            } else {
+                assert prev.path < cur.path
+            }
+            i += 1u64
+        }
+        let create_ok = false
+        let page_ok = false
+        let live_ok = false
+        let ready_ok = false
+        for r in graph.routes.clone() {
+            if r.path == "/shop/v1/orders" && r.method == "POST" {
+                assert r.handler == "create_order"
+                assert r.file == "app/routes.blood"
+                assert !r.builtin
+                assert r.route_kind == "reply"
+                assert r.input_type == .Some("kardio.Json<app.Item>")
+                assert r.output_type == .Some("kardio.Created<app.Item>")
+                assert r.needs == ["app.Items", "kardio.Db", "std.sys.Clock"]
+                assert r.fails == ["kardio.ValidationError"]
+                assert r.middleware == ["auth", "audit"]
+                assert r.limits.max_body == .Some(8192)
+                assert r.limits.body_plan == .Some("buffer")
+                create_ok = true
+            }
+            if r.path == "/shop/v1/orders/:id/page" {
+                assert r.handler == "order_page"
+                assert r.output_type == .Some("kardio.Html")
+                assert r.middleware == ["auth", "audit"]
+                page_ok = true
+            }
+            if r.path == "/health/live" {
+                assert r.builtin
+                assert r.route_kind == "reply"
+                assert r.method == "GET"
+                assert r.handler == "health_live"
+                assert r.file == "kardio"
+                live_ok = true
+            }
+            if r.path == "/health/ready" {
+                assert r.builtin
+                assert r.route_kind == "reply"
+                assert r.handler == "health_ready"
+                assert r.file == "kardio"
+                ready_ok = true
+            }
+        }
+        assert create_ok
+        assert page_ok
+        assert live_ok
+        assert ready_ok
+        assert graph.channels.len() == 1u64
+        let ch = graph.channels.get_cloned(0) ?? ChannelInfo {
+            path: "", handler: "", file: "", event_type: .None, needs: [], fails: [],
+            middleware: [], limits: empty_limit_overrides(), error_mappings: kardio.fails_mapping_new(),
+        }
+        assert ch.path == "/rooms/:room_id"
+        assert ch.route_kind == "upgrade"
+        assert ch.state_type == .Some("app.channels.room.State")
+        assert ch.client_event_type == .Some("app.channels.room.ClientEvent")
+        assert ch.server_event_type == .Some("app.channels.room.ServerEvent")
+        assert ch.needs == ["kardio.Hub"]
+        assert ch.fails == ["kardio.HubError"]
+        assert graph.streams.len() == 1u64
+        let st = graph.streams.get_cloned(0) ?? StreamInfo {
+            path: "", handler: "", file: "", event_type: .None, needs: [], fails: [],
+            middleware: [], limits: empty_limit_overrides(), error_mappings: kardio.fails_mapping_new(),
+        }
+        assert st.path == "/api/items/:id/events"
+        assert st.route_kind == "sse"
+        assert st.middleware == ["auth"]
+        assert st.needs == ["kardio.Hub"]
+        assert st.fails == ["kardio.NotFound"]
+        assert graph.topics.len() == 2u64
+        assert graph.topics[0].constructor == "api_items_id_events_topic"
+        assert graph.topics[0].kind == "stream"
+        assert graph.topics[1].constructor == "rooms_room_id_topic"
+        assert graph.topics[1].kind == "channel"
+
+        let rr = build_routes_result(analyze_project(root, load_config(root)?)?)
+        assert rr.schema_version == "1"
+        assert rr.command == "routes"
+        assert rr.ok
+        assert rr.app.mode == "fullstack"
+        let rrenc = std.json.encode(rr.clone())
+        assert rrenc == std.json.encode(build_routes_result(analyze_project(root, load_config(root)?)?))
+        assert rrenc.contains("\"builtin\":true")
+        assert rrenc.contains("\"path\":\"/health/live\"")
+        assert rrenc.contains("\"route_kind\":\"reply\"")
+        assert rrenc.contains("\"state_type\":\"app.channels.room.State\"")
+        assert rrenc.contains("\"topic\":\"rooms_room_id_topic\"")
+        assert rrenc.contains("\"body_plan\":\"buffer\"")
+        let route_create_seen = false
+        for r in rr.routes.clone() {
+            if r.handler == "create_order" {
+                assert r.builtin == false
+                assert r.route_kind == "reply"
+                assert r.middleware == ["auth", "audit"]
+                assert r.limits.max_body == .Some(8192)
+                route_create_seen = true
+            }
+        }
+        assert route_create_seen
+        assert rr.channels.len() == 1u64
+        assert rr.channels[0].state_type == .Some("app.channels.room.State")
+        assert rr.streams[0].topic == .Some("api_items_id_events_topic")
+
+        let mr = build_map_result(analyze_project(root, load_config(root)?)?)
+        assert mr.schema_version == "1"
+        assert mr.command == "map"
+        assert mr.app.mode == "fullstack"
+        assert mr.summary.routes == mr.routes.len()
+        let mencode = std.json.encode(mr.clone())
+        assert mencode == std.json.encode(build_map_result(analyze_project(root, load_config(root)?)?))
+        assert !mencode.contains("\"builtin\"")
+        assert !mencode.contains("\"route_kind\"")
+        assert !mencode.contains("\"limits\"")
+        assert mencode.contains("\"path\":\"/health/live\"")
+        assert mencode.contains("\"handler\":\"health_live\"")
+        assert mr.channels.len() == 1u64
+        let channel_json = std.json.encode(mr.channels[0].clone())
+        assert !channel_json.contains("middleware")
+        let n: u64 = 1u64
+        while n < mr.graph.nodes.len() {
+            assert mr.graph.nodes[n - 1u64].id < mr.graph.nodes[n].id
+            n += 1u64
+        }
+
+        p2_write(root, "SKILLS.md", "CUSTOM PREFACE\n\n<!-- BEGIN GENERATED: routes -->\nOLD\n<!-- END GENERATED: routes -->\n\nCUSTOM TAIL\n")?
+        let cfg2 = load_config(root)?
+        let drift = run_sync(root, cfg2, analyze_project(root, cfg2)?, true)?
+        assert !drift.ok
+        assert !drift.updated
+        assert drift.message == .Some("SKILLS.md is out of date")
+        let synced = run_sync(root, cfg2, analyze_project(root, cfg2)?, false)?
+        assert synced.ok
+        assert synced.updated
+        let text = p2_read(root, "SKILLS.md")?
+        assert text.starts_with("CUSTOM PREFACE\n\n<!-- BEGIN GENERATED: routes -->\n")
+        assert text.contains("\nCUSTOM TAIL\n")
+        assert text.contains("GET /health/live -> health_live (builtin)")
+        assert text.contains("GET /health/ready -> health_ready (builtin)")
+        assert text.contains("CHANNEL /rooms/:room_id -> room (app/channels/room.blood, upgrade, topic: rooms_room_id_topic)")
+        assert text.contains("STREAM /api/items/:id/events -> item_events (sse, topic: api_items_id_events_topic)")
+        let clean_check = run_sync(root, cfg2, analyze_project(root, cfg2)?, true)?
+        assert clean_check.ok
+        assert !clean_check.updated
+        let before = p2_read(root, "SKILLS.md")?
+        p2_append(root, "app/routes.blood", "get \"/extra\" => list_items\n")?
+        let drift2 = run_sync(root, cfg2, analyze_project(root, cfg2)?, true)?
+        assert !drift2.ok
+        assert drift2.updated == false
+        assert p2_read(root, "SKILLS.md")? == before
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "phase2 end-to-end violations yield stable diagnostics and recheck patches" {
+    provide { ToolRunner.Fake, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-phase2")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = p2_e2e_project(t.path())?
+        p2_write(root, "app/actions/create_order.blood", "namespace app.actions\n\npub fn create_order(body: kardio.Json<app.Item>) -> kardio.Created<app.Item>\n    needs { app.Items, app.PlainUnsafe, std.sys.Env, sql.Db }\n    fails { kardio.ValidationError }\n{\n    kardio.Created { value: body.value }\n}\n")?
+        p2_write(root, "app/actions/list_items.blood", "namespace app.actions\n\npub fn list_items() -> str\n    needs { kardio.Db, std.sys.Clock }\n    fails { kardio.NotFound }\n{\n    let _ = kardio.topic_from_key(\"unknown/topic\")\n    \"items\"\n}\n")?
+        p2_write(root, "app/actions/legacy_handler.blood", "namespace app.actions\n\npub fn legacy_handler() -> str {\n    \"legacy\"\n}\n")?
+        p2_append(root, "app/routes.blood", "get \"/health/live\" => list_items\nlimits { max_body = -5 }\nmiddleware \"ghost\" {\n    get \"/ghost\" => list_items\n}\n@kardio.get(\"/legacy\")\nfn legacy_handler() -> str\n")?
+        p2_queue_blood_ok(root)
+        let cfg = load_config(root)?
+        let checked = run_check(root, cfg, .None)?
+        assert !checked.ok
+        let exit_status: u8 = if checked.ok { 0u8 } else { 1u8 }
+        assert exit_status == 1u8
+        assert checked.schema_version == "1"
+        assert p2_count(checked.diagnostics, CODE_ROUTE_HEALTH_RESERVED) >= 1u64
+        assert p2_count(checked.diagnostics, CODE_ROUTE_INVALID_LIMITS) >= 1u64
+        assert p2_count(checked.diagnostics, CODE_ROUTE_LEGACY_SIGNATURE) >= 1u64
+        assert p2_count(checked.diagnostics, CODE_MIDDLEWARE_MISSING) >= 1u64
+        assert p2_count(checked.diagnostics, CODE_HUB_UNKNOWN_TOPIC) >= 1u64
+        assert p2_count(checked.diagnostics, CODE_NEEDS_NOT_SHAREABLE) == 3u64
+        let health = p2_find(checked.diagnostics, CODE_ROUTE_HEALTH_RESERVED)
+        assert health.severity == .Error
+        assert p2_contract(health).kind == .Route
+        assert health.hint.is_some()
+        assert health.patch.is_some()
+        let limit_diag = p2_find(checked.diagnostics, CODE_ROUTE_INVALID_LIMITS)
+        assert limit_diag.severity == .Error
+        assert p2_contract(limit_diag).kind == .Route
+        assert limit_diag.hint.is_some()
+        let legacy = p2_find(checked.diagnostics, CODE_ROUTE_LEGACY_SIGNATURE)
+        assert legacy.severity == .Error
+        assert p2_contract(legacy).kind == .Route
+        assert legacy.hint.is_some()
+        assert legacy.patch.is_some()
+        let mw_missing = p2_find(checked.diagnostics, CODE_MIDDLEWARE_MISSING)
+        assert mw_missing.severity == .Error
+        assert p2_contract(mw_missing).kind == .Route
+        assert mw_missing.hint.is_some()
+        let topic_diag = p2_find(checked.diagnostics, CODE_HUB_UNKNOWN_TOPIC)
+        assert topic_diag.severity == .Error
+        assert p2_contract(topic_diag).kind == .Hub
+        assert topic_diag.hint.is_some()
+        assert topic_diag.patch.is_none()
+        let sql_diag = p2_find_message(checked.diagnostics, CODE_NEEDS_NOT_SHAREABLE, "sql.Db")
+        assert sql_diag.severity == .Error
+        let sql_contract = p2_contract(sql_diag)
+        assert sql_contract.kind == .Needs
+        assert sql_contract.unexpected == ["sql.Db"]
+        assert sql_diag.hint.is_some()
+        let sql_patch = match sql_diag.patch.clone() {
+            .Some(p) => p.diff.clone(),
+            .None => "",
+        }
+        assert sql_patch != ""
+        let create_text = p2_read(root, "app/actions/create_order.blood")?
+        let create_patched = p2_apply(create_text, sql_patch)
+        assert create_patched.contains("kardio.Db")
+        assert !create_patched.contains("sql.Db")
+        let i: u64 = 1u64
+        while i < checked.diagnostics.len() {
+            let prev = checked.diagnostics.get_cloned(i - 1u64) ?? p2_dummy_diag()
+            let cur = checked.diagnostics.get_cloned(i) ?? p2_dummy_diag()
+            assert p2_diag_before(prev, cur)
+            i += 1u64
+        }
+        let routes_text = p2_read(root, "app/routes.blood")?
+        let legacy_patch = match legacy.patch.clone() {
+            .Some(p) => p.diff.clone(),
+            .None => "",
+        }
+        let routes_patched = p2_apply(routes_text, legacy_patch)
+        assert routes_patched.contains("get \"/legacy\" => legacy_handler")
+        assert !routes_patched.contains("@kardio.get(\"/legacy\")")
+        p2_write(root, "app/routes.blood", routes_patched)?
+        p2_queue_blood_ok(root)
+        let after = run_check(root, cfg, .None)?
+        assert p2_count(after.diagnostics, CODE_ROUTE_LEGACY_SIGNATURE) == 0
+        assert !after.ok
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "phase2 legacy declaration patch applies and rechecks clean" {
+    provide { ToolRunner.Fake, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-phase2")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = p2_e2e_project(t.path())?
+        p2_write(root, "app/actions/legacy_handler.blood", "namespace app.actions\n\npub fn legacy_handler() -> str {\n    \"legacy\"\n}\n")?
+        p2_append(root, "app/routes.blood", "@kardio.get(\"/legacy\")\nfn legacy_handler() -> str\n")?
+        p2_queue_blood_ok(root)
+        let cfg = load_config(root)?
+        let first = run_check(root, cfg, .None)?
+        assert !first.ok
+        let legacy = p2_find(first.diagnostics, CODE_ROUTE_LEGACY_SIGNATURE)
+        assert legacy.code == CODE_ROUTE_LEGACY_SIGNATURE
+        assert legacy.severity == .Error
+        assert p2_contract(legacy).kind == .Route
+        let diff = match legacy.patch.clone() {
+            .Some(p) => p.diff.clone(),
+            .None => "",
+        }
+        let original = p2_read(root, "app/routes.blood")?
+        let applied = p2_apply(original, diff)
+        assert applied.contains("get \"/legacy\" => legacy_handler")
+        p2_write(root, "app/routes.blood", applied)?
+        p2_queue_blood_ok(root)
+        let second = run_check(root, cfg, .None)?
+        assert second.ok
+        assert second.diagnostics.is_empty()
+        assert p2_count(second.diagnostics, CODE_ROUTE_LEGACY_SIGNATURE) == 0
+        // temp dir cleaned by the deferred close above
+    }
+}

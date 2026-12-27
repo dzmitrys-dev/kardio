@@ -169,8 +169,10 @@ environment error envelope with exit `2`.
   legacy-signature, health-route and security-route issues; `hub` for channel, realtime and topic
   issues; `needs` for shareable-service/worker-reachable issues; `tls` for TLS and deploy security;
   `mode` for layout/mode artifacts. No new required fields and no unlisted fields are added. The
-  new `kardio routes --json` `builtin: true` marker is a documented CLI shape field only, not a
-  `map.schema.json` change. If an implementation later finds a new field unavoidable, bump **both**
+  `kardio routes --json` fields `builtin`, `route_kind`, route `limits`, channel lifecycle types
+  (`state_type`/`client_event_type`/`server_event_type`) and `topic` are documented CLI-shape
+  fields only, not a `map.schema.json` change (`map --json` remains strict and excludes them).
+  If an implementation later finds a new field unavoidable, bump **both**
   schemas to `"schema_version": "2"`, update mirror tests and docs in the same commit.
   `schemas/assets.schema.json` is a separate, new version-1 contract (draft 2020-12) for the
   static asset manifest at `.kardio/assets.json`: logical asset path to a strict entry
@@ -293,8 +295,10 @@ environment error envelope with exit `2`.
     `kardio.problem_for_fail`/canonical negotiation with sanitized output
     (`middleware_fail_outcome`/`middleware_unexpected_outcome`). Middleware
     signatures are resolved from `app/middleware/<name>.blood` by
-    `resolve_middleware_sigs` (missing/invalid modules are reported by checks,
-    Plan 02-17; lowering falls back to a direct call).
+    `resolve_middleware_sigs` (missing/invalid modules and misplaced
+    `middleware` blocks are reported by `kardio check` as
+    `kardio::middleware::missing` / `kardio::middleware::invalid_contract`;
+    lowering falls back to a direct call).
   - Built-in pipeline order is fixed and shared: `request_id` ->
     `host_origin_proxy` -> `security_headers` -> `session_csrf` -> `rate_limit`
     -> `user_middleware` -> `handler` (after-steps unwind in reverse as the
@@ -470,13 +474,15 @@ environment error envelope with exit `2`.
     (`health_live`, id `HEALTH_LIVE_ROUTE_ID = 4294967294`) and
     `GET /health/ready` (`health_ready`, id `HEALTH_READY_ROUTE_ID = 4294967293`)
     with `RouteSpec.builtin = true`; `health_route_reserved(method, path)` and
-    `is_builtin_health_route_id(id)` are exposed for Plan 02-17 `kardio check`/
+    `is_builtin_health_route_id(id)` drive Plan 02-17 `kardio check` and
     introspection. `Exchange.routes` appends these after application specs with
     an inline `Buffer { max_bytes: 0 }` policy (never worker-offloaded), so
     readiness probes observe 503 during the pre-stop drain window and work
     through `kardio.Http.Memory` with no sockets/ports. Duplicate user
     declarations conflict at registration and are rejected earlier by
-    `kardio check` (Plan 02-17).
+    `kardio check` with `kardio::route::health_reserved` (verified line-removal
+    patch); `kardio routes --json`, `map --json` and `sync` include built-in
+    entries (`kardio routes --json` marks `builtin: true`).
   - Responses: `/health/live` is 200 `{"status":"ok"}` while serving, 503
     `{"status":"unavailable"}` after stop; `/health/ready` is 200/503. Both are
     `application/json`, include `Cache-Control: no-store` (readiness always;
@@ -724,3 +730,87 @@ All three must pass before a commit.
   the handshake stays on the reactor Exchange. `tls = "direct-dev"` handshakes are
   explicitly rejected with 501 `websocket_tls_unsupported` (no silent upgrade);
   direct-dev TLS WebSockets are documented unsupported in 0.0.24.
+
+- **Phase 2 check and introspection scope (Plan 02-17, HTTP-02/HTTP-05/HTTP-08/
+  HEALTH-01/RT-01; D-17, D-21).** `kardio check` now enforces the complete
+  Phase 2 static contract before runtime:
+  - **Routes and limits:** route patterns (`:param`, terminal `*catch-all`,
+    unique ASCII param names, single leading slash), duplicate method+path after
+    `group` prefixes, handler existence/location, orphan handlers and channels,
+    DX-01 legacy inline declarations (verified arrow patch), `fails` mapping
+    coverage, and D-19 `limits` overrides (keys, bounds, `body_plan` values,
+    positive Spool bound, targeted uniqueness) with
+    `kardio::route::invalid_limits`. User declarations of built-in
+    `/health/live` or `/health/ready` emit `kardio::route::health_reserved`
+    with a `.Route` contract and verified line-removal patch.
+  - **Middleware:** every `middleware "<name>"` block resolves
+    `app/middleware/<name>.blood` with `namespace app.middleware.<name>` and
+    `pub fn run(req: kardio.Request, next: kardio.Next) -> kardio.HttpOutcome`
+    plus explicit `needs`/`fails` rows; missing modules emit
+    `kardio::middleware::missing`, bad contracts/misplaced blocks in non-route
+    files emit `kardio::middleware::invalid_contract` (`.Route` contracts,
+    hints). Declaration order is preserved (never sorted).
+  - **Channels/realtime:** `app/channels/<name>.blood` module contracts
+    (`State`, `@derive(std.Json)` `ClientEvent`/`ServerEvent`, lifecycle
+    signatures with explicit needs/fails) and the `[channels] mode = "realtime"`
+    companion `tests/channels/<name>_model_tests.blood` binding gate remain
+    enforced (`kardio::channel::missing_module` / `invalid_contract` /
+    `missing_model_spec`, `.Hub`).
+  - **Typed topics:** literal keys passed to `kardio.topic_from_key(...)` or
+    `kardio.Hub` subscribe/broadcast must match a route-derived pattern from a
+    declared `channel`/`stream` (`:param`/`*name` segments match one non-empty
+    segment, `""`/`root` for `/`); wildcards and unknown keys emit
+    `kardio::hub::unknown_topic` (`.Hub`, file/line/hint), while generated topic
+    constructors and valid route keys pass. Phase 2 keeps this conservative
+    (no new DSL).
+  - **Worker-reachable shareability (HTTP-08):** `needs` rows on handlers,
+    streams, middleware `run` and channel lifecycle functions accept only
+    shareable services — `kardio.Db`, `kardio.Queue`, `kardio.Hub`,
+    `kardio.Crypto`, `kardio.SessionStore`, `kardio.Telemetry`, `kardio.Health`,
+    `std.sys.Clock`, `std.sys.Fs`, `std.sys.Net`, `std.sys.Random`,
+    `std.tasks.Tasks`, app-declared `shareable service` declarations, and plain
+    app `service` declarations whose layers hold only
+    `std.sync.Mutex`/`Shared`/`Atomic`/`Channel`/`Semaphore` state. `std.sys.Env`,
+    `std.sys.Process`, `sql.Db`, non-shareable/unverifiable/unknown services emit
+    `kardio::needs::not_shareable` (`.Needs`, expected shareable services, found
+    offending service, hint; `sql.Db` -> `kardio.Db` verified patch when
+    mechanical). `site/demo/shop/app/effects.blood` declares `app.Orders` and
+    `app.Receipts` as `shareable service` with Mutex state.
+  - **Secret references (D-29):** normal `kardio check` (not only `--deploy`)
+    validates `[security] secret_refs` in base and every
+    `[profiles.<name>.security]` table: only `env:VAR` / `file:/path` pass;
+    literals and malformed references emit `kardio::config::invalid_secret_ref`
+    (`.Tls`, hint listing only allowed syntax, no value echo, no patch for literal
+    values; empty entries get a verified removal patch). Empty dev/test lists and
+    valid references pass; prod missing/unresolved refs, placeholder values and
+    `crypto = "memory"` remain `kardio check --deploy` rules (Plan 02-18).
+  - **Determinism and schema:** all diagnostics keep `schemas/check.schema.json`
+    v1 (existing contract kinds, `^kardio::<area>::<slug>$` codes, optional
+    verified patches via `make_verified_patch`) and `run_check` sorts by
+    `(file, line, column, code)`; errors exit 1, warnings-only exit 0.
+  - **Introspection:** `ProjectGraph.routes` includes built-in
+    `GET /health/live` (`health_live`) and `GET /health/ready` (`health_ready`)
+    with `builtin: true`, `route_kind: "reply"`, `file: "kardio"`; routes sort
+    by `(path, method, handler)` (handler tie-break also keeps user duplicates
+    alongside built-ins — check reports them instead of silently merging).
+    `RouteInfo`/`ChannelInfo`/`StreamInfo` carry `route_kind`
+    (`reply`/`sse`/`upgrade`) plus existing declaration-order middleware,
+    handler-resolved needs/fails, channel lifecycle types and stream metadata;
+    `ProjectGraph.topics` carries generated topic constructors.
+    `kardio routes --json` documents the full shape (`builtin`, `route_kind`,
+    effective `limits` object with null unset fields, channel lifecycle types,
+    stream topic/needs/fails/middleware, per-item `mode`), while
+    `kardio map --json` stays strict against `schemas/map.schema.json` v1 (no
+    builtin/route_kind/limits fields, channels omit middleware; built-ins appear
+    as ordinary route objects) with deterministic node/edge/route ordering.
+    `kardio sync` marks built-in routes `(builtin)` in the routes block and
+    includes channel/stream route kind + topic metadata, preserving bytes
+    outside GENERATED markers and `--check` drift semantics. `kardio test`
+    discovers `tests/channels/<name>_model_tests.blood` and `--changed` widens
+    for `app/channels/`, `app/middleware/`, `app/startup.blood` and generated
+    edits; channel model spec changes map deterministically to themselves.
+  - **Remaining checks:** SQL fragment/data-access-style/schema-vs-migrations
+    analysis stays with Phases 3/5; route-level authz/CSRF/rate-limit policy and
+    deploy-only security/limits refusals stay with Plans 02-18/02-20 and later
+    phases. `docs/CLI.md` documents the same `check` scope, D-19 limits block
+    semantics, `routes --json` shape and `map --json` strictness.
