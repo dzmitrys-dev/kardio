@@ -1,0 +1,90 @@
+namespace kardio.cli
+
+priv fn toolchain_missing_error(program: str) -> CliError needs { ToolRunner } {
+    try { run_tool("/tmp", program, ["--version"])?; CliError { kind: .Internal, code: "", message: "", hint: "" } } catch { CliError { kind, code, message, hint } => CliError { kind, code, message, hint } }
+}
+
+test "SUPPORTED_BLOOD_VERSION is 0.0.24" {
+    assert SUPPORTED_BLOOD_VERSION == "0.0.24"
+}
+
+test "Blood-missing hint is built from the supported version constant" {
+    provide { ToolRunner.Fake } {
+        ToolScript.queue_missing("blood")
+        let err = toolchain_missing_error("blood")
+        let expected = "Install Blood "
+        expected.push(SUPPORTED_BLOOD_VERSION)
+        expected.push(" and ensure blood is on PATH, then re-run the command.")
+        assert err.code == CODE_ENV_BLOOD_MISSING
+        assert err.kind == .Env
+        assert err.hint == expected
+        assert err.hint.contains("Install Blood 0.0.24")
+    }
+}
+
+test "lint report decodes the observed 0.0.24 shape and ok predicate" {
+    let clean = "{\"schema_version\":1,\"count\":0,\"errors\":0,\"warnings\":0,\"advice\":0,\"findings\":[]}"
+    let report = std.json.decode<LintReport>(clean)?
+    assert report.schema_version == 1
+    assert report.count == 0
+    assert report.errors == 0
+    assert report.warnings == 0
+    assert report.advice == 0
+    assert report.findings.is_empty()
+    assert lint_report_ok(report)
+
+    let dirty = "{\"schema_version\":1,\"count\":1,\"errors\":0,\"warnings\":1,\"advice\":0,\"findings\":[{\"rule\":\"unused_local\",\"tier\":\"correctness\",\"severity\":\"warning\",\"def_name\":\"app.f\",\"site\":{\"kind\":\"expr\",\"id\":0},\"span\":{\"file\":\"app/a.blood\",\"byte_lo\":45,\"byte_hi\":71,\"line\":4,\"col\":5,\"snippet\":\"let unused: u64 = 1\"},\"message\":\"local binding `unused` is never read\",\"suggestion\":\"remove the binding\",\"fixable\":false}]}"
+    let bad = std.json.decode<LintReport>(dirty)?
+    assert bad.count == 1
+    assert bad.warnings == 1
+    assert bad.findings.len() == 1
+    assert bad.findings[0].rule == "unused_local"
+    assert bad.findings[0].severity == "warning"
+    assert bad.findings[0].message == "local binding `unused` is never read"
+    assert bad.findings[0].fixable == .Some(false)
+    assert bad.findings[0].span.is_some()
+    assert !lint_report_ok(bad)
+
+    let future = "{\"schema_version\":2,\"count\":0,\"errors\":0,\"warnings\":0,\"advice\":0,\"findings\":[]}"
+    let future_report = std.json.decode<LintReport>(future)?
+    assert future_report.schema_version == 2
+    assert !lint_report_ok(future_report)
+}
+
+test "lint report decoder rejects the retired diagnostics-only payload" {
+    let old = "{\"diagnostics\":[]}"
+    let rejected = try {
+        let _r = std.json.decode<LintReport>(old)?
+        false
+    } catch {
+        std.json.Bad { .. } => true,
+    }
+    assert rejected
+}
+
+test "lock files, manifest and CI action pin the 0.0.24 target" {
+    provide { std.sys.Host } {
+        let lock = std.sys.Fs.read_text("package.lock")?
+        assert lock.contains("refs/tags/v0.0.24")
+        assert lock.contains("commit: \"41b020de0f8213cccfbd1d538d937ca0eb4b9c1a\"")
+        assert lock.contains("name: \"http\"")
+        assert !lock.contains("refs/tags/v0.0.23")
+
+        let fixture = std.sys.Fs.read_text("tests/fixtures/verify_app/package.lock")?
+        assert fixture.contains("refs/tags/v0.0.24")
+        assert fixture.contains("commit: \"41b020de0f8213cccfbd1d538d937ca0eb4b9c1a\"")
+        assert fixture.contains("name: \"verify\"")
+        assert !fixture.contains("refs/tags/v0.0.23")
+
+        let action = std.sys.Fs.read_text(".github/actions/setup-blood/action.yml")?
+        assert action.contains("VERSION: 0.0.24")
+        assert action.contains("SHA256: e17a873659d8efbc8b772a50fdfda5d4caa34918f03d69b7bbc519028aceda94")
+        assert !action.contains("VERSION: 0.0.23")
+
+        let manifest = std.sys.Fs.read_text("package.blood")?
+        assert manifest.contains("name: \"http\"")
+        assert manifest.contains("via: [\"http\", \"schedule\"]")
+        assert manifest.contains("via: [\"http\", \"tls\"]")
+        assert manifest.contains("via: [\"http\", \"tls.io\"]")
+    }
+}

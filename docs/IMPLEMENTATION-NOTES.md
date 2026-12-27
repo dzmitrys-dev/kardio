@@ -18,9 +18,12 @@ how the seed works around gaps. Kardio, its templates, CI and fixtures target Bl
   `failed`, `skipped`, `choices`, `refusals`) remain compatible with the Phase 1 normalizers.
   `blood lint --json` changed shape to
   `{"schema_version":1,"count":0,"errors":0,"warnings":0,"advice":0,"findings":[]}`: numeric
-  `schema_version`/counts and a `findings` array, with no `diagnostics` field. Unknown
+  `schema_version`/counts and a `findings` array, with no `diagnostics` field. Observed finding
+  entries carry `rule` (the stable code), `severity`, `message` and optional `tier`, `def_name`,
+  `site`, `span`, `suggestion` and `fixable` fields — there is no `code` field. Unknown
   `blood-lint.json` keys exit 2 and `is_and_fallthrough` is retired. `kardio` consumers decode this
-  shape, never the retired `diagnostics` field.
+  shape (`LintReport`/`LintFinding`/`lint_report_ok` in `src/cli/tools.blood`), never the retired
+  `diagnostics` field.
 - **`http.Config` header limits:** 0.0.24 gains `max_head` and `max_headers` (defaults
   `MAX_HEAD = 8192`, `MAX_HEADERS = 32`) beside `max_body`, `max_chunked_wire`, `idle_ms`,
   `read_progress_ms`, `write_ms`, `linger_ms`, `linger_max_bytes`, `max_requests` and
