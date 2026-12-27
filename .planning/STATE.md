@@ -4,11 +4,11 @@ milestone: v0.4.1
 current_phase: 02
 current_phase_name: HTTP, Routing, and Channels
 status: executing
-stopped_at: Completed 02-18-PLAN.md
-last_updated: "2026-12-27T13:30:37.342Z"
+stopped_at: Completed 02-19-PLAN.md
+last_updated: "2026-12-27T14:24:10.750Z"
 last_activity: 2026-12-27
 last_activity_desc: Phase 02 execution started
-state_head: 617c2c2436def569f5a23ba19fc2bd12c735e078
+state_head: a824b8abbee40700b0255c0fa0a4b7514dcc5849
 progress:
   total_phases: 17
   completed_phases: 1
@@ -28,7 +28,7 @@ See: .planning/PROJECT.md (updated 2026-12-26)
 ## Current Position
 
 Phase: 02 (HTTP, Routing, and Channels) — EXECUTING
-Plan: 19 of 20
+Plan: 20 of 20
 Status: Ready to execute
 Last activity: 2026-12-27 — Phase 02 execution started
 
@@ -75,6 +75,7 @@ Progress: [█░░░░░░░░░] 6%
 | Phase 02 P16 | 26min | 3 tasks | 24 files |
 | Phase 02 P17 | 19min | 3 tasks | 16 files |
 | Phase 02 P18 | 32 min | 3 tasks | 17 files |
+| Phase 02 P19 | 41 min | 3 tasks | 30 files |
 
 ## Accumulated Context
 
@@ -149,6 +150,10 @@ Recent decisions affecting current work:
 - [Phase 02]: Worker-reachable needs accept known kardio/std shareable services, app shareable services and plain app services with Mutex/Shared/Atomic/Channel/Semaphore layer state; Env/Process/sql.Db/unknown/non-shareable are rejected.
 - [Phase 02]: kardio check --deploy forces the effective prod profile, emits fail-closed security/secrets/crypto/cookie/CSP/CSRF/TLS/allowlist/proxy/limits diagnostics with stable codes, .Tls/.Route contracts and verified patches, and preserves normal check warning exit-0/schema v1 semantics
 - [Phase 02]: Deploy secret resolution mirrors startup via parse_secret_ref/resolve_secret_ref_with with live or injected env/file lookups (never echoing values); route/group limit overrides use .Route removal patches and server limits use safe maxima with template-default patches
+- [Phase 02]: Plan 02-19: generated server/startup bootstrap selects Crypto.Live only for prod/dev (key-0 active; SHA-256 32-byte keys), rejects crypto=memory fail-closed, dev empty refs emits ephemeral_key_dev warning, prod fails closed with stable codes, test profile selects Crypto.Memory
+- [Phase 02]: Plan 02-19: [server] runtime generated|custom parsing/checks with kardio::startup::invalid_contract/invalid_entry; startup contract_version stale literal gets verified patch; managed generated refresh covers server/http_helpers, deleted tracked files regenerate and hand-edited files refuse with generated::user_edited
+- [Phase 02]: Plan 02-19: deprecation registry stores deprecated_since/deprecated_on/remove_not_before/removed_in; deprecated config/symbol usage warns exit 0, removed/past-removal errors exit 1 with hint+verified patch; stale generated markers warn without overwrite, template_version=0 errors with marker patch; unknown config keys stay accepted
+- [Phase 02]: Plan 02-19: generated Http.Memory helpers (<verb>_<handler>, HelperResponse, helper_decode/text, query/header/cookie encoding, call/call_with) lowered from handler contracts; lowering fixes dispatch_advance SessionStore needs and exhaustive fails catch arms (no unreachable fallback)
 
 ### Roadmap Evolution
 
@@ -180,8 +185,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-27T13:30:37.116Z
-Stopped at: Completed 02-18-PLAN.md
+Last session: 2026-12-27T14:24:10.649Z
+Stopped at: Completed 02-19-PLAN.md
 Resume file: None
 
 ## Rebuild Log
