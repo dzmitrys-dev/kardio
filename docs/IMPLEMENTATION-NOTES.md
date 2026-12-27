@@ -78,7 +78,7 @@ how the seed works around gaps. Kardio, its templates, CI and fixtures target Bl
 
 | Target | Gap in Blood 0.0.24 | Current approach |
 |---|---|---|
-| `@kardio.post` / `@kardio.job` attributes | A package cannot add its own attributes to a plain function, but it can offer a derive for one: `@derive(http.Route)` on functions is tested in Blood 0.0.24 (`pkg/http/route_derive_tests.blood`). Not tried in Kardio | `kardio` parsers read route/job/main declarations from `app/routes.blood` and `app/jobs/` and lower them to plain Blood wrappers under `app/generated/`; seed uses plain functions |
+| Package-defined attributes on plain functions | A package cannot add its own attributes to a plain function, but it can offer a derive for one: `@derive(http.Route)` on functions is tested in Blood 0.0.24 (`pkg/http/route_derive_tests.blood`). Not tried in Kardio | `kardio` parsers read the DX-01 arrow route/channel/stream entries from `app/routes.blood` and `@kardio.job` declarations from `app/jobs/`, lowering them to plain Blood wrappers under `app/generated/`; seed uses plain functions |
 | `@derive(kardio.Table)` | `@derive(sql.Table)` refuses fields with a refinement (`email: Email`): "refined fields are not supported by sql.Table". A package derive itself works; relations and row decoding are untested | Generate typed SQL wrappers from model declarations in `kardio gen` / `kardio check`; derive versus codegen is an open decision (SPEC §9) |
 | Generic `kardio.Db.insert<T>` | Generic CRUD ops are not expressible as a simple service op | Seed uses concrete typed ops (`insert_user`, `get_user`); per-model generated layers planned |
 | `std.sys.MemFs` in tests | Supported (`provide { std.sys.MemFs }`) | Used directly |
@@ -161,6 +161,39 @@ environment error envelope with exit `2`.
   effective `tls != "proxy"` warns (`kardio::tls::direct_in_prod`) and a non-loopback,
   non-Unix-socket bind without a proxy warns (`kardio::tls::nonloopback_bind`), each with a
   verified `kardio.toml` patch. Dev/test profiles are silent; warnings never fail `check`.
+- **Phase 2 config template contract (`templates/kardio.toml`, mirrored in `KARDIO_TOML`).**
+  `templates/kardio.toml` is the canonical config surface and `src/cli/templates.blood`
+  `KARDIO_TOML`/`SKILLS_MD` mirror both templates byte-for-byte (enforced by
+  `src/cli/templates_tests.blood`). It adds:
+  - `[channels] mode = "realtime"` beside `adapter = "memory"` (`basic` | `realtime`; realtime
+    requires `tests/channels/<name>_model_tests.blood`) and keeps production
+    `[profiles.prod.channels] adapter = "postgres"`.
+  - `[server] runtime = "generated"` (`generated` | `custom`), `allowed_hosts = []`,
+    `allowed_origins = []`, `trusted_proxy_cidrs = []` (empty defaults; production derives
+    Host/Origin from `[app] base_url` plus explicit lists; CORS deny-by-default; `X-Forwarded-*`
+    trusted only from listed proxy CIDRs), and the `[server.limits]` table with positive safe
+    defaults (`max_head`, `max_headers`, `max_body`, `max_chunked_wire`, `idle_ms`,
+    `read_progress_ms`, `write_ms`, `linger_ms`, `body_buffer_bytes`, `body_spool_bytes`,
+    `compress_max_ratio`, `ws_max_frame_bytes`, `ws_max_message_bytes`, `ws_max_queue_bytes`,
+    `sse_max_queue_bytes`, `sse_heartbeat_ms`, `h2_max_streams`, `h2_max_body`, `h2_max_buffered`).
+    Zero-meaning contract: `0` means explicitly disabled/unbounded for every numeric
+    `[server.limits]` cap/timeout (passed through untouched, never a hidden default); the template
+    never uses `0` for security-relevant caps/timeouts and `check --deploy` rejects zero/weakened
+    prod values. Route/group `limits { ... }` and targeted `limits <verb> "<path>" { ... }` blocks
+    override these per route (D-19).
+  - `[security] crypto = "live"` (`live` default | `memory` test only, rejected for production),
+    base `secret_refs = []` (`"env:VAR"` / `"file:/path"` references only; literal secrets are
+    rejected; dev may run empty with an ephemeral key + warning), and
+    `[profiles.prod.security] secret_refs = ["env:KARDIO_SECRET_KEY"]` as the explicit required
+    production reference — `KARDIO_SECRET_KEY` must be set to a non-placeholder value (32+ bytes)
+    before production startup or `kardio check --deploy`; a pristine/unconfigured prod profile
+    fails closed with `kardio::security::secret_missing`.
+  - **Effective profile merge rule.** The effective config is the base tables plus the selected
+    `[profiles.<profile>]` tables with nested overrides (base table keys retained unless overridden,
+    deepest key wins). Runtime startup, `kardio check` and `kardio check --deploy` must resolve
+    through one shared resolver; normal `check` reports syntax/secret-ref errors and warnings exit
+    `0`, while `--deploy` evaluates the merged prod profile and emits `severity: "error"` (exit
+    `1`) for insecure defaults above. Plans 02-13/02-18/02-19 implement against this contract.
 - **Phase 1 `check` scope boundary.** Phase 1 covers types (via `blood check`), route/layout
   validity, `needs`/`fails` contracts for handlers and jobs, mode artifacts, fullstack
   view/SEO scaffolds, and TLS warnings. Full model/typed-operation analysis and SQL/schema-vs-

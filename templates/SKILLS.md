@@ -30,27 +30,70 @@ Planned, not implemented yet. Do not call these:
 - `kardio ci` — local pipeline (`check`, `test --changed`, lint, drift, security audit, seed-smoke).
 - `kardio build --release` — single binary embedding migrations/assets/admin.
 
-The same applies to the HTTP server and to the Auth, Mail, Storage, Cache, RateLimit, Hub and admin
-batteries mentioned below: they describe the target design and are not in the library yet.
+The same applies to the Phase 2 runtime features (HTTP server, routing, middleware, channels,
+sessions/CSRF) and to the Auth, Mail, Storage, Cache, RateLimit, Hub and admin batteries mentioned
+below: they describe the target design and are not in the library yet.
 
 ## Layout
 
 ```text
-kardio.toml          app config, environment profiles, capabilities, base_url, [server], [admin]
+kardio.toml          app config: [app] base_url/profile, [server] runtime/limits, [security] secret_refs/crypto,
+                     [channels] mode/adapter, [admin], [capabilities], [profiles.<profile>] overrides
 SKILLS.md            this file
-app/routes.blood     the only route/channel/SSE/middleware table
-app/actions/         one handler scenario per file
+app/routes.blood     the only route/channel/SSE/middleware table (method/kind, path, handler)
+app/actions/         one handler scenario per file; parameters, result, needs and fails live here
+app/channels/        WebSocket channel modules (State, ClientEvent/ServerEvent, lifecycle)
+app/middleware/      named middleware modules used by `middleware "<name>"` blocks
+app/startup.blood    user-owned kardio.Startup extension layer (not manifest-tracked)
+app/generated/       generated runtime entry, routes and Http.Memory helpers (do not edit)
 app/models/          structs, `where` refinements, `@derive` SQL/JSON mapping
 app/jobs/            background jobs and schedules
 app/views/           fullstack only: typed HTML views over `pkg/html`
-app/assets/          fullstack only: static assets + generated browser client
+app/assets/          fullstack only: static assets + generated browser client (app/assets/kardio-client.js)
 app/admin/           fullstack only: admin resource/widget/action config
 migrations/          ordered SQL migrations
 tests/               in-memory integration and property tests
+tests/channels/      realtime mode: <name>_model_tests.blood pkg/verify companion specs
 ```
 
 App mode: `{{mode}}` (fullstack is the default; `api` omits views/assets/SEO/forms/sessions/admin; auth/authz stay enabled in both modes).
 Data-access style: `{{db_style}}` (`mapper` default or optional `active_record`).
+
+## Routes
+
+`app/routes.blood` is the only route table and names only method/kind, path and handler (DX-01):
+
+```text
+group "/api" {
+    middleware "auth" {
+        get "/users/:id" => get_user
+        post "/users" => create_user
+    }
+}
+
+channel "/rooms/:room_id" => room
+stream "/orders/:id/events" => order_events
+```
+
+- HTTP verbs are lowercase `get`/`post`/`put`/`patch`/`delete`/`head`/`options`; `channel` and
+  `stream` declare WebSocket and SSE routes. `group "/prefix" { ... }` and nested
+  `middleware "<name>" { ... }` blocks accumulate prefixes and middleware in declaration order
+  (outer→inner; never sorted alphabetically).
+- Parameters, result, `needs` and `fails` live once in `app/actions/<handler>.blood` (HTTP/stream;
+  a stream handler returns `kardio.Sse<Event>`) or `app/channels/<handler>.blood` (channel state
+  and lifecycle module). `kardio check`, `routes`, `map` and `kardio gen` read that single
+  signature; `kardio gen` writes no second signature.
+- Legacy `@kardio.<verb>("...") fn ...`, `@kardio.channel(...) fn ...` and
+  `@kardio.stream(...) fn ...` declarations are a `kardio check` error with a verified patch
+  converting them to the arrow form.
+- `[server.limits]` holds framework hardening defaults; optional `limits { ... }` blocks inside
+  groups and targeted `limits <verb> "<path>" { ... }` blocks override them per route. For every
+  numeric cap/timeout, `0` means explicitly disabled/unbounded, never a hidden default.
+- Build/runtime config (planned): `[app] base_url`, `[server] runtime = "generated" | "custom"`,
+  `allowed_hosts`/`allowed_origins`/`trusted_proxy_cidrs`, `[security] secret_refs` (`env:VAR` /
+  `file:/path` references only; literal secrets are rejected; prod references
+  `env:KARDIO_SECRET_KEY`) and `[security] crypto = "live"` (`"memory"` is test-only),
+  `[channels] mode = "basic" | "realtime"` and production `adapter = "postgres"`.
 
 ## Canonical style
 
