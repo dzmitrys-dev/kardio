@@ -485,3 +485,40 @@ test "phase 2 diagnostics sort deterministically and needs patch rechecks clean"
         // temp dir cleaned by the deferred close above
     }
 }
+
+test "run_check exits 1 on drift and reports it in sorted diagnostics" {
+    provide { ToolRunner.Fake, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-diag")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = std.path.join(t.path(), "proj")
+        dt_write(root, "kardio.toml", "[app]\nname = \"driftapp\"\nmode = \"api\"\nprofile = \"dev\"\n")?
+        dt_write(root, "app/models/widget.blood", "@derive(std.Json, kardio.Table(name: \"widgets\"))\nstruct Widget {\n    pub id: u64,\n    pub title: str,\n    pub total: u64,\n}\n")?
+        dt_write(root, "migrations/0001_create_widgets.sql", "CREATE TABLE widgets (id INTEGER PRIMARY KEY, title TEXT NOT NULL);\n")?
+        dt_queue_blood_ok(root)
+        let cfg = load_config(root)?
+        let result = run_check(root, cfg, .None, false)?
+        assert !result.ok
+        assert result.summary.errors >= 1
+        assert dt_count(result.diagnostics, CODE_DB_DRIFT) == 1u64
+        let drift = dt_find_code(result.diagnostics, CODE_DB_DRIFT)
+        assert drift.severity == .Error
+        assert dt_contract(drift).kind == .Sql
+        assert dt_contract(drift).missing == ["total"]
+        assert drift.hint.is_some()
+        assert drift.patch.is_some()
+        let i: u64 = 1u64
+        while i < result.diagnostics.len() {
+            let prev = result.diagnostics.get_cloned(i - 1u64) ?? dt_sample_diag()
+            let cur = result.diagnostics.get_cloned(i) ?? dt_sample_diag()
+            assert dt_diag_before(prev, cur)
+            i += 1u64
+        }
+        // Matching pair: no drift diagnostic and check is ok.
+        dt_write(root, "migrations/0001_create_widgets.sql", "CREATE TABLE widgets (id INTEGER PRIMARY KEY, title TEXT NOT NULL, total INTEGER NOT NULL);\n")?
+        dt_queue_blood_ok(root)
+        let clean = run_check(root, cfg, .None, false)?
+        assert clean.ok
+        assert dt_count(clean.diagnostics, CODE_DB_DRIFT) == 0u64
+        // temp dir cleaned by the deferred close above
+    }
+}

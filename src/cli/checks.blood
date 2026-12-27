@@ -3465,6 +3465,69 @@ priv fn ck_startup_runtime_diags(root: str, config: ProjectConfig) -> Vec<Diagno
     diags
 }
 
+/// Drift diagnostics for `kardio check` (MIG-02, D-11): reuse the shared
+/// `compute_drift` helper from `dbcmd.blood` to compare each parsed
+/// `ModelDecl` against its migration column set and the tracked live
+/// schema, emitting one error diagnostic per drifted table with a
+/// regeneration patch hint. Drift is an error, never a warning, so
+/// `run_check` exits 1 whenever drift is present.
+priv fn ck_drift_diags(root: str, config: ProjectConfig) -> Vec<Diagnostic> needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+    let models = db_load_models(root)?
+    let migration_sets = db_migration_column_sets(root)?
+    let live_sets = db_live_column_sets(db_load_ledger(root)?)
+    let drift = compute_drift(models, migration_sets, live_sets)
+    let dialect = if config.db_driver == "postgres" { "postgres" } else { "sqlite" }
+    let models_copy = models.clone()
+    let out: Vec<Diagnostic> = []
+    for entry in drift {
+        let decl = ModelDecl { name: "", table: entry.table.clone(), fields: [], file: "", line: 1 }
+        for m in models_copy {
+            if m.table == entry.table {
+                decl = m.clone()
+            }
+        }
+        let file = decl.file.clone()
+        let migration_files = db_load_migration_files(root)?
+        for f in migration_files {
+            match db_parse_create_table(f.up_content) {
+                .Some(parsed) => {
+                    if parsed.0 == entry.table {
+                        file = f.file.clone()
+                    }
+                },
+                .None => {},
+            }
+        }
+        let patch_file = if file.is_empty() { "migrations/0001_create_" } else { file.clone() }
+        let content = if decl.name.is_empty() { "" } else { gen_migration_content_for(decl, dialect) }
+        let patch = Option.Some(Patch { format: "unified_diff", diff: build_create_diff(patch_file, content)? })
+        let expected = db_expected_columns(decl)
+        let message = "schema drift for table "
+        message.push(entry.table)
+        if !entry.missing_columns.is_empty() {
+            message.push(": missing columns ")
+            message.push(std.text.join(entry.missing_columns, ", "))
+        }
+        if !entry.extra_columns.is_empty() {
+            message.push(": extra columns ")
+            message.push(std.text.join(entry.extra_columns, ", "))
+        }
+        let hint = "Regenerate the migration from the model: kardio gen model "
+        hint.push(decl.name)
+        hint.push(" --force")
+        out.push(ck_diag_patch(
+            CODE_DB_DRIFT.clone(),
+            message,
+            if file.is_empty() { "app/models" } else { file.clone() },
+            1,
+            .Some(ck_contract(.Sql, expected, [], entry.missing_columns, entry.extra_columns)),
+            .Some(hint),
+            patch,
+        ))
+    }
+    out
+}
+
 pub fn own_checks(root: str, config: ProjectConfig) -> Vec<Diagnostic> needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
     let diags: Vec<Diagnostic> = []
     let files = walk_project_files(root)?
@@ -4367,5 +4430,8 @@ pub fn own_checks(root: str, config: ProjectConfig) -> Vec<Diagnostic> needs { s
         }
     }
 
+    for d in ck_drift_diags(root, config)? {
+        diags.push(d.clone())
+    }
     diags
 }

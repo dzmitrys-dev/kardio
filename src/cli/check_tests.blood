@@ -1798,3 +1798,79 @@ test "phase 2 acceptance gate deploy matrix and rendered template defaults" {
         // temp dir cleaned by the deferred close above
     }
 }
+
+test "check drift reports a model column missing from the migration as an error" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-check")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = ct_new_app(t.path(), .Fullstack)?
+        let cfg = load_config(root)?
+        ct_write(root, "app/models/widget.blood", "@derive(std.Json, kardio.Table(name: \"widgets\"))\nstruct Widget {\n    pub id: u64,\n    pub title: str,\n    pub total: u64,\n}\n")?
+        ct_write(root, "migrations/0002_create_widgets.sql", "CREATE TABLE widgets (id INTEGER PRIMARY KEY, title TEXT NOT NULL);\n")?
+        let diags = own_checks(root, cfg)?
+        assert ct_count(diags, CODE_DB_DRIFT) == 1
+        let drift = ct_find(diags, CODE_DB_DRIFT)
+        assert drift.severity == .Error
+        assert drift.contract.is_some()
+        let contract = ct_contract(drift)
+        assert contract.kind == .Sql
+        assert contract.missing == ["total"]
+        assert contract.unexpected.is_empty()
+        assert drift.hint.is_some()
+        assert drift.hint.unwrap_or("").contains("Regenerate")
+        assert drift.patch.is_some()
+        assert drift.message.contains("widgets")
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "check drift reports an extra column in the migration as an error" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-check")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = ct_new_app(t.path(), .Fullstack)?
+        let cfg = load_config(root)?
+        ct_write(root, "app/models/widget.blood", "@derive(std.Json, kardio.Table(name: \"widgets\"))\nstruct Widget {\n    pub id: u64,\n    pub title: str,\n}\n")?
+        ct_write(root, "migrations/0002_create_widgets.sql", "CREATE TABLE widgets (id INTEGER PRIMARY KEY, title TEXT NOT NULL, legacy TEXT);\n")?
+        let diags = own_checks(root, cfg)?
+        assert ct_count(diags, CODE_DB_DRIFT) == 1
+        let contract = ct_contract(ct_find(diags, CODE_DB_DRIFT))
+        assert contract.unexpected == ["legacy"]
+        assert contract.missing.is_empty()
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "check drift produces no diagnostic for a matching model and migration" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-check")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = ct_new_app(t.path(), .Fullstack)?
+        let cfg = load_config(root)?
+        ct_write(root, "app/models/widget.blood", "@derive(std.Json, kardio.Table(name: \"widgets\"))\nstruct Widget {\n    pub id: u64,\n    pub title: str,\n    pub total: u64,\n}\n")?
+        ct_write(root, "migrations/0002_create_widgets.sql", "CREATE TABLE widgets (id INTEGER PRIMARY KEY, title TEXT NOT NULL, total INTEGER NOT NULL);\n")?
+        let diags = own_checks(root, cfg)?
+        assert ct_count(diags, CODE_DB_DRIFT) == 0
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "check drift diagnostic fits the check schema shape" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-check")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = ct_new_app(t.path(), .Fullstack)?
+        let cfg = load_config(root)?
+        ct_write(root, "app/models/widget.blood", "@derive(std.Json, kardio.Table(name: \"widgets\"))\nstruct Widget {\n    pub id: u64,\n    pub title: str,\n    pub total: u64,\n}\n")?
+        ct_write(root, "migrations/0002_create_widgets.sql", "CREATE TABLE widgets (id INTEGER PRIMARY KEY, title TEXT NOT NULL);\n")?
+        let diags = own_checks(root, cfg)?
+        let drift = ct_find(diags, CODE_DB_DRIFT)
+        let encoded = std.json.encode(drift)
+        let decoded = std.json.decode<CtMirrorDiag>(encoded)?
+        assert decoded.code == CODE_DB_DRIFT
+        assert decoded.severity == "error"
+        assert decoded.contract.is_some()
+        assert decoded.contract.unwrap_or(CtMirrorContract { kind: "", expected: [], found: [], missing: [], unexpected: [] }).missing == ["total"]
+        // temp dir cleaned by the deferred close above
+    }
+}

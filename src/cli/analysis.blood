@@ -181,12 +181,18 @@ pub fn build_topic_specs(channels: Vec<ChannelDecl>, streams: Vec<StreamDecl>) -
     out
 }
 
-/// One `migrations/*.sql` file.
+/// One `migrations/*.sql` file. `checksum` is the SHA-256 of the file
+/// content and `applied` reflects the Kardio ledger, so `kardio check`
+/// can compare migrations against models without re-reading files
+/// (Task 3, MIG-02). Defaults keep existing literals compiling.
 @derive(Show, Eq)
 pub struct MigrationInfo {
     pub version: str,
     pub name: str,
     pub file: str,
+    pub checksum: str = "",
+    pub applied: bool = false,
+    pub down_file: str = "",
 }
 
 /// A static module reference inside the project (internal only).
@@ -344,7 +350,7 @@ priv fn an_list_sql_files(root: str) -> Vec<str> needs { std.sys.Fs } fails { st
     sorted
 }
 
-priv fn an_migration_info(rel: str) -> MigrationInfo {
+priv fn an_migration_info(root: str, rel: str) -> MigrationInfo needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
     let base = ""
     for seg in rel.split("/") {
         if !seg.is_empty() {
@@ -357,20 +363,44 @@ priv fn an_migration_info(rel: str) -> MigrationInfo {
         base.clone()
     }
     let us = an_find_or(stem, "_", 999999999)
-    if us >= stem.len() {
-        MigrationInfo {
-            version: stem.clone(),
-            name: "",
-            file: rel.clone(),
+    let version_part = if us >= stem.len() { stem.clone() } else { stem[0..us].clone() }
+    let name_part = if us >= stem.len() { "" } else { stem[us + 1..].clone() }
+    let checksum = if std.sys.Fs.exists(std.path.join(root, rel))? {
+        try {
+            sha256_hex(std.sys.Fs.read_text(std.path.join(root, rel))?)
+        } catch {
+            std.Malformed { .. } => fail CliError {
+                kind: .Internal,
+                code: CODE_INTERNAL_ERROR.clone(),
+                message: "migration file is not valid UTF-8",
+                hint: "Rewrite the migration file as UTF-8.",
+            },
+            _ => ?,
         }
     } else {
-        let version_part = stem[0..us].clone()
-        let name_part = stem[us + 1..].clone()
-        MigrationInfo {
-            version: version_part,
-            name: name_part,
-            file: rel.clone(),
+        ""
+    }
+    let applied = false
+    let ledger = db_load_ledger(root)?
+    for entry in ledger.applied {
+        if entry.version == version_part {
+            return MigrationInfo {
+                version: version_part,
+                name: name_part,
+                file: rel.clone(),
+                checksum,
+                applied: true,
+                down_file: gen_down_migration_path(rel),
+            }
         }
+    }
+    MigrationInfo {
+        version: version_part,
+        name: name_part,
+        file: rel.clone(),
+        checksum,
+        applied,
+        down_file: gen_down_migration_path(rel),
     }
 }
 
@@ -895,7 +925,7 @@ pub fn analyze_project(root: str, config: ProjectConfig) -> ProjectGraph needs {
 
     let migrations: Vec<MigrationInfo> = []
     for rel in an_list_sql_files(root)? {
-        migrations.push(an_migration_info(rel))
+        migrations.push(an_migration_info(root, rel)?)
     }
     migrations.sort_by { a, b => a.file.cmp(b.file) }
 
