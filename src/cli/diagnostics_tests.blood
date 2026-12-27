@@ -344,3 +344,42 @@ priv fn dt_count(diags: Vec<Diagnostic>, code: str) -> u64 {
     }
     n
 }
+
+test "lowering emits fails catch arms with resolved limits deterministically" {
+    let routes_src = "group \"/shop\" {\n    limits { max_body = 4096 }\n    errors { app.OutOfStock => 409 }\n    post \"/orders\" => create_order\n}\nget \"/user/:id\" => get_user\n"
+    let scan = parse_route_file("app/routes.blood", routes_src)?
+    let create_sig = HandlerSig {
+        name: "create_order",
+        file: "app/actions/create_order.blood",
+        input_type: .None,
+        output_type: "str",
+        needs: [],
+        fails: ["app.OutOfStock", "kardio.Conflict", "kardio.RateLimited"],
+        params: [],
+    }
+    let get_sig = HandlerSig {
+        name: "get_user",
+        file: "app/actions/get_user.blood",
+        input_type: .Some("u64"),
+        output_type: "str",
+        needs: [],
+        fails: ["kardio.NotFound"],
+        params: [HandlerParam { name: "id", type_name: "u64" }],
+    }
+    let sigs: Vec<HandlerSig> = [create_sig, get_sig]
+    let lowered = lower_routes(scan.routes, scan.channels, scan.streams, scan.blocks, scan.error_maps, sigs)
+    assert lowered.contains("max_body: .Some(4096)")
+    assert lowered.contains("app.OutOfStock { .. } => kardio.HttpOutcome.Reply(kardio.problem_response_for_mapping(kardio.default_problem_profile(), \"app.OutOfStock\", 409u16, \"out_of_stock\"")
+    assert lowered.contains("kardio.Conflict { message } => kardio.HttpOutcome.Reply(kardio.problem_response_for_mapping(kardio.default_problem_profile(), \"kardio.Conflict\", 409u16, \"conflict\"")
+    assert lowered.contains("kardio.RateLimited { retry_after_secs } => kardio.HttpOutcome.Reply(kardio.problem_response_for_mapping(kardio.default_problem_profile(), \"kardio.RateLimited\", 429u16, \"rate_limited\"")
+    assert lowered.contains(".Some(retry_after_secs)")
+    assert lowered.contains("kardio.NotFound { .. } => kardio.HttpOutcome.Reply(kardio.problem_response_for_mapping(kardio.default_problem_profile(), \"kardio.NotFound\", 404u16, \"not_found\"")
+    assert lowered.contains("kardio.extract_path_u64(req, \"id\")")
+    assert lowered.contains("kardio.problem_for_unknown(kardio.default_problem_profile(), .None, .Some(\"app/actions/create_order.blood\"))")
+    assert lowered.contains("kind: kardio.RouteKind.Reply")
+    assert !lowered.contains("fn create_order")
+    assert !lowered.contains("needs {")
+    assert !lowered.contains("fails {")
+    let again = lower_routes(scan.routes, scan.channels, scan.streams, scan.blocks, scan.error_maps, sigs)
+    assert lowered == again
+}

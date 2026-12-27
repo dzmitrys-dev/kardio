@@ -70,6 +70,35 @@ pub struct LimitBlock {
     pub issues: Vec<LimitIssue>,
 }
 
+/// One custom fails type -> HTTP status entry inside an `errors { ... }`
+/// group mapping block.
+@derive(Show, Eq)
+pub struct ErrorMappingDecl {
+    pub type_name: str,
+    pub status: u16,
+    pub line: u64,
+}
+
+/// One validation issue found while parsing an `errors` mapping block.
+@derive(Show, Eq)
+pub struct ErrorMapIssue {
+    pub line: u64,
+    pub message: str,
+}
+
+/// One parsed group-level `errors { ... }` block. Like limits blocks, it
+/// applies to declarations strictly inside `(scope_start, scope_end)`;
+/// root-scope blocks carry `(0, 0)` and apply to every declaration.
+@derive(Show, Eq)
+pub struct ErrorMapBlock {
+    pub line: u64,
+    pub scope_start: u64,
+    pub scope_end: u64,
+    pub scope_depth: u64,
+    pub mappings: Vec<ErrorMappingDecl>,
+    pub issues: Vec<ErrorMapIssue>,
+}
+
 /// A parsed `@kardio.<method>` legacy inline-signature route declaration.
 @derive(Show, Eq)
 pub struct RouteDecl {
@@ -108,14 +137,15 @@ pub struct StreamDecl {
 }
 
 /// Everything parsed from one `app/routes.blood` file: arrow and legacy
-/// declarations in declaration order, plus the `limits` blocks and the
-/// effective per-declaration limit overrides.
+/// declarations in declaration order, plus the `limits` blocks, group-level
+/// `errors` mapping blocks and the effective per-declaration limit overrides.
 @derive(Show, Eq)
 pub struct RouteFileScan {
     pub routes: Vec<RouteDecl>,
     pub channels: Vec<ChannelDecl>,
     pub streams: Vec<StreamDecl>,
     pub blocks: Vec<LimitBlock>,
+    pub error_maps: Vec<ErrorMapBlock>,
     pub route_limits: Vec<LimitOverrides>,
     pub channel_limits: Vec<LimitOverrides>,
     pub stream_limits: Vec<LimitOverrides>,
@@ -503,6 +533,7 @@ priv struct DeclScan {
     pub streams: Vec<StreamDecl>,
     pub jobs: Vec<JobDecl>,
     pub blocks: Vec<LimitBlock>,
+    pub error_maps: Vec<ErrorMapBlock>,
     pub route_limits: Vec<LimitOverrides>,
     pub channel_limits: Vec<LimitOverrides>,
     pub stream_limits: Vec<LimitOverrides>,
@@ -532,6 +563,14 @@ priv struct DeclLimitPending {
     pub targeted: bool,
     pub target_method: str,
     pub target_path: str,
+    pub scope_id: u64,
+    pub depth: u64,
+    pub start_line: u64,
+    pub lines: Vec<str>,
+}
+
+priv struct DeclErrorPending {
+    pub line: u64,
     pub scope_id: u64,
     pub depth: u64,
     pub start_line: u64,
@@ -866,6 +905,41 @@ pub fn resolve_limits(blocks: Vec<LimitBlock>, line: u64, method: str, path: str
     out
 }
 
+/// Effective custom fails mappings for a declaration at `line`: root/group
+/// `errors { ... }` blocks apply to declarations strictly inside their scope
+/// (outer→inner, inner overrides outer by type name; declaration order wins
+/// within one depth).
+pub fn resolve_error_mappings(error_maps: Vec<ErrorMapBlock>, line: u64) -> kardio.FailsMapping {
+    let out: kardio.FailsMapping = kardio.fails_mapping_new()
+    let max_depth = error_maps.len() + 1
+    let depth: u64 = 0
+    while depth <= max_depth {
+        let bi: u64 = 0
+        while bi < error_maps.len() {
+            match error_maps.get_cloned(bi) {
+                .Some(b) => {
+                    if b.scope_depth == depth {
+                        let applies = if b.scope_start == 0 && b.scope_end == 0 {
+                            true
+                        } else {
+                            line > b.scope_start && line < b.scope_end
+                        }
+                        if applies {
+                            for m in b.mappings {
+                                out = kardio.fails_mapping_with(out, m.type_name, m.status)
+                            }
+                        }
+                    }
+                },
+                .None => {},
+            }
+            bi += 1u64
+        }
+        depth += 1u64
+    }
+    out
+}
+
 priv fn decl_limit_bound(key: str) -> u64 {
     if key == "max_body" { return 1073741824 }
     if key == "max_chunked_wire" { return 16777216 }
@@ -1024,6 +1098,90 @@ priv fn decl_parse_limits_text(inner: str, start_line: u64) -> (LimitOverrides, 
     (values, issues)
 }
 
+priv fn decl_error_type_ok(type_name: str) -> bool {
+    let text: str = type_name.trim()
+    if text.is_empty() {
+        return false
+    }
+    let seg_len: u64 = 0
+    let first: bool = true
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        if b == 46u8 {
+            if seg_len == 0u64 {
+                return false
+            }
+            seg_len = 0u64
+            first = true
+            continue
+        }
+        let start_ok = (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || b == 95u8
+        let rest_ok = start_ok || (b >= 48u8 && b <= 57u8)
+        if first {
+            if !start_ok {
+                return false
+            }
+            first = false
+        } else if !rest_ok {
+            return false
+        }
+        seg_len += 1u64
+    }
+    seg_len > 0u64
+}
+
+/// Parse entries inside an `errors { ... }` block. Each entry is
+/// `<Type> => <status>` with status in 400..599; separators are newlines,
+/// `;` and `,`. Issues are collected for strict callers and `kardio check`.
+priv fn decl_parse_error_map_text(inner: str, start_line: u64) -> (Vec<ErrorMappingDecl>, Vec<ErrorMapIssue>) {
+    let mappings: Vec<ErrorMappingDecl> = []
+    let issues: Vec<ErrorMapIssue> = []
+    let text_lines = inner.split("\n")
+    let li: u64 = 0
+    while li < text_lines.len() {
+        let raw = text_lines.get_cloned(li) ?? ""
+        let clean = decl_strip_comment(raw)
+        let entry_at = start_line + li
+        for part in decl_split_limit_entries(clean) {
+            let entry = part.trim()
+            if entry.is_empty() {
+                continue
+            }
+            let arrow = decl_find_or(entry, "=>", 999999999)
+            if arrow >= entry.len() {
+                issues.push(ErrorMapIssue { line: entry_at, message: "error mapping must be `<Type> => <status>`" })
+                continue
+            }
+            let type_name = entry[0..arrow].trim()
+            let raw_status = entry[arrow + 2u64..].trim()
+            if !decl_error_type_ok(type_name) {
+                let m = "invalid error type `"
+                m.push(type_name)
+                m.push("`")
+                issues.push(ErrorMapIssue { line: entry_at, message: m })
+                continue
+            }
+            let parsed = try {
+                (std.num.parse_u16(raw_status)?, true)
+            } catch {
+                std.Malformed { .. } => (0u16, false),
+                std.Overflow { .. } => (0u16, false),
+            }
+            if !parsed.1 || parsed.0 < 400u16 || parsed.0 > 599u16 {
+                issues.push(ErrorMapIssue { line: entry_at, message: "error mapping status must be an integer in 400..599" })
+                continue
+            }
+            mappings.push(ErrorMappingDecl {
+                type_name: type_name.clone(),
+                status: parsed.0,
+                line: entry_at,
+            })
+        }
+        li += 1u64
+    }
+    (mappings, issues)
+}
+
 /// Last line of a legacy inline-signature declaration starting at 1-based
 /// `start_line`: the `@kardio.*` line plus its `fn` signature, contract rows
 /// and optional inline body.
@@ -1112,7 +1270,7 @@ priv fn decl_legacy_last_line(text_lines: Vec<str>, start_line: u64) -> u64 {
             }
             return end_line
         }
-        if tt.starts_with("@kardio.") || tt.starts_with("group ") || tt.starts_with("middleware ") || tt.starts_with("limits") || tt == "}" {
+        if tt.starts_with("@kardio.") || tt.starts_with("group ") || tt.starts_with("middleware ") || tt.starts_with("limits") || tt.starts_with("errors") || tt == "}" {
             return end
         }
         i += 1
@@ -1121,7 +1279,7 @@ priv fn decl_legacy_last_line(text_lines: Vec<str>, start_line: u64) -> u64 {
 }
 
 priv fn decl_scan_declarations(file: str, text: str) -> DeclScan fails { CliError } {
-    let scan = DeclScan { routes: [], channels: [], streams: [], jobs: [], blocks: [], route_limits: [], channel_limits: [], stream_limits: [] }
+    let scan = DeclScan { routes: [], channels: [], streams: [], jobs: [], blocks: [], error_maps: [], route_limits: [], channel_limits: [], stream_limits: [] }
     let pending_kind = ""
     let pending_method = ""
     let pending_path = ""
@@ -1142,6 +1300,7 @@ priv fn decl_scan_declarations(file: str, text: str) -> DeclScan fails { CliErro
     let skip_depth: u64 = 0
     let rows_open = false
     let pending_limit: Option<DeclLimitPending> = .None
+    let pending_errors: Option<DeclErrorPending> = .None
     let line_no: u64 = 0
     for raw_line in text.lines() {
         line_no += 1
@@ -1168,6 +1327,31 @@ priv fn decl_scan_declarations(file: str, text: str) -> DeclScan fails { CliErro
                 } else {
                     next_pl.lines.push(raw_line.clone())
                     pending_limit = .Some(next_pl.clone())
+                }
+                continue
+            },
+            .None => {},
+        }
+        match pending_errors.clone() {
+            .Some(pe) => {
+                let close = decl_find_or(raw_line, "}", 999999999)
+                let next_pe = pe.clone()
+                if close < raw_line.len() {
+                    next_pe.lines.push(raw_line[0..close].clone())
+                    let joined = std.text.join(next_pe.lines, "\n")
+                    let parsed = decl_parse_error_map_text(joined, next_pe.start_line)
+                    scan.error_maps.push(ErrorMapBlock {
+                        line: next_pe.line,
+                        scope_start: next_pe.scope_id,
+                        scope_end: 0,
+                        scope_depth: next_pe.depth,
+                        mappings: parsed.0.clone(),
+                        issues: parsed.1.clone(),
+                    })
+                    pending_errors = .None
+                } else {
+                    next_pe.lines.push(raw_line.clone())
+                    pending_errors = .Some(next_pe.clone())
                 }
                 continue
             },
@@ -1379,6 +1563,50 @@ priv fn decl_scan_declarations(file: str, text: str) -> DeclScan fails { CliErro
                     depth,
                     start_line: line_no,
                     lines: pending_lines,
+                })
+            }
+            continue
+        }
+        if decl_starts_keyword(trimmed, "errors") {
+            match cur_job.clone() {
+                .Some(j) => {
+                    scan.jobs.push(j.clone())
+                    cur_job = .None
+                    rows_open = false
+                },
+                .None => {},
+            }
+            let after_kw = trimmed[6..].clone().trim()
+            if !after_kw.starts_with("{") {
+                fail decl_parse_error(file, line_no, "errors declaration requires a block")
+            }
+            let scope_id: u64 = if block_stack.is_empty() {
+                0
+            } else {
+                let frame = block_stack.get_cloned(block_stack.len() - 1) ?? DeclBlockFrame { prev_mw: [], prev_group: "", scope_id: 0 }
+                frame.scope_id
+            }
+            let depth = block_stack.len()
+            let tail = after_kw[1..].clone()
+            let close_pos = decl_find_or(tail, "}", 999999999)
+            if close_pos < tail.len() {
+                let inner = tail[0..close_pos].clone()
+                let parsed = decl_parse_error_map_text(inner, line_no)
+                scan.error_maps.push(ErrorMapBlock {
+                    line: line_no,
+                    scope_start: scope_id,
+                    scope_end: 0,
+                    scope_depth: depth,
+                    mappings: parsed.0.clone(),
+                    issues: parsed.1.clone(),
+                })
+            } else {
+                pending_errors = .Some(DeclErrorPending {
+                    line: line_no,
+                    scope_id,
+                    depth,
+                    start_line: line_no,
+                    lines: [tail.clone()],
                 })
             }
             continue
@@ -1786,6 +2014,10 @@ priv fn decl_scan_declarations(file: str, text: str) -> DeclScan fails { CliErro
         .Some(pl) => fail decl_parse_error(file, pl.line, "unterminated limits block"),
         .None => {},
     }
+    match pending_errors.clone() {
+        .Some(pe) => fail decl_parse_error(file, pe.line, "unterminated errors block"),
+        .None => {},
+    }
     if !pending_kind.is_empty() {
         fail decl_parse_error(file, pending_line, "@kardio declaration is not followed by a function signature")
     }
@@ -1844,6 +2076,22 @@ priv fn decl_scan_declarations(file: str, text: str) -> DeclScan fails { CliErro
         fixed_blocks.push(nb)
     }
     scan.blocks = fixed_blocks
+    let fixed_error_maps: Vec<ErrorMapBlock> = []
+    for em in scan.error_maps.clone() {
+        let ne = em.clone()
+        let rec = scopes.get_cloned(ne.scope_start) ?? DeclScopeRec { start: 0, end: 0, depth: 0 }
+        let end_line: u64 = 0
+        for se in scope_ends.clone() {
+            if se.id == ne.scope_start {
+                end_line = se.end
+            }
+        }
+        ne.scope_start = rec.start
+        ne.scope_end = end_line
+        ne.scope_depth = rec.depth
+        fixed_error_maps.push(ne)
+    }
+    scan.error_maps = fixed_error_maps
     let route_limits: Vec<LimitOverrides> = []
     for r in scan.routes.clone() {
         route_limits.push(resolve_limits(scan.blocks, r.line, r.method, r.path))
@@ -1868,6 +2116,7 @@ priv fn decl_scan_to_file_scan(scan: DeclScan) -> RouteFileScan {
         channels: scan.channels.clone(),
         streams: scan.streams.clone(),
         blocks: scan.blocks.clone(),
+        error_maps: scan.error_maps.clone(),
         route_limits: scan.route_limits.clone(),
         channel_limits: scan.channel_limits.clone(),
         stream_limits: scan.stream_limits.clone(),
@@ -1881,6 +2130,12 @@ pub fn parse_route_file(file: str, text: str) -> RouteFileScan fails { CliError 
     for b in scan.blocks.clone() {
         if !b.issues.is_empty() {
             let issue = b.issues.get_cloned(0) ?? LimitIssue { line: b.line, message: "invalid limits override" }
+            fail decl_parse_error(file, issue.line, issue.message)
+        }
+    }
+    for em in scan.error_maps.clone() {
+        if !em.issues.is_empty() {
+            let issue = em.issues.get_cloned(0) ?? ErrorMapIssue { line: em.line, message: "invalid error mapping" }
             fail decl_parse_error(file, issue.line, issue.message)
         }
     }

@@ -119,6 +119,7 @@ priv struct LowerRouteEntry {
     handler: str,
     middleware: Vec<str>,
     limits: LimitOverrides,
+    line: u64,
 }
 
 priv fn lower_entry_key(e: LowerRouteEntry) -> str {
@@ -336,7 +337,78 @@ priv fn lower_mapping_expr(result_kind: str) -> str {
     "kardio.HttpOutcome.Reply(kardio.Response.json(200u16, result))"
 }
 
-priv fn lower_arm_with_sig(e: LowerRouteEntry, sig: HandlerSig, mut out: str) {
+priv fn lower_fail_last_segment(type_name: str) -> str {
+    let text: str = type_name.trim()
+    let at: u64 = try {
+        text.rfind(".")?
+    } catch {
+        NotFound { .. } => text.len(),
+    }
+    if at < text.len() {
+        text[at + 1u64..].trim().clone()
+    } else {
+        text.clone()
+    }
+}
+
+priv fn lower_fail_exact_canonical(fail_type: str, name: str) -> bool {
+    let text: str = fail_type.trim()
+    text == name || text == "kardio.${name}"
+}
+
+priv fn lower_catch_arm(fail_type: str, mapping: kardio.FailsMapping, location: str) -> str {
+    let resolved: kardio.ErrorMapping = kardio.error_mapping_for(mapping, fail_type)
+    let out: str = "                "
+    out.push(fail_type.trim())
+    let last: str = lower_fail_last_segment(fail_type)
+    let is_validation: bool = last == "ValidationError" && lower_fail_exact_canonical(fail_type, "ValidationError")
+    let is_not_found: bool = last == "NotFound" && lower_fail_exact_canonical(fail_type, "NotFound")
+    let is_unauthorized: bool = last == "Unauthorized" && lower_fail_exact_canonical(fail_type, "Unauthorized")
+    let is_forbidden: bool = last == "Forbidden" && lower_fail_exact_canonical(fail_type, "Forbidden")
+    let is_conflict: bool = last == "Conflict" && lower_fail_exact_canonical(fail_type, "Conflict")
+    let is_rate_limited: bool = last == "RateLimited" && lower_fail_exact_canonical(fail_type, "RateLimited")
+    if is_validation {
+        out.push(" { field, message }")
+    } else if is_unauthorized || is_forbidden || is_conflict {
+        out.push(" { message }")
+    } else if is_rate_limited {
+        out.push(" { retry_after_secs }")
+    } else {
+        out.push(" { .. }")
+    }
+    out.push(" => kardio.HttpOutcome.Reply(kardio.problem_response_for_mapping(kardio.default_problem_profile(), \"")
+    out.push(lower_escape(fail_type.trim()))
+    out.push("\", ")
+    out.push(lower_u64_text(resolved.status.to_u64()))
+    out.push("u16, \"")
+    out.push(lower_escape(resolved.code))
+    out.push("\", ")
+    if is_validation || is_unauthorized || is_forbidden || is_conflict {
+        out.push("message")
+    } else if is_rate_limited {
+        out.push("\"rate limit exceeded\"")
+    } else if is_not_found {
+        out.push("\"not found\"")
+    } else {
+        out.push("\"request failed\"")
+    }
+    if is_validation {
+        out.push(", .Some(field)")
+    } else {
+        out.push(", .None")
+    }
+    if is_rate_limited {
+        out.push(", .Some(retry_after_secs)")
+    } else {
+        out.push(", .None")
+    }
+    out.push(", .None, .Some(\"")
+    out.push(lower_escape(location))
+    out.push("\"), .None))")
+    out
+}
+
+priv fn lower_arm_with_sig(e: LowerRouteEntry, sig: HandlerSig, mapping: kardio.FailsMapping, mut out: str) {
     let path_params: Vec<str> = route_pattern_params(e.path)
     let params: Vec<HandlerParam> = sig.params.clone()
     for i in 0..params.len() {
@@ -356,9 +428,8 @@ priv fn lower_arm_with_sig(e: LowerRouteEntry, sig: HandlerSig, mut out: str) {
         call.push("?")
     }
     let result_kind: str = an_result_kind(sig.output_type)
-    let mapping: str = lower_mapping_expr(result_kind)
+    let mapping_expr: str = lower_mapping_expr(result_kind)
     let binds_result: bool = result_kind != "unit" && result_kind != "sse"
-    let fail_handler: str = "kardio.HttpOutcome.Reply(kardio.Response.problem(500u16, \"internal_error\", \"Internal Server Error\", \"internal server error\"))"
     if sig.fails.is_empty() {
         out.push("                ")
         if binds_result {
@@ -369,7 +440,7 @@ priv fn lower_arm_with_sig(e: LowerRouteEntry, sig: HandlerSig, mut out: str) {
         out.push(call)
         out.push("\n")
         out.push("                ")
-        out.push(mapping)
+        out.push(mapping_expr)
         out.push("\n")
     } else {
         out.push("                let outcome: kardio.HttpOutcome = try {\n")
@@ -382,24 +453,37 @@ priv fn lower_arm_with_sig(e: LowerRouteEntry, sig: HandlerSig, mut out: str) {
         out.push(call)
         out.push("\n")
         out.push("                    ")
-        out.push(mapping)
+        out.push(mapping_expr)
         out.push("\n")
         out.push("                } catch {\n")
-        out.push("                    _ => ")
-        out.push(fail_handler)
-        out.push(",\n")
+        let unique_fails: Vec<str> = []
+        for fail_type in sig.fails {
+            if !unique_fails.contains(fail_type) {
+                unique_fails.push(fail_type.clone())
+            }
+        }
+        for fail_type in unique_fails {
+            out.push(lower_catch_arm(fail_type, mapping, sig.file))
+            out.push(",\n")
+        }
+        out.push("                    _ => kardio.HttpOutcome.Reply(kardio.problem_for_unknown(kardio.default_problem_profile(), .None, .Some(\"")
+        out.push(lower_escape(sig.file))
+        out.push("\"))),\n")
         out.push("                }\n")
         out.push("                outcome\n")
     }
 }
 
-priv fn lower_arm(e: LowerRouteEntry, handlers: Vec<HandlerSig>, mut out: str) {
+priv fn lower_arm(e: LowerRouteEntry, handlers: Vec<HandlerSig>, error_maps: Vec<ErrorMapBlock>, mut out: str) {
     if e.kind_name == "Upgrade" {
         out.push("                kardio.HttpOutcome.Reply(kardio.Response.problem(501u16, \"not_implemented\", \"Not Implemented\", \"channel dispatch is planned\"))\n")
         return
     }
     match find_handler_sig(handlers, e.handler) {
-        .Some(sig) => lower_arm_with_sig(e, sig, mut out),
+        .Some(sig) => {
+            let mapping: kardio.FailsMapping = resolve_error_mappings(error_maps, e.line)
+            lower_arm_with_sig(e, sig, mapping, mut out)
+        },
         .None => {
             out.push("                kardio.HttpOutcome.Reply(kardio.Response.problem(501u16, \"not_implemented\", \"Not Implemented\", \"handler contract not resolved\"))\n")
         },
@@ -417,6 +501,7 @@ pub fn lower_routes(
     channels: Vec<ChannelDecl>,
     streams: Vec<StreamDecl>,
     blocks: Vec<LimitBlock>,
+    error_maps: Vec<ErrorMapBlock>,
     handlers: Vec<HandlerSig>,
 ) -> str {
     let entries: Vec<LowerRouteEntry> = []
@@ -433,6 +518,7 @@ pub fn lower_routes(
                     handler: r.handler.clone(),
                     middleware: r.middleware.clone(),
                     limits,
+                    line: r.line,
                 })
             },
             .None => {},
@@ -451,6 +537,7 @@ pub fn lower_routes(
                     handler: c.handler.clone(),
                     middleware: c.middleware.clone(),
                     limits,
+                    line: c.line,
                 })
             },
             .None => {},
@@ -469,6 +556,7 @@ pub fn lower_routes(
                     handler: s.handler.clone(),
                     middleware: s.middleware.clone(),
                     limits,
+                    line: s.line,
                 })
             },
             .None => {},
@@ -497,7 +585,7 @@ pub fn lower_routes(
         out.push("            ")
         out.push(lower_u64_text(idx))
         out.push("u64 => {\n")
-        lower_arm(e, handlers, mut out)
+        lower_arm(e, handlers, error_maps, mut out)
         out.push("            },\n")
     }
     out.push("            _ => kardio.HttpOutcome.Reply(kardio.Response.problem(404u16, \"not_found\", \"Not Found\", \"route not found\")),\n        }\n    }\n}\n")

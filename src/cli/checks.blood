@@ -396,6 +396,7 @@ priv fn ck_fails_unmapped_diags(
     handler_rel: str,
     handler: str,
     route_line: u64,
+    mapping: kardio.FailsMapping,
 ) -> Vec<Diagnostic> needs { std.sys.Fs } fails { std.sys.IoError } {
     let diags: Vec<Diagnostic> = []
     let htext: str = match ck_read(root, handler_rel)? {
@@ -411,7 +412,7 @@ priv fn ck_fails_unmapped_diags(
     }
     let missing: Vec<str> = []
     for fail_type in sig.fails.clone() {
-        if kardio.canonical_status(fail_type) is .None {
+        if !kardio.fail_is_mapped(mapping, fail_type) {
             missing.push(fail_type.clone())
         }
     }
@@ -557,6 +558,7 @@ priv fn ck_try_route_scan(text: str) -> Option<RouteFileScan> {
             channels: [],
             streams: [],
             blocks: [],
+            error_maps: [],
             route_limits: [],
             channel_limits: [],
             stream_limits: [],
@@ -702,6 +704,7 @@ pub fn own_checks(root: str, config: ProjectConfig) -> Vec<Diagnostic> needs { s
     let channels: Vec<ChannelDecl> = []
     let streams: Vec<StreamDecl> = []
     let blocks: Vec<LimitBlock> = []
+    let error_maps: Vec<ErrorMapBlock> = []
     if files.contains("app/routes.blood") {
         match ck_read(root, "app/routes.blood")? {
             .Some(t) => {
@@ -719,6 +722,9 @@ pub fn own_checks(root: str, config: ProjectConfig) -> Vec<Diagnostic> needs { s
                         }
                         for b in scan.blocks.clone() {
                             blocks.push(b.clone())
+                        }
+                        for em in scan.error_maps.clone() {
+                            error_maps.push(em.clone())
                         }
                     },
                     .None => {},
@@ -802,7 +808,8 @@ pub fn own_checks(root: str, config: ProjectConfig) -> Vec<Diagnostic> needs { s
             diags.push(ck_legacy_diag(routes_text, "route", r.method, r.path, r.handler, r.line, r.legacy_end_line, handler_rel, resolved))
         }
         if handler_exists {
-            for d in ck_fails_unmapped_diags(root, handler_rel, r.handler, r.line)? {
+            let mapping: kardio.FailsMapping = resolve_error_mappings(error_maps, r.line)
+            for d in ck_fails_unmapped_diags(root, handler_rel, r.handler, r.line, mapping)? {
                 diags.push(d.clone())
             }
         }
@@ -935,9 +942,29 @@ pub fn own_checks(root: str, config: ProjectConfig) -> Vec<Diagnostic> needs { s
             diags.push(ck_legacy_diag(routes_text, "stream", "", st.path, st.handler, st.line, st.legacy_end_line, handler_rel, resolved))
         }
         if handler_exists {
-            for d in ck_fails_unmapped_diags(root, handler_rel, st.handler, st.line)? {
+            let mapping: kardio.FailsMapping = resolve_error_mappings(error_maps, st.line)
+            for d in ck_fails_unmapped_diags(root, handler_rel, st.handler, st.line, mapping)? {
                 diags.push(d.clone())
             }
+        }
+    }
+
+    for em in error_maps.clone() {
+        for issue in em.issues.clone() {
+            let message: str = "invalid error mapping: "
+            message.push(issue.message)
+            let expected: Vec<str> = ["<Type> => <status in 400..599>"]
+            let found: Vec<str> = [issue.message.clone()]
+            let unexpected: Vec<str> = [issue.message.clone()]
+            let hint: str = "Use `errors { <Type> => <status> }` with a qualified type identifier and status 400..599 in app/routes.blood."
+            diags.push(ck_diag(
+                CODE_PARSE_INVALID_DECLARATION.clone(),
+                message,
+                "app/routes.blood",
+                issue.line,
+                .Some(ck_contract(.Fails, expected, found, [], unexpected)),
+                .Some(hint),
+            ))
         }
     }
 

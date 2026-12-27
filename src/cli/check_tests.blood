@@ -875,3 +875,81 @@ test "generated project passes own checks and legacy route patch migrates cleanl
         // temp dir cleaned by the deferred close above
     }
 }
+
+test "group mapped handler fails pass and unmapped fails emit stable diagnostics" {
+    provide { ToolRunner.Fake, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-check")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = ct_new_app(t.path(), .Api)?
+        ct_write(root, "app/actions/out_of_stock.blood", "namespace app.actions\n\npub fn out_of_stock() -> str fails { app.OutOfStock } {\n    \"x\"\n}\n")?
+        ct_write(root, "app/actions/mystery.blood", "namespace app.actions\n\npub fn mystery() -> str fails { app.MysteryError } {\n    \"x\"\n}\n")?
+        ct_append(root, "app/routes.blood", "\ngroup \"/shop\" {\n    errors { app.OutOfStock => 409 }\n    get \"/stock\" => out_of_stock\n}\nget \"/mystery\" => mystery\n")?
+        ct_queue_blood_ok(root)
+        let cfg = load_config(root)?
+        let result = run_check(root, cfg, .None)?
+        assert !result.ok
+        assert ct_count(result.diagnostics, CODE_FAILS_UNMAPPED) == 1u64
+        let diag = ct_find(result.diagnostics, CODE_FAILS_UNMAPPED)
+        assert diag.file == "app/routes.blood"
+        assert diag.severity == .Error
+        let contract = ct_contract(diag)
+        assert contract.kind == .Fails
+        assert contract.expected == ["app.MysteryError"]
+        assert contract.found == ["app.MysteryError"]
+        assert contract.missing == ["app.MysteryError"]
+        assert contract.unexpected.is_empty()
+        let hint = match diag.hint.clone() {
+            .Some(h) => h,
+            .None => "",
+        }
+        assert hint.contains("errors {")
+
+        // The group-mapped OutOfStock handler emits no unmapped diagnostic.
+        let own = own_checks(root, cfg)?
+        let saw_out = false
+        for d in own.clone() {
+            if d.code == CODE_FAILS_UNMAPPED && d.message.contains("OutOfStock") {
+                saw_out = true
+            }
+        }
+        assert !saw_out
+
+        // Canonical kardio fails types pass without a group mapping.
+        ct_write(root, "app/actions/canonical.blood", "namespace app.actions\n\npub fn canonical() -> str fails { kardio.NotFound } {\n    \"x\"\n}\n")?
+        ct_append(root, "app/routes.blood", "get \"/canonical\" => canonical\n")?
+        let own2 = own_checks(root, cfg)?
+        let saw_canonical = false
+        for d in own2.clone() {
+            if d.code == CODE_FAILS_UNMAPPED && d.message.contains("canonical") {
+                saw_canonical = true
+            }
+        }
+        assert !saw_canonical
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "invalid error mappings and limits emit diagnostics" {
+    provide { ToolRunner.Fake, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-check")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = ct_new_app(t.path(), .Api)?
+        ct_append(root, "app/routes.blood", "\nlimits { unknown_key = 1 }\nerrors { app.X => 200; bad type => abc }\n")?
+        ct_queue_blood_ok(root)
+        let cfg = load_config(root)?
+        let result = run_check(root, cfg, .None)?
+        assert !result.ok
+        assert ct_count(result.diagnostics, CODE_ROUTE_INVALID_LIMITS) == 1u64
+        assert ct_count(result.diagnostics, CODE_PARSE_INVALID_DECLARATION) == 2u64
+        for d in result.diagnostics.clone() {
+            if d.code == CODE_PARSE_INVALID_DECLARATION {
+                assert d.file == "app/routes.blood"
+                assert d.severity == .Error
+                assert ct_contract(d).kind == .Fails
+                assert d.hint.is_some()
+                assert d.message.contains("invalid error mapping")
+            }
+        }
+        // temp dir cleaned by the deferred close above
+    }
+}
