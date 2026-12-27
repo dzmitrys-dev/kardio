@@ -3,9 +3,22 @@ namespace kardio
 /// Persistence boundary. Swap with `Db.Memory` in tests or a SQL layer in production.
 /// Worker-reachable (`shareable`): layers keep thread-safe state and reach only
 /// shareable services.
+/// Typed query fragment for `Db.Memory.query_user`: optional `email` and
+/// `name` exact-match filters plus an `order_by` key (`id` or `name`).
+/// No-match returns an empty result, never an error.
+@derive(Show, Eq)
+pub struct QueryUser {
+    pub email: Option<str>,
+    pub name: Option<str>,
+    pub order_by: str = "id",
+}
+
 pub shareable service Db {
-    fn insert_user(body: NewUser) -> User fails { ValidationError, DbError }
+    fn insert_user(body: NewUser) -> User fails { ValidationErrors, DbError }
     fn get_user(id: u64) -> User fails { DbError }
+    fn update_user(id: u64, body: NewUser) -> User fails { ValidationErrors, DbError }
+    fn delete_user(id: u64) -> () fails { DbError }
+    fn query_user(q: QueryUser) -> Vec<User>
     fn user_count() -> u64
 }
 
@@ -25,17 +38,44 @@ priv fn find_user(users: [User], id: u64) -> Option<User> {
     .None
 }
 
+/// Validate a `NewUser` before any side effect, collecting every field
+/// error in declared field order into one `ValidationErrors` aggregate
+/// (email first, then a present-but-empty `name`). Absent `name` is not
+/// an error; the caller persists only on success.
+priv fn validate_new_user(body: NewUser) -> () fails { ValidationErrors } {
+    let errors: Vec<ValidationError> = []
+    if !(has_at(body.email) && body.email.len() >= 5) {
+        errors.push(ValidationError {
+            field: "email",
+            code: "kardio::validation::invalid_email",
+            message: "must contain @ and be at least 5 bytes",
+        })
+    }
+    match body.name {
+        .Some(n) => {
+            if n.is_empty() {
+                errors.push(ValidationError {
+                    field: "name",
+                    code: "kardio::validation::required",
+                    message: "must not be empty",
+                })
+            }
+        },
+        .None => {},
+    }
+    fail_if_errors(move errors)?
+}
+
 /// In-memory `Db` layer for deterministic tests and local prototypes.
 pub layer Db.Memory: Db {
     let state: std.sync.Mutex<DbState> = new_db_state()
 
-    fn insert_user(body: NewUser) -> User fails { ValidationError, DbError } {
-        let email = parse_email(body.email.clone())?
-        let name = body.name.clone()
+    fn insert_user(body: NewUser) -> User fails { ValidationErrors, DbError } {
+        validate_new_user(body)?
         state.with { mut s =>
             let id = s.next_id
             s.next_id += 1
-            let user = User { id, email: email.clone(), name: name.clone() }
+            let user = User { id, email: Email(body.email.clone()), name: body.name.clone() }
             s.users.push(user.clone())
             user
         }
@@ -47,6 +87,81 @@ pub layer Db.Memory: Db {
             user
         } else {
             fail DbError { message: "user $id not found", kind: "not_found" }
+        }
+    }
+
+    fn update_user(id: u64, body: NewUser) -> User fails { ValidationErrors, DbError } {
+        validate_new_user(body)?
+        let updated = User { id, email: Email(body.email.clone()), name: body.name.clone() }
+        let index = state.with { mut s =>
+            for i in 0..s.users.len() {
+                if s.users[i].id == id {
+                    return Option.Some(i)
+                }
+            }
+            Option.None
+        }
+        match index {
+            .Some(i) => {
+                state.with { mut s => s.users[i] = updated.clone() }
+                updated
+            },
+            .None => fail DbError { message: "user $id not found", kind: "not_found" },
+        }
+    }
+
+    fn delete_user(id: u64) -> () fails { DbError } {
+        let index = state.with { mut s =>
+            for i in 0..s.users.len() {
+                if s.users[i].id == id {
+                    return Option.Some(i)
+                }
+            }
+            Option.None
+        }
+        match index {
+            .Some(i) => {
+                state.with { mut s =>
+                    let kept: Vec<User> = []
+                    for j in 0..s.users.len() {
+                        if j != i {
+                            kept.push(s.users[j].clone())
+                        }
+                    }
+                    s.users = kept
+                }
+                ()
+            },
+            .None => fail DbError { message: "user $id not found", kind: "not_found" },
+        }
+    }
+
+    fn query_user(q: QueryUser) -> Vec<User> {
+        let snapshot: Vec<User> = state.with { mut s => s.users.clone() }
+        let out: Vec<User> = []
+        for user in snapshot {
+            let email_ok = match q.email {
+                .Some(want) => user.email == want,
+                .None => true,
+            }
+            let name_ok = match q.name {
+                .Some(want) => match user.name { .Some(n) => n == want, .None => false },
+                .None => true,
+            }
+            if email_ok && name_ok {
+                out.push(user.clone())
+            }
+        }
+        if q.order_by == "name" {
+            let sorted = out.clone()
+            sorted.sort_by { a, b =>
+                let an = match a.name { .Some(n) => n, .None => "" }
+                let bn = match b.name { .Some(n) => n, .None => "" }
+                an.cmp(bn)
+            }
+            sorted
+        } else {
+            out
         }
     }
 

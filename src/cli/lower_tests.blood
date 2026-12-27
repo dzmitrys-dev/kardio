@@ -196,3 +196,34 @@ test "lowering renders a ValidationErrors catch arm iterating every error" {
     assert lowered.contains("422u16, \"validation_error\", joined, first_field")
     assert !lowered.contains("kardio.ValidationErrors { field")
 }
+
+test "lower_db_ops emits five Db methods for a refined model" {
+    let text = "@derive(std.Json, kardio.Table(name: \"users\"))\nstruct User {\n    pub id: u64,\n    pub email: Email refined=email unique,\n    pub name: str,\n}\n"
+    let parsed = parse_model_declarations("app/models/user.blood", text)?
+    let lowered = lower_db_ops(parsed)
+    assert lowered.contains("pub fn Db.insert_user(body: app.User) -> app.User needs { kardio.Db } fails { kardio.ValidationErrors, kardio.DbError }")
+    assert lowered.contains("pub fn Db.get_user(id: u64) -> app.User needs { kardio.Db } fails { kardio.DbError }")
+    assert lowered.contains("pub fn Db.update_user(id: u64, record: app.User) -> app.User needs { kardio.Db } fails { kardio.ValidationErrors, kardio.DbError }")
+    assert lowered.contains("pub fn Db.delete_user(id: u64) -> () needs { kardio.Db } fails { kardio.DbError }")
+    assert lowered.contains("pub fn Db.query_user(fragment: QueryUser) -> Vec<app.User> needs { kardio.Db } fails { kardio.ValidationErrors, kardio.DbError }")
+    assert lowered.contains("pub struct QueryUser")
+    assert lowered.contains("// parse boundary: email refined=email")
+    assert !lowered.contains("@kardio.")
+    assert !lowered.contains("kardio.Table")
+    // models.blood stays plain: no attributes in lower_models either.
+    let models_lowered = lower_models(parsed)
+    assert models_lowered.contains("pub struct User")
+    assert !models_lowered.contains("@kardio.")
+    assert !models_lowered.contains("kardio.Table")
+}
+
+test "lower_db_ops keys composite primary keys by the full tuple" {
+    let text = "@derive(std.Json, kardio.Table(name: \"line_items\"))\nstruct LineItem {\n    pub order_id: u64 primary_key foreign_key=Order(id) on_delete=cascade,\n    pub position: u64 primary_key,\n    pub title: str,\n}\n"
+    let parsed = parse_model_declarations("app/models/line_item.blood", text)?
+    let lowered = lower_db_ops(parsed)
+    assert lowered.contains("pub fn Db.get_line_item(order_id: u64, position: u64) -> app.LineItem")
+    assert lowered.contains("pub fn Db.delete_line_item(order_id: u64, position: u64) -> ()")
+    assert lowered.contains("pub fn Db.update_line_item(order_id: u64, position: u64, record: app.LineItem)")
+    assert lowered.contains("pub fn Db.insert_line_item(body: app.LineItem)")
+    assert lowered.contains("pub fn Db.query_line_item(fragment: LineItemQueryFragment)")
+}

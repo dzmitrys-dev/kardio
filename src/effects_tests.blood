@@ -36,3 +36,67 @@ test "db and queue layers are shareable across concurrent tasks" {
         assert et_parallel_queue_pending() == 0u64
     }
 }
+
+test "db memory insert with two bad fields returns ValidationErrors and leaves state unchanged" {
+    provide { Db.Memory } {
+        let result = try {
+            let _ = Db.insert_user(NewUser { email: "bad", name: .Some("") })?
+            "ok"
+        } catch {
+            ValidationErrors { errors } => {
+                assert errors.len() == 2
+                assert errors[0].field == "email"
+                assert errors[1].field == "name"
+                "errors"
+            },
+            DbError { .. } => "other",
+        }
+        assert result == "errors"
+        assert Db.user_count() == 0
+    }
+}
+
+test "db memory update delete and query round-trip the same record" {
+    provide { Db.Memory } {
+        let user = Db.insert_user(NewUser { email: "ada@example.com", name: .Some("Ada") })?
+        assert user.id == 1
+        assert Db.user_count() == 1
+        let updated = Db.update_user(user.id, NewUser { email: "ada2@example.com", name: .Some("Ada Lovelace") })?
+        assert updated.id == user.id
+        assert updated.email == "ada2@example.com"
+        assert updated.name == .Some("Ada Lovelace")
+        let found = Db.query_user(QueryUser { email: .Some("ada2@example.com"), name: .None, order_by: "id" })
+        assert found.len() == 1
+        assert found[0] == updated
+        let none = Db.query_user(QueryUser { email: .Some("missing@example.com"), name: .None, order_by: "id" })
+        assert none.is_empty()
+        Db.delete_user(user.id)?
+        assert Db.user_count() == 0
+        let missing = try Db.get_user(user.id)
+        assert missing.is_err()
+        let deleted_again = try Db.delete_user(user.id)
+        assert deleted_again.is_err()
+        let bad_update = try {
+            let _ = Db.update_user(user.id, NewUser { email: "bad", name: .Some("") })?
+            "ok"
+        } catch {
+            ValidationErrors { .. } => "errors",
+            DbError { .. } => "db",
+        }
+        assert bad_update == "errors"
+    }
+}
+
+test "db memory query filters by name and orders by name" {
+    provide { Db.Memory } {
+        let _ = Db.insert_user(NewUser { email: "b@example.com", name: .Some("Bob") })?
+        let _ = Db.insert_user(NewUser { email: "a@example.com", name: .Some("Ada") })?
+        let by_name = Db.query_user(QueryUser { email: .None, name: .Some("Ada"), order_by: "id" })
+        assert by_name.len() == 1
+        assert by_name[0].email == "a@example.com"
+        let ordered = Db.query_user(QueryUser { email: .None, name: .None, order_by: "name" })
+        assert ordered.len() == 2
+        assert ordered[0].name == .Some("Ada")
+        assert ordered[1].name == .Some("Bob")
+    }
+}

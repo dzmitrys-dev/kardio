@@ -1,15 +1,59 @@
 namespace kardio.cli
 
-/// One field of a model declaration or a `--fields` spec.
+/// Foreign-key target for a model field: the referenced model and field
+/// plus the `on_delete` rule (`restrict`, `cascade` or `set_null`).
+@derive(Show, Eq, std.Json)
+pub struct ForeignKey {
+    pub model: str,
+    pub field: str,
+    pub on_delete: str = "restrict",
+}
+
+/// One relation declaration (`belongs_to` / `has_many`) in a model.
+@derive(Show, Eq, std.Json)
+pub struct ModelRelation {
+    pub kind: str,
+    pub target: str,
+    pub foreign_key: str,
+    pub on_delete: str = "restrict",
+}
+
+/// One named index declaration over one or more columns.
+@derive(Show, Eq, std.Json)
+pub struct IndexDecl {
+    pub name: str,
+    pub columns: Vec<str>,
+    pub unique: bool,
+}
+
+/// One enum declaration with ordered values.
+@derive(Show, Eq, std.Json)
+pub struct EnumDecl {
+    pub name: str,
+    pub values: Vec<str>,
+}
+
+/// One field of a model declaration or a `--fields` spec. The extended
+/// annotations (`refinement`, `foreign_key`, `indexes`, `enum_values`,
+/// `default`) default to absent so existing field literals keep compiling;
+/// composite primary keys are expressed by more than one `primary_key`.
 @derive(Show, Eq)
 pub struct ModelField {
     pub name: str,
     pub type_name: str,
     pub nullable: bool,
     pub primary_key: bool,
+    pub refinement: Option<str> = .None,
+    pub foreign_key: Option<ForeignKey> = .None,
+    pub indexes: Vec<str> = [],
+    pub enum_values: Option<Vec<str>> = .None,
+    pub default: Option<str> = .None,
 }
 
 /// A parsed model declaration from an unloaded `app/models/*.blood` file.
+/// `timestamps` marks `created_at`/`updated_at` handling, `relations` and
+/// `indexes` carry MOD-04 metadata, and `enums` carries ordered enum
+/// declarations; all default to absent for existing declaration literals.
 @derive(Show, Eq)
 pub struct ModelDecl {
     pub name: str,
@@ -17,6 +61,10 @@ pub struct ModelDecl {
     pub fields: Vec<ModelField>,
     pub file: str,
     pub line: u64,
+    pub timestamps: bool = false,
+    pub relations: Vec<ModelRelation> = [],
+    pub indexes: Vec<IndexDecl> = [],
+    pub enums: Vec<EnumDecl> = [],
 }
 
 /// Optional D-19 per-route/group body, timeout and plan overrides parsed
@@ -233,8 +281,109 @@ priv fn decl_base_type(raw: str) -> Option<str> {
     .Some(raw.clone())
 }
 
+priv fn decl_is_pascal(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let first = s.byte(0)
+    if !decl_is_upper(first) {
+        return false
+    }
+    for i in 1..s.len() {
+        let b = s.byte(i)
+        if !(decl_is_lower(b) || decl_is_upper(b) || decl_is_digit(b) || b == '_') {
+            return false
+        }
+    }
+    true
+}
+
+/// Allowed model field base types: scalars, wrapper/refined types
+/// (`Email`, `Uuid`, `Timestamp`, `Decimal`, `JsonValue`), `Vec<T>` of an
+/// allowed base, and PascalCase enum names.
 priv fn decl_allowed_base(base: str) -> bool {
-    base == "str" || base == "u64" || base == "i64" || base == "f64" || base == "bool"
+    if base == "str" || base == "u64" || base == "i64" || base == "f64" || base == "bool" || base == "Email" || base == "Uuid" || base == "Timestamp" || base == "Decimal" || base == "JsonValue" {
+        return true
+    }
+    if decl_is_pascal(base) {
+        return true
+    }
+    if base.starts_with("Vec<") && base.ends_with(">") && base.len() > 5 {
+        let inner = base[4..base.len() - 1].trim()
+        if !inner.is_empty() {
+            return decl_allowed_base(inner)
+        }
+    }
+    false
+}
+
+/// Split `s` on whitespace, dropping empty tokens.
+priv fn decl_split_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for tok in s.split(" ") {
+        let t = tok.trim()
+        if !t.is_empty() {
+            out.push(t.clone())
+        }
+    }
+    out
+}
+
+/// Parse field annotations (the tokens after the type) into
+/// `(primary_key, refinement, foreign_key, indexes, enum_values, default)`.
+/// `unique` records the index name `unique_<field>`; `index=<name>` records
+/// a named index. Malformed `foreign_key`/`enum` tokens are ignored.
+priv fn decl_parse_annotations(tokens: Vec<str>, field_name: str) -> (bool, Option<str>, Option<ForeignKey>, Vec<str>, Option<Vec<str>>, Option<str>) {
+    let primary = false
+    let refinement: Option<str> = .None
+    let foreign_key: Option<ForeignKey> = .None
+    let on_delete = "restrict"
+    let indexes: Vec<str> = []
+    let enum_values: Option<Vec<str>> = .None
+    let default: Option<str> = .None
+    for tok in tokens {
+        if tok == "primary_key" {
+            primary = true
+        } else if tok.starts_with("refined=") && tok.len() > 8 {
+            refinement = .Some(tok[8..].clone())
+        } else if tok.starts_with("foreign_key=") && tok.len() > 12 {
+            let spec = tok[12..].clone()
+            let open = decl_find_or(spec, "(", 999999999)
+            let close = decl_find_or(spec, ")", 999999999)
+            if open < spec.len() && close > open {
+                foreign_key = .Some(ForeignKey { model: spec[0..open].clone(), field: spec[open + 1..close].clone(), on_delete: on_delete.clone() })
+            }
+        } else if tok.starts_with("on_delete=") && tok.len() > 10 {
+            on_delete = tok[10..].clone()
+            match foreign_key {
+                .Some(fk) => {
+                    foreign_key = .Some(ForeignKey { model: fk.model.clone(), field: fk.field.clone(), on_delete: on_delete.clone() })
+                },
+                .None => {},
+            }
+        } else if tok.starts_with("index=") && tok.len() > 6 {
+            indexes.push(tok[6..].clone())
+        } else if tok == "unique" {
+            let name = "unique_"
+            name.push(field_name)
+            indexes.push(name)
+        } else if tok.starts_with("enum=") && tok.len() > 5 {
+            let vals: Vec<str> = []
+            let enum_part = tok[5..].clone()
+            for v in enum_part.split("|") {
+                let t = v.trim()
+                if !t.is_empty() {
+                    vals.push(t.clone())
+                }
+            }
+            if !vals.is_empty() {
+                enum_values = .Some(vals)
+            }
+        } else if tok.starts_with("default=") && tok.len() > 8 {
+            default = .Some(tok[8..].clone())
+        }
+    }
+    (primary, refinement, foreign_key, indexes, enum_values, default)
 }
 
 /// The Blood type spelling for a field (`Option<T>` when nullable).
@@ -286,7 +435,20 @@ pub fn parse_fields(spec: str) -> Vec<ModelField> fails { CliError } {
             fail decl_usage_invalid(m, decl_fields_hint())
         }
         seen.push(field_name.clone())
-        let base_opt = decl_base_type(raw_type)
+        let type_tokens = decl_split_ws(raw_type)
+        if type_tokens.is_empty() {
+            let m = "invalid field type \""
+            m.push(raw_type)
+            m.push("\" in --fields spec")
+            fail decl_usage_invalid(m, decl_fields_hint())
+        }
+        let type_token = type_tokens[0].clone()
+        let ann_tokens: Vec<str> = []
+        for i in 1..type_tokens.len() {
+            ann_tokens.push(type_tokens[i].clone())
+        }
+        let ann = decl_parse_annotations(ann_tokens, field_name)
+        let base_opt = decl_base_type(type_token)
         let base = match base_opt {
             .Some(b) => b,
             .None => {
@@ -302,13 +464,18 @@ pub fn parse_fields(spec: str) -> Vec<ModelField> fails { CliError } {
             m.push("\" in --fields spec")
             fail decl_usage_invalid(m, decl_fields_hint())
         }
-        let nullable = raw_type.starts_with("Option<")
+        let nullable = type_token.starts_with("Option<")
         let is_id = field_name == "id"
         user_fields.push(ModelField {
             name: field_name.clone(),
             type_name: base.clone(),
             nullable,
-            primary_key: is_id,
+            primary_key: is_id || ann.0,
+            refinement: ann.1,
+            foreign_key: ann.2,
+            indexes: ann.3,
+            enum_values: ann.4,
+            default: ann.5,
         })
     }
     if user_fields.is_empty() {
@@ -330,18 +497,117 @@ pub fn parse_fields(spec: str) -> Vec<ModelField> fails { CliError } {
     out
 }
 
-/// The canonical unloaded model declaration text for `model`.
+/// The canonical unloaded model declaration text for `model`. Re-emitting
+/// a declaration reproduces every MOD-04 metadata kind: enums, timestamps,
+/// relations, named indexes and field annotations.
 pub fn model_declaration_text(model: ModelDecl) -> str {
     let out = "@derive(std.Json, kardio.Table(name: \""
     out.push(model.table)
     out.push("\"))\nstruct ")
     out.push(model.name)
     out.push(" {\n")
+    for e in model.enums {
+        out.push("    enum ")
+        out.push(e.name)
+        out.push(" = ")
+        let first = true
+        for v in e.values {
+            if !first {
+                out.push("|")
+            }
+            first = false
+            out.push(v)
+        }
+        out.push(",\n")
+    }
+    if model.timestamps {
+        out.push("    timestamps,\n")
+    }
+    for r in model.relations {
+        out.push("    ")
+        out.push(r.kind)
+        out.push(" ")
+        out.push(r.target)
+        out.push(" via ")
+        out.push(r.foreign_key)
+        out.push(" on_delete=")
+        out.push(r.on_delete)
+        out.push(",\n")
+    }
+    for idx in model.indexes {
+        out.push("    index ")
+        out.push(idx.name)
+        if idx.unique {
+            out.push(" unique")
+        }
+        out.push(" (")
+        let first = true
+        for c in idx.columns {
+            if !first {
+                out.push(", ")
+            }
+            first = false
+            out.push(c)
+        }
+        out.push("),\n")
+    }
     for f in model.fields {
         out.push("    pub ")
         out.push(f.name)
         out.push(": ")
         out.push(model_field_type(f))
+        if f.primary_key && f.name != "id" {
+            out.push(" primary_key")
+        }
+        match f.refinement {
+            .Some(r) => {
+                out.push(" refined=")
+                out.push(r)
+            },
+            .None => {},
+        }
+        match f.foreign_key {
+            .Some(fk) => {
+                out.push(" foreign_key=")
+                out.push(fk.model)
+                out.push("(")
+                out.push(fk.field)
+                out.push(") on_delete=")
+                out.push(fk.on_delete)
+            },
+            .None => {},
+        }
+        for ix in f.indexes {
+            let unique_name = "unique_"
+            unique_name.push(f.name)
+            if ix == unique_name {
+                out.push(" unique")
+            } else {
+                out.push(" index=")
+                out.push(ix)
+            }
+        }
+        match f.enum_values {
+            .Some(vals) => {
+                out.push(" enum=")
+                let first = true
+                for v in vals {
+                    if !first {
+                        out.push("|")
+                    }
+                    first = false
+                    out.push(v)
+                }
+            },
+            .None => {},
+        }
+        match f.default {
+            .Some(d) => {
+                out.push(" default=")
+                out.push(d)
+            },
+            .None => {},
+        }
         out.push(",\n")
     }
     out.push("}\n")
@@ -420,6 +686,10 @@ pub fn parse_model_declarations(file: str, text: str) -> Vec<ModelDecl> fails { 
     let cur_table = ""
     let cur_line: u64 = 0
     let cur_fields: Vec<ModelField> = []
+    let cur_timestamps = false
+    let cur_relations: Vec<ModelRelation> = []
+    let cur_indexes: Vec<IndexDecl> = []
+    let cur_enums: Vec<EnumDecl> = []
     let line_no: u64 = 0
     for raw_line in text.lines() {
         line_no += 1
@@ -435,18 +705,105 @@ pub fn parse_model_declarations(file: str, text: str) -> Vec<ModelDecl> fails { 
                     fields: cur_fields.clone(),
                     file: file.clone(),
                     line: cur_line,
+                    timestamps: cur_timestamps,
+                    relations: cur_relations.clone(),
+                    indexes: cur_indexes.clone(),
+                    enums: cur_enums.clone(),
                 })
                 in_struct = false
                 cur_name = ""
                 cur_table = ""
                 cur_fields = []
+                cur_timestamps = false
+                cur_relations = []
+                cur_indexes = []
+                cur_enums = []
                 pending_table = .None
                 continue
             }
-            let field_line = trimmed.clone()
-            if field_line.ends_with(",") {
-                field_line = field_line[0..field_line.len() - 1].clone()
+            let stripped = trimmed.clone()
+            let body = if stripped.ends_with(",") {
+                stripped[0..stripped.len() - 1].clone()
+            } else {
+                stripped.clone()
             }
+            let body = body.trim()
+            if body == "timestamps" {
+                cur_timestamps = true
+                continue
+            }
+            if body.starts_with("belongs_to ") || body.starts_with("has_many ") {
+                let kind = if body.starts_with("belongs_to ") { "belongs_to" } else { "has_many" }
+                let tokens = decl_split_ws(body)
+                if tokens.len() < 4 {
+                    fail decl_parse_error(file, line_no, "malformed relation declaration")
+                }
+                let target = tokens[1].clone()
+                let fk = ""
+                let on_delete = "restrict"
+                for i in 0..tokens.len() {
+                    if tokens[i] == "via" && i + 1 < tokens.len() {
+                        fk = tokens[i + 1].clone()
+                    }
+                    if tokens[i].starts_with("on_delete=") && tokens[i].len() > 10 {
+                        on_delete = tokens[i][10..].clone()
+                    }
+                }
+                if fk.is_empty() {
+                    fail decl_parse_error(file, line_no, "relation declaration is missing via <foreign_key>")
+                }
+                cur_relations.push(ModelRelation { kind, target, foreign_key: fk, on_delete })
+                continue
+            }
+            if body.starts_with("index ") {
+                let open = decl_find_or(body, "(", 999999999)
+                let close = decl_find_or(body, ")", 999999999)
+                if open >= body.len() || close <= open {
+                    fail decl_parse_error(file, line_no, "malformed index declaration")
+                }
+                let head = body[6..open].trim()
+                let head_tokens = decl_split_ws(head)
+                if head_tokens.is_empty() {
+                    fail decl_parse_error(file, line_no, "malformed index declaration")
+                }
+                let cols: Vec<str> = []
+                let cols_text = body[open + 1..close].clone()
+                for c in cols_text.split(",") {
+                    let t = c.trim()
+                    if !t.is_empty() {
+                        cols.push(t.clone())
+                    }
+                }
+                if cols.is_empty() {
+                    fail decl_parse_error(file, line_no, "index declaration has no columns")
+                }
+                cur_indexes.push(IndexDecl { name: head_tokens[0].clone(), columns: cols, unique: head_tokens.contains("unique") })
+                continue
+            }
+            if body.starts_with("enum ") {
+                let eq = decl_find_or(body, "=", 999999999)
+                if eq >= body.len() {
+                    fail decl_parse_error(file, line_no, "malformed enum declaration")
+                }
+                let head_tokens = decl_split_ws(body[0..eq].trim())
+                if head_tokens.len() < 2 {
+                    fail decl_parse_error(file, line_no, "malformed enum declaration")
+                }
+                let vals: Vec<str> = []
+                let vals_text = body[eq + 1..].clone()
+                for v in vals_text.split("|") {
+                    let t = v.trim()
+                    if !t.is_empty() {
+                        vals.push(t.clone())
+                    }
+                }
+                if vals.is_empty() {
+                    fail decl_parse_error(file, line_no, "enum declaration has no values")
+                }
+                cur_enums.push(EnumDecl { name: head_tokens[1].clone(), values: vals })
+                continue
+            }
+            let field_line = body.clone()
             if field_line.starts_with("pub ") {
                 field_line = field_line[4..].clone()
             }
@@ -460,23 +817,41 @@ pub fn parse_model_declarations(file: str, text: str) -> Vec<ModelDecl> fails { 
             }
             let fname = field_line[0..colon].trim()
             let ftype_raw = field_line[colon + 1..].trim()
-            if !validate_snake_name(fname) || !decl_valid_type_token(ftype_raw) {
+            let type_tokens = decl_split_ws(ftype_raw)
+            if type_tokens.is_empty() {
                 let detail = "malformed model field \""
                 detail.push(field_line)
                 detail.push("\"")
                 fail decl_parse_error(file, line_no, detail)
             }
-            let nullable = ftype_raw.starts_with("Option<") && ftype_raw.ends_with(">")
-            let base = match decl_base_type(ftype_raw) {
+            let type_token = type_tokens[0].clone()
+            let ann_tokens: Vec<str> = []
+            for i in 1..type_tokens.len() {
+                ann_tokens.push(type_tokens[i].clone())
+            }
+            let ann = decl_parse_annotations(ann_tokens, fname)
+            if !validate_snake_name(fname) || !decl_valid_type_token(type_token) || !decl_allowed_base(match decl_base_type(type_token) { .Some(b) => b, .None => type_token.clone() }) {
+                let detail = "malformed model field \""
+                detail.push(field_line)
+                detail.push("\"")
+                fail decl_parse_error(file, line_no, detail)
+            }
+            let nullable = type_token.starts_with("Option<") && type_token.ends_with(">")
+            let base = match decl_base_type(type_token) {
                 .Some(b) => b,
-                .None => ftype_raw.clone(),
+                .None => type_token.clone(),
             }
             let is_id = fname == "id"
             cur_fields.push(ModelField {
                 name: fname.clone(),
                 type_name: base.clone(),
                 nullable,
-                primary_key: is_id,
+                primary_key: is_id || ann.0,
+                refinement: ann.1,
+                foreign_key: ann.2,
+                indexes: ann.3,
+                enum_values: ann.4,
+                default: ann.5,
             })
             continue
         }
@@ -507,6 +882,10 @@ pub fn parse_model_declarations(file: str, text: str) -> Vec<ModelDecl> fails { 
                 cur_table = table.clone()
                 cur_line = line_no
                 cur_fields = []
+                cur_timestamps = false
+                cur_relations = []
+                cur_indexes = []
+                cur_enums = []
                 in_struct = true
                 pending_table = .None
             },
