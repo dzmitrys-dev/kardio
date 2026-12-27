@@ -637,3 +637,739 @@ pub fn render_error_html(
     out.push("</main>\n</body>\n</html>\n")
     Html { body: out }
 }
+
+// ---------------------------------------------------------------------------
+// Content negotiation (D-04): bounded pure Accept parser, JSON/HTML/Markdown
+// renderers, 406 problem+json and Vary: Accept.
+// ---------------------------------------------------------------------------
+
+/// Maximum Accept header bytes inspected by the bounded parser.
+pub const ACCEPT_MAX_BYTES: u64 = 4096u64;
+/// Maximum media ranges parsed from one Accept header.
+pub const ACCEPT_MAX_RANGES: u64 = 32u64;
+
+/// Supported response representation kinds. Server preference order is
+/// JSON > HTML > Markdown.
+@derive(Copy, Show, Eq)
+pub enum MediaKind {
+    Json,
+    Html,
+    Markdown,
+}
+
+/// One parsed `Accept` media range with q in thousandths (`0..=1000`) and
+/// specificity (`1` = `*/*`, `2` = `type/*`, `3` = exact).
+@derive(Show, Eq)
+pub struct AcceptRange {
+    pub type_name: str,
+    pub subtype: str,
+    pub q_millis: u64,
+    pub specificity: u8,
+    pub order: u64,
+}
+
+/// Result of selecting a representation for an `Accept` header.
+@derive(Copy, Show, Eq)
+pub enum AcceptChoice {
+    Selected(MediaKind)
+    NotAcceptable
+}
+
+/// Media type (without parameters) for `kind`.
+pub fn media_kind_media_type(kind: MediaKind) -> str {
+    match kind {
+        MediaKind.Json => "application/json",
+        MediaKind.Html => "text/html",
+        MediaKind.Markdown => "text/markdown",
+    }
+}
+
+/// Full Content-Type value for `kind`.
+pub fn media_kind_content_type(kind: MediaKind) -> str {
+    match kind {
+        MediaKind.Json => "application/json",
+        MediaKind.Html => "text/html; charset=utf-8",
+        MediaKind.Markdown => "text/markdown; charset=utf-8",
+    }
+}
+
+/// Server preference rank (lower is preferred): JSON, HTML, Markdown.
+pub fn media_kind_rank(kind: MediaKind) -> u8 {
+    match kind {
+        MediaKind.Json => 0u8,
+        MediaKind.Html => 1u8,
+        MediaKind.Markdown => 2u8,
+    }
+}
+
+/// Stable name for `kind`.
+pub fn media_kind_name(kind: MediaKind) -> str {
+    match kind {
+        MediaKind.Json => "json",
+        MediaKind.Html => "html",
+        MediaKind.Markdown => "markdown",
+    }
+}
+
+priv fn accept_token_ok(token: str, allow_star: bool) -> bool {
+    if token == "*" {
+        return allow_star
+    }
+    if token.is_empty() {
+        return false
+    }
+    for i in 0..token.len() {
+        let b: u8 = token.byte(i)
+        let ok = (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 43u8 || b == 45u8 || b == 46u8 || b == 95u8
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn accept_parse_q(raw: str) -> u64 {
+    let text: str = raw.trim().clone()
+    if text.len() >= 2u64 && text.starts_with("\"") && text.ends_with("\"") {
+        text = text[1..text.len() - 1u64].trim().clone()
+    }
+    if text.is_empty() {
+        return 0u64
+    }
+    let dot: u64 = try {
+        text.find(".")?
+    } catch {
+        std.NotFound { .. } => text.len(),
+    }
+    let whole: str = if dot < text.len() { text[0..dot].clone() } else { text.clone() }
+    let frac: str = if dot < text.len() { text[dot + 1u64..].clone() } else { "" }
+    if whole.len() > 1u64 {
+        return 0u64
+    }
+    if !whole.is_empty() && whole != "0" && whole != "1" {
+        return 0u64
+    }
+    if whole.is_empty() && frac.is_empty() {
+        return 0u64
+    }
+    if frac.len() > 3u64 {
+        return 0u64
+    }
+    let frac_val: u64 = 0
+    let scale: u64 = 100u64
+    for i in 0..frac.len() {
+        let b: u8 = frac.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return 0u64
+        }
+        frac_val += (b - 48u8).to_u64() * scale
+        scale /= 10u64
+    }
+    let whole_val: u64 = if whole == "1" { 1u64 } else { 0u64 }
+    if whole_val == 1u64 && frac_val > 0u64 {
+        return 0u64
+    }
+    let q: u64 = whole_val * 1000u64 + frac_val
+    if q > 1000u64 {
+        return 0u64
+    }
+    q
+}
+
+priv fn accept_parse_one(piece: str, order: u64) -> Option<AcceptRange> {
+    let semi: u64 = try {
+        piece.find(";")?
+    } catch {
+        std.NotFound { .. } => piece.len(),
+    }
+    let media: str = if semi < piece.len() { piece[0..semi].trim().clone() } else { piece.trim().clone() }
+    let params: str = if semi < piece.len() { piece[semi + 1u64..].trim().clone() } else { "" }
+    let slash: u64 = try {
+        media.find("/")?
+    } catch {
+        std.NotFound { .. } => return .None,
+    }
+    let t_raw: str = media[0..slash].trim().clone()
+    let s_raw: str = media[slash + 1u64..].trim().clone()
+    if s_raw.contains("/") {
+        return .None
+    }
+    if !accept_token_ok(t_raw, true) || !accept_token_ok(s_raw, true) {
+        return .None
+    }
+    let t: str = std.text.ascii_lower_str(t_raw)
+    let s: str = std.text.ascii_lower_str(s_raw)
+    if t == "*" && s != "*" {
+        return .None
+    }
+    let specificity: u8 = if t == "*" {
+        1u8
+    } else if s == "*" {
+        2u8
+    } else {
+        3u8
+    }
+    let q: u64 = 1000u64
+    if !params.is_empty() {
+        for param in params.split(";") {
+            let p: str = param.trim().clone()
+            if p.is_empty() {
+                continue
+            }
+            let eq: u64 = try {
+                p.find("=")?
+            } catch {
+                std.NotFound { .. } => p.len(),
+            }
+            if eq >= p.len() {
+                continue
+            }
+            let key: str = std.text.ascii_lower_str(p[0..eq].trim().clone())
+            if key == "q" {
+                q = accept_parse_q(p[eq + 1u64..].trim().clone())
+            }
+        }
+    }
+    .Some(AcceptRange {
+        type_name: t,
+        subtype: s,
+        q_millis: q,
+        specificity,
+        order,
+    })
+}
+
+/// Bounded pure `Accept` header parser. Input is capped at
+/// `ACCEPT_MAX_BYTES`, at most `ACCEPT_MAX_RANGES` ranges are kept, malformed
+/// ranges are skipped and invalid q values become `0`; it never panics.
+/// Unsupported parameters are ignored.
+pub fn parse_accept(raw: str) -> Vec<AcceptRange> {
+    let out: Vec<AcceptRange> = []
+    let text: str = if raw.len() > ACCEPT_MAX_BYTES {
+        let cut: u64 = raw.floor_char_boundary(ACCEPT_MAX_BYTES)
+        raw[0..cut].clone()
+    } else {
+        raw.clone()
+    }
+    let order: u64 = 0
+    for part in text.split(",") {
+        if order >= ACCEPT_MAX_RANGES {
+            break
+        }
+        let this_order: u64 = order
+        order += 1u64
+        match accept_parse_one(part.trim().clone(), this_order) {
+            .Some(range) => out.push(range),
+            .None => {},
+        }
+    }
+    out
+}
+
+priv fn accept_range_matches(range: AcceptRange, kind: MediaKind) -> bool {
+    if range.type_name == "*" && range.subtype == "*" {
+        return true
+    }
+    match kind {
+        MediaKind.Json => range.type_name == "application" && (range.subtype == "json" || range.subtype == "*"),
+        MediaKind.Html => range.type_name == "text" && (range.subtype == "html" || range.subtype == "*"),
+        MediaKind.Markdown => range.type_name == "text" && (range.subtype == "markdown" || range.subtype == "*"),
+    }
+}
+
+@derive(Copy, Show, Eq)
+priv struct MediaScore {
+    pub kind: MediaKind,
+    pub matched: bool,
+    pub q: u64,
+    pub specificity: u8,
+    pub order: u64,
+    pub wildcard: bool,
+}
+
+priv fn media_score_better(a: MediaScore, b: MediaScore) -> bool {
+    if a.q != b.q {
+        return a.q > b.q
+    }
+    if a.specificity != b.specificity {
+        return a.specificity > b.specificity
+    }
+    media_kind_rank(a.kind) < media_kind_rank(b.kind)
+}
+
+/// Selects a representation from `available` for `accept`, defaulting to
+/// `default_kind` when the header is absent/empty or matches only wildcards.
+/// Precedence: per-kind most specific match wins (so an explicit `q=0`
+/// rejects), then higher q, then higher specificity, then server preference
+/// JSON > HTML > Markdown. Unsupported or malformed-only headers return
+/// `NotAcceptable` (406).
+pub fn select_media(accept: Option<str>, available: Vec<MediaKind>, default_kind: MediaKind) -> AcceptChoice {
+    if available.is_empty() {
+        return AcceptChoice.NotAcceptable
+    }
+    let chosen_default: MediaKind = if available.contains(default_kind) {
+        default_kind
+    } else {
+        available[0]
+    }
+    let raw: str = match accept {
+        .None => return AcceptChoice.Selected(chosen_default),
+        .Some(text) => text.trim().clone(),
+    }
+    if raw.is_empty() {
+        return AcceptChoice.Selected(chosen_default)
+    }
+    let ranges: Vec<AcceptRange> = parse_accept(raw)
+    if ranges.is_empty() {
+        return AcceptChoice.NotAcceptable
+    }
+    let scores: Vec<MediaScore> = []
+    for kind in available {
+        scores.push(MediaScore {
+            kind,
+            matched: false,
+            q: 0u64,
+            specificity: 0u8,
+            order: 0u64,
+            wildcard: false,
+        })
+    }
+    for range in ranges {
+        for i in 0..scores.len() {
+            if !accept_range_matches(range, scores[i].kind) {
+                continue
+            }
+            let wildcard: bool = range.type_name == "*"
+            let cur_matched: bool = scores[i].matched
+            let cur_q: u64 = scores[i].q
+            let cur_spec: u8 = scores[i].specificity
+            let cur_order: u64 = scores[i].order
+            let better: bool = !cur_matched || range.specificity > cur_spec || (range.specificity == cur_spec && range.q_millis > cur_q) || (range.specificity == cur_spec && range.q_millis == cur_q && range.order < cur_order)
+            if better {
+                scores[i].matched = true
+                scores[i].q = range.q_millis
+                scores[i].specificity = range.specificity
+                scores[i].order = range.order
+                scores[i].wildcard = wildcard
+            }
+        }
+    }
+    let any_positive = false
+    for i in 0..scores.len() {
+        if scores[i].matched && scores[i].q > 0u64 {
+            any_positive = true
+        }
+    }
+    if !any_positive {
+        return AcceptChoice.NotAcceptable
+    }
+    let best: Option<u64> = .None
+    for i in 0..scores.len() {
+        if !scores[i].matched || scores[i].q == 0u64 {
+            continue
+        }
+        match best {
+            .None => best = .Some(i),
+            .Some(bi) => {
+                if media_score_better(scores[i], scores[bi]) {
+                    best = .Some(i)
+                }
+            },
+        }
+    }
+    match best {
+        .Some(bi) => {
+            if bi >= scores.len() {
+                return AcceptChoice.NotAcceptable
+            }
+            if scores[bi].wildcard {
+                for i in 0..scores.len() {
+                    if scores[i].kind == chosen_default && scores[i].matched && scores[i].q > 0u64 && scores[i].wildcard && scores[i].q == scores[bi].q && scores[i].specificity == scores[bi].specificity {
+                        return AcceptChoice.Selected(chosen_default)
+                    }
+                }
+            }
+            return AcceptChoice.Selected(scores[bi].kind)
+        },
+        .None => {},
+    }
+    AcceptChoice.NotAcceptable
+}
+
+priv fn accept_spaces(n: u64) -> str {
+    let out: str = ""
+    for i in 0..n {
+        let _ = i
+        out.push(" ")
+    }
+    out
+}
+
+priv fn markdown_escape_text(text: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    let n: u64 = text.len()
+    while i < n {
+        let b: u8 = text.byte(i)
+        if b == 13u8 || b == 10u8 || b == 9u8 || b < 32u8 || b == 127u8 {
+            out.push(" ")
+            i += 1u64
+        } else if b == 38u8 {
+            out.push("&amp;")
+            i += 1u64
+        } else if b == 60u8 {
+            out.push("&lt;")
+            i += 1u64
+        } else if b == 62u8 {
+            out.push("&gt;")
+            i += 1u64
+        } else if b == 92u8 {
+            out.push("\\\\")
+            i += 1u64
+        } else if b == 42u8 || b == 95u8 || b == 96u8 || b == 91u8 || b == 93u8 || b == 35u8 || b == 124u8 {
+            out.push("\\")
+            out.push(text[i..i + 1u64].clone())
+            i += 1u64
+        } else {
+            let j: u64 = problem_next_boundary(text, i)
+            out.push(text[i..j].clone())
+            i = j
+        }
+    }
+    out
+}
+
+priv fn json_number_text(raw: [u8]) -> str {
+    std.text.from_utf8_slice(raw) ?? "0"
+}
+
+priv fn render_md_scalar(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    let k: std.json.Kind = std.json.Cursor.kind(c)?
+    match k {
+        .Str => markdown_escape_text(std.json.Cursor.as_str(c)?),
+        .Number => json_number_text(std.json.Cursor.raw(c)?),
+        .Bool => if std.json.Cursor.as_bool(c)? { "true" } else { "false" },
+        .Null => "null",
+        .Object => "",
+        .Array => "",
+    }
+}
+
+priv fn render_json_markdown_value(
+    c: std.json.Cursor,
+    depth: u64,
+    indent: u64,
+    mut out: str,
+) fails { std.json.Bad } {
+    if depth > 12u64 {
+        out.push("...\n")
+        return
+    }
+    let k: std.json.Kind = std.json.Cursor.kind(c)?
+    if k is .Object {
+        let cur: std.json.Cursor = c
+        loop {
+            let f_opt: Option<std.json.Field> = std.json.Cursor.next_field(mut cur)?
+            match f_opt {
+                .Some(f) => {
+                    let key: str = std.json.Field.key_str(f)?
+                    let value: std.json.Cursor = std.json.Cursor.field(c, key)?
+                    out.push(accept_spaces(indent))
+                    out.push("- **")
+                    out.push(markdown_escape_text(key))
+                    out.push("**:")
+                    let vk: std.json.Kind = std.json.Cursor.kind(value)?
+                    let nested: bool = vk is .Object || vk is .Array
+                    if nested {
+                        out.push("\n")
+                        render_json_markdown_value(value, depth + 1u64, indent + 2u64, mut out)?
+                    } else {
+                        out.push(" ")
+                        out.push(render_md_scalar(value)?)
+                        out.push("\n")
+                    }
+                },
+                .None => break,
+            }
+        }
+        return
+    }
+    if k is .Array {
+        let cur2: std.json.Cursor = c
+        loop {
+            let e_opt: Option<std.json.Cursor> = std.json.Cursor.next_elem(mut cur2)?
+            match e_opt {
+                .Some(e) => {
+                    out.push(accept_spaces(indent))
+                    out.push("-")
+                    let ek: std.json.Kind = std.json.Cursor.kind(e)?
+                    let nested: bool = ek is .Object || ek is .Array
+                    if nested {
+                        out.push("\n")
+                        render_json_markdown_value(e, depth + 1u64, indent + 2u64, mut out)?
+                    } else {
+                        out.push(" ")
+                        out.push(render_md_scalar(e)?)
+                        out.push("\n")
+                    }
+                },
+                .None => break,
+            }
+        }
+        return
+    }
+    out.push(accept_spaces(indent))
+    out.push(render_md_scalar(c)?)
+    out.push("\n")
+}
+
+/// Deterministic structured Markdown for a typed value: a `# Response`
+/// heading, object fields as bullets, nested objects/arrays indented and all
+/// dynamic text escaped/control-neutralized.
+pub fn render_markdown<T: std.Json>(value: T) -> str {
+    let encoded: str = std.json.encode(value)
+    let out: str = "# Response\n\n"
+    let cursor: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(encoded))
+    let ok: bool = try {
+        render_json_markdown_value(cursor, 0u64, 0u64, mut out)?
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !ok {
+        out.push(markdown_escape_text(encoded))
+        out.push("\n")
+    }
+    out
+}
+
+priv fn render_json_html_value(
+    c: std.json.Cursor,
+    depth: u64,
+    mut out: str,
+) fails { std.json.Bad } {
+    if depth > 12u64 {
+        out.push("...")
+        return
+    }
+    let k: std.json.Kind = std.json.Cursor.kind(c)?
+    if k is .Object {
+        out.push("<dl>\n")
+        let cur: std.json.Cursor = c
+        loop {
+            let f_opt: Option<std.json.Field> = std.json.Cursor.next_field(mut cur)?
+            match f_opt {
+                .Some(f) => {
+                    let key: str = std.json.Field.key_str(f)?
+                    let value: std.json.Cursor = std.json.Cursor.field(c, key)?
+                    out.push("<dt>")
+                    out.push(escape_html(clean_control_text(key, 128u64)))
+                    out.push("</dt><dd>")
+                    render_json_html_value(value, depth + 1u64, mut out)?
+                    out.push("</dd>\n")
+                },
+                .None => break,
+            }
+        }
+        out.push("</dl>\n")
+        return
+    }
+    if k is .Array {
+        out.push("<ul>\n")
+        let cur2: std.json.Cursor = c
+        loop {
+            let e_opt: Option<std.json.Cursor> = std.json.Cursor.next_elem(mut cur2)?
+            match e_opt {
+                .Some(e) => {
+                    out.push("<li>")
+                    render_json_html_value(e, depth + 1u64, mut out)?
+                    out.push("</li>\n")
+                },
+                .None => break,
+            }
+        }
+        out.push("</ul>\n")
+        return
+    }
+    match k {
+        .Str => out.push(escape_html(clean_control_text(std.json.Cursor.as_str(c)?, 2048u64))),
+        .Number => out.push(json_number_text(std.json.Cursor.raw(c)?)),
+        .Bool => out.push(if std.json.Cursor.as_bool(c)? { "true" } else { "false" }),
+        .Null => out.push("null"),
+        .Object => {},
+        .Array => {},
+    }
+}
+
+/// Escaped deterministic HTML document for a typed value; array/object
+/// containers render as lists/definition lists and every dynamic string is
+/// HTML-escaped with control characters removed.
+pub fn render_typed_html<T: std.Json>(value: T) -> Html {
+    let encoded: str = std.json.encode(value)
+    let out: str = "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<title>Response</title>\n</head>\n<body>\n<main>\n"
+    let cursor: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(encoded))
+    let ok: bool = try {
+        render_json_html_value(cursor, 0u64, mut out)?
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !ok {
+        out.push("<pre>")
+        out.push(escape_html(clean_control_text(encoded, 4096u64)))
+        out.push("</pre>\n")
+    }
+    out.push("</main>\n</body>\n</html>\n")
+    Html { body: out }
+}
+
+/// Deterministic Markdown representation of an error.
+pub fn render_error_markdown(
+    status: u16,
+    title: str,
+    message: str,
+    code: str,
+    request_id: Option<str>,
+) -> str {
+    let out: str = "# "
+    out.push(markdown_escape_text(clean_control_text(title, 256u64)))
+    out.push("\n\n- **status**: ")
+    std.text.push_u64(mut out, status.to_u64())
+    out.push("\n- **code**: `")
+    out.push(clean_problem_code(code))
+    out.push("`\n- **message**: ")
+    out.push(markdown_escape_text(clean_control_text(message, 2048u64)))
+    out.push("\n")
+    match request_id {
+        .Some(id) => {
+            out.push("- **request_id**: ")
+            out.push(markdown_escape_text(clean_control_text(id, 128u64)))
+            out.push("\n")
+        },
+        .None => {},
+    }
+    out
+}
+
+/// Fixed 406 `problem+json` response with `Vary: Accept`; never echoes the
+/// raw Accept header text.
+pub fn not_acceptable_response() -> Response {
+    let res: Response = problem_response_for_mapping(
+        ProblemProfile.Prod,
+        "not_acceptable",
+        406u16,
+        "not_acceptable",
+        "",
+        .None,
+        .None,
+        .None,
+        .None,
+        .None,
+    )
+    Response.with_vary(res, "Accept")
+}
+
+/// Negotiates a typed-structure response: JSON (default), HTML or Markdown,
+/// always with `Vary: Accept`; an unsupported Accept yields 406.
+pub fn negotiated_typed<T: std.Json>(accept: Option<str>, status: u16, value: T) -> Response {
+    let available: Vec<MediaKind> = [MediaKind.Json, MediaKind.Html, MediaKind.Markdown]
+    match select_media(accept, available, MediaKind.Json) {
+        .NotAcceptable => not_acceptable_response(),
+        .Selected(kind) => {
+            match kind {
+                MediaKind.Json => Response.with_vary(Response.json(status, value), "Accept"),
+                MediaKind.Html => {
+                    let page: Html = render_typed_html(value)
+                    let Html { body } = move page
+                    Response.with_vary(Response.html(status, move body), "Accept")
+                },
+                MediaKind.Markdown => {
+                    let text: str = render_markdown(value)
+                    Response.with_vary(Response.markdown(status, move text), "Accept")
+                },
+            }
+        },
+    }
+}
+
+/// Negotiates an HTML view route (`kardio.Html`): only HTML is available,
+/// default HTML, always `Vary: Accept`; explicit non-HTML Accept yields 406.
+pub fn negotiated_html(accept: Option<str>, status: u16, move html: Html) -> Response {
+    let available: Vec<MediaKind> = [MediaKind.Html]
+    match select_media(accept, available, MediaKind.Html) {
+        .NotAcceptable => not_acceptable_response(),
+        .Selected(_) => {
+            let Html { body } = move html
+            Response.with_vary(Response.html(status, move body), "Accept")
+        },
+    }
+}
+
+/// Inputs for a negotiated error response.
+@derive(Show, Eq)
+pub struct NegotiatedError {
+    pub profile: ProblemProfile,
+    pub type_name: str,
+    pub status: u16,
+    pub code: str,
+    pub message: str,
+    pub field: Option<str> = .None,
+    pub retry_after_secs: Option<u64> = .None,
+    pub request_id: Option<str> = .None,
+    pub location: Option<str> = .None,
+    pub hint: Option<str> = .None,
+}
+
+/// Negotiates an error response: JSON `problem+json` and Markdown everywhere,
+/// HTML error pages only on fullstack routes (default for fullstack, JSON
+/// default for API routes). `Vary: Accept` is always set and an unsupported
+/// Accept yields 406 `problem+json` with `Vary: Accept`.
+pub fn negotiated_error(accept: Option<str>, fullstack: bool, err: NegotiatedError) -> Response {
+    let available: Vec<MediaKind> = if fullstack {
+        [MediaKind.Html, MediaKind.Json, MediaKind.Markdown]
+    } else {
+        [MediaKind.Json, MediaKind.Markdown]
+    }
+    let default_kind: MediaKind = if fullstack { MediaKind.Html } else { MediaKind.Json }
+    match select_media(accept, available, default_kind) {
+        .NotAcceptable => not_acceptable_response(),
+        .Selected(kind) => {
+            match kind {
+                MediaKind.Json => {
+                    let res: Response = problem_response_for_mapping(
+                        err.profile,
+                        err.type_name,
+                        err.status,
+                        err.code,
+                        err.message,
+                        err.field,
+                        err.retry_after_secs,
+                        err.request_id,
+                        err.location,
+                        err.hint,
+                    )
+                    Response.with_vary(res, "Accept")
+                },
+                MediaKind.Html => {
+                    let clamped: u16 = error_clamp_status(err.status)
+                    let code_text: str = if clamped != err.status { "internal_error" } else { clean_problem_code(err.code) }
+                    let exposes: bool = http.ProblemPolicy.exposes_details(ProblemProfile.http_policy(err.profile))
+                    let title_text: str = problem_title_for(clamped)
+                    let message_text: str = if exposes { sanitize_dev_text(err.message) } else { "The request could not be completed." }
+                    let page: Html = render_error_html(clamped, title_text, message_text, code_text, err.request_id)
+                    let Html { body } = move page
+                    Response.with_vary(Response.html(clamped, move body), "Accept")
+                },
+                MediaKind.Markdown => {
+                    let clamped: u16 = error_clamp_status(err.status)
+                    let code_text: str = if clamped != err.status { "internal_error" } else { clean_problem_code(err.code) }
+                    let exposes: bool = http.ProblemPolicy.exposes_details(ProblemProfile.http_policy(err.profile))
+                    let title_text: str = problem_title_for(clamped)
+                    let message_text: str = if exposes { sanitize_dev_text(err.message) } else { "" }
+                    let text: str = render_error_markdown(clamped, title_text, message_text, code_text, err.request_id)
+                    Response.with_vary(Response.markdown(clamped, move text), "Accept")
+                },
+            }
+        },
+    }
+}

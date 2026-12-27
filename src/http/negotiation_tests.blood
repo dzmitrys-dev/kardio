@@ -1,0 +1,425 @@
+namespace kardio
+
+@derive(Show, Eq, std.Json)
+priv struct NgItem {
+    pub id: u64,
+    pub name: str,
+    pub tags: Vec<str>,
+}
+
+priv fn ng_problem(res: TestResponse) -> ProblemBody fails { std.Malformed, std.json.Bad } {
+    let text: str = TestResponse.body_text(res)?
+    std.json.decode<ProblemBody>(text)?
+}
+
+priv fn ng_body(res: TestResponse) -> str fails { std.Malformed } {
+    TestResponse.body_text(res)?
+}
+
+priv fn ng_spec(id: u64, method: str, path: str, pattern: str, handler: str) -> RouteSpec {
+    RouteSpec {
+        id,
+        method: method.clone(),
+        kind: .Reply,
+        path: path.clone(),
+        pattern: pattern.clone(),
+        handler: handler.clone(),
+        middleware: [],
+        limits: RouteLimits {},
+    }
+}
+
+priv fn ng_handle_item(req: Request) -> HttpOutcome {
+    let accept: Option<str> = req.header("Accept")
+    let item: NgItem = NgItem { id: 1u64, name: "Ada <script>", tags: ["x"] }
+    HttpOutcome.Reply(negotiated_typed(accept, 200u16, item))
+}
+
+priv fn ng_handle_view(req: Request) -> HttpOutcome {
+    let accept: Option<str> = req.header("Accept")
+    HttpOutcome.Reply(negotiated_html(accept, 200u16, Html { body: "<p>hello</p>" }))
+}
+
+priv fn ng_api_error() -> NegotiatedError {
+    NegotiatedError {
+        profile: ProblemProfile.Prod,
+        type_name: "kardio.NotFound",
+        status: 404u16,
+        code: "not_found",
+        message: "internal SECRET-MARKER-123",
+        request_id: .Some("req-api"),
+    }
+}
+
+priv fn ng_fullstack_error(profile: ProblemProfile, message: str) -> NegotiatedError {
+    NegotiatedError {
+        profile,
+        type_name: "kardio.NotFound",
+        status: 404u16,
+        code: "not_found",
+        message: message.clone(),
+        request_id: .Some("req-full"),
+    }
+}
+
+priv fn ng_handle_err_api(req: Request) -> HttpOutcome {
+    let accept: Option<str> = req.header("Accept")
+    HttpOutcome.Reply(negotiated_error(accept, false, ng_api_error()))
+}
+
+priv fn ng_handle_err_full(req: Request) -> HttpOutcome {
+    let accept: Option<str> = req.header("Accept")
+    HttpOutcome.Reply(negotiated_error(accept, true, ng_fullstack_error(ProblemProfile.Test, "internal SECRET-MARKER-123")))
+}
+
+priv fn ng_handle_err_debug(req: Request) -> HttpOutcome {
+    let accept: Option<str> = req.header("Accept")
+    HttpOutcome.Reply(negotiated_error(accept, true, ng_fullstack_error(ProblemProfile.Dev, "bad <b> detail")))
+}
+
+priv layer NgRoutes: Routes {
+    fn route_specs() -> Vec<RouteSpec> {
+        [
+            ng_spec(1u64, "GET", "/item", "/item", "item"),
+            ng_spec(2u64, "GET", "/view", "/view", "view"),
+            ng_spec(3u64, "GET", "/err-api", "/err-api", "err_api"),
+            ng_spec(4u64, "GET", "/err-fullstack", "/err-fullstack", "err_full"),
+            ng_spec(5u64, "GET", "/err-debug", "/err-debug", "err_debug"),
+        ]
+    }
+
+    fn dispatch(route_id: u64, req: Request, _body: BodyState) -> HttpOutcome {
+        match route_id {
+            1u64 => ng_handle_item(req),
+            2u64 => ng_handle_view(req),
+            3u64 => ng_handle_err_api(req),
+            4u64 => ng_handle_err_full(req),
+            5u64 => ng_handle_err_debug(req),
+            _ => HttpOutcome.Reply(Response.problem(404u16, "not_found", "Not Found", "route not found")),
+        }
+    }
+}
+
+test "accept parser handles ranges q values wildcards and malformed input" {
+    let wild = parse_accept("*/*")
+    assert wild.len() == 1u64
+    assert wild[0].type_name == "*"
+    assert wild[0].subtype == "*"
+    assert wild[0].q_millis == 1000u64
+    assert wild[0].specificity == 1u8
+
+    let exact = parse_accept("application/json")
+    assert exact.len() == 1u64
+    assert exact[0].type_name == "application"
+    assert exact[0].subtype == "json"
+    assert exact[0].q_millis == 1000u64
+    assert exact[0].specificity == 3u8
+
+    let weighted = parse_accept("text/html;q=0.9,application/json;q=1")
+    assert weighted.len() == 2u64
+    assert weighted[0].subtype == "html"
+    assert weighted[0].q_millis == 900u64
+    assert weighted[1].subtype == "json"
+    assert weighted[1].q_millis == 1000u64
+
+    let markdown = parse_accept("text/markdown")
+    assert markdown.len() == 1u64
+    assert markdown[0].subtype == "markdown"
+
+    let type_wild = parse_accept("text/*;q=0.5;level=1")
+    assert type_wild.len() == 1u64
+    assert type_wild[0].specificity == 2u8
+    assert type_wild[0].q_millis == 500u64
+
+    let quoted = parse_accept("application/json; q=\"0.5\"")
+    assert quoted.len() == 1u64
+    assert quoted[0].q_millis == 500u64
+
+    let malformed = parse_accept("garbage, application/, ;q=1, */json, application/json;q=abc, text/plain;q=2")
+    assert malformed.len() == 2u64
+    assert malformed[0].subtype == "json"
+    assert malformed[0].q_millis == 0u64
+    assert malformed[1].subtype == "plain"
+    assert malformed[1].q_millis == 0u64
+
+    let zero = parse_accept("application/json;q=0, text/html;q=0.000")
+    assert zero.len() == 2u64
+    assert zero[0].q_millis == 0u64
+    assert zero[1].q_millis == 0u64
+
+    let many = ""
+    for i in 0..64 {
+        if i > 0u64 {
+            many.push(",")
+        }
+        many.push("application/json;q=0.5")
+    }
+    assert parse_accept(many).len() == ACCEPT_MAX_RANGES
+
+    let long = ""
+    for i in 0..2000 {
+        let _ = i
+        long.push("text/html;q=0.5,")
+    }
+    let bounded = parse_accept(long)
+    assert bounded.len() <= ACCEPT_MAX_RANGES
+    assert bounded.len() == ACCEPT_MAX_RANGES
+}
+
+test "accept negotiation selects defaults and tie-breaks deterministically" {
+    let typed: Vec<MediaKind> = [MediaKind.Json, MediaKind.Html, MediaKind.Markdown]
+    assert select_media(.None, typed, MediaKind.Json) == AcceptChoice.Selected(MediaKind.Json)
+    assert select_media(.Some("*/*"), typed, MediaKind.Json) == AcceptChoice.Selected(MediaKind.Json)
+    assert select_media(.Some("application/json"), typed, MediaKind.Json) == AcceptChoice.Selected(MediaKind.Json)
+    assert select_media(.Some("text/html;q=0.9,application/json;q=1"), typed, MediaKind.Json) == AcceptChoice.Selected(MediaKind.Json)
+    assert select_media(.Some("text/markdown"), typed, MediaKind.Json) == AcceptChoice.Selected(MediaKind.Markdown)
+    assert select_media(.Some("text/html"), typed, MediaKind.Json) == AcceptChoice.Selected(MediaKind.Html)
+    assert select_media(.Some("application/xml"), typed, MediaKind.Json) == AcceptChoice.NotAcceptable
+    assert select_media(.Some("application/json;q=0"), typed, MediaKind.Json) == AcceptChoice.NotAcceptable
+    assert select_media(.Some("*/*;q=0"), typed, MediaKind.Json) == AcceptChoice.NotAcceptable
+    assert select_media(.Some("garbage"), typed, MediaKind.Json) == AcceptChoice.NotAcceptable
+
+    // Equal q and specificity: server preference JSON > HTML > Markdown.
+    assert select_media(.Some("application/json;q=0.8, text/html;q=0.8"), typed, MediaKind.Json) == AcceptChoice.Selected(MediaKind.Json)
+    assert select_media(.Some("text/html;q=0.8, text/markdown;q=0.8"), typed, MediaKind.Json) == AcceptChoice.Selected(MediaKind.Html)
+    // Higher q beats specificity and server preference.
+    assert select_media(.Some("*/*;q=1, application/json;q=0.5"), typed, MediaKind.Json) == AcceptChoice.Selected(MediaKind.Html)
+    // An explicit q=0 rejects that kind even when a wildcard also matches.
+    assert select_media(.Some("application/json;q=0, */*"), typed, MediaKind.Json) == AcceptChoice.Selected(MediaKind.Html)
+
+    let html_only: Vec<MediaKind> = [MediaKind.Html]
+    assert select_media(.None, html_only, MediaKind.Html) == AcceptChoice.Selected(MediaKind.Html)
+    assert select_media(.Some("*/*"), html_only, MediaKind.Html) == AcceptChoice.Selected(MediaKind.Html)
+    assert select_media(.Some("application/json"), html_only, MediaKind.Html) == AcceptChoice.NotAcceptable
+    assert select_media(.Some("*/*"), [MediaKind.Json, MediaKind.Html], MediaKind.Html) == AcceptChoice.Selected(MediaKind.Html)
+    assert select_media(.Some("application/json"), [MediaKind.Html, MediaKind.Json, MediaKind.Markdown], MediaKind.Html) == AcceptChoice.Selected(MediaKind.Json)
+}
+
+test "markdown and typed html renderers are deterministic and escaped" {
+    let item: NgItem = NgItem { id: 7u64, name: "Ada <script> & *bold*", tags: ["a", "b"] }
+    let md: str = render_markdown(item)
+    let md_again: str = render_markdown(item)
+    assert md == md_again
+    assert md.starts_with("# Response\n\n")
+    assert md.contains("- **id**: 7\n")
+    assert md.contains("- **name**: Ada &lt;script&gt; &amp; \\*bold\\*\n")
+    assert md.contains("- **tags**:\n  - a\n  - b\n")
+
+    let page: Html = render_typed_html(item)
+    assert page.body.contains("<dt>id</dt><dd>7</dd>")
+    assert page.body.contains("&lt;script&gt;")
+    assert !page.body.contains("<script>")
+    assert page.body.contains("<li>a</li>")
+    assert page.body.starts_with("<!doctype html>")
+}
+
+test "negotiated helpers set vary content types and 406" {
+    let item: NgItem = NgItem { id: 9u64, name: "Ada <script>", tags: ["a"] }
+
+    let json_res: Response = negotiated_typed(.None, 200u16, item)
+    assert json_res.status == 200u16
+    assert json_res.content_type == "application/json"
+    assert Response.header(json_res, "Vary") == .Some("Accept")
+
+    let html_res: Response = negotiated_typed(.Some("text/html"), 200u16, item)
+    assert html_res.content_type == "text/html; charset=utf-8"
+    assert Response.header(html_res, "Vary") == .Some("Accept")
+    match html_res.body {
+        ResponseBody.Text(text) => assert text.contains("&lt;script&gt;"),
+        _ => assert false,
+    }
+
+    let md_res: Response = negotiated_typed(.Some("text/markdown"), 200u16, item)
+    assert md_res.content_type == "text/markdown; charset=utf-8"
+    assert Response.header(md_res, "Vary") == .Some("Accept")
+    match md_res.body {
+        ResponseBody.Text(text) => assert text.contains("- **id**: 9"),
+        _ => assert false,
+    }
+
+    let bad: Response = negotiated_typed(.Some("application/xml"), 200u16, item)
+    assert bad.status == 406u16
+    assert bad.content_type == "application/problem+json"
+    assert Response.header(bad, "Vary") == .Some("Accept")
+    match bad.body {
+        ResponseBody.Text(text) => {
+            assert text.contains("not_acceptable")
+            assert !text.contains("application/xml")
+        },
+        _ => assert false,
+    }
+
+    let view: Response = negotiated_html(.Some("text/html"), 200u16, Html { body: "<p>ok</p>" })
+    assert view.status == 200u16
+    assert view.content_type == "text/html; charset=utf-8"
+    assert Response.header(view, "Vary") == .Some("Accept")
+
+    let view_default: Response = negotiated_html(.None, 200u16, Html { body: "<p>ok</p>" })
+    assert view_default.status == 200u16
+    assert view_default.content_type == "text/html; charset=utf-8"
+
+    let view_bad: Response = negotiated_html(.Some("application/json"), 200u16, Html { body: "<p>ok</p>" })
+    assert view_bad.status == 406u16
+    assert view_bad.content_type == "application/problem+json"
+    assert Response.header(view_bad, "Vary") == .Some("Accept")
+
+    let v1: Response = Response.with_vary(Response.text(200u16, "ok"), "Accept")
+    assert Response.header(v1, "Vary") == .Some("Accept")
+    let v2: Response = Response.with_vary(Response.with_header(Response.text(200u16, "ok"), "Vary", "Origin"), "Accept")
+    assert Response.header(v2, "Vary") == .Some("Origin, Accept")
+    let v3: Response = Response.with_vary(Response.with_header(Response.text(200u16, "ok"), "Vary", "Accept, Origin"), "accept")
+    assert Response.header(v3, "Vary") == .Some("Accept, Origin")
+    let v4: Response = Response.with_vary(Response.with_header(Response.text(200u16, "ok"), "Vary", "*"), "Accept")
+    assert Response.header(v4, "Vary") == .Some("*")
+}
+
+test "negotiated errors render html only on fullstack routes" {
+    let err: NegotiatedError = NegotiatedError {
+        profile: ProblemProfile.Prod,
+        type_name: "kardio.NotFound",
+        status: 404u16,
+        code: "not_found",
+        message: "internal detail SECRET-MARKER-123",
+        request_id: .Some("req-7"),
+    }
+
+    let api_default: Response = negotiated_error(.None, false, err)
+    assert api_default.status == 404u16
+    assert api_default.content_type == "application/problem+json"
+    assert Response.header(api_default, "Vary") == .Some("Accept")
+    match api_default.body {
+        ResponseBody.Text(text) => {
+            assert text.contains("not_found")
+            assert !text.contains("SECRET-MARKER-123")
+        },
+        _ => assert false,
+    }
+
+    let api_html: Response = negotiated_error(.Some("text/html"), false, err)
+    assert api_html.status == 406u16
+    assert api_html.content_type == "application/problem+json"
+    assert Response.header(api_html, "Vary") == .Some("Accept")
+
+    let full_default: Response = negotiated_error(.None, true, err)
+    assert full_default.status == 404u16
+    assert full_default.content_type == "text/html; charset=utf-8"
+    assert Response.header(full_default, "Vary") == .Some("Accept")
+    match full_default.body {
+        ResponseBody.Text(text) => {
+            assert text.contains("not_found")
+            assert !text.contains("SECRET-MARKER-123")
+            assert !text.contains("internal detail")
+        },
+        _ => assert false,
+    }
+
+    let full_json: Response = negotiated_error(.Some("application/json"), true, err)
+    assert full_json.status == 404u16
+    assert full_json.content_type == "application/problem+json"
+    assert Response.header(full_json, "Vary") == .Some("Accept")
+
+    let full_md: Response = negotiated_error(.Some("text/markdown"), true, err)
+    assert full_md.status == 404u16
+    assert full_md.content_type == "text/markdown; charset=utf-8"
+    assert Response.header(full_md, "Vary") == .Some("Accept")
+    match full_md.body {
+        ResponseBody.Text(text) => {
+            assert text.contains("# Not Found")
+            assert text.contains("not_found")
+            assert !text.contains("SECRET-MARKER-123")
+        },
+        _ => assert false,
+    }
+
+    let bad: Response = negotiated_error(.Some("application/xml"), true, err)
+    assert bad.status == 406u16
+    assert bad.content_type == "application/problem+json"
+    assert Response.header(bad, "Vary") == .Some("Accept")
+
+    let dev_err: NegotiatedError = NegotiatedError {
+        profile: ProblemProfile.Dev,
+        type_name: "kardio.NotFound",
+        status: 404u16,
+        code: "not_found",
+        message: "bad <script> detail",
+    }
+    let dev_html: Response = negotiated_error(.Some("text/html"), true, dev_err)
+    assert dev_html.content_type == "text/html; charset=utf-8"
+    match dev_html.body {
+        ResponseBody.Text(text) => {
+            assert text.contains("bad &lt;script&gt; detail")
+            assert !text.contains("<script>")
+        },
+        _ => assert false,
+    }
+}
+
+test "http memory negotiates accept runs 406 and errors by profile" {
+    provide { NgRoutes, Http.Memory } {
+        let json = Http.call("GET", "/item", [], b"")
+        assert json.status == 200u16
+        assert TestResponse.header(json, "Content-Type") == .Some("application/json")
+        assert TestResponse.header(json, "Vary") == .Some("Accept")
+
+        let html_headers: Vec<(str, str)> = [("Accept", "text/html")]
+        let html = Http.call("GET", "/item", html_headers, b"")
+        assert html.status == 200u16
+        assert TestResponse.header(html, "Content-Type") == .Some("text/html; charset=utf-8")
+        assert TestResponse.header(html, "Vary") == .Some("Accept")
+        assert ng_body(html)?.contains("&lt;script&gt;")
+
+        let md = Http.call("GET", "/item", [("Accept", "text/markdown")], b"")
+        assert md.status == 200u16
+        assert TestResponse.header(md, "Content-Type") == .Some("text/markdown; charset=utf-8")
+        assert TestResponse.header(md, "Vary") == .Some("Accept")
+        assert ng_body(md)?.contains("- **id**: 1")
+
+        let bad = Http.call("GET", "/item", [("Accept", "application/xml")], b"")
+        assert bad.status == 406u16
+        assert TestResponse.header(bad, "Content-Type") == .Some("application/problem+json")
+        assert TestResponse.header(bad, "Vary") == .Some("Accept")
+        let bad_problem: ProblemBody = ng_problem(bad)?
+        assert bad_problem.code == "not_acceptable"
+
+        let view = Http.call("GET", "/view", [], b"")
+        assert view.status == 200u16
+        assert TestResponse.header(view, "Content-Type") == .Some("text/html; charset=utf-8")
+        assert TestResponse.header(view, "Vary") == .Some("Accept")
+        assert ng_body(view)? == "<p>hello</p>"
+
+        let view_bad = Http.call("GET", "/view", [("Accept", "application/json")], b"")
+        assert view_bad.status == 406u16
+        assert TestResponse.header(view_bad, "Content-Type") == .Some("application/problem+json")
+        assert TestResponse.header(view_bad, "Vary") == .Some("Accept")
+
+        let err_api = Http.call("GET", "/err-api", [], b"")
+        assert err_api.status == 404u16
+        assert TestResponse.header(err_api, "Content-Type") == .Some("application/problem+json")
+        assert TestResponse.header(err_api, "Vary") == .Some("Accept")
+        assert !ng_body(err_api)?.contains("SECRET-MARKER-123")
+
+        let err_api_html = Http.call("GET", "/err-api", [("Accept", "text/html")], b"")
+        assert err_api_html.status == 406u16
+        assert TestResponse.header(err_api_html, "Content-Type") == .Some("application/problem+json")
+        assert TestResponse.header(err_api_html, "Vary") == .Some("Accept")
+
+        let err_full = Http.call("GET", "/err-fullstack", [], b"")
+        assert err_full.status == 404u16
+        assert TestResponse.header(err_full, "Content-Type") == .Some("text/html; charset=utf-8")
+        assert TestResponse.header(err_full, "Vary") == .Some("Accept")
+        assert ng_body(err_full)?.contains("not_found")
+        assert !ng_body(err_full)?.contains("SECRET-MARKER-123")
+
+        let err_full_json = Http.call("GET", "/err-fullstack", [("Accept", "application/json")], b"")
+        assert err_full_json.status == 404u16
+        assert TestResponse.header(err_full_json, "Content-Type") == .Some("application/problem+json")
+        assert TestResponse.header(err_full_json, "Vary") == .Some("Accept")
+        let full_problem: ProblemBody = ng_problem(err_full_json)?
+        assert full_problem.code == "not_found"
+
+        let err_debug = Http.call("GET", "/err-debug", [("Accept", "text/html")], b"")
+        assert err_debug.status == 404u16
+        assert TestResponse.header(err_debug, "Content-Type") == .Some("text/html; charset=utf-8")
+        assert ng_body(err_debug)?.contains("bad &lt;b&gt; detail")
+    }
+}
