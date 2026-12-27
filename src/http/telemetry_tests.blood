@@ -984,7 +984,7 @@ test "exchange on_send and on_close emit lifecycle events and clean request cont
         let raw_ok: str = "GET /ok HTTP/1.1\r\nHost: localhost\r\n\r\n"
         let hreq: http.Request = tt_parse_request(raw_ok)
         let meta: http.RequestMeta = http.RequestMeta.from_request(hreq, conn, 11u64, 0u64, http.BodyPlan.Buffer {})
-        let key: RequestTraceKey = request_trace_key(meta)
+        let key: RequestTraceKey = request_trace_key(meta, 7u64)
         let _verdict: http.ExchangeHeadVerdict = http.Exchange.check_head(meta, hreq)
         assert Telemetry.peek_context(key) is .Some(_)
         let head: http.ResponseHead = http.ResponseHead.new(201u16)
@@ -1039,5 +1039,62 @@ test "exchange on_send and on_close emit lifecycle events and clean request cont
         assert tt_field_value(drain, "outcome") == .Some("drained")
         assert tt_field_value(drain, "status") == .Some("503")
         assert tt_field_value(drain, "reason") == .Some("shutdown")
+    }
+}
+
+test "trace keys are shard qualified identical ids on two shards never swap contexts" {
+    provide { Telemetry.Memory } {
+        let conn: http.ConnId = http.ConnId { slot: 1u32, gen: 1u32 }
+        let raw: str = "GET /ok HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        let hreq_a: http.Request = tt_parse_request(raw)
+        let meta_a: http.RequestMeta = http.RequestMeta.from_request(hreq_a, conn, 11u64, 0u64, http.BodyPlan.Buffer {})
+        let hreq_b: http.Request = tt_parse_request(raw)
+        let meta_b: http.RequestMeta = http.RequestMeta.from_request(hreq_b, conn, 11u64, 0u64, http.BodyPlan.Buffer {})
+        let key0: RequestTraceKey = request_trace_key(meta_a, 0u64)
+        let key1: RequestTraceKey = request_trace_key(meta_b, 1u64)
+        assert key0 != key1
+        assert key0.shard_id == 0u64
+        assert key1.shard_id == 1u64
+        assert key0.conn_id == key1.conn_id
+        assert key0.request_id == key1.request_id
+        assert key0.start_ns == key1.start_ns
+        Telemetry.put_context(key0, RequestTraceContext {
+            request_id: "shard0-request",
+            trace_id: "trace-shard0",
+            span_id: "span-shard0",
+            parent_span_id: .None,
+            method: "GET",
+            path: "/ok",
+            route_id: 1u64,
+            start_ns: 0u64,
+            traceparent: .None,
+        })
+        Telemetry.put_context(key1, RequestTraceContext {
+            request_id: "shard1-request",
+            trace_id: "trace-shard1",
+            span_id: "span-shard1",
+            parent_span_id: .None,
+            method: "GET",
+            path: "/ok",
+            route_id: 1u64,
+            start_ns: 0u64,
+            traceparent: .None,
+        })
+        let taken1: Option<RequestTraceContext> = Telemetry.take_context(key1)
+        match taken1 {
+            .Some(ctx1) => {
+                assert ctx1.request_id == "shard1-request"
+                assert ctx1.trace_id == "trace-shard1"
+            },
+            .None => assert false,
+        }
+        let taken0: Option<RequestTraceContext> = Telemetry.take_context(key0)
+        match taken0 {
+            .Some(ctx0) => {
+                assert ctx0.request_id == "shard0-request"
+                assert ctx0.trace_id == "trace-shard0"
+            },
+            .None => assert false,
+        }
     }
 }

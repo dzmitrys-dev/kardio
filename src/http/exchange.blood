@@ -413,6 +413,7 @@ priv fn exchange_dispatch_with_session_spooling(
 priv fn exchange_check_head(
     meta: http.RequestMeta,
     req: http.Request,
+    shard_id: u64,
 ) -> http.ExchangeHeadVerdict needs { Security, Crypto, Telemetry, std.sys.Clock } {
     let settings: SecuritySettings = Security.settings()
     let kreq: Request = request_from_http(req)
@@ -420,7 +421,7 @@ priv fn exchange_check_head(
     let route_id: u64 = if meta.route_id == http.NO_ROUTE { 0u64 } else { meta.route_id.to_u64() }
     let ctx: RequestTraceContext = build_request_trace_context(kreq, route_id, trusted)
     Telemetry.emit(request_start_event(ctx))
-    Telemetry.put_context(request_trace_key(meta), move ctx)
+    Telemetry.put_context(request_trace_key(meta, shard_id), move ctx)
     match validate_request_headers(settings, kreq) {
         RequestGate.RejectHost => {
             return http.ExchangeHeadVerdict.Reply(response_to_http(host_rejected_response(
@@ -445,10 +446,10 @@ priv fn exchange_check_head(
 /// handler headers), the validated `X-Request-ID` response header (and
 /// optional traceparent policy header), and `request_end` telemetry with
 /// status/duration/span/counter.
-priv fn exchange_on_send(meta: http.RequestMeta, mut head: http.ResponseHead) needs { Security, Telemetry, Crypto, std.sys.Clock } {
+priv fn exchange_on_send(meta: http.RequestMeta, mut head: http.ResponseHead, shard_id: u64) needs { Security, Telemetry, Crypto, std.sys.Clock } {
     let settings: SecuritySettings = Security.settings()
     apply_security_headers_to_head(mut head, Security.response_headers())
-    let key: RequestTraceKey = request_trace_key(meta)
+    let key: RequestTraceKey = request_trace_key(meta, shard_id)
     match Telemetry.take_context(key) {
         .Some(ctx) => {
             head.headers.set("X-Request-ID", ctx.request_id) ?? ()
@@ -475,8 +476,8 @@ priv fn exchange_on_send(meta: http.RequestMeta, mut head: http.ResponseHead) ne
 /// Close hook: when the client disconnects (or the server shuts down) before
 /// a response is sent, removes the request context and emits a deterministic
 /// cancelled/drained `request_end` event plus errored span.
-priv fn exchange_on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) needs { Telemetry, std.sys.Clock } {
-    let key: RequestTraceKey = request_trace_key(meta)
+priv fn exchange_on_close(meta: http.RequestMeta, reason: http.StreamCloseReason, shard_id: u64) needs { Telemetry, std.sys.Clock } {
+    let key: RequestTraceKey = request_trace_key(meta, shard_id)
     match Telemetry.take_context(key) {
         .Some(ctx) => {
             let now_ns: u64 = std.sys.Clock.now()
@@ -855,7 +856,7 @@ pub layer HttpExchange.ConfiguredSse(limits: ServerLimits, shard_id: u64): http.
     }
 
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
-        exchange_check_head(meta, req)
+        exchange_check_head(meta, req, shard_id)
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
@@ -864,12 +865,12 @@ pub layer HttpExchange.ConfiguredSse(limits: ServerLimits, shard_id: u64): http.
 
     fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
         let _opened: bool = sse_open_stream(meta, shard_id)
-        exchange_on_send(meta, mut head)
+        exchange_on_send(meta, mut head, shard_id)
     }
 
     fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
         sse_close_stream(meta, shard_id, reason)
-        exchange_on_close(meta, reason)
+        exchange_on_close(meta, reason, shard_id)
     }
 }
 
@@ -889,7 +890,8 @@ pub layer HttpWorkerHandler.SpoolingSse(limits: ServerLimits, spool_root: str): 
     let spool_tokens: std.sync.Mutex<SpoolTokenState> = new_spool_token_state()
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
-        match Telemetry.peek_context(request_trace_key(meta)) {
+        // WR-01: a worker handler has no executing shard (`handle(meta)` carries none), so peek shard 0 only: never attribute another shard's context; sharded offload telemetry is dropped, recorded in IMPLEMENTATION-NOTES.
+        match Telemetry.peek_context(request_trace_key(meta, 0u64)) {
             .Some(ctx) => {
                 Telemetry.emit(worker_offload_event(ctx, std.sys.Clock.now()))
                 Telemetry.add_counter("worker.offloaded", 1u64, [])
@@ -925,8 +927,7 @@ pub layer HttpExchange.ShardSpoolingAssetsSse(shard_id: u64, limits: ServerLimit
     }
 
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
-        let _ = shard_id
-        exchange_check_head(meta, req)
+        exchange_check_head(meta, req, shard_id)
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
@@ -935,7 +936,7 @@ pub layer HttpExchange.ShardSpoolingAssetsSse(shard_id: u64, limits: ServerLimit
 
     fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
         let _opened: bool = sse_open_stream(meta, shard_id)
-        exchange_on_send(meta, mut head)
+        exchange_on_send(meta, mut head, shard_id)
         let key: RequestKey = RequestKey.for_request(shard_id, meta.conn_id, meta)
         let _ = RequestScopes.remove(key)
     }
@@ -950,7 +951,7 @@ pub layer HttpExchange.ShardSpoolingAssetsSse(shard_id: u64, limits: ServerLimit
         let key: RequestKey = RequestKey.for_request(shard_id, meta.conn_id, meta)
         let _ = RequestScopes.cancel(key)
         cleanup_spool_for_request(spool_root, shard_id, meta.conn_id.raw(), meta.request_id)
-        exchange_on_close(meta, reason)
+        exchange_on_close(meta, reason, shard_id)
     }
 }
 
@@ -964,7 +965,8 @@ pub layer HttpExchange: http.Exchange needs { Routes, Security, Telemetry, Crypt
     }
 
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
-        exchange_check_head(meta, req)
+        // Unsharded exchange: shard 0 is this instance's executing shard (WR-01).
+        exchange_check_head(meta, req, 0u64)
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
@@ -972,11 +974,11 @@ pub layer HttpExchange: http.Exchange needs { Routes, Security, Telemetry, Crypt
     }
 
     fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
-        exchange_on_send(meta, mut head)
+        exchange_on_send(meta, mut head, 0u64)
     }
 
     fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
-        exchange_on_close(meta, reason)
+        exchange_on_close(meta, reason, 0u64)
     }
 }
 
@@ -990,8 +992,7 @@ pub layer HttpExchange.Shard(shard_id: u64): http.Exchange needs { Routes, Reque
     }
 
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
-        let _ = shard_id
-        exchange_check_head(meta, req)
+        exchange_check_head(meta, req, shard_id)
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
@@ -1000,7 +1001,7 @@ pub layer HttpExchange.Shard(shard_id: u64): http.Exchange needs { Routes, Reque
     }
 
     fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
-        exchange_on_send(meta, mut head)
+        exchange_on_send(meta, mut head, shard_id)
         let key: RequestKey = RequestKey.for_request(shard_id, meta.conn_id, meta)
         let _ = RequestScopes.remove(key)
     }
@@ -1008,7 +1009,7 @@ pub layer HttpExchange.Shard(shard_id: u64): http.Exchange needs { Routes, Reque
     fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
         let key: RequestKey = RequestKey.for_request(shard_id, meta.conn_id, meta)
         let _ = RequestScopes.cancel(key)
-        exchange_on_close(meta, reason)
+        exchange_on_close(meta, reason, shard_id)
     }
 }
 
@@ -1022,8 +1023,7 @@ pub layer HttpExchange.ShardConfigured(shard_id: u64, limits: ServerLimits): htt
     }
 
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
-        let _ = shard_id
-        exchange_check_head(meta, req)
+        exchange_check_head(meta, req, shard_id)
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
@@ -1032,7 +1032,7 @@ pub layer HttpExchange.ShardConfigured(shard_id: u64, limits: ServerLimits): htt
     }
 
     fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
-        exchange_on_send(meta, mut head)
+        exchange_on_send(meta, mut head, shard_id)
         let key: RequestKey = RequestKey.for_request(shard_id, meta.conn_id, meta)
         let _ = RequestScopes.remove(key)
     }
@@ -1040,7 +1040,7 @@ pub layer HttpExchange.ShardConfigured(shard_id: u64, limits: ServerLimits): htt
     fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
         let key: RequestKey = RequestKey.for_request(shard_id, meta.conn_id, meta)
         let _ = RequestScopes.cancel(key)
-        exchange_on_close(meta, reason)
+        exchange_on_close(meta, reason, shard_id)
     }
 }
 
@@ -1049,7 +1049,8 @@ pub layer HttpExchange.ShardConfigured(shard_id: u64, limits: ServerLimits): htt
 /// same session boundary/pipeline as inline dispatch and applies CORS.
 pub layer HttpWorkerHandler: http.WorkerHandler needs { Routes, Security, Telemetry, Crypto, Health, SessionStore, std.sys.Clock } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
-        match Telemetry.peek_context(request_trace_key(meta)) {
+        // WR-01: a worker handler has no executing shard (`handle(meta)` carries none), so peek shard 0 only: never attribute another shard's context; sharded offload telemetry is dropped, recorded in IMPLEMENTATION-NOTES.
+        match Telemetry.peek_context(request_trace_key(meta, 0u64)) {
             .Some(ctx) => {
                 Telemetry.emit(worker_offload_event(ctx, std.sys.Clock.now()))
                 Telemetry.add_counter("worker.offloaded", 1u64, [])
@@ -1070,7 +1071,8 @@ pub layer HttpWorkerHandler.Spooling(limits: ServerLimits, spool_root: str): htt
     let spool_tokens: std.sync.Mutex<SpoolTokenState> = new_spool_token_state()
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
-        match Telemetry.peek_context(request_trace_key(meta)) {
+        // WR-01: a worker handler has no executing shard (`handle(meta)` carries none), so peek shard 0 only: never attribute another shard's context; sharded offload telemetry is dropped, recorded in IMPLEMENTATION-NOTES.
+        match Telemetry.peek_context(request_trace_key(meta, 0u64)) {
             .Some(ctx) => {
                 Telemetry.emit(worker_offload_event(ctx, std.sys.Clock.now()))
                 Telemetry.add_counter("worker.offloaded", 1u64, [])
@@ -1106,8 +1108,7 @@ pub layer HttpExchange.ShardSpooling(shard_id: u64, limits: ServerLimits, spool_
     }
 
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
-        let _ = shard_id
-        exchange_check_head(meta, req)
+        exchange_check_head(meta, req, shard_id)
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
@@ -1115,7 +1116,7 @@ pub layer HttpExchange.ShardSpooling(shard_id: u64, limits: ServerLimits, spool_
     }
 
     fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
-        exchange_on_send(meta, mut head)
+        exchange_on_send(meta, mut head, shard_id)
         let key: RequestKey = RequestKey.for_request(shard_id, meta.conn_id, meta)
         let _ = RequestScopes.remove(key)
     }
@@ -1124,7 +1125,7 @@ pub layer HttpExchange.ShardSpooling(shard_id: u64, limits: ServerLimits, spool_
         let key: RequestKey = RequestKey.for_request(shard_id, meta.conn_id, meta)
         let _ = RequestScopes.cancel(key)
         cleanup_spool_for_request(spool_root, shard_id, meta.conn_id.raw(), meta.request_id)
-        exchange_on_close(meta, reason)
+        exchange_on_close(meta, reason, shard_id)
     }
 }
 
@@ -1136,7 +1137,8 @@ pub layer HttpExchange.Configured(limits: ServerLimits): http.Exchange needs { R
     }
 
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
-        exchange_check_head(meta, req)
+        // Unsharded exchange: shard 0 (WR-01).
+        exchange_check_head(meta, req, 0u64)
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
@@ -1144,11 +1146,11 @@ pub layer HttpExchange.Configured(limits: ServerLimits): http.Exchange needs { R
     }
 
     fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
-        exchange_on_send(meta, mut head)
+        exchange_on_send(meta, mut head, 0u64)
     }
 
     fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
-        exchange_on_close(meta, reason)
+        exchange_on_close(meta, reason, 0u64)
     }
 }
 
@@ -1163,7 +1165,8 @@ pub layer HttpExchange.ConfiguredSpooling(limits: ServerLimits, spool_root: str)
     }
 
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
-        exchange_check_head(meta, req)
+        // Unsharded exchange: shard 0 (WR-01); spool tokens stay WR-04-only.
+        exchange_check_head(meta, req, 0u64)
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
@@ -1172,11 +1175,11 @@ pub layer HttpExchange.ConfiguredSpooling(limits: ServerLimits, spool_root: str)
     }
 
     fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
-        exchange_on_send(meta, mut head)
+        exchange_on_send(meta, mut head, 0u64)
     }
 
     fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
-        exchange_on_close(meta, reason)
+        exchange_on_close(meta, reason, 0u64)
     }
 }
 
@@ -1192,7 +1195,8 @@ pub layer HttpExchange.ConfiguredSpoolingAssets(limits: ServerLimits, spool_root
     }
 
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
-        exchange_check_head(meta, req)
+        // Unsharded exchange: shard 0 (WR-01); spool tokens stay WR-04-only.
+        exchange_check_head(meta, req, 0u64)
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
@@ -1201,11 +1205,11 @@ pub layer HttpExchange.ConfiguredSpoolingAssets(limits: ServerLimits, spool_root
     }
 
     fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
-        exchange_on_send(meta, mut head)
+        exchange_on_send(meta, mut head, 0u64)
     }
 
     fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
-        exchange_on_close(meta, reason)
+        exchange_on_close(meta, reason, 0u64)
     }
 }
 
@@ -1217,8 +1221,7 @@ pub layer HttpExchange.ShardSpoolingAssets(shard_id: u64, limits: ServerLimits, 
     }
 
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
-        let _ = shard_id
-        exchange_check_head(meta, req)
+        exchange_check_head(meta, req, shard_id)
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
@@ -1226,7 +1229,7 @@ pub layer HttpExchange.ShardSpoolingAssets(shard_id: u64, limits: ServerLimits, 
     }
 
     fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
-        exchange_on_send(meta, mut head)
+        exchange_on_send(meta, mut head, shard_id)
         let key: RequestKey = RequestKey.for_request(shard_id, meta.conn_id, meta)
         let _ = RequestScopes.remove(key)
     }
@@ -1235,6 +1238,6 @@ pub layer HttpExchange.ShardSpoolingAssets(shard_id: u64, limits: ServerLimits, 
         let key: RequestKey = RequestKey.for_request(shard_id, meta.conn_id, meta)
         let _ = RequestScopes.cancel(key)
         cleanup_spool_for_request(spool_root, shard_id, meta.conn_id.raw(), meta.request_id)
-        exchange_on_close(meta, reason)
+        exchange_on_close(meta, reason, shard_id)
     }
 }
