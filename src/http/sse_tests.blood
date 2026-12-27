@@ -547,6 +547,66 @@ test "sse staged list capped at SSE_MAX_STAGED rejects new without evicting" {
     }
 }
 
+test "sse runtime config dedicated message cap distinct from queue cap" {
+    let limits: ServerLimits = ServerLimits { sse_max_queue_bytes: 1024u64 }
+    let rcfg: SseRuntimeConfig = sse_runtime_config(limits)
+    assert rcfg.max_pending_bytes == 1024u64
+    assert rcfg.max_message_bytes == SSE_MAX_MESSAGE_BYTES
+    assert rcfg.max_message_bytes > rcfg.max_pending_bytes
+    // A frame larger than the queue cap but smaller than the dedicated
+    // message cap is not message-rejected: publish reaches the subscriber.
+    provide { Hub.Memory, SseRuntime.Memory(rcfg), std.sys.Clock.Fixed } {
+        let conn: ConnectionKey = ConnectionKey.new(1u64, 501u64)
+        let topic: Topic = st_topic("caps/room/events")
+        assert SseRuntime.open_descriptor(st_key(1u64, 501u64, 1u64), conn, sse_descriptor(Sse.empty<StEvent>())) == SseOpenResult.Opened
+        assert SseRuntime.adapter_subscribe(conn, topic)
+        let big: str = ""
+        for i in 0..2000u64 {
+            let _ = i
+            big.push("x")
+        }
+        assert big.len() == 2000u64
+        assert SseRuntime.adapter_publish(topic, SseWireFrame { event: "msg", id: "", data: big.clone(), retry_ms: Option.None }) == 1u64
+        let batch: SseDrainBatch = SseRuntime.adapter_drain(1u64)
+        assert batch.deliveries.len() == 1u64
+        assert batch.deliveries[0].frame.data.len() == 2000u64
+        assert batch.overflows.is_empty()
+    }
+}
+
+test "sse zero queue cap means unbounded pending not reject-all" {
+    let limits: ServerLimits = ServerLimits { sse_max_queue_bytes: 0u64 }
+    let rcfg: SseRuntimeConfig = sse_runtime_config(limits)
+    assert rcfg.max_pending_bytes == 0u64
+    assert rcfg.max_message_bytes == SSE_MAX_MESSAGE_BYTES
+    provide { Hub.Memory, SseRuntime.Memory(rcfg), std.sys.Clock.Fixed } {
+        let conn: ConnectionKey = ConnectionKey.new(1u64, 502u64)
+        let base: Sse<StEvent> = Sse.subscribe(st_topic("zero/room/events"), SseFilter.all())
+        let with_init: Sse<StEvent> = Sse.with_initial(move base, [StEvent { id: 7u64 }])
+        // Initial frames open under a zero pending cap (0 = unbounded, never
+        // an immediate overflow for every non-empty frame).
+        assert SseRuntime.open_descriptor(st_key(1u64, 502u64, 1u64), conn, sse_descriptor(move with_init)) == SseOpenResult.Opened
+        let big: str = ""
+        for i in 0..3000u64 {
+            let _ = i
+            big.push("y")
+        }
+        assert SseRuntime.adapter_push_to(conn, SseWireFrame { event: "", id: "", data: big.clone(), retry_ms: Option.None })
+        let batch: SseDrainBatch = SseRuntime.adapter_drain(1u64)
+        assert batch.deliveries.len() == 2u64
+        assert batch.deliveries[0].frame.data == "{\"id\":7}"
+        assert batch.deliveries[1].frame.data.len() == 3000u64
+        assert batch.overflows.is_empty()
+        // The dedicated message cap still rejects oversized frames.
+        let huge: str = ""
+        for i in 0..(SSE_MAX_MESSAGE_BYTES + 1u64) {
+            let _ = i
+            huge.push("z")
+        }
+        assert !SseRuntime.adapter_push_to(conn, SseWireFrame { event: "", id: "", data: huge, retry_ms: Option.None })
+    }
+}
+
 test "sse exchange shards with identical meta open only their own descriptors" {
     provide {
         StSseRoutes,

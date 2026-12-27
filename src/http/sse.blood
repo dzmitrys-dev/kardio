@@ -293,11 +293,16 @@ pub fn default_sse_runtime_config() -> SseRuntimeConfig {
 }
 
 /// Maps `[server.limits]` into the runtime SSE configuration.
+/// `sse_max_queue_bytes = 0` means unbounded pending bytes (never
+/// reject-all); consumers guard with `max_pending_bytes > 0u64 &&` like Hub.
 pub fn sse_runtime_config(limits: ServerLimits) -> SseRuntimeConfig {
     SseRuntimeConfig {
         max_pending_per_connection: SSE_HUB_MAX_PENDING_PER_CONN,
         max_pending_bytes: limits.sse_max_queue_bytes,
-        max_message_bytes: limits.sse_max_queue_bytes,
+        // Dedicated message cap: the queue cap must never shrink (or widen)
+        // the largest single framed message. No new [server.limits] key —
+        // plan 02-28 owns the config surface for limits.blood/to_sse_config.
+        max_message_bytes: SSE_MAX_MESSAGE_BYTES,
         max_topics_per_connection: SSE_HUB_MAX_TOPICS_PER_CONN,
         heartbeat_ms: limits.sse_heartbeat_ms,
         write_timeout_ms: limits.write_ms,
@@ -917,7 +922,7 @@ priv fn sse_collect_initial(
     let bytes: u64 = 0u64
     for frame in move frames {
         let size: u64 = sse_frame_bytes(frame)
-        if direct.len() >= cfg.max_pending_per_connection || bytes + size > cfg.max_pending_bytes {
+        if direct.len() >= cfg.max_pending_per_connection || (cfg.max_pending_bytes > 0u64 && bytes + size > cfg.max_pending_bytes) {
             return (Vec.new<SseWireFrame>(), 0u64, true)
         }
         bytes += size
@@ -1237,7 +1242,7 @@ pub layer SseRuntime.Memory(config: SseRuntimeConfig): SseRuntime needs { Hub } 
                 s.conns[i].draining_notified = true
                 let frame: SseWireFrame = sse_draining_frame()
                 let size: u64 = sse_frame_bytes(frame)
-                if s.conns[i].direct.len() >= s.config.max_pending_per_connection || s.conns[i].direct_bytes + size > s.config.max_pending_bytes {
+                if s.conns[i].direct.len() >= s.config.max_pending_per_connection || (s.config.max_pending_bytes > 0u64 && s.conns[i].direct_bytes + size > s.config.max_pending_bytes) {
                     s.conns[i].overflowed = true
                     s.conns[i].overflow_kind = Option.Some(HubErrorKind.QueueFull)
                 } else {
@@ -1403,7 +1408,7 @@ pub layer SseRuntime.Memory(config: SseRuntimeConfig): SseRuntime needs { Hub } 
                     if s.conns[idx].closed || s.conns[idx].overflowed {
                         return false
                     }
-                    if s.conns[idx].direct.len() >= s.config.max_pending_per_connection || s.conns[idx].direct_bytes + size > s.config.max_pending_bytes {
+                    if s.conns[idx].direct.len() >= s.config.max_pending_per_connection || (s.config.max_pending_bytes > 0u64 && s.conns[idx].direct_bytes + size > s.config.max_pending_bytes) {
                         s.conns[idx].overflowed = true
                         s.conns[idx].overflow_kind = Option.Some(HubErrorKind.QueueFull)
                         false
