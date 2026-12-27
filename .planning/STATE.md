@@ -3,17 +3,17 @@ gsd_state_version: "1.0"
 current_phase: 02
 current_phase_name: HTTP, Routing, and Channels
 status: executing
-stopped_at: Completed 02-02-PLAN.md
-last_updated: "2026-12-27T05:45:12.734Z"
+stopped_at: Completed 02-03-PLAN.md
+last_updated: "2026-12-27T06:12:11.270Z"
 last_activity: 2026-12-27
 last_activity_desc: Phase 02 execution started
-state_head: 4a821cd68d84eabbaeaee52a4ad1fc2854d4b834
+state_head: 887a1533141ffeff7bb763ffe1cad263e6888e3f
 progress:
-  total_phases: 12
+  total_phases: 16
   completed_phases: 1
   total_plans: 27
-  completed_plans: 9
-  percent: 8
+  completed_plans: 10
+  percent: 6
 ---
 
 # Project State
@@ -28,11 +28,11 @@ See: .planning/PROJECT.md (updated 2026-12-26)
 ## Current Position
 
 Phase: 02 (HTTP, Routing, and Channels) — EXECUTING
-Plan: 3 of 20
+Plan: 4 of 20
 Status: Ready to execute
 Last activity: 2026-12-27 — Phase 02 execution started
 
-Progress: [█░░░░░░░░░] 8%
+Progress: [█░░░░░░░░░] 6%
 
 ## Performance Metrics
 
@@ -59,6 +59,7 @@ Progress: [█░░░░░░░░░] 8%
 |------|----------|-------|-------|
 | Phase 02 P01 | 7min | 3 tasks | 17 files |
 | Phase 02 P02 | 9min | 3 tasks | 14 files |
+| Phase 02 P03 | 18min | 3 tasks | 19 files |
 
 ## Accumulated Context
 
@@ -83,6 +84,9 @@ Recent decisions affecting current work:
 - [Phase 02]: templates/kardio.toml locks Phase 2 keys: [channels] mode=realtime, [server] runtime=generated + allowlists + [server.limits] safe defaults with zero-meaning contract, [security] crypto=live + secret_refs=[], [profiles.prod.security] secret_refs=["env:KARDIO_SECRET_KEY"], no literal secrets
 - [Phase 02]: Effective profile resolution = base tables + selected [profiles.<profile>] nested overrides; one shared resolver for runtime startup, kardio check and check --deploy
 - [Phase 02]: templates/kardio.toml and templates/SKILLS.md are mirrored byte-for-byte into KARDIO_TOML/SKILLS_MD with drift assertions; SPEC §4.4 locks DX-01 grammar and handler-owned signatures
+- [Phase 02]: DX-01 route/channel/stream declarations resolve handler contracts from app/actions or app/channels; no signature types in routes.blood
+- [Phase 02]: D-19 limits blocks resolve by group scope span and targeted method/path with outer-inner and targeted precedence; strict parse rejects invalid entries, lenient scan feeds kardio::route::invalid_limits
+- [Phase 02]: Legacy inline declarations produce kardio::route::legacy_signature verified patches applied by line span; lowering skips legacy/invalid-limit routes until fixed
 
 ### Roadmap Evolution
 
@@ -113,8 +117,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-27T05:45:12.663Z
-Stopped at: Completed 02-02-PLAN.md
+Last session: 2026-12-27T06:12:11.185Z
+Stopped at: Completed 02-03-PLAN.md
 Resume file: None
 
 ## Rebuild Log
