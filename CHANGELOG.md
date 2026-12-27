@@ -18,6 +18,10 @@ What changed for people who use Kardio. There is no release yet, and anything ca
   `kardio check --deploy`. This covers padded or repeated `change-me` values
   of 32+ bytes. Set a real secret. The value is never printed.
   [kardio-cli-placeholder-secret](docs/upgrade/cli-output-env.md#kardio-cli-placeholder-secret)
+- **Breaking:** a fullstack app's start page at `/` is now served as
+  `text/html` instead of `text/plain`. The scaffolded index action returns
+  `kardio.Html`. Return `str` from the handler to keep plain text.
+  [kardio-cli-start-page-html](docs/upgrade/cli-output-env.md#kardio-cli-start-page-html)
 
 ### Works
 

@@ -2490,6 +2490,18 @@ priv fn rt_stage_upgrade_inner(inner: std.sync.Shared<RealtimeInner>, shard_id: 
     })
 }
 
+/// Removes a staged-but-never-adopted upgrade for a closing connection so
+/// dead entries cannot exhaust the 256-entry pending registry (WR-16).
+/// Returns true when an entry was discarded.
+priv fn rt_discard_pending_inner(inner: std.sync.Shared<RealtimeInner>, shard_id: u64, meta: http.RequestMeta) -> bool {
+    std.sync.Shared.with<RealtimeInner, bool>(inner, |inn: RealtimeInner| -> bool {
+        std.sync.Mutex.with<RealtimeState, bool>(inn.state, |mut st: RealtimeState| -> bool {
+            let conn_raw: u64 = meta.conn_id.raw()
+            rt_pop_pending(mut st, shard_id, conn_raw, meta.request_id).is_some()
+        })
+    })
+}
+
 priv fn rt_adopt_ready(inner: std.sync.Shared<RealtimeInner>, shard_id: u64, meta: http.RequestMeta) -> bool {
     std.sync.Shared.with<RealtimeInner, bool>(inner, |inn: RealtimeInner| -> bool {
         std.sync.Mutex.with<RealtimeState, bool>(inn.state, |mut st: RealtimeState| -> bool {
@@ -2818,6 +2830,7 @@ pub shareable service RealtimeRuntime default RealtimeRuntime.None {
     fn has_connection(shard_id: u64, conn_raw: u64) -> bool
     fn connection_phase(shard_id: u64, conn_raw: u64) -> Option<RealtimePhase>
     fn stage_upgrade(shard_id: u64, meta: http.RequestMeta, plan: RealtimeUpgradePlan) -> bool
+    fn discard_pending(shard_id: u64, meta: http.RequestMeta) -> bool
     fn adopt_upgrade(shard_id: u64, meta: http.RequestMeta, move detached: http.DetachedConn) -> Option<http.DetachedConn>
     fn adopt_buffered(shard_id: u64, meta: http.RequestMeta, fd: i32, move buffered: Vec<u8>) -> bool
     fn feed_inbound(shard_id: u64, conn_raw: u64, bytes: [u8], now_ms: u64) -> RealtimeStepReport
@@ -2866,6 +2879,9 @@ pub layer RealtimeRuntime.None: RealtimeRuntime {
         Option.None
     }
     fn stage_upgrade(_shard_id: u64, _meta: http.RequestMeta, _plan: RealtimeUpgradePlan) -> bool {
+        false
+    }
+    fn discard_pending(_shard_id: u64, _meta: http.RequestMeta) -> bool {
         false
     }
     fn adopt_upgrade(_shard_id: u64, _meta: http.RequestMeta, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
@@ -3379,6 +3395,10 @@ pub layer RealtimeRuntime.Memory(config: RealtimeConfig): RealtimeRuntime needs 
         rt_stage_upgrade_inner(inner, shard_id, meta, plan)
     }
 
+    fn discard_pending(shard_id: u64, meta: http.RequestMeta) -> bool {
+        rt_discard_pending_inner(inner, shard_id, meta)
+    }
+
     fn adopt_upgrade(shard_id: u64, meta: http.RequestMeta, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
         rt_adopt_upgrade_inner(inner, shard_id, meta, move detached)
     }
@@ -3527,6 +3547,10 @@ pub layer RealtimeRuntime.Live(config: RealtimeConfig): RealtimeRuntime needs { 
 
     fn stage_upgrade(shard_id: u64, meta: http.RequestMeta, plan: RealtimeUpgradePlan) -> bool {
         rt_stage_upgrade_inner(inner, shard_id, meta, plan)
+    }
+
+    fn discard_pending(shard_id: u64, meta: http.RequestMeta) -> bool {
+        rt_discard_pending_inner(inner, shard_id, meta)
     }
 
     fn adopt_upgrade(shard_id: u64, meta: http.RequestMeta, move detached: http.DetachedConn) -> Option<http.DetachedConn> {

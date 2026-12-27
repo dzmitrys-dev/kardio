@@ -1,6 +1,6 @@
 # Upgrade Kardio: CLI output environment hardening (Phase 2.1 batch A)
 
-Needs Blood 0.0.25. 3 breaks, 2 of them silent. Tested on this repository
+Needs Blood 0.0.25. 4 breaks, 3 of them silent. Tested on this repository
 (`blood check`, `blood test`, `blood lint` green; see the Phase 2.1 Plan 02
 summary for the recorded runs). Later Phase 2.1 plans extend this guide.
 
@@ -9,6 +9,7 @@ summary for the recorded runs). Later Phase 2.1 plans extend this guide.
 | [kardio-cli-shard-trace-key](#kardio-cli-shard-trace-key) | `request_trace_key(...)` or `RequestTraceKey { ... }` literals | high | no | manual |
 | [kardio-cli-fail-closed-profiles](#kardio-cli-fail-closed-profiles) | a profile name outside `dev`/`test`/`prod` (for example `staging` or `production`) | high | yes | manual |
 | [kardio-cli-placeholder-secret](#kardio-cli-placeholder-secret) | a `secret_refs` entry resolving to a padded or repeated placeholder of 32+ bytes | high | yes | manual |
+| [kardio-cli-start-page-html](#kardio-cli-start-page-html) | a fullstack app whose rendered start page is served at `/` | medium | yes | manual |
 
 ## Order of work
 
@@ -115,6 +116,46 @@ production secret is the defect.
 **Decision:** 1. Security fix — yes. 2. No addition makes a placeholder safe
 — yes. 3. Set a real secret — minutes — yes. 4. Tried on this repository's
 seed and tests — yes.
+
+## kardio-cli-start-page-html
+
+**Changed:** The scaffolded fullstack index action now returns
+`kardio.Html`, so `/` is served as `text/html; charset=utf-8` instead of
+`text/plain`. Code that compiled and ran before now serves a different
+content type at the same route.
+
+**Search:** `pub fn index() -> str` in `app/actions/index.blood`, and any
+client, cache or test that expects `text/plain` from `/`.
+
+**Before:**
+
+```blood
+pub fn index() -> str {
+    app.views.render()
+}
+```
+
+**After:**
+
+```blood
+pub fn index() -> kardio.Html {
+    kardio.Html { body: app.views.render() }
+}
+```
+
+**Keep the old behavior:** return `str` from the handler. Lowering then
+serves the body as text again.
+
+**Verify:** `GET /` carries `Content-Type: text/html`; the scaffold smoke
+test asserts it.
+
+**Why:** The start page is an HTML document but was served as plain text,
+so browsers received the wrong document type (WR-15).
+
+**Decision:** 1. Correctness fix — yes. 2. No addition changes the content
+type of a `str` return without breaking the text contract — yes. 3. Change
+one signature and wrap the body — minutes — yes. 4. Tried on this
+repository's seed, its tests and a new-app smoke build — yes.
 
 ## Changed without a break
 
