@@ -1,0 +1,639 @@
+namespace kardio
+
+/// Profile controlling problem-body sanitization (D-05). `Test` behaves
+/// exactly like production so tests never depend on dev-only detail.
+@derive(Copy, Show, Eq)
+pub enum ProblemProfile {
+    Dev,
+    Test,
+    Prod,
+}
+
+/// Resolve a profile name (`dev`, `test`, `prod`); unknown names fail closed
+/// to production sanitization.
+pub fn problem_profile_from_name(name: str) -> ProblemProfile {
+    let text: str = std.text.ascii_lower_str(name.trim())
+    if text == "dev" || text == "development" {
+        ProblemProfile.Dev
+    } else if text == "test" {
+        ProblemProfile.Test
+    } else {
+        ProblemProfile.Prod
+    }
+}
+
+/// Deterministic production-like default used by generated catch arms until
+/// the runtime threads the configured profile through dispatch.
+pub fn default_problem_profile() -> ProblemProfile {
+    ProblemProfile.Test
+}
+
+/// Whether the profile exposes development diagnostics.
+pub fn ProblemProfile.is_development(profile: ProblemProfile) -> bool {
+    profile is ProblemProfile.Dev
+}
+
+/// Maps a Kardio profile onto `pkg/http`'s `ProblemPolicy` (5xx redaction).
+pub fn ProblemProfile.http_policy(profile: ProblemProfile) -> http.ProblemPolicy {
+    if ProblemProfile.is_development(profile) {
+        http.ProblemPolicy.development()
+    } else {
+        http.ProblemPolicy.production()
+    }
+}
+
+/// One resolved `fails` type -> HTTP status/code mapping.
+@derive(Show, Eq)
+pub struct ErrorMapping {
+    pub type_name: str,
+    pub status: u16,
+    pub code: str,
+}
+
+/// Accumulated custom `fails` mappings from `errors { ... }` blocks:
+/// outer -> inner accumulation, inner overrides outer by type name.
+@derive(Show, Eq)
+pub struct FailsMapping {
+    pub entries: Vec<ErrorMapping>,
+}
+
+priv fn error_type_key(type_name: str) -> str {
+    let text: str = type_name.trim()
+    if text.starts_with("kardio.") {
+        return text[7..].clone()
+    }
+    text.clone()
+}
+
+priv fn error_type_last_segment(type_name: str) -> str {
+    let text: str = error_type_key(type_name)
+    let at: u64 = try {
+        text.rfind(".")?
+    } catch {
+        std.NotFound { .. } => text.len(),
+    }
+    if at < text.len() {
+        text[at + 1u64..].trim().clone()
+    } else {
+        text
+    }
+}
+
+/// Canonical framework status for a declared `fails` type, matched by the
+/// final type-name segment (`kardio.ValidationError`, `ValidationError` and
+/// `app.actions.ValidationError` all resolve the same). Unknown types return
+/// `None`: they are check errors unless a group mapping declares them.
+pub fn canonical_status(type_name: str) -> Option<u16> {
+    let key: str = error_type_last_segment(type_name)
+    if key == "ValidationError" {
+        return .Some(422u16)
+    }
+    if key == "NotFound" {
+        return .Some(404u16)
+    }
+    if key == "Unauthorized" {
+        return .Some(401u16)
+    }
+    if key == "Forbidden" {
+        return .Some(403u16)
+    }
+    if key == "Conflict" {
+        return .Some(409u16)
+    }
+    if key == "RateLimited" {
+        return .Some(429u16)
+    }
+    if key == "InternalError" {
+        return .Some(500u16)
+    }
+    .None
+}
+
+/// Stable code extension for a canonical `fails` type, or `None`.
+pub fn canonical_code(type_name: str) -> Option<str> {
+    let key: str = error_type_last_segment(type_name)
+    if key == "ValidationError" {
+        return .Some("validation_error")
+    }
+    if key == "NotFound" {
+        return .Some("not_found")
+    }
+    if key == "Unauthorized" {
+        return .Some("unauthorized")
+    }
+    if key == "Forbidden" {
+        return .Some("forbidden")
+    }
+    if key == "Conflict" {
+        return .Some("conflict")
+    }
+    if key == "RateLimited" {
+        return .Some("rate_limited")
+    }
+    if key == "InternalError" {
+        return .Some("internal_error")
+    }
+    .None
+}
+
+/// Stable snake_case code derived from a custom error type name
+/// (`app.OutOfStock` -> `out_of_stock`); never empty.
+pub fn error_code_from_type(type_name: str) -> str {
+    let base: str = error_type_last_segment(type_name)
+    let out: str = ""
+    let prev_word: bool = false
+    for i in 0..base.len() {
+        let b: u8 = base.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            if out.len() > 0u64 && prev_word && !out.ends_with("_") {
+                out.push("_")
+            }
+            let piece: str = std.text.ascii_lower_str(base[i..i + 1u64].clone())
+            out.push(piece)
+            prev_word = true
+        } else if (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) {
+            out.push(base[i..i + 1u64].clone())
+            prev_word = true
+        } else if b == 95u8 || b == 45u8 {
+            if out.len() > 0u64 && !out.ends_with("_") {
+                out.push("_")
+            }
+            prev_word = false
+        } else {
+            prev_word = false
+        }
+    }
+    if out.is_empty() {
+        return "error"
+    }
+    out
+}
+
+/// Empty custom mapping table.
+pub fn fails_mapping_new() -> FailsMapping {
+    FailsMapping { entries: [] }
+}
+
+/// Adds or overrides a custom mapping for `type_name`. Statuses outside
+/// 400..=599 are ignored so a mapping can never create a success response.
+pub fn fails_mapping_with(mapping: FailsMapping, type_name: str, status: u16) -> FailsMapping {
+    if status < 400u16 || status > 599u16 {
+        return mapping.clone()
+    }
+    let key: str = error_type_key(type_name)
+    let code: str = error_code_from_type(type_name)
+    let source: FailsMapping = mapping.clone()
+    let FailsMapping { entries } = move source
+    let updated: Vec<ErrorMapping> = []
+    let replaced: bool = false
+    for entry in move entries {
+        if error_type_key(entry.type_name) == key {
+            updated.push(ErrorMapping {
+                type_name: type_name.trim().clone(),
+                status,
+                code: code.clone(),
+            })
+            replaced = true
+        } else {
+            updated.push(move entry)
+        }
+    }
+    if !replaced {
+        updated.push(ErrorMapping {
+            type_name: type_name.trim().clone(),
+            status,
+            code: code.clone(),
+        })
+    }
+    FailsMapping { entries: updated }
+}
+
+/// Merges `over` onto `base`; entries in `over` replace entries with the
+/// same type name, other base entries stay in order and new ones append.
+pub fn fails_mapping_merge(base: FailsMapping, over: FailsMapping) -> FailsMapping {
+    let out: FailsMapping = base.clone()
+    let over_copy: FailsMapping = over.clone()
+    let FailsMapping { entries } = move over_copy
+    for entry in move entries {
+        out = fails_mapping_with(out, entry.type_name, entry.status)
+    }
+    out
+}
+
+/// Custom mapping entry for `type_name`, or `None`.
+pub fn fails_mapping_lookup(mapping: FailsMapping, type_name: str) -> Option<ErrorMapping> {
+    let key: str = error_type_key(type_name)
+    for entry in mapping.entries {
+        if error_type_key(entry.type_name) == key {
+            return .Some(entry.clone())
+        }
+    }
+    .None
+}
+
+/// Whether `type_name` has a canonical or custom mapping.
+pub fn fail_is_mapped(mapping: FailsMapping, type_name: str) -> bool {
+    canonical_status(type_name).is_some() || fails_mapping_lookup(mapping, type_name).is_some()
+}
+
+/// Resolves `type_name` through custom mappings first, then the canonical
+/// table, then falls back to sanitized 500 `internal_error`. Errors never map
+/// to a success status.
+pub fn error_mapping_for(mapping: FailsMapping, type_name: str) -> ErrorMapping {
+    match fails_mapping_lookup(mapping, type_name) {
+        .Some(entry) => entry,
+        .None => {
+            match canonical_status(type_name) {
+                .Some(status) => {
+                    let code: str = canonical_code(type_name) ?? "error"
+                    ErrorMapping {
+                        type_name: type_name.trim().clone(),
+                        status,
+                        code,
+                    }
+                },
+                .None => ErrorMapping {
+                    type_name: type_name.trim().clone(),
+                    status: 500u16,
+                    code: "internal_error",
+                },
+            }
+        },
+    }
+}
+
+priv fn problem_next_boundary(s: str, pos: u64) -> u64 {
+    let n: u64 = s.len()
+    loop (b: u64 = pos + 1u64) {
+        if b >= n { break n }
+        if s.is_char_boundary(b) { break b }
+        continue(b + 1u64)
+    }
+}
+
+priv fn clean_control_text(text: str, max_len: u64) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    let n: u64 = text.len()
+    while i < n {
+        let b: u8 = text.byte(i)
+        if b == 13u8 || b == 10u8 || b == 9u8 {
+            out.push(" ")
+            i += 1u64
+            continue
+        }
+        if b < 32u8 || b == 127u8 {
+            i += 1u64
+            continue
+        }
+        let j: u64 = problem_next_boundary(text, i)
+        out.push(text[i..j].clone())
+        i = j
+    }
+    if out.len() > max_len {
+        let cut: u64 = out.floor_char_boundary(max_len)
+        return out[0..cut].clone()
+    }
+    out
+}
+
+/// Replaces control characters, caps length and redacts anything that looks
+/// like a cookie, credential or secret marker. Used for dev-only detail,
+/// hint and location strings.
+pub fn sanitize_dev_text(text: str) -> str {
+    let cleaned: str = clean_control_text(text, 512u64)
+    let lowered: str = std.text.ascii_lower_str(cleaned)
+    let sensitive = lowered.contains("cookie") || lowered.contains("authorization") || lowered.contains("bearer") || lowered.contains("password") || lowered.contains("passwd") || lowered.contains("secret") || lowered.contains("token") || lowered.contains("session=") || lowered.contains("session_id") || lowered.contains("api_key") || lowered.contains("apikey")
+    if sensitive {
+        return "[redacted]"
+    }
+    cleaned
+}
+
+priv fn sanitize_problem_field(field: str) -> Option<str> {
+    let cleaned: str = clean_control_text(field, 128u64).trim().clone()
+    if cleaned.is_empty() {
+        return .None
+    }
+    .Some(cleaned)
+}
+
+priv fn clean_problem_code(code: str) -> str {
+    let out: str = ""
+    for i in 0..code.len() {
+        let b: u8 = code.byte(i)
+        if (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 {
+            out.push(code[i..i + 1u64].clone())
+        } else if b >= 65u8 && b <= 90u8 {
+            out.push(std.text.ascii_lower_str(code[i..i + 1u64].clone()))
+        } else if b == 45u8 || b == 32u8 {
+            if out.len() > 0u64 && !out.ends_with("_") {
+                out.push("_")
+            }
+        }
+    }
+    if out.is_empty() {
+        return "error"
+    }
+    out
+}
+
+priv fn problem_clamp_status(status: u16) -> u16 {
+    if status < 100u16 || status > 599u16 {
+        return 500u16
+    }
+    status
+}
+
+priv fn error_clamp_status(status: u16) -> u16 {
+    if status < 400u16 || status > 599u16 {
+        return 500u16
+    }
+    status
+}
+
+priv fn problem_title_for(status: u16) -> str {
+    let details: http.ProblemDetails = http.ProblemDetails.from_status(status)
+    details.title.clone()
+}
+
+/// Builds an RFC 9457 problem body: flattened `http.ProblemDetails` standard
+/// members plus Kardio's stable `code` and optional extensions.
+pub fn problem_body(
+    status: u16,
+    title: str,
+    detail: str,
+    code: str,
+    request_id: Option<str>,
+    field: Option<str>,
+    hint: Option<str>,
+    error_type: Option<str>,
+    location: Option<str>,
+) -> ProblemBody {
+    let clamped: u16 = problem_clamp_status(status)
+    let title_text: str = if title.len() > 0u64 { title.clone() } else { problem_title_for(clamped) }
+    let details: http.ProblemDetails = http.ProblemDetails {
+        kind: "",
+        title: title_text,
+        status: .Some(clamped),
+        detail: detail.clone(),
+        instance: "",
+    }
+    ProblemBody {
+        problem: details,
+        code: code.clone(),
+        request_id: request_id.clone(),
+        field: field.clone(),
+        errors: .None,
+        hint: hint.clone(),
+        error_type: error_type.clone(),
+        location: location.clone(),
+    }
+}
+
+priv fn response_from_http_problem(move res: http.Response) -> Response {
+    let http.Response {
+        status,
+        content_type,
+        headers: _,
+        body,
+    } = move res
+    let kbody: ResponseBody = match move body {
+        http.Body.Empty => ResponseBody.Empty,
+        http.Body.Text(text) => ResponseBody.Text(move text),
+        http.Body.Bytes(bytes) => ResponseBody.Bytes(move bytes),
+        http.Body.SizedEmpty(_) => ResponseBody.Empty,
+    }
+    Response {
+        status,
+        content_type,
+        headers: [],
+        body: kbody,
+    }
+}
+
+/// Serializes `body` through `pkg/http`'s `Response.problem_json` (RFC 9457
+/// `application/problem+json`) and converts it to the Kardio response type.
+pub fn problem_json_response(status: u16, move body: ProblemBody) -> Response {
+    let clamped: u16 = problem_clamp_status(status)
+    let local: ProblemBody = move body
+    local.problem.status = .Some(clamped)
+    let http_res: http.Response = http.Response.problem_json(clamped, local)
+    response_from_http_problem(http_res)
+}
+
+/// Builds a sanitized problem response for a resolved error mapping. `Dev`
+/// exposes message, error type, location and hint (with control characters
+/// removed and secret/cookie markers redacted); `Prod` and `Test` expose only
+/// the safe reason title, stable code, optional field and request ID.
+pub fn problem_response_for_mapping(
+    profile: ProblemProfile,
+    type_name: str,
+    status: u16,
+    code: str,
+    message: str,
+    field: Option<str>,
+    retry_after_secs: Option<u64>,
+    request_id: Option<str>,
+    location: Option<str>,
+    hint: Option<str>,
+) -> Response {
+    let clamped: u16 = error_clamp_status(status)
+    let code_text: str = if clamped != status {
+        "internal_error"
+    } else {
+        clean_problem_code(code)
+    }
+    let exposes: bool = http.ProblemPolicy.exposes_details(ProblemProfile.http_policy(profile))
+    let title_text: str = problem_title_for(clamped)
+    let detail_text: str = if exposes { sanitize_dev_text(message) } else { "" }
+    let out_hint: Option<str> = if exposes {
+        match hint {
+            .Some(text) => {
+                let cleaned: str = sanitize_dev_text(text)
+                if cleaned.is_empty() { .None } else { .Some(cleaned) }
+            },
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    let out_location: Option<str> = if exposes {
+        match location {
+            .Some(text) => {
+                let cleaned: str = sanitize_dev_text(text)
+                if cleaned.is_empty() { .None } else { .Some(cleaned) }
+            },
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    let out_error_type: Option<str> = if exposes {
+        let cleaned: str = clean_control_text(type_name, 200u64)
+        if cleaned.is_empty() { .None } else { .Some(cleaned) }
+    } else {
+        .None
+    }
+    let out_field: Option<str> = match field {
+        .Some(text) => sanitize_problem_field(text),
+        .None => .None,
+    }
+    let out_request_id: Option<str> = match request_id {
+        .Some(text) => {
+            let cleaned: str = clean_control_text(text, 128u64)
+            if cleaned.is_empty() { .None } else { .Some(cleaned) }
+        },
+        .None => .None,
+    }
+    let body: ProblemBody = problem_body(
+        clamped,
+        title_text,
+        detail_text,
+        code_text,
+        out_request_id,
+        out_field,
+        out_hint,
+        out_error_type,
+        out_location,
+    )
+    let res: Response = problem_json_response(clamped, move body)
+    match retry_after_secs {
+        .Some(secs) => {
+            let text: str = ""
+            std.text.push_u64(mut text, secs)
+            Response.with_header(res, "Retry-After", text)
+        },
+        .None => res,
+    }
+}
+
+/// Builds a sanitized problem response for `type_name` resolved through
+/// `mapping` (custom entries override the canonical table).
+pub fn problem_for_fail(
+    profile: ProblemProfile,
+    mapping: FailsMapping,
+    type_name: str,
+    message: str,
+    field: Option<str>,
+    retry_after_secs: Option<u64>,
+    request_id: Option<str>,
+    location: Option<str>,
+    hint: Option<str>,
+) -> Response {
+    let resolved: ErrorMapping = error_mapping_for(mapping, type_name)
+    problem_response_for_mapping(
+        profile,
+        type_name,
+        resolved.status,
+        resolved.code,
+        message,
+        field,
+        retry_after_secs,
+        request_id,
+        location,
+        hint,
+    )
+}
+
+/// Sanitized 500 response for an uncaught or unknown internal failure.
+pub fn problem_for_unknown(
+    profile: ProblemProfile,
+    request_id: Option<str>,
+    location: Option<str>,
+) -> Response {
+    problem_response_for_mapping(
+        profile,
+        "internal",
+        500u16,
+        "internal_error",
+        "internal server error",
+        .None,
+        .None,
+        request_id,
+        location,
+        .None,
+    )
+}
+
+/// Problem response for a `ValidationError` (used by the extraction
+/// boundary; keeps the field message and never echoes raw request data).
+pub fn validation_problem_response(err: ValidationError) -> Response {
+    let field_opt: Option<str> = sanitize_problem_field(err.field)
+    let body: ProblemBody = problem_body(
+        422u16,
+        "",
+        err.message,
+        "validation_error",
+        .None,
+        field_opt,
+        .None,
+        .None,
+        .None,
+    )
+    problem_json_response(422u16, move body)
+}
+
+/// Escapes `&`, `<`, `>`, `"` and `'` so dynamic text can be placed in HTML.
+pub fn escape_html(text: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    let n: u64 = text.len()
+    while i < n {
+        let b: u8 = text.byte(i)
+        if b == 38u8 {
+            out.push("&amp;")
+            i += 1u64
+        } else if b == 60u8 {
+            out.push("&lt;")
+            i += 1u64
+        } else if b == 62u8 {
+            out.push("&gt;")
+            i += 1u64
+        } else if b == 34u8 {
+            out.push("&quot;")
+            i += 1u64
+        } else if b == 39u8 {
+            out.push("&#39;")
+            i += 1u64
+        } else {
+            let j: u64 = problem_next_boundary(text, i)
+            out.push(text[i..j].clone())
+            i = j
+        }
+    }
+    out
+}
+
+/// Fullstack HTML error page. Every dynamic value is escaped and control
+/// characters are removed; callers pass already-sanitized (profile-selected)
+/// title/message so no stack traces, environment values or secrets render.
+pub fn render_error_html(
+    status: u16,
+    title: str,
+    message: str,
+    code: str,
+    request_id: Option<str>,
+) -> Html {
+    let out: str = "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<title>"
+    out.push(escape_html(clean_control_text(title, 256u64)))
+    out.push("</title>\n</head>\n<body>\n<main>\n<h1>")
+    out.push(escape_html(clean_control_text(title, 256u64)))
+    out.push("</h1>\n<p class=\"status\">")
+    std.text.push_u64(mut out, status.to_u64())
+    out.push("</p>\n<p class=\"message\">")
+    out.push(escape_html(clean_control_text(message, 2048u64)))
+    out.push("</p>\n<p class=\"code\">")
+    out.push(escape_html(clean_problem_code(code)))
+    out.push("</p>\n")
+    match request_id {
+        .Some(id) => {
+            out.push("<p class=\"request-id\">")
+            out.push(escape_html(clean_control_text(id, 128u64)))
+            out.push("</p>\n")
+        },
+        .None => {},
+    }
+    out.push("</main>\n</body>\n</html>\n")
+    Html { body: out }
+}

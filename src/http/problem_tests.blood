@@ -1,0 +1,305 @@
+namespace kardio
+
+priv fn pt_problem_body(res: Response) -> ProblemBody fails { std.json.Bad } {
+    let text: str = match res.body {
+        ResponseBody.Text(t) => t.clone(),
+        _ => "",
+    }
+    std.json.decode<ProblemBody>(text)?
+}
+
+priv fn pt_encode_response(res: Response) -> str fails { std.Malformed } {
+    match res.body {
+        ResponseBody.Text(t) => t.clone(),
+        ResponseBody.Bytes(b) => std.bytes.to_str(b)?,
+        ResponseBody.Empty => "",
+    }
+}
+
+test "canonical fails table maps named types and unknown internal to 500" {
+    assert canonical_status("kardio.ValidationError") == .Some(422u16)
+    assert canonical_status("ValidationError") == .Some(422u16)
+    assert canonical_status("app.actions.ValidationError") == .Some(422u16)
+    assert canonical_status("kardio.NotFound") == .Some(404u16)
+    assert canonical_status("kardio.Unauthorized") == .Some(401u16)
+    assert canonical_status("kardio.Forbidden") == .Some(403u16)
+    assert canonical_status("kardio.Conflict") == .Some(409u16)
+    assert canonical_status("kardio.RateLimited") == .Some(429u16)
+    assert canonical_status("kardio.InternalError") == .Some(500u16)
+    assert canonical_status("app.OutOfStock") is .None
+
+    assert canonical_code("kardio.ValidationError") == .Some("validation_error")
+    assert canonical_code("kardio.NotFound") == .Some("not_found")
+    assert canonical_code("kardio.Unauthorized") == .Some("unauthorized")
+    assert canonical_code("kardio.Forbidden") == .Some("forbidden")
+    assert canonical_code("kardio.Conflict") == .Some("conflict")
+    assert canonical_code("kardio.RateLimited") == .Some("rate_limited")
+    assert canonical_code("kardio.InternalError") == .Some("internal_error")
+    assert canonical_code("app.OutOfStock") is .None
+
+    let empty: FailsMapping = fails_mapping_new()
+    assert !fail_is_mapped(empty, "app.OutOfStock")
+    assert fail_is_mapped(empty, "kardio.ValidationError")
+    let unknown: ErrorMapping = error_mapping_for(empty, "app.OutOfStock")
+    assert unknown.status == 500u16
+    assert unknown.code == "internal_error"
+    assert unknown.status >= 400u16
+
+    // Custom mappings can never map an error to a success status.
+    let bad: FailsMapping = fails_mapping_with(empty, "app.Bad", 200u16)
+    assert fails_mapping_lookup(bad, "app.Bad") is .None
+    assert !fail_is_mapped(bad, "app.Bad")
+    assert error_mapping_for(bad, "app.Bad").status == 500u16
+}
+
+test "problem JSON is RFC 9457 problem+json with stable code extension" {
+    let res: Response = problem_response_for_mapping(
+        ProblemProfile.Dev,
+        "kardio.ValidationError",
+        422u16,
+        "validation_error",
+        "invalid value for email: expected Email",
+        .Some("email"),
+        .None,
+        .Some("req-123"),
+        .Some("app/actions/create_user.blood"),
+        .Some("Check the email field."),
+    )
+    assert res.status == 422u16
+    assert res.content_type == "application/problem+json"
+    let body: ProblemBody = pt_problem_body(res)?
+    assert body.problem.status == .Some(422u16)
+    assert body.problem.title == "Unprocessable Content"
+    assert body.problem.detail == "invalid value for email: expected Email"
+    assert body.code == "validation_error"
+    assert body.field == .Some("email")
+    assert body.request_id == .Some("req-123")
+    assert body.error_type == .Some("kardio.ValidationError")
+    assert body.location == .Some("app/actions/create_user.blood")
+    assert body.hint == .Some("Check the email field.")
+
+    let encoded: str = pt_encode_response(res)?
+    assert encoded.contains("\"title\":\"Unprocessable Content\"")
+    assert encoded.contains("\"status\":422")
+    assert encoded.contains("\"code\":\"validation_error\"")
+    assert encoded.contains("\"field\":\"email\"")
+    assert encoded.contains("\"request_id\":\"req-123\"")
+}
+
+test "rate limited mapping adds retry-after header" {
+    let res: Response = problem_for_fail(
+        ProblemProfile.Test,
+        fails_mapping_new(),
+        "kardio.RateLimited",
+        "slow down",
+        .None,
+        .Some(30u64),
+        .Some("req-9"),
+        .Some("app/actions/list.blood"),
+        .Some("Wait and retry."),
+    )
+    assert res.status == 429u16
+    assert res.content_type == "application/problem+json"
+    assert Response.header(res, "Retry-After") == .Some("30")
+    let body: ProblemBody = pt_problem_body(res)?
+    assert body.problem.status == .Some(429u16)
+    assert body.code == "rate_limited"
+    assert body.problem.detail == ""
+    assert body.error_type is .None
+    assert body.hint is .None
+    assert body.location is .None
+    assert body.request_id == .Some("req-9")
+}
+
+test "dev exposes diagnostics while prod and test redact detail deterministically" {
+    let dev: Response = problem_response_for_mapping(
+        ProblemProfile.Dev,
+        "kardio.NotFound",
+        404u16,
+        "not_found",
+        "user 42 not found",
+        .None,
+        .None,
+        .Some("req-dev"),
+        .Some("app/actions/get_user.blood"),
+        .Some("Check the id."),
+    )
+    let dev_body: ProblemBody = pt_problem_body(dev)?
+    assert dev_body.problem.detail == "user 42 not found"
+    assert dev_body.error_type == .Some("kardio.NotFound")
+    assert dev_body.location == .Some("app/actions/get_user.blood")
+    assert dev_body.hint == .Some("Check the id.")
+    assert dev_body.code == "not_found"
+    assert dev_body.request_id == .Some("req-dev")
+
+    let secret_message = "SECRET-MARKER-123"
+    let prod: Response = problem_response_for_mapping(
+        ProblemProfile.Prod,
+        "kardio.NotFound",
+        404u16,
+        "not_found",
+        secret_message,
+        .None,
+        .None,
+        .Some("req-prod"),
+        .Some(secret_message.clone()),
+        .Some("cookie: session=abc123"),
+    )
+    let test_res: Response = problem_response_for_mapping(
+        ProblemProfile.Test,
+        "kardio.NotFound",
+        404u16,
+        "not_found",
+        secret_message,
+        .None,
+        .None,
+        .Some("req-prod"),
+        .Some(secret_message.clone()),
+        .Some("cookie: session=abc123"),
+    )
+    let prod_text: str = pt_encode_response(prod)?
+    let test_text: str = pt_encode_response(test_res)?
+    assert prod_text == test_text
+    assert !prod_text.contains(secret_message)
+    assert !prod_text.contains("session=abc123")
+    assert !prod_text.contains("cookie")
+    let prod_body: ProblemBody = pt_problem_body(prod)?
+    assert prod_body.problem.detail == ""
+    assert prod_body.error_type is .None
+    assert prod_body.location is .None
+    assert prod_body.hint is .None
+    assert prod_body.code == "not_found"
+    assert prod_body.request_id == .Some("req-prod")
+    assert prod_body.problem.title == "Not Found"
+
+    // Dev also never leaks cookie/secret material.
+    let dev_secret: Response = problem_response_for_mapping(
+        ProblemProfile.Dev,
+        "kardio.Conflict",
+        409u16,
+        "conflict",
+        "leaked SECRET-MARKER-123",
+        .None,
+        .None,
+        .None,
+        .Some("token=abcdef"),
+        .Some("cookie: session=abc123"),
+    )
+    let dev_secret_text: str = pt_encode_response(dev_secret)?
+    assert !dev_secret_text.contains("SECRET-MARKER-123")
+    assert !dev_secret_text.contains("session=abc123")
+    assert !dev_secret_text.contains("abcdef")
+}
+
+test "html error page escapes dynamic text and omits internals" {
+    let page: Html = render_error_html(
+        500u16,
+        "Error <script>alert(1)</script>",
+        "bad & \"quoted\" 'single' <b>x</b>",
+        "internal_error",
+        .Some("rid<1>"),
+    )
+    assert page.body.contains("&lt;script&gt;")
+    assert !page.body.contains("<script>")
+    assert !page.body.contains("<b>x</b>")
+    assert page.body.contains("&amp;")
+    assert page.body.contains("&quot;")
+    assert page.body.contains("&#39;")
+    assert page.body.contains("rid&lt;1&gt;")
+    assert page.body.contains("internal_error")
+    assert page.body.contains("500")
+    assert !page.body.contains("stack")
+    assert !page.body.contains("SECRET")
+}
+
+test "custom mapping merge inner overrides outer and derives stable code" {
+    let outer: FailsMapping = fails_mapping_with(fails_mapping_new(), "app.OutOfStock", 409u16)
+    let inner: FailsMapping = fails_mapping_with(fails_mapping_new(), "app.OutOfStock", 422u16)
+    let merged: FailsMapping = fails_mapping_merge(outer, inner)
+    let mapped = fails_mapping_lookup(merged, "app.OutOfStock") ?? ErrorMapping { type_name: "", status: 0u16, code: "" }
+    assert mapped.status == 422u16
+    assert mapped.code == "out_of_stock"
+    assert error_mapping_for(merged, "app.OutOfStock").status == 422u16
+
+    let with_more: FailsMapping = fails_mapping_with(fails_mapping_with(merged, "app.OutOfStock", 409u16), "app.SoldOut", 410u16)
+    assert error_mapping_for(with_more, "app.OutOfStock").status == 409u16
+    assert error_mapping_for(with_more, "app.SoldOut").status == 410u16
+    assert error_mapping_for(with_more, "app.Unknown").status == 500u16
+
+    let res: Response = problem_for_fail(
+        ProblemProfile.Test,
+        outer,
+        "app.OutOfStock",
+        "no stock",
+        .None,
+        .None,
+        .None,
+        .None,
+        .None,
+    )
+    assert res.status == 409u16
+    let body: ProblemBody = pt_problem_body(res)?
+    assert body.code == "out_of_stock"
+}
+
+test "checks reject unmapped fails with fails contract" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-problem")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = std.path.join(t.path(), "proj")
+        kardio.cli.write_atomic_text(
+            std.path.join(root, "app/routes.blood"),
+            "get \"/out\" => out_of_stock\nget \"/ok\" => ok\n",
+        )?
+        kardio.cli.write_atomic_text(
+            std.path.join(root, "app/actions/out_of_stock.blood"),
+            "namespace app.actions\n\npub fn out_of_stock() -> str fails { app.OutOfStock } {\n    \"x\"\n}\n",
+        )?
+        kardio.cli.write_atomic_text(
+            std.path.join(root, "app/actions/ok.blood"),
+            "namespace app.actions\n\npub fn ok() -> str fails { kardio.ValidationError } {\n    \"ok\"\n}\n",
+        )?
+        let cfg: kardio.cli.ProjectConfig = kardio.cli.ProjectConfig {
+            root: root.clone(),
+            name: "proj",
+            mode: kardio.cli.AppMode.Api,
+            profile: "test",
+            db_driver: "sqlite",
+            db_style: "mapper",
+            queue_driver: "inline",
+            channels_adapter: "memory",
+            views_enabled: false,
+            assets_enabled: false,
+            seo_enabled: false,
+            forms_enabled: false,
+            sessions_enabled: false,
+            admin_enabled: false,
+            secret_refs: [],
+        }
+        let diags: Vec<kardio.cli.Diagnostic> = kardio.cli.own_checks(root, cfg)?
+        let mapped_count: u64 = 0
+        let found = false
+        for d in diags.clone() {
+            if d.code == kardio.cli.CODE_FAILS_UNMAPPED {
+                mapped_count += 1u64
+                found = true
+                assert d.severity == .Error
+                assert d.file == "app/routes.blood"
+                assert d.line == 1u64
+                assert d.hint.is_some()
+                match d.contract.clone() {
+                    .Some(c) => {
+                        assert c.kind == .Fails
+                        assert c.expected == ["app.OutOfStock"]
+                        assert c.found == ["app.OutOfStock"]
+                        assert c.missing == ["app.OutOfStock"]
+                        assert c.unexpected.is_empty()
+                    },
+                    .None => assert false,
+                }
+            }
+        }
+        assert mapped_count == 1u64
+        assert found
+    }
+}

@@ -391,6 +391,49 @@ priv fn ck_remove_one_line_block_patch(original: str, line: u64, rel: str) -> Op
     make_verified_patch(original, edited, rel)
 }
 
+priv fn ck_fails_unmapped_diags(
+    root: str,
+    handler_rel: str,
+    handler: str,
+    route_line: u64,
+) -> Vec<Diagnostic> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let diags: Vec<Diagnostic> = []
+    let htext: str = match ck_read(root, handler_rel)? {
+        .Some(t) => t,
+        .None => return diags,
+    }
+    let sig = match parse_handler_signature(handler_rel, htext, handler) {
+        .Some(s) => s,
+        .None => return diags,
+    }
+    if sig.fails.is_empty() {
+        return diags
+    }
+    let missing: Vec<str> = []
+    for fail_type in sig.fails.clone() {
+        if kardio.canonical_status(fail_type) is .None {
+            missing.push(fail_type.clone())
+        }
+    }
+    if missing.is_empty() {
+        return diags
+    }
+    let message: str = "handler "
+    message.push(handler)
+    message.push(" declares fails type(s) without a deterministic HTTP status mapping: ")
+    message.push(std.text.join(missing, ", "))
+    let hint: str = "Use a canonical kardio error type (ValidationError, NotFound, Unauthorized, Forbidden, Conflict, RateLimited) or declare a group-level `errors { <Type> => <status> }` mapping in app/routes.blood."
+    diags.push(ck_diag(
+        CODE_FAILS_UNMAPPED.clone(),
+        message,
+        "app/routes.blood",
+        route_line,
+        .Some(ck_contract(.Fails, sig.fails, sig.fails, missing, [])),
+        .Some(hint),
+    ))
+    diags
+}
+
 priv fn ck_legacy_diag(original: str, kind: str, method: str, path: str, handler: str, line: u64, end_line: u64, handler_rel: str, handler_resolved: bool) -> Diagnostic {
     let lines = original.split("\n")
     let raw_start = lines.get_cloned(line - 1) ?? ""
@@ -758,6 +801,11 @@ pub fn own_checks(root: str, config: ProjectConfig) -> Vec<Diagnostic> needs { s
             }
             diags.push(ck_legacy_diag(routes_text, "route", r.method, r.path, r.handler, r.line, r.legacy_end_line, handler_rel, resolved))
         }
+        if handler_exists {
+            for d in ck_fails_unmapped_diags(root, handler_rel, r.handler, r.line)? {
+                diags.push(d.clone())
+            }
+        }
     }
 
     for c in channels.clone() {
@@ -885,6 +933,11 @@ pub fn own_checks(root: str, config: ProjectConfig) -> Vec<Diagnostic> needs { s
                 false
             }
             diags.push(ck_legacy_diag(routes_text, "stream", "", st.path, st.handler, st.line, st.legacy_end_line, handler_rel, resolved))
+        }
+        if handler_exists {
+            for d in ck_fails_unmapped_diags(root, handler_rel, st.handler, st.line)? {
+                diags.push(d.clone())
+            }
         }
     }
 
