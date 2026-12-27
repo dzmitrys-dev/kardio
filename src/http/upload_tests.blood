@@ -136,6 +136,69 @@ priv fn ut_exists(path: str) -> bool needs { std.sys.Fs } {
     exists
 }
 
+priv fn ut_empty_http_request() -> http.Request {
+    let empty: std.bytes.Bytes = std.bytes.Bytes.new()
+    let sp: std.bytes.Span = std.bytes.Span { off: 0u32, len: 0u32 }
+    let head: http.RequestHead = http.RequestHead {
+        method: http.Method.Get,
+        target: sp,
+        path_len: 0u32,
+        minor: 1u8,
+        headers: sp,
+        header_count: 0u32,
+        content_length: 0u64,
+        chunked: false,
+        keep_alive: false,
+    }
+    http.Request.from_wire(http.WireRequest { head, body: sp, trailers: sp }, move empty)
+}
+
+priv fn ut_worker_request(raw: str, route_id: u32) -> http.Request {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    rx.push_str(raw)
+    let scan: u64 = 0u64
+    match http.next_request(rx.view_of(), mut scan, rx.len()) {
+        http.Parsed.Whole { req } => {
+            let parsed: http.Request = http.Request.from_wire(req, move rx)
+            parsed.route_id = route_id
+            parsed.match_status = 200u16
+            parsed
+        },
+        _ => {
+            assert false
+            ut_empty_http_request()
+        },
+    }
+}
+
+priv fn ut_outcome_text(outcome: http.Outcome) -> str {
+    match outcome {
+        http.Outcome.Reply(res) => {
+            match res.body {
+                http.Body.Text(t) => t.clone(),
+                _ => "",
+            }
+        },
+        _ => "",
+    }
+}
+
+priv fn ut_spool_path_of(text: str) -> str {
+    // Probe replies are "spooled:<path>:<len>"; return the path segment.
+    let last: u64 = 0u64
+    let i: u64 = 0u64
+    while i < text.len() {
+        if text.byte(i) == ':' {
+            last = i
+        }
+        i += 1u64
+    }
+    if last <= 8u64 {
+        return ""
+    }
+    text[8u64..last].clone()
+}
+
 // ---------------------------------------------------------------------------
 // Routes used by the in-memory upload pipeline tests.
 // ---------------------------------------------------------------------------
@@ -204,6 +267,21 @@ priv fn ut_handle_upload(req: Request) -> HttpOutcome {
     }
 }
 
+priv fn ut_handle_spool(body: BodyState) -> HttpOutcome {
+    // Encodes the live spool path observed during dispatch so tests can
+    // assert cross-request spool identity (WR-04) from the reply text.
+    match body {
+        BodyState.Spooled { path, len } => {
+            let text: str = "spooled:"
+            text.push(path)
+            text.push(":")
+            std.text.push_u64(mut text, len)
+            HttpOutcome.Reply(Response.text(200u16, text))
+        },
+        _ => HttpOutcome.Reply(Response.text(200u16, "spooled")),
+    }
+}
+
 priv fn ut_handle_raw(req: Request) -> HttpOutcome {
     let body: [u8] = extract_raw_body(req)
     HttpOutcome.Reply(Response.text(200u16, std.bytes.to_str(body) ?? ""))
@@ -220,11 +298,11 @@ priv layer UtRoutes: Routes {
         ]
     }
 
-    fn dispatch(route_id: u64, req: Request, _body: BodyState) -> HttpOutcome {
+    fn dispatch(route_id: u64, req: Request, body: BodyState) -> HttpOutcome {
         match route_id {
             UT_ROUTE_UPLOAD => ut_handle_upload(req),
             UT_ROUTE_LIMIT => HttpOutcome.Reply(Response.text(200u16, "handled")),
-            UT_ROUTE_SPOOL => HttpOutcome.Reply(Response.text(200u16, "spooled")),
+            UT_ROUTE_SPOOL => ut_handle_spool(body),
             UT_ROUTE_ABORT => HttpOutcome.Abort,
             UT_ROUTE_RAW => ut_handle_raw(req),
             _ => HttpOutcome.Reply(Response.problem(404u16, "not_found", "Not Found", "route not found")),
@@ -743,6 +821,52 @@ test "exchange close hook cleans deterministic spool file for request" {
         assert src.is_cancelled()
         assert !ut_exists(path)
         src.close()
+    }
+}
+
+test "cross-shard identical ids worker spool distinct paths" {
+    provide {
+        SessionStore.Memory,
+        UtRoutes,
+        Crypto.Memory,
+        Security.Default,
+        Health.Memory,
+        HttpWorkerHandler.SpoolingSse(ServerLimits { body_spool_bytes: 4096u64, max_body: 4096u64 }, "spool"),
+        Hub.Memory,
+        SseRuntime.Memory(default_sse_runtime_config()),
+        Telemetry.None,
+        std.sys.Clock.Fixed,
+        std.sys.MemFs,
+    } {
+        // Two worker requests on different shards carry identical
+        // reactor-local conn/request ids (the cross-shard normal case).
+        // The shared worker handler layer must still spool each body to a
+        // distinct .part path (WR-04) and clean up only its own file.
+        let conn: http.ConnId = http.ConnId { slot: 7u32, gen: 1u32 }
+        let meta: http.RequestMeta = http.RequestMeta {
+            request_id: 9u64,
+            conn_id: conn,
+            route_id: 3u32,
+        }
+        let req1: http.Request = ut_worker_request("POST /spool HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nAAAAA", 3u32)
+        let out1: http.Outcome = http.WorkerHandler.handle(meta, mut req1, http.CompletedBody.Buffered)
+        let text1: str = ut_outcome_text(out1)
+        assert ut_spool_entries().is_empty()
+        let req2: http.Request = ut_worker_request("POST /spool HTTP/1.1\r\nHost: x\r\nContent-Length: 9\r\n\r\nBBBBBBBBB", 3u32)
+        let out2: http.Outcome = http.WorkerHandler.handle(meta, mut req2, http.CompletedBody.Buffered)
+        let text2: str = ut_outcome_text(out2)
+        assert ut_spool_entries().is_empty()
+        let path1: str = ut_spool_path_of(text1)
+        let path2: str = ut_spool_path_of(text2)
+        assert path1.starts_with("spool/kardio-")
+        assert path2.starts_with("spool/kardio-")
+        assert path1.ends_with("-9.part")
+        assert path2.ends_with("-9.part")
+        assert text1.ends_with(":5")
+        assert text2.ends_with(":9")
+        assert path1 != path2
+        assert !path1.contains("kardio-0-")
+        assert !path2.contains("kardio-0-")
     }
 }
 
