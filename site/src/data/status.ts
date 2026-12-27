@@ -16,6 +16,7 @@ export const works = [
 
 export const planned = [
   { name: 'CLI output and questions (Phase 2.1)', what: 'Readable terminal output and a short dialog in kardio new. Pipes, CI and --json stay plain.' },
+  { name: 'Your own services on the server (Phase 2.2)', what: 'Today a service you write works in tests. The generated server cannot use it yet.' },
   { name: 'Upgrades (Phase 2.2)', what: 'kardio upgrade changes an app to the next version and keeps your edits. New defaults wait until you accept them.' },
   { name: 'Database (Phase 3)', what: 'Models, migrations, generated SQL and transactions for SQLite and PostgreSQL.' },
   { name: 'Local development (Phase 3.1)', what: 'One command checks on save, rebuilds, and starts the databases an app needs. Refused in production.' },

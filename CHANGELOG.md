@@ -31,6 +31,8 @@ What changed for people who use Kardio. There is no release yet, and anything ca
 ### Changed
 
 - Kardio now needs Blood 0.0.25.
+- `kardio.ValidationError` has a `code` field, such as `kardio::validation::required`. It has a default value, so
+  code without it still compiles.
 - A route is one line, `get "/orders/:id" => get_order`, and the signature stays in the handler. `kardio check`
   reports the old form and offers a patch.
 - `kardio new` scaffolds now include `app/actions/create_user.blood` + `app/models/user.blood`, a
@@ -65,6 +67,8 @@ What changed for people who use Kardio. There is no release yet, and anything ca
 
 ### Not yet
 
+- The generated server cannot use services that you write yourself, such as `app.Orders`. They work in tests. The
+  fix is planned for Phase 2.2.
 - `kardio dev`, `kardio build`, the database commands, login/access rules, full production `kardio.Hub`
   adapters and the admin panel are still planned. The HTTP server is pre-alpha, was not tested behind a
   real proxy, and `std.crypto` is unaudited.
