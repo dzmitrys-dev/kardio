@@ -26,6 +26,9 @@ pub struct ChannelInfo {
     pub handler: str,
     pub file: str,
     pub event_type: Option<str>,
+    pub state_type: Option<str> = .None,
+    pub client_event_type: Option<str> = .None,
+    pub server_event_type: Option<str> = .None,
     pub needs: Vec<str>,
     pub fails: Vec<str>,
     pub middleware: Vec<str>,
@@ -291,41 +294,71 @@ priv fn an_channel_text(root: str, handler: str) -> str needs { std.sys.Fs } fai
     }
 }
 
-/// Resolve a channel module contract: the handler-named function when
-/// present, otherwise the union of `connect`/`handle_event`/`disconnect`
-/// lifecycle `needs`/`fails` rows. Signatures are never read from routes.blood.
-priv fn an_channel_contract(rel: str, text: str, handler: str) -> (Option<str>, Vec<str>, Vec<str>) {
-    match parse_handler_signature(rel, text, handler) {
-        .Some(s) => {
-            let out: Option<str> = if s.output_type.is_empty() || s.output_type == "()" {
-                .None
-            } else {
-                .Some(s.output_type.clone())
-            }
-            return (out, s.needs.clone(), s.fails.clone())
-        },
-        .None => {},
+@derive(Show, Eq)
+priv struct ChannelContract {
+    pub state_type: Option<str>,
+    pub client_event_type: Option<str>,
+    pub server_event_type: Option<str>,
+    pub event_type: Option<str>,
+    pub needs: Vec<str>,
+    pub fails: Vec<str>,
+}
+
+/// Resolve a channel module contract from `app/channels/<handler>.blood`:
+/// typed `State`/`ClientEvent`/`ServerEvent` names and the deterministic
+/// union of `connect`/`handle_event`/`disconnect` needs/fails rows. Missing
+/// modules yield empty fields for checks to report; signatures are never
+/// read from routes.blood.
+priv fn an_channel_contract(rel: str, text: str, handler: str) -> ChannelContract {
+    let info = parse_channel_module(rel, text)
+    let base = "app.channels."
+    base.push(handler)
+    let state_type: Option<str> = if info.has_state {
+        let t = base.clone()
+        t.push(".State")
+        .Some(t)
+    } else {
+        .None
+    }
+    let client_event_type: Option<str> = if info.has_client_event {
+        let t = base.clone()
+        t.push(".ClientEvent")
+        .Some(t)
+    } else {
+        .None
+    }
+    let server_event_type: Option<str> = if info.has_server_event {
+        let t = base.clone()
+        t.push(".ServerEvent")
+        .Some(t)
+    } else {
+        .None
     }
     let needs: Vec<str> = []
     let fails: Vec<str> = []
-    for fname in ["connect", "handle_event", "disconnect"] {
-        match parse_handler_signature(rel, text, fname) {
-            .Some(s) => {
-                for n in s.needs.clone() {
-                    if !needs.contains(n.clone()) {
-                        needs.push(n.clone())
-                    }
-                }
-                for f in s.fails.clone() {
-                    if !fails.contains(f.clone()) {
-                        fails.push(f.clone())
-                    }
-                }
-            },
-            .None => {},
+    for sig in [info.connect.clone(), info.handle_event.clone(), info.disconnect.clone()] {
+        if !sig.found {
+            continue
+        }
+        for n in sig.needs.clone() {
+            if !needs.contains(n.clone()) {
+                needs.push(n.clone())
+            }
+        }
+        for f in sig.fails.clone() {
+            if !fails.contains(f.clone()) {
+                fails.push(f.clone())
+            }
         }
     }
-    (.None, sorted_strings(needs), sorted_strings(fails))
+    ChannelContract {
+        state_type,
+        client_event_type,
+        server_event_type: server_event_type.clone(),
+        event_type: server_event_type,
+        needs: sorted_strings(needs.clone()),
+        fails: sorted_strings(fails.clone()),
+    }
 }
 
 priv fn an_sig_output(sig_out: str) -> Option<str> {
@@ -333,6 +366,20 @@ priv fn an_sig_output(sig_out: str) -> Option<str> {
         .None
     } else {
         .Some(sig_out.clone())
+    }
+}
+
+priv fn an_last_segment(s: str) -> str {
+    let text = s.trim().clone()
+    let at = try {
+        text.rfind(".")?
+    } catch {
+        std.NotFound { .. } => text.len(),
+    }
+    if at < text.len() {
+        text[at + 1u64..].trim().clone()
+    } else {
+        text
     }
 }
 
@@ -637,10 +684,13 @@ pub fn analyze_project(root: str, config: ProjectConfig) -> ProjectGraph needs {
         channels.push(ChannelInfo {
             path: d.path.clone(),
             handler: d.handler.clone(),
-            file: d.file.clone(),
-            event_type: contract.0.clone(),
-            needs: contract.1.clone(),
-            fails: contract.2.clone(),
+            file: rel.clone(),
+            event_type: contract.event_type.clone(),
+            state_type: contract.state_type.clone(),
+            client_event_type: contract.client_event_type.clone(),
+            server_event_type: contract.server_event_type.clone(),
+            needs: contract.needs.clone(),
+            fails: contract.fails.clone(),
             middleware: d.middleware.clone(),
             limits,
             error_mappings: error_mappings.clone(),
@@ -878,26 +928,52 @@ pub fn supplement_compiler_data(root: str, move graph: ProjectGraph) -> ProjectG
     let channels: Vec<ChannelInfo> = []
     for c in graph.channels.clone() {
         let mut_c = c.clone()
-        match an_find_outline(data.outline, c.handler, an_channel_rel(c.handler)) {
-            .Some(entry) => {
-                match parse_handler_signature(entry.file, entry.sig, c.handler) {
-                    .Some(sig) => {
-                        if mut_c.event_type.is_none() && !sig.output_type.is_empty() && sig.output_type != "()" {
-                            mut_c.event_type = .Some(sig.output_type.clone())
+        let ch_rel = an_channel_rel(c.handler)
+        let merged_needs: Vec<str> = mut_c.needs.clone()
+        let merged_fails: Vec<str> = mut_c.fails.clone()
+        let oi: u64 = 0
+        while oi < data.outline.len() {
+            let entry = data.outline.get_cloned(oi) ?? CompilerOutlineEntry {
+                name: "",
+                kind: "",
+                file: "",
+                sig: "",
+                callers: .None,
+                callees: .None,
+            }
+            if !entry.file.ends_with(ch_rel) {
+                oi += 1
+                continue
+            }
+            let fname = an_last_segment(entry.name)
+            if fname != "connect" && fname != "handle_event" && fname != "disconnect" {
+                oi += 1
+                continue
+            }
+            match parse_handler_signature(entry.file, entry.sig, fname) {
+                .Some(sig) => {
+                    for n in sig.needs.clone() {
+                        if !merged_needs.contains(n.clone()) {
+                            merged_needs.push(n.clone())
                         }
-                        if mut_c.needs.is_empty() && !sig.needs.is_empty() {
-                            mut_c.needs = sig.needs.clone()
+                    }
+                    for f in sig.fails.clone() {
+                        if !merged_fails.contains(f.clone()) {
+                            merged_fails.push(f.clone())
                         }
-                        if mut_c.fails.is_empty() && !sig.fails.is_empty() {
-                            mut_c.fails = sig.fails.clone()
-                        }
-                    },
-                    .None => {},
-                }
-            },
-            .None => {},
+                    }
+                },
+                .None => {},
+            }
+            oi += 1
         }
-        channels.push(mut_c.clone())
+        if !merged_needs.is_empty() {
+            mut_c.needs = sorted_strings(merged_needs)
+        }
+        if !merged_fails.is_empty() {
+            mut_c.fails = sorted_strings(merged_fails)
+        }
+        channels.push(mut_c)
     }
     let jobs: Vec<JobDecl> = []
     for j in graph.jobs.clone() {

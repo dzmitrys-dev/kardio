@@ -1,0 +1,413 @@
+namespace kardio.cli
+
+@derive(Copy, Show, Eq)
+priv struct ChTestState {
+    pub n: u64,
+}
+
+@derive(Show, Eq)
+priv enum ChTestEvent {
+    Pong,
+    Error { code: str },
+}
+
+priv fn ch_write(root: str, rel: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_atomic_text(std.path.join(root, rel), text)?
+}
+
+priv fn ch_read(root: str, rel: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(std.path.join(root, rel))?
+    std.text.from_utf8_lossy(bytes)
+}
+
+priv fn ch_append(root: str, rel: str, extra: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let current = ch_read(root, rel)?
+    current.push(extra)
+    ch_write(root, rel, current)?
+}
+
+priv fn ch_new_app(tpath: str, mode: str) -> str needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+    let root = std.path.join(tpath, "chapp")
+    let _ = run_new(root, "chapp", .Fullstack, "sqlite", false)?
+    let toml = "[app]\nname = \"chapp\"\nmode = \"fullstack\"\nprofile = \"dev\"\n\n[channels]\nmode = \""
+    toml.push(mode)
+    toml.push("\"\n")
+    ch_write(root, "kardio.toml", toml)?
+    root
+}
+
+priv fn ch_module_text(handler: str, handle_needs: str, handle_fails: str) -> str {
+    let template = r##"namespace app.channels.__H__
+
+@derive(Eq, Hash)
+pub struct State {
+    pub connection_id: str,
+    pub handled_events: u64,
+}
+
+@derive(std.Json)
+pub enum ClientEvent {
+    Ping,
+}
+
+@derive(std.Json)
+pub enum ServerEvent {
+    Pong,
+    Error { code: str },
+}
+
+pub fn connect(params: kardio.ChannelParams, ctx: kardio.ChannelCtx) -> State
+    needs { kardio.Hub }
+    fails { kardio.HubError }
+{
+    let _ = ctx
+    State { connection_id: params.connection_id.clone(), handled_events: 0 }
+}
+
+pub fn handle_event(move state: State, event: ClientEvent, ctx: kardio.ChannelCtx) -> kardio.ChannelOutcome<State, ServerEvent>
+    needs { __HN__ }
+    fails { __HF__ }
+{
+    let _ = ctx
+    match event {
+        .Ping => kardio.ChannelOutcome {
+            state: State { connection_id: state.connection_id.clone(), handled_events: state.handled_events + 1u64 },
+            replies: [ServerEvent.Pong],
+            close: .None,
+        },
+    }
+}
+
+pub fn disconnect(move state: State, ctx: kardio.ChannelCtx) -> ()
+    needs { kardio.Hub }
+    fails { kardio.HubError }
+{
+    let _ = state
+    let _ = ctx
+}
+"##
+    let out = template.replace("__H__", handler)
+    let out2 = out.replace("__HN__", handle_needs)
+    out2.replace("__HF__", handle_fails)
+}
+
+priv fn ch_dummy_diag() -> Diagnostic {
+    Diagnostic {
+        code: "",
+        severity: .Error,
+        message: "",
+        file: "",
+        line: 1,
+        column: 1,
+        symbol: .None,
+        contract: .None,
+        hint: .None,
+        patch: .None,
+    }
+}
+
+priv fn ch_find(diags: Vec<Diagnostic>, code: str) -> Diagnostic {
+    for d in diags.clone() {
+        if d.code == code {
+            return d.clone()
+        }
+    }
+    ch_dummy_diag()
+}
+
+priv fn ch_count(diags: Vec<Diagnostic>, code: str) -> u64 {
+    let n: u64 = 0
+    for d in diags.clone() {
+        if d.code == code {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn ch_diag_message_contains(diags: Vec<Diagnostic>, code: str, needle: str) -> bool {
+    for d in diags.clone() {
+        if d.code == code && d.message.contains(needle) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ch_contract(diag: Diagnostic) -> Contract {
+    match diag.contract.clone() {
+        .Some(c) => c,
+        .None => Contract {
+            kind: .Hub,
+            expected: [],
+            found: [],
+            missing: [],
+            unexpected: [],
+        },
+    }
+}
+
+priv fn ch_load_error_code(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        let _ = load_config(root)?
+        "ok"
+    } catch {
+        CliError { code, .. } => code.clone(),
+        _ => ?,
+    }
+}
+
+test "channel contract types close mapping and fatal classification" {
+    let outcome = kardio.ChannelOutcome<ChTestState, ChTestEvent> {
+        state: ChTestState { n: 1 },
+        replies: [ChTestEvent.Pong],
+        close: .None,
+    }
+    assert outcome.state.n == 1u64
+    assert outcome.replies.len() == 1u64
+    assert outcome.close.is_none()
+    let closed = kardio.ChannelClose { code: 1008, reason: "policy" }
+    assert closed.code == kardio.CHANNEL_CLOSE_POLICY_VIOLATION
+    assert kardio.CHANNEL_CLOSE_VALIDATION == 4400u16
+    assert kardio.CHANNEL_CLOSE_INTERNAL == 1011u16
+    assert kardio.CHANNEL_CLOSE_PROTOCOL_ERROR == 1002u16
+    assert !kardio.channel_error_kind_is_fatal(.Validation)
+    assert kardio.channel_error_kind_is_fatal(.Auth)
+    assert kardio.channel_error_kind_is_fatal(.Policy)
+    assert kardio.channel_error_kind_is_fatal(.Protocol)
+    assert kardio.channel_error_kind_is_fatal(.Internal)
+    let auth_err = kardio.channel_error(.Auth, "bad\ntoken")
+    assert kardio.channel_error_close_code(auth_err) == 1008u16
+    assert auth_err.message == "bad token"
+    let close = kardio.channel_error_close(auth_err)
+    assert close.code == 1008u16
+    assert close.reason == "bad token"
+    let validation_err = kardio.channel_error(.Validation, "field required")
+    assert kardio.channel_error_close_code(validation_err) == 4400u16
+    assert !kardio.channel_should_close("handle_event", validation_err)
+    assert kardio.channel_should_close("connect", validation_err)
+    assert kardio.channel_should_close("disconnect", validation_err)
+    assert kardio.channel_should_close("handle_event", auth_err)
+    assert kardio.channel_fail_close_code("kardio.ValidationError") == 4400u16
+    assert kardio.channel_fail_close_code("app.Unauthorized") == 1008u16
+    assert kardio.channel_fail_close_code("app.InternalError") == 1011u16
+    assert !kardio.channel_fail_is_fatal("ValidationError")
+    assert kardio.channel_fail_is_fatal("Unauthorized")
+    let long = "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz"
+    let trimmed = kardio.channel_sanitize_reason(long)
+    assert trimmed.len() <= kardio.CHANNEL_MAX_CLOSE_REASON_BYTES
+    let params = kardio.channel_params("conn-1", "/room/1", [kardio.ChannelParam { name: "id", value: "1" }])
+    assert params.connection_id == "conn-1"
+    assert params.params.len() == 1u64
+    let ctx = kardio.channel_ctx("conn-1", "/room/1", "req-1")
+    assert ctx.open
+    assert ctx.request_id == "req-1"
+}
+
+test "parse channel module resolves state events lifecycle needs fails and lines" {
+    let handler = "room"
+    let text = ch_module_text(handler, "kardio.Cache", "kardio.CacheError")
+    let info = parse_channel_module("app/channels/room.blood", text)
+    assert text.starts_with("namespace app.channels.room")
+    assert parse_namespace_name(text) == .Some("app.channels.room")
+    assert info.module_namespace == .Some("app.channels.room")
+    assert info.has_state
+    assert info.has_client_event
+    assert info.client_event_json
+    assert info.has_server_event
+    assert info.server_event_json
+    assert info.state_line > 0u64
+    assert info.client_event_line > info.state_line
+    assert info.server_event_line > info.client_event_line
+    assert info.connect.found
+    assert info.connect.line > info.server_event_line
+    assert info.connect.return_type == "State"
+    assert info.connect.needs == ["kardio.Hub"]
+    assert info.connect.fails == ["kardio.HubError"]
+    assert info.connect.has_needs_row
+    assert info.connect.has_fails_row
+    assert info.handle_event.found
+    assert info.handle_event.return_type == "kardio.ChannelOutcome<State, ServerEvent>"
+    assert info.handle_event.needs == ["kardio.Cache"]
+    assert info.handle_event.fails == ["kardio.CacheError"]
+    assert info.handle_event.params.len() == 3
+    assert info.disconnect.found
+    assert info.disconnect.return_type == "()"
+    let missing_text = "namespace app.channels.room\n\npub struct State {\n    pub connection_id: str,\n}\n\n@derive(std.Json)\npub enum ClientEvent {\n    Ping,\n}\n\n@derive(Show)\npub enum ServerEvent {\n    Pong,\n}\n\npub fn connect(params: kardio.ChannelParams) -> State {\n    State { connection_id: params.connection_id.clone() }\n}\n"
+    let bad = parse_channel_module("app/channels/room.blood", missing_text)
+    assert bad.has_state
+    assert bad.has_client_event
+    assert bad.client_event_json
+    assert bad.has_server_event
+    assert !bad.server_event_json
+    assert bad.server_event_line == 13u64
+    assert bad.connect.found
+    assert !bad.connect.has_needs_row
+    assert !bad.connect.has_fails_row
+    assert !bad.handle_event.found
+    assert !bad.disconnect.found
+    let empty = parse_channel_module("app/channels/room.blood", "")
+    assert !empty.has_state
+    assert !empty.has_client_event
+    assert !empty.has_server_event
+    let spec = gen_channel_model_spec_content("room")
+    let binding = parse_model_spec_binding("tests/channels/room_model_tests.blood", spec, "room")
+    assert binding.has_verify_model
+    assert binding.has_verify_spec
+    assert binding.binds_state
+    assert binding.binds_client_event
+    assert binding.binds_server_event
+    assert binding.bound
+    let wrong = "namespace app.tests\n\n@derive(Copy)\npriv struct OtherModel {}\n\nimpl verify.Model<app.channels.other.State, app.channels.other.ClientEvent> for OtherModel {}\n\ntest \"other\" {\n    let _ = verify.spec<OtherModel, app.channels.other.State, app.channels.other.ClientEvent>(OtherModel {})\n}\n"
+    let wrong_binding = parse_model_spec_binding("tests/channels/room_model_tests.blood", wrong, "room")
+    assert !wrong_binding.bound
+    assert !wrong_binding.binds_state
+    let no_server = spec.replace("app.channels.room.ServerEvent", "app.channels.other.ServerEvent")
+    let no_server_binding = parse_model_spec_binding("tests/channels/room_model_tests.blood", no_server, "room")
+    assert !no_server_binding.bound
+    assert !no_server_binding.binds_server_event
+}
+
+test "channel analysis resolves module contract once from app channels" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-channel")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = ch_new_app(t.path(), "basic")?
+        ch_write(root, "app/channels/room.blood", ch_module_text("room", "kardio.Cache", "kardio.CacheError"))?
+        ch_append(root, "app/routes.blood", "\nmiddleware \"auth\" {\nchannel \"/room/:id\" => room\n}\n")?
+        let cfg = load_config(root)?
+        let graph = analyze_project(root, cfg)?
+        assert graph.channels.len() == 1u64
+        let c = graph.channels[0].clone()
+        assert c.path == "/room/:id"
+        assert c.handler == "room"
+        assert c.file == "app/channels/room.blood"
+        assert c.state_type == .Some("app.channels.room.State")
+        assert c.client_event_type == .Some("app.channels.room.ClientEvent")
+        assert c.server_event_type == .Some("app.channels.room.ServerEvent")
+        assert c.event_type == .Some("app.channels.room.ServerEvent")
+        assert c.needs == ["kardio.Cache", "kardio.Hub"]
+        assert c.fails == ["kardio.CacheError", "kardio.HubError"]
+        assert c.middleware == ["auth"]
+        ch_write(root, "app/channels/room.blood", ch_module_text("room", "std.sys.Clock", "kardio.ChannelError"))?
+        let cfg2 = load_config(root)?
+        let after = analyze_project(root, cfg2)?
+        assert after.channels.len() == 1u64
+        let c2 = after.channels[0].clone()
+        assert c2.needs == ["kardio.Hub", "std.sys.Clock"]
+        assert c2.fails == ["kardio.ChannelError", "kardio.HubError"]
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "channel checks reject missing invalid and out of place modules" {
+    provide { ToolRunner.Fake, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-channel")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = ch_new_app(t.path(), "basic")?
+        ch_append(root, "app/routes.blood", "\nchannel \"/room/:id\" => room\n")?
+        let cfg = load_config(root)?
+        let diags = own_checks(root, cfg)?
+        let missing = ch_find(diags, CODE_CHANNEL_MISSING_MODULE)
+        assert missing.code == CODE_CHANNEL_MISSING_MODULE
+        assert missing.file == "app/routes.blood"
+        assert missing.contract.is_some()
+        let mc = ch_contract(missing)
+        assert mc.kind == .Hub
+        assert mc.missing == ["app/channels/room.blood"]
+        assert missing.hint.is_some()
+        ch_write(root, "app/actions/room.blood", "namespace app.actions\n\npub fn room() -> str {\n    \"no\"\n}\n")?
+        let out_of_place = own_checks(root, cfg)?
+        assert ch_diag_message_contains(out_of_place, CODE_CHANNEL_INVALID_CONTRACT, "must live in app/channels/room.blood")
+        ch_write(root, "app/channels/room.blood", "namespace app.channels.room\n\npub struct State {\n    pub connection_id: str,\n}\n\n@derive(Show)\npub enum ClientEvent {\n    Ping,\n}\n\n@derive(std.Json)\npub enum ServerEvent {\n    Pong,\n}\n\npub fn connect(params: kardio.ChannelParams, ctx: kardio.ChannelCtx) -> str {\n    let _ = ctx\n    let _ = params\n    \"no\"\n}\n")?
+        let invalid = own_checks(root, cfg)?
+        assert ch_count(invalid, CODE_CHANNEL_INVALID_CONTRACT) >= 5u64
+        assert ch_diag_message_contains(invalid, CODE_CHANNEL_INVALID_CONTRACT, "ClientEvent in app/channels/room.blood must derive std.Json")
+        assert ch_diag_message_contains(invalid, CODE_CHANNEL_INVALID_CONTRACT, "missing lifecycle function handle_event")
+        assert ch_diag_message_contains(invalid, CODE_CHANNEL_INVALID_CONTRACT, "missing lifecycle function disconnect")
+        assert ch_diag_message_contains(invalid, CODE_CHANNEL_INVALID_CONTRACT, "must return State")
+        assert ch_diag_message_contains(invalid, CODE_CHANNEL_INVALID_CONTRACT, "must declare needs")
+        let bad_diag = ch_find(invalid, CODE_CHANNEL_INVALID_CONTRACT)
+        assert ch_contract(bad_diag).kind == .Hub
+        assert bad_diag.hint.is_some()
+        ToolScript.queue(root, "blood", ["check", "--json"], ToolOutput {
+            code: 0,
+            stdout: "{\"ok\":true,\"diagnostics\":[]}",
+            stderr: "",
+        })
+        let result = run_check(root, cfg, .None)?
+        assert !result.ok
+        assert ch_count(result.diagnostics, CODE_CHANNEL_INVALID_CONTRACT) >= 5u64
+        assert result.summary.errors > 0u64
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "realtime mode requires bound verify model spec while basic allows missing" {
+    provide { ToolRunner.Fake, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-channel")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = ch_new_app(t.path(), "basic")?
+        ch_write(root, "app/channels/room.blood", ch_module_text("room", "kardio.Hub", "kardio.HubError"))?
+        ch_append(root, "app/routes.blood", "\nchannel \"/room/:id\" => room\n")?
+        let basic_cfg = load_config(root)?
+        assert basic_cfg.channels_mode == "basic"
+        let basic_diags = own_checks(root, basic_cfg)?
+        assert ch_count(basic_diags, CODE_CHANNEL_MISSING_MODEL_SPEC) == 0u64
+        assert basic_diags.is_empty()
+        ch_write(root, "kardio.toml", "[app]\nname = \"chapp\"\nmode = \"fullstack\"\nprofile = \"dev\"\n\n[channels]\nmode = \"realtime\"\n")?
+        let rt_cfg = load_config(root)?
+        assert rt_cfg.channels_mode == "realtime"
+        let rt_diags = own_checks(root, rt_cfg)?
+        let missing_spec = ch_find(rt_diags, CODE_CHANNEL_MISSING_MODEL_SPEC)
+        assert missing_spec.code == CODE_CHANNEL_MISSING_MODEL_SPEC
+        assert missing_spec.file == "tests/channels/room_model_tests.blood"
+        assert missing_spec.hint.is_some()
+        assert missing_spec.patch.is_some()
+        let spec_contract = ch_contract(missing_spec)
+        assert spec_contract.kind == .Hub
+        assert spec_contract.missing == ["tests/channels/room_model_tests.blood"]
+        let patch = match missing_spec.patch {
+            .Some(p) => p,
+            .None => Patch { format: "", diff: "" },
+        }
+        assert patch.format == "unified_diff"
+        assert patch.diff.contains("tests/channels/room_model_tests.blood")
+        assert patch.diff.contains("verify.Model<app.channels.room.State, app.channels.room.ClientEvent>")
+        ch_write(root, "tests/channels/room_model_tests.blood", "namespace app.tests.channels.room\n\npriv struct OtherModel {}\n\nimpl verify.Model<app.channels.other.State, app.channels.other.ClientEvent> for OtherModel {}\n\ntest \"other\" {\n    let _ = verify.spec<OtherModel, app.channels.other.State, app.channels.other.ClientEvent>(OtherModel {})\n}\n")?
+        let wrong_diags = own_checks(root, rt_cfg)?
+        let wrong_spec = ch_find(wrong_diags, CODE_CHANNEL_MISSING_MODEL_SPEC)
+        assert wrong_spec.code == CODE_CHANNEL_MISSING_MODEL_SPEC
+        assert wrong_spec.message.contains("must bind")
+        assert wrong_spec.patch.is_none()
+        let wrong_contract = ch_contract(wrong_spec)
+        assert wrong_contract.kind == .Hub
+        assert wrong_contract.missing.contains("app.channels.room.State")
+        ch_write(root, "tests/channels/room_model_tests.blood", gen_channel_model_spec_content("room"))?
+        let ok_diags = own_checks(root, rt_cfg)?
+        assert ch_count(ok_diags, CODE_CHANNEL_MISSING_MODEL_SPEC) == 0u64
+        assert ch_count(ok_diags, CODE_CHANNEL_INVALID_CONTRACT) == 0u64
+        assert ok_diags.is_empty()
+        ch_write(root, "kardio.toml", "[app]\nname = \"chapp\"\nmode = \"fullstack\"\nprofile = \"dev\"\n\n[channels]\nmode = \"turbo\"\n")?
+        assert ch_load_error_code(root)? == CODE_CONFIG_INVALID
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "generated app template explicitly selects realtime channels mode" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-channel")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = std.path.join(t.path(), "genapp")
+        let _ = run_new(root, "genapp", .Fullstack, "sqlite", false)?
+        let cfg = load_config(root)?
+        assert cfg.channels_mode == "realtime"
+        assert cfg.channels_adapter == "memory"
+        let absent = std.path.join(t.path(), "absentapp")
+        std.sys.Fs.make_dir_all(absent)?
+        ch_write(absent, "kardio.toml", "[app]\nname = \"absentapp\"\nmode = \"fullstack\"\nprofile = \"dev\"\n")?
+        let absent_cfg = load_config(absent)?
+        assert absent_cfg.channels_mode == "basic"
+        // temp dir cleaned by the deferred close above
+    }
+}

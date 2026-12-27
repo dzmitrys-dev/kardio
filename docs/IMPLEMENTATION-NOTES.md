@@ -527,6 +527,47 @@ environment error envelope with exit `2`.
   - Precompressed variants are selected only for full `GET` (no `Range`) when `Accept-Encoding` accepts the variant; deterministic preference `br` > `zstd` > `gzip` with q-value/`q=0` handling. Responses include `Content-Encoding`, `Vary: Accept-Encoding`, and the variant's own ETag/content bytes; identity fallback still carries `Vary` when variants exist. Range and HEAD always use identity (never serve compressed bytes for a Range/HEAD mismatch).
   - Wiring: `src/http/request.blood` adds `Request.path_text` and `Request.http_clone`; `ResponseBody.SizedEmpty(n)` preserves HEAD length framing through `http.Body.SizedEmpty`. Manifest entries register as reserved GET routes (`ASSET_ROUTE_ID_BASE + sorted index`, Reply with `Buffer { max_bytes: 0 }`, Router auto-HEAD); `HttpExchange.ConfiguredSpoolingAssets` / `ShardSpoolingAssets` serve asset ids before sessions/handlers, and `Http.Memory.Assets(manifest, root)` exposes the same pipeline in memory (no sockets/ports) for deterministic tests. `Http.run` loads `.kardio/assets.json` relative to the working directory at startup (absent -> empty; malformed -> exit 2) and injects the `AssetServer` into each shard via `HttpExchange.ShardSpoolingAssets`, so static delivery is configured once and immutable for the process lifetime.
 
+- **Phase 2 channel module contract and model-spec gate (Plan 02-15, RT-01; D-13,
+  D-14, D-15, D-18).** `src/types.blood` defines the public channel value types
+  `ChannelParam`/`ChannelParams` (connection identity + typed path params),
+  `ChannelErrorKind` (`Auth`, `Policy`, `Validation`, `Protocol`, `Internal`),
+  `ChannelError`, `ChannelClose` and `ChannelOutcome<State, ServerEvent>` (next state,
+  direct replies to the current socket, optional typed close; direct replies stay
+  visibly distinct from broadcasts, which require explicit `needs { kardio.Hub }`).
+  `src/http/channel.blood` owns the explicit `ChannelCtx` handle (identity/metadata
+  only, no writer/Hub/ambient request bag), `channel_params`/`channel_ctx`/`channel_error`
+  constructors, sanitized close reasons (controls stripped, line breaks flattened, capped
+  at the 123-byte WebSocket limit) and deterministic close/fatal helpers: auth/policy →
+  1008, validation → 4400, protocol → 1002, internal → 1011; `connect`/`disconnect`
+  failures always emit a typed error event then close, while `handle_event` keeps the
+  connection for recoverable validation failures and closes only on fatal kinds.
+  `parse_channel_module` parses `app/channels/<name>.blood` into `ChannelModuleInfo`
+  (namespace, `State`/`ClientEvent`/`ServerEvent` declarations with `std.Json` derive
+  flags and line numbers, and `connect`/`handle_event`/`disconnect` signatures with
+  explicit `needs`/`fails` row presence); `parse_model_spec_binding` verifies companion
+  specs use `verify.Model`/`verify.spec` generics bound to
+  `app.channels.<handler>.State`/`.ClientEvent` and reference `.ServerEvent`.
+  `ChannelInfo` now carries `state_type`, `client_event_type`, `server_event_type`,
+  `event_type` (server event), module `file` (`app/channels/<handler>.blood`) and the
+  deterministic sorted union of lifecycle `needs`/`fails`; streams still resolve from
+  `app/actions/`.
+  `own_checks` emits stable `kardio::channel::missing_module`,
+  `kardio::channel::invalid_contract` and `kardio::channel::missing_model_spec`
+  diagnostics with `.Hub` contracts/hints: missing modules, modules outside
+  `app/channels/`, missing `State`/events/lifecycle functions, missing `std.Json`
+  derives, missing explicit `needs`/`fails`, malformed lifecycle signatures (wrong
+  return types or missing state/event parameters), and wrong module namespaces are
+  rejected. In `[channels] mode = "realtime"` every channel requires
+  `tests/channels/<handler>_model_tests.blood` bound to its three types (presence +
+  type binding via static symbol metadata, no custom DSL); missing specs carry a
+  verified create-file patch scaffold when the module is present, and `kardio check`
+  fails (exit 1). Basic mode permits channels without model specs.
+  `ProjectConfig.channels_mode` / `load_config` and the effective config resolver
+  default an absent `[channels] mode` to `"basic"` (legacy-safe) and reject unknown
+  values with `kardio::config::invalid`; the generated `kardio.toml` template
+  explicitly writes `mode = "realtime"`, so generated apps enabling channels default to
+  the realtime gate.
+
 ## Verification
 
 ```sh

@@ -692,6 +692,490 @@ priv fn ck_file_stem(rel: str) -> str {
     base
 }
 
+priv fn ck_channel_diag(code: str, message: str, file: str, line: u64, expected: Vec<str>, found: Vec<str>, missing: Vec<str>, unexpected: Vec<str>, hint: str) -> Diagnostic {
+    ck_diag(
+        code,
+        message,
+        file,
+        line,
+        .Some(ck_contract(.Hub, expected, found, missing, unexpected)),
+        .Some(hint.clone()),
+    )
+}
+
+priv fn ck_channel_leaf(type_name: str) -> str {
+    let text = type_name.trim().clone()
+    let at = try {
+        text.rfind(".")?
+    } catch {
+        std.NotFound { .. } => text.len(),
+    }
+    if at < text.len() {
+        text[at + 1u64..].trim().clone()
+    } else {
+        text
+    }
+}
+
+priv fn ck_channel_type_is(type_name: str, leaf: str) -> bool {
+    ck_channel_leaf(type_name) == leaf
+}
+
+priv fn ck_channel_outcome_ok(type_name: str) -> bool {
+    let text = type_name.trim().clone()
+    let marker = "ChannelOutcome<"
+    let at = try {
+        text.find_from(marker, 0)?
+    } catch {
+        std.NotFound { .. } => 999999999,
+    }
+    if at >= text.len() || !text.ends_with(">") {
+        return false
+    }
+    let inner = text[at + marker.len()..text.len() - 1u64].trim().clone()
+    let comma = try {
+        inner.find(",")?
+    } catch {
+        std.NotFound { .. } => 999999999,
+    }
+    if comma >= inner.len() {
+        return false
+    }
+    let state_part = inner[0..comma].trim().clone()
+    let server_part = inner[comma + 1u64..].trim().clone()
+    ck_channel_type_is(state_part, "State") && ck_channel_type_is(server_part, "ServerEvent")
+}
+
+priv fn ck_channel_has_param(sig: ChannelLifecycleInfo, leaf: str) -> bool {
+    for p in sig.params.clone() {
+        if ck_channel_type_is(p.type_name, leaf) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ck_channel_lifecycle_diags(rel: str, sig: ChannelLifecycleInfo) -> Vec<Diagnostic> {
+    let out: Vec<Diagnostic> = []
+    if !sig.found {
+        let message = "channel module "
+        message.push(rel)
+        message.push(" is missing lifecycle function ")
+        message.push(sig.name)
+        let expected = "pub fn "
+        expected.push(sig.name)
+        expected.push("(...)")
+        let hint = "Declare "
+        hint.push(expected)
+        hint.push(" with explicit needs { ... } fails { ... } in ")
+        hint.push(rel)
+        hint.push(".")
+        out.push(ck_channel_diag(
+            CODE_CHANNEL_INVALID_CONTRACT.clone(),
+            message,
+            rel,
+            1,
+            [expected.clone()],
+            [],
+            [sig.name.clone()],
+            [],
+            hint,
+        ))
+        return out
+    }
+    if !sig.has_needs_row {
+        let message = "channel lifecycle "
+        message.push(sig.name)
+        message.push(" in ")
+        message.push(rel)
+        message.push(" must declare needs { ... }")
+        let hint = "Add a needs { ... } row to "
+        hint.push(sig.name)
+        hint.push(" in ")
+        hint.push(rel)
+        hint.push(".")
+        out.push(ck_channel_diag(
+            CODE_CHANNEL_INVALID_CONTRACT.clone(),
+            message,
+            rel,
+            sig.line,
+            ["needs { ... }"],
+            [],
+            ["needs"],
+            [],
+            hint,
+        ))
+    }
+    if !sig.has_fails_row {
+        let message = "channel lifecycle "
+        message.push(sig.name)
+        message.push(" in ")
+        message.push(rel)
+        message.push(" must declare fails { ... }")
+        let hint = "Add a fails { ... } row to "
+        hint.push(sig.name)
+        hint.push(" in ")
+        hint.push(rel)
+        hint.push(".")
+        out.push(ck_channel_diag(
+            CODE_CHANNEL_INVALID_CONTRACT.clone(),
+            message,
+            rel,
+            sig.line,
+            ["fails { ... }"],
+            [],
+            ["fails"],
+            [],
+            hint,
+        ))
+    }
+    if sig.name == "connect" {
+        if !ck_channel_type_is(sig.return_type, "State") {
+            let message = "channel lifecycle connect in "
+            message.push(rel)
+            message.push(" must return State")
+            out.push(ck_channel_diag(
+                CODE_CHANNEL_INVALID_CONTRACT.clone(),
+                message,
+                rel,
+                sig.line,
+                ["State"],
+                [sig.return_type.clone()],
+                ["State"],
+                [],
+                "Declare connect(...) -> State with needs/fails in the channel module.",
+            ))
+        }
+        return out
+    }
+    if sig.name == "handle_event" {
+        if !ck_channel_outcome_ok(sig.return_type) {
+            let message = "channel lifecycle handle_event in "
+            message.push(rel)
+            message.push(" must return kardio.ChannelOutcome<State, ServerEvent>")
+            out.push(ck_channel_diag(
+                CODE_CHANNEL_INVALID_CONTRACT.clone(),
+                message,
+                rel,
+                sig.line,
+                ["kardio.ChannelOutcome<State, ServerEvent>"],
+                [sig.return_type.clone()],
+                ["ChannelOutcome<State, ServerEvent>"],
+                [],
+                "Return kardio.ChannelOutcome<State, ServerEvent> from handle_event (direct replies plus next state/close).",
+            ))
+        }
+        let has_state = ck_channel_has_param(sig, "State")
+        let has_event = ck_channel_has_param(sig, "ClientEvent")
+        if !has_state || !has_event {
+            let missing: Vec<str> = []
+            if !has_state {
+                missing.push("State")
+            }
+            if !has_event {
+                missing.push("ClientEvent")
+            }
+            let found: Vec<str> = []
+            for p in sig.params.clone() {
+                found.push(p.type_name.clone())
+            }
+            let message = "channel lifecycle handle_event in "
+            message.push(rel)
+            message.push(" must receive State and ClientEvent parameters")
+            out.push(ck_channel_diag(
+                CODE_CHANNEL_INVALID_CONTRACT.clone(),
+                message,
+                rel,
+                sig.line,
+                ["State", "ClientEvent"],
+                found,
+                missing,
+                [],
+                "Declare handle_event(state: State, event: ClientEvent, ...) in the channel module.",
+            ))
+        }
+        return out
+    }
+    if sig.name == "disconnect" {
+        if sig.return_type.trim() != "()" {
+            let message = "channel lifecycle disconnect in "
+            message.push(rel)
+            message.push(" must return ()")
+            out.push(ck_channel_diag(
+                CODE_CHANNEL_INVALID_CONTRACT.clone(),
+                message,
+                rel,
+                sig.line,
+                ["()"],
+                [sig.return_type.clone()],
+                ["()"],
+                [],
+                "Declare disconnect(state: State, ...) -> () in the channel module.",
+            ))
+        }
+        if !ck_channel_has_param(sig, "State") {
+            let found: Vec<str> = []
+            for p in sig.params.clone() {
+                found.push(p.type_name.clone())
+            }
+            let message = "channel lifecycle disconnect in "
+            message.push(rel)
+            message.push(" must receive the final State parameter")
+            out.push(ck_channel_diag(
+                CODE_CHANNEL_INVALID_CONTRACT.clone(),
+                message,
+                rel,
+                sig.line,
+                ["State"],
+                found,
+                ["State"],
+                [],
+                "Declare disconnect(state: State, ...) -> () in the channel module.",
+            ))
+        }
+    }
+    out
+}
+
+priv fn ck_channel_module_diags(rel: str, text: str) -> Vec<Diagnostic> {
+    let out: Vec<Diagnostic> = []
+    let info = parse_channel_module(rel, text)
+    let expected_ns = "app.channels."
+    expected_ns.push(ck_file_stem(rel))
+    match info.module_namespace.clone() {
+        .Some(ns) => {
+            if ns != expected_ns {
+                let message = "channel module "
+                message.push(rel)
+                message.push(" must declare namespace ")
+                message.push(expected_ns)
+                let found_ns: Vec<str> = [ns.clone()]
+                out.push(ck_channel_diag(
+                    CODE_CHANNEL_INVALID_CONTRACT.clone(),
+                    message,
+                    rel,
+                    1,
+                    [expected_ns.clone()],
+                    found_ns,
+                    [],
+                    [],
+                    "Declare the channel module namespace as app.channels.<name>.",
+                ))
+            }
+        },
+        .None => {
+            let message = "channel module "
+            message.push(rel)
+            message.push(" is missing namespace ")
+            message.push(expected_ns)
+            out.push(ck_channel_diag(
+                CODE_CHANNEL_INVALID_CONTRACT.clone(),
+                message,
+                rel,
+                1,
+                [expected_ns.clone()],
+                [],
+                [expected_ns.clone()],
+                [],
+                "Start the channel module with `namespace app.channels.<name>`.",
+            ))
+        },
+    }
+    if !info.has_state {
+        let message = "channel module "
+        message.push(rel)
+        message.push(" is missing pub struct State")
+        let hint = "Declare pub struct State in "
+        hint.push(rel)
+        hint.push(".")
+        out.push(ck_channel_diag(
+            CODE_CHANNEL_INVALID_CONTRACT.clone(),
+            message,
+            rel,
+            1,
+            ["pub struct State"],
+            [],
+            ["State"],
+            [],
+            hint,
+        ))
+    }
+    if !info.has_client_event {
+        let message = "channel module "
+        message.push(rel)
+        message.push(" is missing pub enum ClientEvent")
+        out.push(ck_channel_diag(
+            CODE_CHANNEL_INVALID_CONTRACT.clone(),
+            message,
+            rel,
+            1,
+            ["pub enum ClientEvent"],
+            [],
+            ["ClientEvent"],
+            [],
+            "Declare pub enum ClientEvent in the channel module.",
+        ))
+    } else if !info.client_event_json {
+        let message = "channel enum ClientEvent in "
+        message.push(rel)
+        message.push(" must derive std.Json")
+        out.push(ck_channel_diag(
+            CODE_CHANNEL_INVALID_CONTRACT.clone(),
+            message,
+            rel,
+            info.client_event_line,
+            ["@derive(std.Json)", "pub enum ClientEvent"],
+            [],
+            ["std.Json"],
+            [],
+            "Add @derive(std.Json) above pub enum ClientEvent.",
+        ))
+    }
+    if !info.has_server_event {
+        let message = "channel module "
+        message.push(rel)
+        message.push(" is missing pub enum ServerEvent")
+        out.push(ck_channel_diag(
+            CODE_CHANNEL_INVALID_CONTRACT.clone(),
+            message,
+            rel,
+            1,
+            ["pub enum ServerEvent"],
+            [],
+            ["ServerEvent"],
+            [],
+            "Declare pub enum ServerEvent in the channel module.",
+        ))
+    } else if !info.server_event_json {
+        let message = "channel enum ServerEvent in "
+        message.push(rel)
+        message.push(" must derive std.Json")
+        out.push(ck_channel_diag(
+            CODE_CHANNEL_INVALID_CONTRACT.clone(),
+            message,
+            rel,
+            info.server_event_line,
+            ["@derive(std.Json)", "pub enum ServerEvent"],
+            [],
+            ["std.Json"],
+            [],
+            "Add @derive(std.Json) above pub enum ServerEvent.",
+        ))
+    }
+    for d in ck_channel_lifecycle_diags(rel, info.connect) {
+        out.push(d.clone())
+    }
+    for d in ck_channel_lifecycle_diags(rel, info.handle_event) {
+        out.push(d.clone())
+    }
+    for d in ck_channel_lifecycle_diags(rel, info.disconnect) {
+        out.push(d.clone())
+    }
+    out
+}
+
+priv fn ck_channel_model_spec_diags(
+    root: str,
+    files: Vec<str>,
+    handler: str,
+) -> Vec<Diagnostic> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<Diagnostic> = []
+    let spec_rel = "tests/channels/"
+    spec_rel.push(handler)
+    spec_rel.push("_model_tests.blood")
+    if !files.contains(spec_rel) {
+        let scaffold = gen_channel_model_spec_content(handler)
+        let diff_text = build_create_diff(spec_rel, scaffold)?
+        let patch = Patch {
+            format: "unified_diff",
+            diff: diff_text,
+        }
+        let message = "realtime channel "
+        message.push(handler)
+        message.push(" requires companion verify model spec ")
+        message.push(spec_rel)
+        let hint = "Add "
+        hint.push(spec_rel)
+        hint.push(" using pkg/verify verify.Model and verify.spec bound to app.channels.")
+        hint.push(handler)
+        hint.push(".State, ClientEvent and ServerEvent, or set [channels] mode = \"basic\" in kardio.toml.")
+        out.push(ck_diag_patch(
+            CODE_CHANNEL_MISSING_MODEL_SPEC.clone(),
+            message,
+            spec_rel,
+            1,
+            .Some(ck_contract(.Hub, [spec_rel.clone()], [], [spec_rel.clone()], [])),
+            .Some(hint),
+            .Some(patch),
+        ))
+        return out
+    }
+    let spec_text = match ck_read(root, spec_rel)? {
+        .Some(t) => t,
+        .None => "",
+    }
+    let binding = parse_model_spec_binding(spec_rel, spec_text, handler)
+    if !binding.bound {
+        let base = "app.channels."
+        base.push(handler)
+        let state_ref = base.clone()
+        state_ref.push(".State")
+        let client_ref = base.clone()
+        client_ref.push(".ClientEvent")
+        let server_ref = base.clone()
+        server_ref.push(".ServerEvent")
+        let expected: Vec<str> = ["verify.Model", "verify.spec", state_ref.clone(), client_ref.clone(), server_ref.clone()]
+        let found: Vec<str> = []
+        let missing: Vec<str> = []
+        if binding.has_verify_model {
+            found.push("verify.Model")
+        } else {
+            missing.push("verify.Model")
+        }
+        if binding.has_verify_spec {
+            found.push("verify.spec")
+        } else {
+            missing.push("verify.spec")
+        }
+        if binding.binds_state {
+            found.push(state_ref.clone())
+        } else {
+            missing.push(state_ref.clone())
+        }
+        if binding.binds_client_event {
+            found.push(client_ref.clone())
+        } else {
+            missing.push(client_ref.clone())
+        }
+        if binding.binds_server_event {
+            found.push(server_ref.clone())
+        } else {
+            missing.push(server_ref.clone())
+        }
+        let message = "channel "
+        message.push(handler)
+        message.push(" model spec ")
+        message.push(spec_rel)
+        message.push(" must bind app.channels.")
+        message.push(handler)
+        message.push(".State, ClientEvent and ServerEvent through verify.Model and verify.spec")
+        let hint = "Use real pkg/verify Model/spec generics for app.channels."
+        hint.push(handler)
+        hint.push(".State and ClientEvent and reference app.channels.")
+        hint.push(handler)
+        hint.push(".ServerEvent in the spec; no custom DSL.")
+        out.push(ck_diag(
+            CODE_CHANNEL_MISSING_MODEL_SPEC.clone(),
+            message,
+            spec_rel,
+            1,
+            .Some(ck_contract(.Hub, expected, found, missing, [])),
+            .Some(hint),
+        ))
+    }
+    out
+}
+
 /// Kardio's own check rules over the project tree: route table validity,
 /// layout conventions, and app-mode artifact rejection. Returns error
 /// diagnostics (warnings come from `tls_warnings`).
@@ -838,7 +1322,7 @@ pub fn own_checks(root: str, config: ProjectConfig) -> Vec<Diagnostic> needs { s
         let channel_rel = "app/channels/"
         channel_rel.push(c.handler)
         channel_rel.push(".blood")
-        let channel_exists = files.contains(channel_rel.clone())
+        let channel_exists = files.contains(channel_rel)
         if !channel_exists {
             let message = "channel "
             message.push(c.path)
@@ -847,14 +1331,17 @@ pub fn own_checks(root: str, config: ProjectConfig) -> Vec<Diagnostic> needs { s
             message.push(" with no definition in app/channels/")
             let hint = "Add "
             hint.push(channel_rel)
-            hint.push(" or fix the handler name.")
-            diags.push(ck_diag(
-                CODE_ROUTE_UNKNOWN_ACTION.clone(),
+            hint.push(" with State/ClientEvent/ServerEvent and connect/handle_event/disconnect lifecycle functions, or fix the handler name.")
+            diags.push(ck_channel_diag(
+                CODE_CHANNEL_MISSING_MODULE.clone(),
                 message,
                 "app/routes.blood",
                 c.line,
-                .Some(ck_contract(.Route, [channel_rel.clone()], [], [channel_rel.clone()], [])),
-                .Some(hint),
+                [channel_rel.clone()],
+                [],
+                [channel_rel.clone()],
+                [],
+                hint,
             ))
         }
         if normalize_route_pattern(c.path).is_none() {
@@ -862,9 +1349,8 @@ pub fn own_checks(root: str, config: ProjectConfig) -> Vec<Diagnostic> needs { s
         } else if channel_exists {
             match ck_read(root, channel_rel)? {
                 .Some(ctext) => {
-                    match ck_param_mismatch_diag(channel_rel, ctext, c.handler, c.path, c.line) {
-                        .Some(d) => diags.push(d),
-                        .None => {},
+                    for d in ck_channel_module_diags(channel_rel, ctext) {
+                        diags.push(d.clone())
                     }
                 },
                 .None => {},
@@ -872,6 +1358,42 @@ pub fn own_checks(root: str, config: ProjectConfig) -> Vec<Diagnostic> needs { s
         }
         if c.legacy {
             diags.push(ck_legacy_diag(routes_text, "channel", "", c.path, c.handler, c.line, c.legacy_end_line, channel_rel, channel_exists))
+        }
+    }
+
+    // A channel module must live in app/channels/<handler>.blood, not in
+    // app/actions/ or another directory that looks like an HTTP handler.
+    for d in defs.clone() {
+        if d.file.starts_with("app/channels/") || !channel_handlers.contains(d.name) {
+            continue
+        }
+        let channel_rel = "app/channels/"
+        channel_rel.push(d.name)
+        channel_rel.push(".blood")
+        let message = "channel definition "
+        message.push(d.name)
+        message.push(" in ")
+        message.push(d.file)
+        message.push(" must live in ")
+        message.push(channel_rel)
+        diags.push(ck_channel_diag(
+            CODE_CHANNEL_INVALID_CONTRACT.clone(),
+            message,
+            d.file,
+            d.line,
+            [channel_rel.clone()],
+            [d.file.clone()],
+            [],
+            [d.file.clone()],
+            "Move the channel module to app/channels/ and keep routes in app/routes.blood.",
+        ))
+    }
+
+    if config.channels_mode == "realtime" {
+        for c in channels.clone() {
+            for d in ck_channel_model_spec_diags(root, files, c.handler)? {
+                diags.push(d.clone())
+            }
         }
     }
 

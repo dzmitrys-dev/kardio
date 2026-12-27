@@ -1,0 +1,204 @@
+namespace kardio
+
+// ---------------------------------------------------------------------------
+// Channel module contract helpers (RT-01; D-13, D-14, D-15, D-18).
+//
+// WebSocket channel modules live at `app/channels/<name>.blood` and declare
+// a typed `State`, `@derive(std.Json)` `ClientEvent`/`ServerEvent` enums and
+// explicit `connect` / `handle_event` / `disconnect` lifecycle functions with
+// their own `needs`/`fails` rows. State is threaded explicitly through those
+// calls: `connect` returns the initial state, `handle_event(state, event)`
+// returns the next state plus a typed `kardio.ChannelOutcome`, and
+// `disconnect(state)` receives the final state. This file owns the explicit
+// connection context handle and the deterministic close-code/fatal mapping;
+// public outcome/close/error value types live in `src/types.blood`.
+// ---------------------------------------------------------------------------
+
+/// Explicit connection/request context handle passed to channel lifecycle
+/// calls. Carries identity and metadata only: no transport writer, no Hub
+/// handle and no ambient request bag.
+@derive(Show, Eq)
+pub struct ChannelCtx {
+    pub connection_id: str,
+    pub path: str,
+    pub request_id: str,
+    pub open: bool,
+}
+
+/// Stable WebSocket close codes (D-15). Auth/policy failures close with 1008
+/// (policy violation), protocol/decode failures with 1002, validation with the
+/// application-defined 4400 and internal failures with 1011. No stack traces
+/// or secrets are ever placed in a close reason.
+pub const CHANNEL_CLOSE_PROTOCOL_ERROR: u16 = 1002
+pub const CHANNEL_CLOSE_POLICY_VIOLATION: u16 = 1008
+pub const CHANNEL_CLOSE_INTERNAL: u16 = 1011
+pub const CHANNEL_CLOSE_VALIDATION: u16 = 4400
+pub const CHANNEL_MAX_CLOSE_REASON_BYTES: u64 = 123
+
+/// Build explicit typed parameters for a channel connection.
+pub fn channel_params(connection_id: str, path: str, params: Vec<ChannelParam>) -> ChannelParams {
+    ChannelParams {
+        connection_id: connection_id.clone(),
+        path: path.clone(),
+        params: params.clone(),
+    }
+}
+
+/// Build the explicit lifecycle context handle for one connection.
+pub fn channel_ctx(connection_id: str, path: str, request_id: str) -> ChannelCtx {
+    ChannelCtx {
+        connection_id: connection_id.clone(),
+        path: path.clone(),
+        request_id: request_id.clone(),
+        open: true,
+    }
+}
+
+priv fn channel_next_boundary(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    loop (b: u64 = pos + 1) {
+        if b >= n { break n }
+        if s.is_char_boundary(b) { break b }
+        continue(b + 1)
+    }
+}
+
+/// Sanitize an untrusted close reason: strip control characters, replace line
+/// breaks/tabs with spaces and cap at the WebSocket 123-byte reason limit so
+/// close frames never leak multiline stack traces or secrets.
+pub fn channel_sanitize_reason(raw: str) -> str {
+    let out = ""
+    let n = raw.len()
+    let limit = if n > CHANNEL_MAX_CLOSE_REASON_BYTES {
+        CHANNEL_MAX_CLOSE_REASON_BYTES
+    } else {
+        n
+    }
+    let i: u64 = 0
+    while i < limit {
+        if !raw.is_char_boundary(i) {
+            i += 1
+            continue
+        }
+        let next = channel_next_boundary(raw, i)
+        if next > limit {
+            break
+        }
+        let b = raw.byte(i)
+        if b == '\n' || b == '\r' || b == '\t' {
+            out.push(" ")
+        } else if b >= 0x20u8 && b != 0x7fu8 {
+            out.push(raw[i..next].clone())
+        }
+        i = next
+    }
+    out
+}
+
+/// Build a sanitized typed channel error.
+pub fn channel_error(kind: ChannelErrorKind, message: str) -> ChannelError {
+    ChannelError {
+        kind,
+        message: channel_sanitize_reason(message),
+    }
+}
+
+/// Stable snake_case code name for a channel error kind.
+pub fn channel_error_kind_code(kind: ChannelErrorKind) -> str {
+    match kind {
+        .Auth => "channel_auth",
+        .Policy => "channel_policy",
+        .Validation => "channel_validation",
+        .Protocol => "channel_protocol",
+        .Internal => "channel_internal",
+    }
+}
+
+/// Whether a channel error kind is fatal (auth, policy, protocol, internal).
+/// Validation is recoverable for `handle_event`; connect/disconnect failures
+/// always emit a typed error event and close.
+pub fn channel_error_kind_is_fatal(kind: ChannelErrorKind) -> bool {
+    match kind {
+        .Validation => false,
+        .Auth => true,
+        .Policy => true,
+        .Protocol => true,
+        .Internal => true,
+    }
+}
+
+/// Deterministic WebSocket close code for a channel error kind.
+pub fn channel_error_kind_close_code(kind: ChannelErrorKind) -> u16 {
+    match kind {
+        .Auth => CHANNEL_CLOSE_POLICY_VIOLATION,
+        .Policy => CHANNEL_CLOSE_POLICY_VIOLATION,
+        .Validation => CHANNEL_CLOSE_VALIDATION,
+        .Protocol => CHANNEL_CLOSE_PROTOCOL_ERROR,
+        .Internal => CHANNEL_CLOSE_INTERNAL,
+    }
+}
+
+/// Whether a typed channel error is fatal.
+pub fn channel_error_is_fatal(err: ChannelError) -> bool {
+    channel_error_kind_is_fatal(err.kind)
+}
+
+/// Deterministic close code for a typed channel error.
+pub fn channel_error_close_code(err: ChannelError) -> u16 {
+    channel_error_kind_close_code(err.kind)
+}
+
+/// Deterministic typed close frame for a channel error, with a sanitized
+/// reason that never includes stack traces or secrets.
+pub fn channel_error_close(err: ChannelError) -> ChannelClose {
+    let message = err.message.trim().clone()
+    let reason = if message.is_empty() {
+        channel_error_kind_code(err.kind)
+    } else {
+        message
+    }
+    ChannelClose {
+        code: channel_error_close_code(err),
+        reason: channel_sanitize_reason(reason),
+    }
+}
+
+/// Whether a failure in `phase` (`connect` | `handle_event` | `disconnect`)
+/// closes the connection: connect and disconnect always close; handle_event
+/// closes only when the failure is classified fatal.
+pub fn channel_should_close(phase: str, err: ChannelError) -> bool {
+    if phase == "handle_event" {
+        return channel_error_is_fatal(err)
+    }
+    true
+}
+
+/// Deterministic close code for a declared `fails` type name (final type
+/// segment): auth/policy-like domain failures map to 1008, validation to
+/// 4400 and everything internal/unexpected to 1011.
+pub fn channel_fail_close_code(type_name: str) -> u16 {
+    let text = type_name.trim().clone()
+    let at = try {
+        text.rfind(".")?
+    } catch {
+        std.NotFound { .. } => text.len(),
+    }
+    let key = if at < text.len() {
+        text[at + 1u64..].trim().clone()
+    } else {
+        text.clone()
+    }
+    if key == "ValidationError" {
+        return CHANNEL_CLOSE_VALIDATION
+    }
+    if key == "Unauthorized" || key == "Forbidden" || key == "AuthError" || key == "PolicyError" {
+        return CHANNEL_CLOSE_POLICY_VIOLATION
+    }
+    CHANNEL_CLOSE_INTERNAL
+}
+
+/// Deterministic close code for an arbitrary lifecycle `fails` type when the
+/// caught error has no structured `ChannelError` kind.
+pub fn channel_fail_is_fatal(type_name: str) -> bool {
+    channel_fail_close_code(type_name) != CHANNEL_CLOSE_VALIDATION
+}

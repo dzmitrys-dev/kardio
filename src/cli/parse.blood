@@ -2204,6 +2204,8 @@ pub struct HandlerSig {
     pub needs: Vec<str>,
     pub fails: Vec<str>,
     pub params: Vec<HandlerParam>,
+    pub has_needs_row: bool = false,
+    pub has_fails_row: bool = false,
 }
 
 /// Static signature of one `app/middleware/<name>.blood` `run` function
@@ -2469,11 +2471,13 @@ pub fn parse_handler_signature(file: str, text: str, name: str) -> Option<Handle
         }
         collecting = false
     }
-    let needs = match hs_row_after(tail_acc, "needs") {
+    let needs_row = hs_row_after(tail_acc, "needs")
+    let needs: Vec<str> = match needs_row.clone() {
         .Some(ns) => ns,
         .None => [],
     }
-    let fails = match hs_row_after(tail_acc, "fails") {
+    let fails_row = hs_row_after(tail_acc, "fails")
+    let fails: Vec<str> = match fails_row.clone() {
         .Some(ns) => ns,
         .None => [],
     }
@@ -2486,6 +2490,8 @@ pub fn parse_handler_signature(file: str, text: str, name: str) -> Option<Handle
         needs,
         fails,
         params,
+        has_needs_row: needs_row.is_some(),
+        has_fails_row: fails_row.is_some(),
     })
 }
 
@@ -2800,4 +2806,336 @@ pub fn parse_test_names(file: str, text: str) -> Vec<str> {
         out.push(loc.name.clone())
     }
     out
+}
+
+// ---------------------------------------------------------------------------
+// Channel module contracts and companion verify model-spec binding (Plan 02-15)
+// ---------------------------------------------------------------------------
+
+/// One parsed channel lifecycle function signature and its `needs`/`fails`
+/// row presence (`connect`, `handle_event`, `disconnect`).
+@derive(Show, Eq)
+pub struct ChannelLifecycleInfo {
+    pub name: str,
+    pub found: bool,
+    pub line: u64,
+    pub params: Vec<HandlerParam>,
+    pub return_type: str,
+    pub needs: Vec<str>,
+    pub fails: Vec<str>,
+    pub has_needs_row: bool,
+    pub has_fails_row: bool,
+}
+
+/// Static contract parsed from `app/channels/<name>.blood`: typed `State`,
+/// `@derive(std.Json)` `ClientEvent`/`ServerEvent` enums and explicit
+/// lifecycle functions with line numbers and found flags.
+@derive(Show, Eq)
+pub struct ChannelModuleInfo {
+    pub file: str,
+    pub module_namespace: Option<str>,
+    pub has_state: bool,
+    pub state_line: u64,
+    pub has_client_event: bool,
+    pub client_event_line: u64,
+    pub client_event_json: bool,
+    pub has_server_event: bool,
+    pub server_event_line: u64,
+    pub server_event_json: bool,
+    pub connect: ChannelLifecycleInfo,
+    pub handle_event: ChannelLifecycleInfo,
+    pub disconnect: ChannelLifecycleInfo,
+}
+
+/// First `namespace <name>` declaration in `text`, when present.
+pub fn parse_namespace_name(text: str) -> Option<str> {
+    for raw in text.lines() {
+        let trimmed = hs_strip_comment(raw).trim()
+        if trimmed.starts_with("namespace ") {
+            let word = hs_first_word(trimmed[10..].trim())
+            if !word.is_empty() {
+                return .Some(word.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn cmod_decl_name(trimmed: str, keyword: str) -> Option<str> {
+    let work = if trimmed.starts_with("pub ") {
+        trimmed[4..].trim().clone()
+    } else {
+        trimmed.clone()
+    }
+    let prefix = keyword.clone()
+    prefix.push(" ")
+    if !work.starts_with(prefix) {
+        return .None
+    }
+    let rest = work[prefix.len()..].trim()
+    let name = ""
+    let i: u64 = 0
+    while i < rest.len() {
+        let b = rest.byte(i)
+        if !hs_ident_char(b) {
+            break
+        }
+        name.push(rest[i..i + 1].clone())
+        i += 1
+    }
+    if name.is_empty() {
+        .None
+    } else {
+        .Some(name.clone())
+    }
+}
+
+priv fn hs_fn_line(text: str, name: str) -> u64 {
+    let line_no: u64 = 0
+    for raw in text.lines() {
+        line_no += 1
+        let trimmed = hs_strip_comment(raw).trim()
+        match hs_fn_name_of(trimmed) {
+            .Some(found) => {
+                if found == name {
+                    return line_no
+                }
+            },
+            .None => {},
+        }
+    }
+    0
+}
+
+priv fn channel_lifecycle_info(file: str, text: str, name: str) -> ChannelLifecycleInfo {
+    match parse_handler_signature(file, text, name) {
+        .Some(sig) => ChannelLifecycleInfo {
+            name: name.clone(),
+            found: true,
+            line: hs_fn_line(text, name),
+            params: sig.params,
+            return_type: sig.output_type,
+            needs: sig.needs,
+            fails: sig.fails,
+            has_needs_row: sig.has_needs_row,
+            has_fails_row: sig.has_fails_row,
+        },
+        .None => ChannelLifecycleInfo {
+            name: name.clone(),
+            found: false,
+            line: 0,
+            params: [],
+            return_type: "",
+            needs: [],
+            fails: [],
+            has_needs_row: false,
+            has_fails_row: false,
+        },
+    }
+}
+
+/// Parse the channel module contract from `app/channels/<name>.blood`.
+/// Missing pieces are reported through the found flags and line numbers; this
+/// never fails on partial/invalid modules so checks can emit deterministic
+/// `kardio::channel::invalid_contract` diagnostics.
+pub fn parse_channel_module(file: str, text: str) -> ChannelModuleInfo {
+    let has_state = false
+    let state_line: u64 = 0
+    let has_client_event = false
+    let client_event_line: u64 = 0
+    let client_event_json = false
+    let has_server_event = false
+    let server_event_line: u64 = 0
+    let server_event_json = false
+    let pending_json = false
+    let line_no: u64 = 0
+    for raw in text.lines() {
+        line_no += 1
+        let trimmed = hs_strip_comment(raw).trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        if trimmed.starts_with("@derive") {
+            if trimmed.contains("std.Json") {
+                pending_json = true
+            }
+            continue
+        }
+        match cmod_decl_name(trimmed, "struct") {
+            .Some(nm) => {
+                if nm == "State" && !has_state {
+                    has_state = true
+                    state_line = line_no
+                }
+            },
+            .None => {},
+        }
+        match cmod_decl_name(trimmed, "enum") {
+            .Some(nm) => {
+                if nm == "ClientEvent" && !has_client_event {
+                    has_client_event = true
+                    client_event_line = line_no
+                    client_event_json = pending_json
+                }
+                if nm == "ServerEvent" && !has_server_event {
+                    has_server_event = true
+                    server_event_line = line_no
+                    server_event_json = pending_json
+                }
+            },
+            .None => {},
+        }
+        pending_json = false
+    }
+    let connect = channel_lifecycle_info(file, text, "connect")
+    let handle_event = channel_lifecycle_info(file, text, "handle_event")
+    let disconnect = channel_lifecycle_info(file, text, "disconnect")
+    ChannelModuleInfo {
+        file: file.clone(),
+        module_namespace: parse_namespace_name(text),
+        has_state,
+        state_line,
+        has_client_event,
+        client_event_line,
+        client_event_json,
+        has_server_event,
+        server_event_line,
+        server_event_json,
+        connect,
+        handle_event,
+        disconnect,
+    }
+}
+
+/// Static binding result of a companion `tests/channels/<name>_model_tests.blood`
+/// spec: whether it uses `pkg/verify` model/spec APIs and binds the channel's
+/// `app.channels.<name>.State`, `.ClientEvent` and `.ServerEvent` types.
+@derive(Show, Eq)
+pub struct ModelSpecBinding {
+    pub file: str,
+    pub has_verify_model: bool,
+    pub has_verify_spec: bool,
+    pub binds_state: bool,
+    pub binds_client_event: bool,
+    pub binds_server_event: bool,
+    pub bound: bool,
+}
+
+priv fn ps_is_word_char(b: u8) -> bool {
+    hs_ident_char(b) || b == '.'
+}
+
+priv fn ps_contains_token(text: str, token: str) -> bool {
+    if token.is_empty() || token.len() > text.len() {
+        return false
+    }
+    let first = token.byte(0)
+    let last = token.byte(token.len() - 1)
+    let from: u64 = 0
+    loop {
+        if from >= text.len() {
+            break false
+        }
+        let pos = try {
+            text.find_from(token, from)?
+        } catch {
+            std.NotFound { .. } => text.len(),
+        }
+        if pos >= text.len() {
+            break false
+        }
+        let ok = true
+        if ps_is_word_char(first) && pos > 0 && ps_is_word_char(text.byte(pos - 1)) {
+            ok = false
+        }
+        let after = pos + token.len()
+        if ps_is_word_char(last) && after < text.len() && ps_is_word_char(text.byte(after)) {
+            ok = false
+        }
+        if ok {
+            break true
+        }
+        from = pos + 1
+    }
+}
+
+priv fn ps_clean(text: str) -> str {
+    let lines: Vec<str> = []
+    for raw in text.lines() {
+        lines.push(hs_strip_comment(raw))
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn ps_generic_binds(text: str, prefix: str, need_a: str, need_b: str) -> bool {
+    let from: u64 = 0
+    loop {
+        if from >= text.len() {
+            break false
+        }
+        let pos = try {
+            text.find_from(prefix, from)?
+        } catch {
+            std.NotFound { .. } => text.len(),
+        }
+        if pos >= text.len() {
+            break false
+        }
+        let start = pos + prefix.len()
+        let depth: u64 = 1
+        let i = start
+        let end: u64 = text.len()
+        while i < text.len() {
+            let b = text.byte(i)
+            if b == '<' {
+                depth += 1
+            } else if b == '>' {
+                if depth == 1 {
+                    end = i
+                    break
+                }
+                depth -= 1
+            }
+            i += 1
+        }
+        if end < text.len() {
+            let args = text[start..end].clone()
+            if ps_contains_token(args, need_a) && ps_contains_token(args, need_b) {
+                break true
+            }
+        }
+        from = pos + 1
+    }
+}
+
+/// Parse a companion channel model spec and check its `verify.Model` /
+/// `verify.spec` binding against `app.channels.<handler>.State`,
+/// `.ClientEvent` and `.ServerEvent`.
+pub fn parse_model_spec_binding(file: str, text: str, handler: str) -> ModelSpecBinding {
+    let clean = ps_clean(text)
+    let base = "app.channels."
+    base.push(handler)
+    let state_ref = base.clone()
+    state_ref.push(".State")
+    let client_ref = base.clone()
+    client_ref.push(".ClientEvent")
+    let server_ref = base.clone()
+    server_ref.push(".ServerEvent")
+    let has_verify_model = ps_contains_token(clean, "verify.Model<")
+    let has_verify_spec = ps_contains_token(clean, "verify.spec<")
+    let model_binds = ps_generic_binds(clean, "verify.Model<", state_ref, client_ref)
+    let spec_binds = ps_generic_binds(clean, "verify.spec<", state_ref, client_ref)
+    let binds_state = model_binds && spec_binds
+    let binds_client_event = model_binds && spec_binds
+    let binds_server_event = ps_contains_token(clean, server_ref)
+    let bound = has_verify_model && has_verify_spec && binds_state && binds_client_event && binds_server_event
+    ModelSpecBinding {
+        file: file.clone(),
+        has_verify_model,
+        has_verify_spec,
+        binds_state,
+        binds_client_event,
+        binds_server_event,
+        bound,
+    }
 }
