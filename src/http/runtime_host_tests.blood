@@ -507,3 +507,459 @@ test "broker dispatch matches Http.Memory route outcome" {
 
 
 
+
+// ---------------------------------------------------------------------------
+// Graceful drain, readiness and signal lifecycle tests (Plan 02-07 Task 3).
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct DrainHookCounts {
+    drains: u64,
+    forces: u64,
+}
+
+priv fn new_drain_hook_counts() -> std.sync.Mutex<DrainHookCounts> {
+    std.sync.Mutex.new(DrainHookCounts { drains: 0u64, forces: 0u64 })
+}
+
+priv shareable service DrainHookLog {
+    fn drain_calls() -> u64
+    fn force_calls() -> u64
+}
+
+priv layer DrainHooks.Recording: DrainHooks, DrainHookLog {
+    let state: std.sync.Mutex<DrainHookCounts> = new_drain_hook_counts()
+
+    fn on_drain() {
+        state.with { mut c => c.drains += 1u64 }
+    }
+
+    fn on_force_close() {
+        state.with { mut c => c.forces += 1u64 }
+    }
+
+    fn drain_calls() -> u64 {
+        state.with { c => c.drains }
+    }
+
+    fn force_calls() -> u64 {
+        state.with { c => c.forces }
+    }
+}
+
+@derive(Copy)
+priv struct DrainProbeState {
+    starts: u64,
+}
+
+priv fn new_drain_probe_state() -> std.sync.Mutex<DrainProbeState> {
+    std.sync.Mutex.new(DrainProbeState { starts: 0u64 })
+}
+
+priv fn close_drain_probe(
+    move state: std.sync.Mutex<DrainProbeState>,
+    move wake: std.sync.WaitFlag,
+) {
+    let st: DrainProbeState = std.sync.Mutex.into_inner<DrainProbeState>(move state)
+    let _ = st.starts
+    std.sync.WaitFlag.close(move wake)
+}
+
+priv shareable service DrainProbe {
+    fn mark_started()
+    fn wait_started(timeout_ns: u64) -> bool
+    fn started() -> u64
+}
+
+priv layer DrainProbe.Memory: DrainProbe {
+    let state: std.sync.Mutex<DrainProbeState> = new_drain_probe_state()
+    let wake: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    defer close_drain_probe(move state, move wake)
+
+    fn mark_started() {
+        state.with { mut s => s.starts += 1u64 }
+        wake.notify_all()
+    }
+
+    fn wait_started(timeout_ns: u64) -> bool {
+        if wake.is_set() {
+            return true
+        }
+        wake.wait_timeout(timeout_ns)
+    }
+
+    fn started() -> u64 {
+        state.with { s => s.starts }
+    }
+}
+
+priv shareable service DrainSlowCall {
+    fn wait_slow() -> u64 fails { std.tasks.Cancelled }
+}
+
+priv layer DrainSlowCall.Live: DrainSlowCall needs { std.tasks.Tasks } {
+    fn wait_slow() -> u64 fails { std.tasks.Cancelled } {
+        std.tasks.sleep(std.time.millis(5_000))?
+        1u64
+    }
+}
+
+priv layer DrainSlowRoutes: Routes needs { DrainProbe, DrainSlowCall } {
+    fn route_specs() -> Vec<RouteSpec> {
+        [
+            RouteSpec {
+                id: 1u64,
+                method: "POST",
+                kind: .Reply,
+                path: "/slow",
+                pattern: "/slow",
+                handler: "slow",
+                middleware: [],
+                limits: RouteLimits {},
+            },
+            RouteSpec {
+                id: 2u64,
+                method: "GET",
+                kind: .Reply,
+                path: "/fast",
+                pattern: "/fast",
+                handler: "fast",
+                middleware: [],
+                limits: RouteLimits {},
+            },
+        ]
+    }
+
+    fn dispatch(route_id: u64, _req: Request, _body: BodyState) -> HttpOutcome {
+        match route_id {
+            1u64 => {
+                DrainProbe.mark_started()
+                let result: u64 = try {
+                    DrainSlowCall.wait_slow()?
+                } catch {
+                    std.tasks.Cancelled { .. } => 0u64,
+                }
+                if result == 0u64 {
+                    HttpOutcome.Reply(Response.problem(
+                        503u16,
+                        "request_cancelled",
+                        "Service Unavailable",
+                        "request cancelled",
+                    ))
+                } else {
+                    HttpOutcome.Reply(Response.text(200u16, "slow"))
+                }
+            },
+            2u64 => HttpOutcome.Reply(Response.text(200u16, "fast")),
+            _ => HttpOutcome.Reply(Response.problem(404u16, "not_found", "Not Found", "missing")),
+        }
+    }
+}
+
+priv fn rh_parse_request(raw: str, route_id: u32) -> http.Request {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    rx.push_str(raw)
+    let scan: u64 = 0u64
+    match http.next_request(rx.view_of(), mut scan, rx.len()) {
+        http.Parsed.Whole { req } => {
+            let parsed: http.Request = http.Request.from_wire(req, move rx)
+            parsed.route_id = route_id
+            parsed.match_status = 200u16
+            parsed
+        },
+        _ => {
+            assert false
+            rt_empty_http_request()
+        },
+    }
+}
+
+priv fn rh_meta(req: http.Request, conn: http.ConnId, request_id: u64) -> http.RequestMeta {
+    http.RequestMeta.from_request(req, conn, request_id, 0u64, http.BodyPlan.Buffer {})
+}
+
+test "runtime state exposes reaching readiness drain flags and ordered phases" {
+    provide { RuntimeState.Memory } {
+        assert !RuntimeState.is_draining()
+        assert !RuntimeState.is_stopped()
+        assert RuntimeState.phase_log().len() == 0u64
+        assert RuntimeState.enter_draining()
+        assert RuntimeState.is_draining()
+        assert !RuntimeState.enter_draining()
+        let log1: Vec<u8> = RuntimeState.phase_log()
+        assert log1.len() == 1u64
+        assert log1[0] == RUNTIME_PHASE_DRAINING
+        RuntimeState.mark_listeners_stopping()
+        assert RuntimeState.shutdown_observed_draining()
+        RuntimeState.mark_scopes_cancelled()
+        RuntimeState.mark_workers_stopped()
+        assert !RuntimeState.is_stopped()
+        RuntimeState.mark_stopped()
+        assert RuntimeState.is_stopped()
+        let log2: Vec<u8> = RuntimeState.phase_log()
+        assert log2.len() == 5u64
+        assert log2[0] == RUNTIME_PHASE_DRAINING
+        assert log2[1] == RUNTIME_PHASE_LISTENERS_STOPPING
+        assert log2[2] == RUNTIME_PHASE_SCOPES_CANCELLED
+        assert log2[3] == RUNTIME_PHASE_WORKERS_STOPPED
+        assert log2[4] == RUNTIME_PHASE_STOPPED
+        // Repeated marks are idempotent.
+        RuntimeState.mark_listeners_stopping()
+        RuntimeState.mark_scopes_cancelled()
+        RuntimeState.mark_workers_stopped()
+        RuntimeState.mark_stopped()
+        assert RuntimeState.phase_log().len() == 5u64
+    }
+    provide { RuntimeState.Memory } {
+        RuntimeState.set_draining(true)
+        assert RuntimeState.is_draining()
+        RuntimeState.set_draining(false)
+        assert !RuntimeState.is_draining()
+    }
+}
+
+test "drain sequence flips readiness before listener shutdown and is idempotent" {
+    provide {
+        RuntimeState.Memory,
+        ListenerSet.Memory,
+        DrainHooks.Recording,
+        RequestScopes.Memory,
+        BrokerRoutes,
+        HttpWorkerHandler,
+        WorkerBroker.Live(BrokerConfig { max_in_flight: 2u64 }),
+        RuntimeDrain.Live,
+        std.sys.Clock.Fixed,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        assert !RuntimeState.is_draining()
+        assert !RuntimeDrain.wait_drain_finished(0u64)
+        assert RuntimeDrain.begin_drain()
+        assert RuntimeState.is_draining()
+        assert RuntimeState.phase_log().len() == 1u64
+        assert RuntimeState.phase_log()[0] == RUNTIME_PHASE_DRAINING
+        assert !RuntimeState.is_stopped()
+        assert ListenerSet.shutdown_calls() == 0u64
+        assert DrainHookLog.drain_calls() == 1u64
+        assert DrainHookLog.force_calls() == 0u64
+        assert !RuntimeDrain.begin_drain()
+        assert DrainHookLog.drain_calls() == 1u64
+
+        let code: u8 = RuntimeDrain.run_drain(0u64)
+        assert code == 0u8
+        assert RuntimeState.is_stopped()
+        assert RuntimeState.shutdown_observed_draining()
+        let log: Vec<u8> = RuntimeState.phase_log()
+        assert log.len() == 5u64
+        assert log[0] == RUNTIME_PHASE_DRAINING
+        assert log[1] == RUNTIME_PHASE_LISTENERS_STOPPING
+        assert log[2] == RUNTIME_PHASE_SCOPES_CANCELLED
+        assert log[3] == RUNTIME_PHASE_WORKERS_STOPPED
+        assert log[4] == RUNTIME_PHASE_STOPPED
+        assert ListenerSet.shutdown_calls() == 1u64
+        assert ListenerSet.release_calls() == 1u64
+        assert ListenerSet.count() == 0u64
+        assert DrainHookLog.drain_calls() == 1u64
+        assert DrainHookLog.force_calls() == 0u64
+        assert RuntimeDrain.wait_drain_finished(0u64)
+
+        assert RuntimeDrain.run_drain(0u64) == 0u8
+        assert ListenerSet.shutdown_calls() == 1u64
+        assert ListenerSet.release_calls() == 1u64
+        assert DrainHookLog.drain_calls() == 1u64
+        assert RuntimeState.phase_log().len() == 5u64
+        assert !RuntimeDrain.begin_drain()
+    }
+}
+
+test "drain rejects new admission while in-flight request completes within drain_ms" {
+    provide {
+        RuntimeState.Memory,
+        ListenerSet.Memory,
+        DrainHooks.Recording,
+        RequestScopes.Memory,
+        BrokerRoutes,
+        HttpWorkerHandler,
+        WorkerBroker.Live(BrokerConfig { max_in_flight: 2u64, retry_after_secs: 1u64 }),
+        RuntimeDrain.Live,
+        std.sys.Clock.Fixed,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let wake: http.OffloadWake = http.OffloadWake.none()
+        assert WorkerBroker.claim_reactor(0u64, 11u64, move wake)
+        let conn: http.ConnId = http.ConnId { slot: 1u32, gen: 1u32 }
+        let req1: http.Request = rh_parse_request("POST /ok HTTP/1.1\r\nHost: x\r\n\r\n", 1u32)
+        let meta1: http.RequestMeta = rh_meta(req1, conn, 1u64)
+        let admitted: Result<(), (http.Overloaded, http.Request)> =
+            WorkerBroker.try_submit(0u64, 11u64, conn, meta1, move req1, http.CompletedBody.Empty)
+        assert admitted is Result.Ok(_)
+        assert WorkerBroker.in_flight() == 1u64
+        assert RequestScopes.active_count() == 1u64
+
+        assert RuntimeDrain.begin_drain()
+        assert WorkerBroker.is_draining()
+        let req2: http.Request = rh_parse_request("POST /ok HTTP/1.1\r\nHost: x\r\n\r\n", 1u32)
+        let meta2: http.RequestMeta = rh_meta(req2, conn, 2u64)
+        let rejected: Result<(), (http.Overloaded, http.Request)> =
+            WorkerBroker.try_submit(0u64, 11u64, conn, meta2, move req2, http.CompletedBody.Empty)
+        match rejected {
+            .Err((err, back)) => {
+                assert err.in_flight == 1u64
+                assert err.max_in_flight == 2u64
+                assert back.route_id == 1u32
+            },
+            .Ok(_) => assert false,
+        }
+        assert WorkerBroker.in_flight() == 1u64
+
+        // The already-admitted request finishes and releases its scope/slot.
+        assert WorkerBroker.run_one()
+        assert BrokerCounter.dispatches() == 1u64
+        let out: Vec<http.OffloadResult<http.Outcome>> = Vec.new()
+        assert WorkerBroker.drain_into(11u64, mut out) == 1u64
+        let status: u16 = 0u16
+        for item in move out {
+            match move item.value {
+                http.Outcome.Reply(res) => status = res.status,
+                _ => assert false,
+            }
+        }
+        assert status == 200u16
+        assert RequestScopes.active_count() == 0u64
+        assert WorkerBroker.in_flight() == 0u64
+
+        let code: u8 = RuntimeDrain.run_drain(1_000u64)
+        assert code == 0u8
+        assert RuntimeState.is_stopped()
+        assert RuntimeState.shutdown_observed_draining()
+        assert RuntimeState.phase_log()[0] == RUNTIME_PHASE_DRAINING
+        assert RuntimeState.phase_log()[1] == RUNTIME_PHASE_LISTENERS_STOPPING
+        assert DrainHookLog.drain_calls() == 1u64
+        assert DrainHookLog.force_calls() == 0u64
+        assert ListenerSet.shutdown_calls() == 1u64
+        assert ListenerSet.release_calls() == 1u64
+    }
+}
+
+test "drain deadline cancels running and queued slow work releases slots and force-closes hooks" {
+    provide {
+        RuntimeState.Memory,
+        ListenerSet.Memory,
+        DrainHooks.Recording,
+        RequestScopes.Memory,
+        DrainProbe.Memory,
+        DrainSlowCall.Live,
+        DrainSlowRoutes,
+        HttpWorkerHandler,
+        WorkerBroker.Live(BrokerConfig { max_in_flight: 2u64, retry_after_secs: 1u64 }),
+        RuntimeDrain.Live,
+        std.sys.Clock.Fixed,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let wake: http.OffloadWake = http.OffloadWake.none()
+        assert WorkerBroker.claim_reactor(0u64, 12u64, move wake)
+        let conn: http.ConnId = http.ConnId { slot: 1u32, gen: 1u32 }
+        let req1: http.Request = rh_parse_request("POST /slow HTTP/1.1\r\nHost: x\r\n\r\n", 1u32)
+        let meta1: http.RequestMeta = rh_meta(req1, conn, 1u64)
+        let admitted1: Result<(), (http.Overloaded, http.Request)> =
+            WorkerBroker.try_submit(0u64, 12u64, conn, meta1, move req1, http.CompletedBody.Empty)
+        assert admitted1 is Result.Ok(_)
+
+        scope {
+            let worker = fork {
+                let ran: bool = WorkerBroker.run_one()
+                assert ran
+            }
+            assert DrainProbe.wait_started(3_000_000_000u64)
+            // Queue a second slow request while the first is still running.
+            let req2: http.Request = rh_parse_request("POST /slow HTTP/1.1\r\nHost: x\r\n\r\n", 1u32)
+            let meta2: http.RequestMeta = rh_meta(req2, conn, 2u64)
+            let admitted2: Result<(), (http.Overloaded, http.Request)> =
+                WorkerBroker.try_submit(0u64, 12u64, conn, meta2, move req2, http.CompletedBody.Empty)
+            assert admitted2 is Result.Ok(_)
+            assert WorkerBroker.in_flight() == 2u64
+            assert RequestScopes.active_count() == 2u64
+
+            assert RuntimeDrain.begin_drain()
+            let code: u8 = RuntimeDrain.run_drain(0u64)
+            assert code == 0u8
+            let _ = std.tasks.Task.join_ok<()>(move worker)
+        }
+
+        assert DrainProbe.started() == 1u64
+        assert WorkerBroker.is_closed()
+        assert RequestScopes.active_count() == 0u64
+        assert WorkerBroker.in_flight() == 0u64
+        assert RuntimeState.is_stopped()
+        assert RuntimeState.shutdown_observed_draining()
+        assert RuntimeState.phase_log()[0] == RUNTIME_PHASE_DRAINING
+        assert RuntimeState.phase_log().len() == 5u64
+        assert DrainHookLog.drain_calls() == 1u64
+        assert DrainHookLog.force_calls() == 1u64
+        assert ListenerSet.shutdown_calls() == 1u64
+        assert ListenerSet.release_calls() == 1u64
+    }
+}
+
+test "signal watcher injects SIGTERM and SIGINT for drain and SIGHUP for reload" {
+    provide { std.sys.Signals.Test } {
+        let opened: Option<std.sys.SignalWatcher> = try {
+            Option.Some(std.sys.Signals.open([
+                std.sys.Signal.Int,
+                std.sys.Signal.Term,
+                std.sys.Signal.Hup,
+            ])?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        let watcher: std.sys.SignalWatcher = match opened {
+            .Some(w) => w,
+            .None => {
+                assert false
+                return
+            },
+        }
+        defer { watcher.close() ?? () }
+
+        std.sys.Signals.Test.inject(std.sys.Signal.Term)
+        let term: Option<std.sys.Signal> = try {
+            std.sys.Signals.wait(watcher, Option.Some(1_000_000_000u64))?
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        match term {
+            .Some(s) => match s {
+                std.sys.Signal.Term => assert signal_triggers_drain(s),
+                _ => assert false,
+            },
+            .None => assert false,
+        }
+
+        std.sys.Signals.Test.inject(std.sys.Signal.Int)
+        let interrupt: Option<std.sys.Signal> = try {
+            std.sys.Signals.wait(watcher, Option.Some(1_000_000_000u64))?
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        match interrupt {
+            .Some(s) => match s {
+                std.sys.Signal.Int => assert signal_triggers_drain(s),
+                _ => assert false,
+            },
+            .None => assert false,
+        }
+
+        std.sys.Signals.Test.inject(std.sys.Signal.Hup)
+        let hangup: Option<std.sys.Signal> = try {
+            std.sys.Signals.wait(watcher, Option.Some(1_000_000_000u64))?
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        match hangup {
+            .Some(s) => match s {
+                std.sys.Signal.Hup => assert signal_action(s) == RuntimeSignalAction.Reload,
+                _ => assert false,
+            },
+            .None => assert false,
+        }
+    }
+}

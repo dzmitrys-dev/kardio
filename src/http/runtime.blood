@@ -1026,6 +1026,189 @@ pub layer BrokerWorkerLane(shard_id: u64): http.WorkerLane needs { WorkerBroker 
 }
 
 // ---------------------------------------------------------------------------
+// Drain readiness state, signal mapping and lifecycle hooks.
+// ---------------------------------------------------------------------------
+
+pub const RUNTIME_PHASE_DRAINING: u8 = 1u8
+pub const RUNTIME_PHASE_LISTENERS_STOPPING: u8 = 2u8
+pub const RUNTIME_PHASE_SCOPES_CANCELLED: u8 = 3u8
+pub const RUNTIME_PHASE_WORKERS_STOPPED: u8 = 4u8
+pub const RUNTIME_PHASE_STOPPED: u8 = 5u8
+
+/// Action selected for an OS/runtime signal.
+@derive(Copy, Show, Eq)
+pub enum RuntimeSignalAction {
+    Drain,
+    Reload,
+    Ignore,
+}
+
+/// Maps process signals to runtime actions: SIGINT/SIGTERM drain, SIGHUP
+/// requests a listener reload, other watched signals are ignored.
+pub fn signal_action(sig: std.sys.Signal) -> RuntimeSignalAction {
+    match sig {
+        std.sys.Signal.Int => RuntimeSignalAction.Drain,
+        std.sys.Signal.Term => RuntimeSignalAction.Drain,
+        std.sys.Signal.Hup => RuntimeSignalAction.Reload,
+        std.sys.Signal.Quit => RuntimeSignalAction.Ignore,
+        std.sys.Signal.Usr1 => RuntimeSignalAction.Ignore,
+        std.sys.Signal.Usr2 => RuntimeSignalAction.Ignore,
+    }
+}
+
+/// Whether `sig` enters drain (`SIGINT`/`SIGTERM`).
+pub fn signal_triggers_drain(sig: std.sys.Signal) -> bool {
+    signal_action(sig) is RuntimeSignalAction.Drain
+}
+
+/// Monotonic drain deadline in nanoseconds (saturating).
+pub fn drain_deadline_ns(start_ns: u64, drain_ms: u64) -> u64 {
+    std.u64.saturating_add(start_ns, std.u64.saturating_mul(drain_ms, 1_000_000u64))
+}
+
+priv struct RuntimeFlags {
+    draining: bool,
+    listeners_stopping: bool,
+    listeners_observed_draining: bool,
+    scopes_cancelled: bool,
+    workers_stopped: bool,
+    stopped: bool,
+    log: Vec<u8>,
+}
+
+priv fn new_runtime_flags() -> std.sync.Mutex<RuntimeFlags> {
+    std.sync.Mutex.new(RuntimeFlags {
+        draining: false,
+        listeners_stopping: false,
+        listeners_observed_draining: false,
+        scopes_cancelled: false,
+        workers_stopped: false,
+        stopped: false,
+        log: Vec.new(),
+    })
+}
+
+priv fn runtime_flag_push(mut flags: RuntimeFlags, phase: u8) {
+    flags.log.push(phase)
+}
+
+/// Shareable runtime drain/readiness state. Readiness consumers (Health in
+/// Plan 02-12) observe `is_draining()`/`is_stopped()`; the phase log records
+/// ordered lifecycle transitions for deterministic tests.
+pub shareable service RuntimeState {
+    fn enter_draining() -> bool
+    fn set_draining(draining: bool)
+    fn is_draining() -> bool
+    fn is_stopped() -> bool
+    fn mark_listeners_stopping()
+    fn shutdown_observed_draining() -> bool
+    fn mark_scopes_cancelled()
+    fn mark_workers_stopped()
+    fn mark_stopped()
+    fn phase_log() -> Vec<u8>
+}
+
+pub layer RuntimeState.Memory: RuntimeState {
+    let state: std.sync.Mutex<RuntimeFlags> = new_runtime_flags()
+
+    fn enter_draining() -> bool {
+        state.with { mut f =>
+            if f.draining {
+                return false
+            }
+            f.draining = true
+            runtime_flag_push(mut f, RUNTIME_PHASE_DRAINING)
+            true
+        }
+    }
+
+    fn set_draining(draining: bool) {
+        if draining {
+            let _ = state.with { mut f =>
+                if f.draining {
+                    return false
+                }
+                f.draining = true
+                runtime_flag_push(mut f, RUNTIME_PHASE_DRAINING)
+                true
+            }
+        } else {
+            state.with { mut f => f.draining = false }
+        }
+    }
+
+    fn is_draining() -> bool {
+        state.with { f => f.draining }
+    }
+
+    fn is_stopped() -> bool {
+        state.with { f => f.stopped }
+    }
+
+    fn mark_listeners_stopping() {
+        state.with { mut f =>
+            if f.listeners_stopping {
+                return
+            }
+            f.listeners_stopping = true
+            f.listeners_observed_draining = f.draining
+            runtime_flag_push(mut f, RUNTIME_PHASE_LISTENERS_STOPPING)
+        }
+    }
+
+    fn shutdown_observed_draining() -> bool {
+        state.with { f => f.listeners_observed_draining }
+    }
+
+    fn mark_scopes_cancelled() {
+        state.with { mut f =>
+            if f.scopes_cancelled {
+                return
+            }
+            f.scopes_cancelled = true
+            runtime_flag_push(mut f, RUNTIME_PHASE_SCOPES_CANCELLED)
+        }
+    }
+
+    fn mark_workers_stopped() {
+        state.with { mut f =>
+            if f.workers_stopped {
+                return
+            }
+            f.workers_stopped = true
+            runtime_flag_push(mut f, RUNTIME_PHASE_WORKERS_STOPPED)
+        }
+    }
+
+    fn mark_stopped() {
+        state.with { mut f =>
+            if f.stopped {
+                return
+            }
+            f.stopped = true
+            runtime_flag_push(mut f, RUNTIME_PHASE_STOPPED)
+        }
+    }
+
+    fn phase_log() -> Vec<u8> {
+        state.with { f => f.log.clone() }
+    }
+}
+
+/// Typed lifecycle hook for realtime transports (SSE/WebSocket) and other
+/// long-lived connections. The default layer is a no-op; Plans 02-14/16
+/// provide layers that signal server-draining and force-close at the deadline.
+pub shareable service DrainHooks default DrainHooks.None {
+    fn on_drain()
+    fn on_force_close()
+}
+
+pub layer DrainHooks.None: DrainHooks {
+    fn on_drain() {}
+    fn on_force_close() {}
+}
+
+// ---------------------------------------------------------------------------
 // Server handles and startup coordination for the runtime entry.
 // ---------------------------------------------------------------------------
 
@@ -1080,12 +1263,13 @@ pub shareable service ListenerSet {
     fn all_done() -> bool
     fn count() -> u64
     fn wait_done(timeout_ns: u64) -> bool
+    fn reload_all() -> u64
     fn release_all() -> u64
     fn shutdown_calls() -> u64
     fn release_calls() -> u64
 }
 
-pub layer ListenerSet.Memory: ListenerSet needs { std.sys.Clock } {
+pub layer ListenerSet.Memory: ListenerSet needs { RuntimeState, std.sys.Clock } {
     let state: std.sync.Mutex<ListenerState> = new_listener_state()
     defer listener_state_release(move state)
 
@@ -1102,6 +1286,7 @@ pub layer ListenerSet.Memory: ListenerSet needs { std.sys.Clock } {
             }
             s.shutdown_called = true
             s.shutdown_calls += 1u64
+            RuntimeState.mark_listeners_stopping()
             let n: u64 = s.handles.len()
             for handle in s.handles {
                 handle.shutdown()
@@ -1135,6 +1320,16 @@ pub layer ListenerSet.Memory: ListenerSet needs { std.sys.Clock } {
             std.sys.Clock.sleep(std.time.Duration { ns: slice.to_i64() })
         }
         false
+    }
+
+    fn reload_all() -> u64 {
+        state.with { s =>
+            let n: u64 = s.handles.len()
+            for handle in s.handles {
+                let _ = handle.reload()
+            }
+            n
+        }
     }
 
     fn release_all() -> u64 {
@@ -1364,6 +1559,102 @@ priv fn runtime_start_server(shard_id: u64, settings: ServerSettings, target: Bi
     }
 }
 
+/// Test-callable drain lifecycle exposed by the runtime. `begin_drain`
+/// flips readiness/draining before listeners stop; `run_drain` performs the
+/// ordered shutdown (readiness -> listener shutdown -> in-flight wait up to
+/// `drain_ms` -> scope cancellation at deadline -> worker close -> handle
+/// release -> stopped); repeated calls are idempotent.
+pub shareable service RuntimeDrain {
+    fn begin_drain() -> bool
+    fn run_drain(drain_ms: u64) -> u8
+    fn wait_drain_finished(timeout_ms: u64) -> bool
+    fn in_flight() -> u64
+}
+
+pub layer RuntimeDrain.Live: RuntimeDrain needs {
+    RuntimeState,
+    ListenerSet,
+    WorkerBroker,
+    RequestScopes,
+    DrainHooks,
+    std.sys.Clock,
+} {
+    fn begin_drain() -> bool {
+        if RuntimeState.is_stopped() {
+            return false
+        }
+        let first: bool = RuntimeState.enter_draining()
+        if first {
+            WorkerBroker.stop_admission()
+            DrainHooks.on_drain()
+        }
+        first
+    }
+
+    fn run_drain(drain_ms: u64) -> u8 {
+        if RuntimeState.is_stopped() {
+            return 0u8
+        }
+        let first: bool = RuntimeState.enter_draining()
+        if first {
+            WorkerBroker.stop_admission()
+            DrainHooks.on_drain()
+        }
+        let _ = ListenerSet.shutdown_all()
+        let start_ns: u64 = std.sys.Clock.now()
+        let deadline_ns: u64 = drain_deadline_ns(start_ns, drain_ms)
+        loop {
+            if WorkerBroker.in_flight() == 0u64 && ListenerSet.all_done() {
+                break
+            }
+            let now_ns: u64 = std.sys.Clock.now()
+            if now_ns >= deadline_ns {
+                break
+            }
+            let remaining_ns: u64 = deadline_ns - now_ns
+            let slice_ns: u64 = std.num.min<u64>(remaining_ns, 1_000_000u64)
+            std.sys.Clock.sleep(std.time.Duration { ns: slice_ns.to_i64() })
+        }
+        let timed_out: bool = WorkerBroker.in_flight() > 0u64 || !ListenerSet.all_done()
+        RuntimeState.mark_scopes_cancelled()
+        let _ = RequestScopes.cancel_all()
+        if timed_out {
+            DrainHooks.on_force_close()
+        }
+        WorkerBroker.close()
+        RuntimeState.mark_workers_stopped()
+        let _ = ListenerSet.wait_done(10_000_000u64)
+        let _ = ListenerSet.release_all()
+        RuntimeState.mark_stopped()
+        0u8
+    }
+
+    fn wait_drain_finished(timeout_ms: u64) -> bool {
+        if RuntimeState.is_stopped() {
+            return true
+        }
+        let start_ns: u64 = std.sys.Clock.now()
+        let deadline_ns: u64 = drain_deadline_ns(start_ns, timeout_ms)
+        loop {
+            if RuntimeState.is_stopped() {
+                return true
+            }
+            let now_ns: u64 = std.sys.Clock.now()
+            if now_ns >= deadline_ns {
+                return false
+            }
+            let remaining_ns: u64 = deadline_ns - now_ns
+            let slice_ns: u64 = std.num.min<u64>(remaining_ns, 1_000_000u64)
+            std.sys.Clock.sleep(std.time.Duration { ns: slice_ns.to_i64() })
+        }
+        true
+    }
+
+    fn in_flight() -> u64 {
+        WorkerBroker.in_flight()
+    }
+}
+
 /// Final generated-server entry: validates settings, starts one
 /// `pkg/http` reactor shard per logical core (`SO_REUSEPORT`), runs the
 /// shared bounded worker broker sized by `[server] workers`, and returns `0`
@@ -1394,7 +1685,7 @@ pub fn Http.run(settings: ServerSettings) -> u8
     let shard_count: u64 = shard_count_for(target, cores)
 
     let opened: Option<std.sys.SignalWatcher> = try {
-        Option.Some(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?)
+        Option.Some(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup])?)
     } catch {
         std.sys.IoError { .. } => Option.None,
     }
@@ -1405,6 +1696,9 @@ pub fn Http.run(settings: ServerSettings) -> u8
     defer { watcher.close() ?? () }
 
     let exit_code: u8 = provide {
+        RuntimeState.Memory,
+        DrainHooks.None,
+        RuntimeDrain.Live,
         HttpWorkerHandler,
         WorkerBroker.Live(broker_config(settings)),
         RequestScopes.Memory,
@@ -1433,38 +1727,27 @@ pub fn Http.run(settings: ServerSettings) -> u8
                 .Some(_) => stopping = true,
                 .None => (),
             }
-            while !stopping && !StartupCoord.has_run_failure() {
+            while !stopping && !StartupCoord.has_run_failure() && !RuntimeState.is_draining() {
                 let sig: Option<std.sys.Signal> = try {
                     std.sys.Signals.wait(watcher, Option.Some(200_000_000u64))?
                 } catch {
                     std.sys.IoError { .. } => Option.None,
                 }
                 match sig {
-                    .Some(s) => match s {
-                        std.sys.Signal.Int => stopping = true,
-                        std.sys.Signal.Term => stopping = true,
-                        _ => (),
+                    .Some(s) => match signal_action(s) {
+                        RuntimeSignalAction.Drain => {
+                            let _ = RuntimeDrain.begin_drain()
+                            stopping = true
+                        },
+                        RuntimeSignalAction.Reload => {
+                            let _ = ListenerSet.reload_all()
+                        },
+                        RuntimeSignalAction.Ignore => (),
                     },
                     .None => (),
                 }
             }
-
-            let _ = ListenerSet.shutdown_all()
-            let deadline: u64 = std.sys.Clock.now() + settings.drain_ms * 1_000_000u64
-            while !(ListenerSet.all_done() && WorkerBroker.in_flight() == 0u64) {
-                if std.sys.Clock.now() >= deadline {
-                    break
-                }
-                std.sys.Clock.sleep(std.time.millis(1i64))
-            }
-            let timed_out: bool = WorkerBroker.in_flight() > 0u64
-            if timed_out {
-                WorkerBroker.close()
-            } else {
-                WorkerBroker.close()
-            }
-            let _ = ListenerSet.wait_done(50_000_000u64)
-            let _ = ListenerSet.release_all()
+            let _ = RuntimeDrain.run_drain(settings.drain_ms)
 
             let shard_failure: u8 = 0u8
             for t in move shard_tasks {

@@ -95,3 +95,40 @@ test "overload response carries 503 service unavailable and retry-after" {
     assert text.contains("503 Service Unavailable")
     assert text.contains("Retry-After: 3")
 }
+
+test "runtime signal mapping treats SIGTERM and SIGINT as drain and SIGHUP as reload" {
+    assert signal_action(std.sys.Signal.Int) == RuntimeSignalAction.Drain
+    assert signal_action(std.sys.Signal.Term) == RuntimeSignalAction.Drain
+    assert signal_action(std.sys.Signal.Hup) == RuntimeSignalAction.Reload
+    assert signal_action(std.sys.Signal.Quit) == RuntimeSignalAction.Ignore
+    assert signal_action(std.sys.Signal.Usr1) == RuntimeSignalAction.Ignore
+    assert signal_action(std.sys.Signal.Usr2) == RuntimeSignalAction.Ignore
+    assert signal_triggers_drain(std.sys.Signal.Int)
+    assert signal_triggers_drain(std.sys.Signal.Term)
+    assert !signal_triggers_drain(std.sys.Signal.Hup)
+}
+
+test "drain deadline is monotonic and saturates" {
+    assert drain_deadline_ns(100u64, 0u64) == 100u64
+    assert drain_deadline_ns(100u64, 5_000u64) == 5_000_000_100u64
+    let first: u64 = drain_deadline_ns(500u64, 25u64)
+    let second: u64 = drain_deadline_ns(500u64, 50u64)
+    assert second > first
+    assert drain_deadline_ns(std.u64.MAX - 10u64, 1u64) == std.u64.MAX
+    assert drain_deadline_ns(std.u64.MAX, 5_000u64) == std.u64.MAX
+}
+
+test "runtime bind error path reports a non-zero exit code" {
+    assert startup_exit_code(ServerSettings { bind: "127.0.0.1" }) == 2u8
+    assert startup_exit_code(ServerSettings { bind: "127.0.0.1:not-a-port" }) == 2u8
+    assert startup_exit_code(ServerSettings { bind: "unix:" }) == 2u8
+    assert startup_exit_code(ServerSettings { bind: "127.0.0.1:4000" }) == 0u8
+}
+
+// Manual verification for the real socket/SO_REUSEPORT/SIGTERM smoke that is
+// intentionally not automated (02-VALIDATION.md): build a generated app,
+// start it on a temporary loopback port (or `unix:<path>`), confirm
+// GET /health/live and GET /health/ready return 200, start an in-flight
+// request, send SIGTERM, confirm /health/ready flips to 503 before listeners
+// stop, the in-flight request completes within drain_ms (or is cancelled at
+// the deadline), the process exits 0, and no orphan process/socket remains.
