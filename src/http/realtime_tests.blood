@@ -1314,3 +1314,71 @@ test "flush genuine io error closes connection" {
     assert adv.failed
     assert adv.offset == 2u64 && adv.stop
 }
+
+// --- Poller reconcile / fd reuse (WR-12, plan 02-22 Task 2) ----------------
+
+test "poll reconcile deregisters closed fd exactly once" {
+    let registered: Vec<RtRegisteredFd> = []
+    registered.push(RtRegisteredFd { fd: 7i32, want_write: false })
+    let no_targets: Vec<RtPollTarget> = []
+    let actions: Vec<RtPollAction> = rt_poll_reconcile(registered, no_targets)
+    assert actions.len() == 1u64
+    match actions[0] {
+        RtPollAction.Deregister(fd) => assert fd == 7i32,
+        _ => assert false,
+    }
+}
+
+test "poll reconcile modifies interest when want_write changes both ways" {
+    let registered: Vec<RtRegisteredFd> = []
+    registered.push(RtRegisteredFd { fd: 7i32, want_write: false })
+    let targets: Vec<RtPollTarget> = []
+    targets.push(RtPollTarget { fd: 7i32, shard_id: 0u64, conn_raw: 11u64, want_write: true })
+    let grown: Vec<RtPollAction> = rt_poll_reconcile(registered, targets)
+    assert grown.len() == 1u64
+    match grown[0] {
+        RtPollAction.Modify(t) => assert t.fd == 7i32 && t.want_write,
+        _ => assert false,
+    }
+    // Interest can shrink again, not only grow.
+    let registered_now: Vec<RtRegisteredFd> = []
+    registered_now.push(RtRegisteredFd { fd: 7i32, want_write: true })
+    let targets_now: Vec<RtPollTarget> = []
+    targets_now.push(RtPollTarget { fd: 7i32, shard_id: 0u64, conn_raw: 11u64, want_write: false })
+    let shrunk: Vec<RtPollAction> = rt_poll_reconcile(registered_now, targets_now)
+    assert shrunk.len() == 1u64
+    match shrunk[0] {
+        RtPollAction.Modify(t) => assert t.fd == 7i32 && !t.want_write,
+        _ => assert false,
+    }
+    // Unchanged interest needs no action.
+    let settled: Vec<RtRegisteredFd> = []
+    settled.push(RtRegisteredFd { fd: 7i32, want_write: false })
+    let steady: Vec<RtPollTarget> = []
+    steady.push(RtPollTarget { fd: 7i32, shard_id: 0u64, conn_raw: 11u64, want_write: false })
+    assert rt_poll_reconcile(settled, steady).len() == 0u64
+}
+
+test "poll reconcile fd reuse registers fresh after deregister" {
+    // Iteration 1: connection A on fd 7 closed; its registration must go.
+    let registered_a: Vec<RtRegisteredFd> = []
+    registered_a.push(RtRegisteredFd { fd: 7i32, want_write: true })
+    let no_targets: Vec<RtPollTarget> = []
+    let first: Vec<RtPollAction> = rt_poll_reconcile(registered_a, no_targets)
+    assert first.len() == 1u64
+    match first[0] {
+        RtPollAction.Deregister(fd) => assert fd == 7i32,
+        _ => assert false,
+    }
+    // Iteration 2: fd 7 reused by connection B — fresh Register for B only,
+    // no stale Modify/no-op carrying A's state.
+    let registered_empty: Vec<RtRegisteredFd> = []
+    let targets_b: Vec<RtPollTarget> = []
+    targets_b.push(RtPollTarget { fd: 7i32, shard_id: 1u64, conn_raw: 99u64, want_write: true })
+    let second: Vec<RtPollAction> = rt_poll_reconcile(registered_empty, targets_b)
+    assert second.len() == 1u64
+    match second[0] {
+        RtPollAction.Register(t) => assert t.fd == 7i32 && t.shard_id == 1u64 && t.conn_raw == 99u64 && t.want_write,
+        _ => assert false,
+    }
+}
