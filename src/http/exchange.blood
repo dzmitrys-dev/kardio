@@ -42,6 +42,7 @@ priv fn exchange_register_one(
     mut b: http.RouterBuilder,
     spec: RouteSpec,
     index: u64,
+    server_limits: ServerLimits,
 ) fails { http.RouteConflict } {
     let meth: http.Method = match exchange_method(spec.method) {
         .Some(m) => m,
@@ -64,11 +65,15 @@ priv fn exchange_register_one(
     }
     match spec.kind {
         RouteKind.Reply => {
-            let policy: http.RoutePolicy = http.RoutePolicy {
-                route_kind: http.RouteKind.Reply,
-                max_body: spec.limits.max_body,
-                body_plan: http.BodyPlan.Worker { max_bytes: spec.limits.max_body },
+            let effective: EffectiveRouteLimits = match merge_route_limits(server_limits, spec.limits) {
+                .Ok(v) => v,
+                .Err(err) => fail http.RouteConflict.InvalidPattern {
+                    index,
+                    path: spec.path.clone(),
+                    reason: err.message.clone(),
+                },
             }
+            let policy: http.RoutePolicy = route_policy_for(effective)
             b.add(meth, spec.pattern, spec.id.to_u32(), policy)?
         },
         RouteKind.Sse => {
@@ -83,16 +88,23 @@ priv fn exchange_register_one(
     }
 }
 
-priv fn exchange_register_routes(mut b: http.RouterBuilder) needs { Routes } fails { http.RouteConflict } {
+priv fn exchange_register_routes_with(
+    mut b: http.RouterBuilder,
+    server_limits: ServerLimits,
+) needs { Routes } fails { http.RouteConflict } {
     let specs: Vec<RouteSpec> = Routes.route_specs()
     for spec in builtin_route_specs() {
         specs.push(spec.clone())
     }
     let index: u64 = 0
     for spec in specs {
-        exchange_register_one(mut b, spec, index)?
+        exchange_register_one(mut b, spec, index, server_limits)?
         index += 1u64
     }
+}
+
+priv fn exchange_register_routes(mut b: http.RouterBuilder) needs { Routes } fails { http.RouteConflict } {
+    exchange_register_routes_with(mut b, default_server_limits())?
 }
 
 /// Dispatches matched route ids: reserved built-in health routes answer
@@ -333,6 +345,38 @@ pub layer HttpExchange.Shard(shard_id: u64): http.Exchange needs { Routes, Reque
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let _ = shard_id
         exchange_register_routes(mut b)?
+    }
+
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        let _ = shard_id
+        exchange_check_head(meta, req)
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        let _ = shard_id
+        exchange_handle_inline(meta, mut req, body)
+    }
+
+    fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
+        exchange_on_send(meta, mut head)
+        let key: RequestKey = RequestKey.for_request(shard_id, meta.conn_id, meta)
+        let _ = RequestScopes.remove(key)
+    }
+
+    fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
+        let key: RequestKey = RequestKey.for_request(shard_id, meta.conn_id, meta)
+        let _ = RequestScopes.cancel(key)
+        exchange_on_close(meta, reason)
+    }
+}
+
+/// Per-shard exchange layer carrying resolved server limits for route policy
+/// registration/body plans (runtime uses this so `[server.limits]` and
+/// `[profiles.<profile>.server.limits]` are consumed without duplicate defaults).
+pub layer HttpExchange.ShardConfigured(shard_id: u64, limits: ServerLimits): http.Exchange needs { Routes, RequestScopes, Security, Telemetry, Crypto, Health, SessionStore, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let _ = shard_id
+        exchange_register_routes_with(mut b, limits)?
     }
 
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {

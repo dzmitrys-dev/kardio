@@ -37,15 +37,9 @@ pub struct ServerSettings {
     pub max_in_flight: u64 = SERVER_DEFAULT_MAX_IN_FLIGHT,
     pub retry_after_secs: u64 = SERVER_DEFAULT_RETRY_AFTER_SECS,
     pub drain_ms: u64 = SERVER_DEFAULT_DRAIN_MS,
-    pub max_body: u64 = SERVER_DEFAULT_MAX_BODY,
-    pub max_chunked_wire: u64 = SERVER_DEFAULT_MAX_CHUNKED_WIRE,
-    pub max_head: u64 = SERVER_DEFAULT_MAX_HEAD,
-    pub max_headers: u64 = SERVER_DEFAULT_MAX_HEADERS,
-    pub idle_ms: u64 = SERVER_DEFAULT_IDLE_MS,
-    pub read_progress_ms: u64 = SERVER_DEFAULT_READ_PROGRESS_MS,
-    pub write_ms: u64 = SERVER_DEFAULT_WRITE_MS,
-    pub linger_ms: u64 = SERVER_DEFAULT_LINGER_MS,
     pub handshake_timeout_ms: u64 = SERVER_DEFAULT_HANDSHAKE_TIMEOUT_MS,
+    /// `[server.limits]` table mapped to `pkg/http` config (single default source).
+    pub limits: ServerLimits = ServerLimits {},
 }
 
 /// Parsed listen address. Non-loopback TCP addresses are accepted here;
@@ -171,38 +165,29 @@ pub fn startup_exit_code(settings: ServerSettings) -> u8 {
     if settings_error(settings) is .Some(_) { 2u8 } else { 0u8 }
 }
 
-/// Maps server settings to the `pkg/http` connection config.
+/// Maps server settings to the `pkg/http` connection config through the
+/// shared `[server.limits]` conversion (no duplicate defaults).
 pub fn http_config(settings: ServerSettings) -> http.Config {
-    http.Config {
-        max_body: settings.max_body,
-        max_chunked_wire: settings.max_chunked_wire,
-        max_head: settings.max_head,
-        max_headers: settings.max_headers,
-        idle_ms: settings.idle_ms,
-        read_progress_ms: settings.read_progress_ms,
-        write_ms: settings.write_ms,
-        linger_ms: settings.linger_ms,
-    }
+    to_http_config(settings.limits)
 }
 
 /// Maps server settings to the shared `http.OffloadGate`/`OffloadOptions`.
 pub fn offload_options(settings: ServerSettings) -> http.OffloadOptions {
-    http.OffloadOptions {
-        max_in_flight: settings.max_in_flight,
-        retry_after_secs: Option.Some(settings.retry_after_secs),
-    }
+    to_offload_options(settings)
 }
 
-/// Builds the `pkg/http` `ServerConfig` for a bound TCP shard.
+/// Builds the `pkg/http` `ServerConfig` for a bound shard.
 pub fn server_config(settings: ServerSettings, addr: u32, port: u16, reuseport: bool) -> http.ServerConfig {
+    let base: http.ServerConfig = to_server_config(settings)
     http.ServerConfig {
         addr,
         port,
         reuseport,
-        config: http_config(settings),
-        max_conns: settings.max_conns,
-        drain_ms: settings.drain_ms,
-        handshake_timeout_ms: settings.handshake_timeout_ms,
+        config: base.config,
+        max_conns: base.max_conns,
+        tick_ms: base.tick_ms,
+        drain_ms: base.drain_ms,
+        handshake_timeout_ms: base.handshake_timeout_ms,
     }
 }
 
@@ -1556,7 +1541,7 @@ priv fn runtime_start_server(shard_id: u64, settings: ServerSettings, target: Bi
     StartupCoord.report_bound()
 
     let ran: bool = provide {
-        HttpExchange.Shard(shard_id),
+        HttpExchange.ShardConfigured(shard_id, settings.limits),
         BrokerWorkerLane(shard_id),
         http.Ticker.None,
         http.SseHub.None,

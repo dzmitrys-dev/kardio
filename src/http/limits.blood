@@ -1,0 +1,684 @@
+namespace kardio
+
+/// Safe default limits matching `templates/kardio.toml` `[server.limits]`.
+/// The zero-meaning contract: `0` for any numeric limit means the cap/timeout
+/// is explicitly disabled (or passes through untouched to `pkg/http`); there
+/// are no hidden fallbacks. Templates keep positive safe defaults.
+pub const LIMITS_DEFAULT_MAX_HEAD: u64 = 8_192
+pub const LIMITS_DEFAULT_MAX_HEADERS: u64 = 32
+pub const LIMITS_DEFAULT_MAX_BODY: u64 = 1_048_576
+pub const LIMITS_DEFAULT_MAX_CHUNKED_WIRE: u64 = 16_384
+pub const LIMITS_DEFAULT_IDLE_MS: u64 = 60_000
+pub const LIMITS_DEFAULT_READ_PROGRESS_MS: u64 = 30_000
+pub const LIMITS_DEFAULT_WRITE_MS: u64 = 30_000
+pub const LIMITS_DEFAULT_LINGER_MS: u64 = 2_000
+pub const LIMITS_DEFAULT_BODY_BUFFER_BYTES: u64 = 65_536
+pub const LIMITS_DEFAULT_BODY_SPOOL_BYTES: u64 = 1_048_576
+pub const LIMITS_DEFAULT_COMPRESS_MAX_RATIO: u64 = 100
+pub const LIMITS_DEFAULT_WS_MAX_FRAME_BYTES: u64 = 1_048_576
+pub const LIMITS_DEFAULT_WS_MAX_MESSAGE_BYTES: u64 = 4_194_304
+pub const LIMITS_DEFAULT_WS_MAX_QUEUE_BYTES: u64 = 262_144
+pub const LIMITS_DEFAULT_SSE_MAX_QUEUE_BYTES: u64 = 262_144
+pub const LIMITS_DEFAULT_SSE_HEARTBEAT_MS: u64 = 15_000
+pub const LIMITS_DEFAULT_H2_MAX_STREAMS: u64 = 256
+pub const LIMITS_DEFAULT_H2_MAX_BODY: u64 = 1_048_576
+pub const LIMITS_DEFAULT_H2_MAX_BUFFERED: u64 = 8_388_608
+
+/// Fixed SSE hub caps (pending frames per connection, active topics, topics
+/// per connection). Kept positive/safe; `SseHubConfig` treats 0 as defaults.
+pub const SSE_HUB_MAX_PENDING_PER_CONN: u64 = 1_024
+pub const SSE_HUB_MAX_TOPICS: u64 = 4_096
+pub const SSE_HUB_MAX_TOPICS_PER_CONN: u64 = 64
+
+/// All 19 typing/queue/compression limits from `[server.limits]`.
+@derive(Show, Eq)
+pub struct ServerLimits {
+    pub max_head: u64 = LIMITS_DEFAULT_MAX_HEAD,
+    pub max_headers: u64 = LIMITS_DEFAULT_MAX_HEADERS,
+    pub max_body: u64 = LIMITS_DEFAULT_MAX_BODY,
+    pub max_chunked_wire: u64 = LIMITS_DEFAULT_MAX_CHUNKED_WIRE,
+    pub idle_ms: u64 = LIMITS_DEFAULT_IDLE_MS,
+    pub read_progress_ms: u64 = LIMITS_DEFAULT_READ_PROGRESS_MS,
+    pub write_ms: u64 = LIMITS_DEFAULT_WRITE_MS,
+    pub linger_ms: u64 = LIMITS_DEFAULT_LINGER_MS,
+    pub body_buffer_bytes: u64 = LIMITS_DEFAULT_BODY_BUFFER_BYTES,
+    pub body_spool_bytes: u64 = LIMITS_DEFAULT_BODY_SPOOL_BYTES,
+    pub compress_max_ratio: u64 = LIMITS_DEFAULT_COMPRESS_MAX_RATIO,
+    pub ws_max_frame_bytes: u64 = LIMITS_DEFAULT_WS_MAX_FRAME_BYTES,
+    pub ws_max_message_bytes: u64 = LIMITS_DEFAULT_WS_MAX_MESSAGE_BYTES,
+    pub ws_max_queue_bytes: u64 = LIMITS_DEFAULT_WS_MAX_QUEUE_BYTES,
+    pub sse_max_queue_bytes: u64 = LIMITS_DEFAULT_SSE_MAX_QUEUE_BYTES,
+    pub sse_heartbeat_ms: u64 = LIMITS_DEFAULT_SSE_HEARTBEAT_MS,
+    pub h2_max_streams: u64 = LIMITS_DEFAULT_H2_MAX_STREAMS,
+    pub h2_max_body: u64 = LIMITS_DEFAULT_H2_MAX_BODY,
+    pub h2_max_buffered: u64 = LIMITS_DEFAULT_H2_MAX_BUFFERED,
+}
+
+/// Safe default limits matching the generated template.
+pub fn default_server_limits() -> ServerLimits {
+    ServerLimits {}
+}
+
+/// Names of `[server.limits]` keys set to explicit `0` (disabled/unbounded),
+/// in fixed declaration order. Plan 02-18 deploy checks consume this to flag
+/// weakened production profiles.
+pub fn zero_limit_flags(limits: ServerLimits) -> Vec<str> {
+    let out: Vec<str> = []
+    if limits.max_head == 0u64 { out.push("max_head") }
+    if limits.max_headers == 0u64 { out.push("max_headers") }
+    if limits.max_body == 0u64 { out.push("max_body") }
+    if limits.max_chunked_wire == 0u64 { out.push("max_chunked_wire") }
+    if limits.idle_ms == 0u64 { out.push("idle_ms") }
+    if limits.read_progress_ms == 0u64 { out.push("read_progress_ms") }
+    if limits.write_ms == 0u64 { out.push("write_ms") }
+    if limits.linger_ms == 0u64 { out.push("linger_ms") }
+    if limits.body_buffer_bytes == 0u64 { out.push("body_buffer_bytes") }
+    if limits.body_spool_bytes == 0u64 { out.push("body_spool_bytes") }
+    if limits.compress_max_ratio == 0u64 { out.push("compress_max_ratio") }
+    if limits.ws_max_frame_bytes == 0u64 { out.push("ws_max_frame_bytes") }
+    if limits.ws_max_message_bytes == 0u64 { out.push("ws_max_message_bytes") }
+    if limits.ws_max_queue_bytes == 0u64 { out.push("ws_max_queue_bytes") }
+    if limits.sse_max_queue_bytes == 0u64 { out.push("sse_max_queue_bytes") }
+    if limits.sse_heartbeat_ms == 0u64 { out.push("sse_heartbeat_ms") }
+    if limits.h2_max_streams == 0u64 { out.push("h2_max_streams") }
+    if limits.h2_max_body == 0u64 { out.push("h2_max_body") }
+    if limits.h2_max_buffered == 0u64 { out.push("h2_max_buffered") }
+    out
+}
+
+/// Maps `[server.limits]` onto `pkg/http` 0.0.24 `http.Config`. Every field
+/// is passed through literally (including `0`); no hidden defaults.
+pub fn to_http_config(limits: ServerLimits) -> http.Config {
+    http.Config {
+        max_body: limits.max_body,
+        max_chunked_wire: limits.max_chunked_wire,
+        max_head: limits.max_head,
+        max_headers: limits.max_headers,
+        idle_ms: limits.idle_ms,
+        read_progress_ms: limits.read_progress_ms,
+        write_ms: limits.write_ms,
+        linger_ms: limits.linger_ms,
+    }
+}
+
+/// Alias kept for the Plan 02-13 key link: `EffectiveConfig` limits feed
+/// this conversion into `pkg/http`.
+pub fn apply_server_limits(limits: ServerLimits) -> http.Config {
+    to_http_config(limits)
+}
+
+/// Maps runtime `ServerSettings` onto `http.ServerConfig` without bind
+/// address/port (`runtime.server_config` copies the address and flags in).
+pub fn to_server_config(settings: ServerSettings) -> http.ServerConfig {
+    http.ServerConfig {
+        addr: http.LOOPBACK,
+        port: 0u16,
+        reuseport: false,
+        config: to_http_config(settings.limits),
+        max_conns: settings.max_conns,
+        drain_ms: settings.drain_ms,
+        handshake_timeout_ms: settings.handshake_timeout_ms,
+    }
+}
+
+/// Maps runtime `ServerSettings` onto `http.OffloadOptions`.
+pub fn to_offload_options(settings: ServerSettings) -> http.OffloadOptions {
+    http.OffloadOptions {
+        max_in_flight: settings.max_in_flight,
+        retry_after_secs: Option.Some(settings.retry_after_secs),
+    }
+}
+
+priv fn limits_clamp_u32(n: u64) -> u32 {
+    if n > std.u32.MAX.to_u64() {
+        std.u32.MAX
+    } else {
+        n.to_u32()
+    }
+}
+
+/// Maps H2 limits onto `pkg/http` 0.0.24 `http.H2Config`.
+pub fn to_h2_config(limits: ServerLimits) -> http.H2Config {
+    http.H2Config {
+        max_streams: limits_clamp_u32(limits.h2_max_streams),
+        max_body: limits.h2_max_body,
+        max_buffered: limits.h2_max_buffered,
+    }
+}
+
+/// Maps SSE limits onto `pkg/http` 0.0.24 `http.SseConfig`. The template
+/// default `sse_heartbeat_ms` is positive; explicit `0` disables heartbeats.
+pub fn to_sse_config(limits: ServerLimits) -> http.SseConfig {
+    http.SseConfig {
+        max_queue_bytes: limits.sse_max_queue_bytes,
+        heartbeat_ms: limits.sse_heartbeat_ms,
+        write_timeout_ms: limits.write_ms,
+    }
+}
+
+/// Maps SSE/session caps onto `pkg/http` `http.SseHubConfig` (bounded hub
+/// pending/topic capacities; fixed framework caps independent of wire queue).
+pub fn to_sse_hub_config(limits: ServerLimits) -> http.SseHubConfig {
+    let _ = limits
+    http.SseHubConfig {
+        max_pending_per_conn: SSE_HUB_MAX_PENDING_PER_CONN,
+        max_topics: SSE_HUB_MAX_TOPICS,
+        max_topics_per_conn: SSE_HUB_MAX_TOPICS_PER_CONN,
+    }
+}
+
+/// WebSocket frame/message/queue limits mapped from `[server.limits]`.
+@derive(Copy, Show, Eq)
+pub struct WsLimits {
+    pub max_frame_bytes: u64,
+    pub max_message_bytes: u64,
+    pub max_queue_bytes: u64,
+}
+
+/// Maps WebSocket caps from `[server.limits]`.
+pub fn to_ws_limits(limits: ServerLimits) -> WsLimits {
+    WsLimits {
+        max_frame_bytes: limits.ws_max_frame_bytes,
+        max_message_bytes: limits.ws_max_message_bytes,
+        max_queue_bytes: limits.ws_max_queue_bytes,
+    }
+}
+
+/// Compression/inflate bounds derived from `[server.limits]`.
+/// `max_ratio` is the maximum decoded bytes per input byte (`0` disables the
+/// ratio check); `max_output_bytes` caps decoded output (`0` = unbounded).
+@derive(Copy, Show, Eq)
+pub struct CompressLimits {
+    pub max_ratio: u64,
+    pub max_output_bytes: u64,
+}
+
+/// Bounded decode/encode failure. Maps to 413/400 problem responses at the
+/// exchange boundary; never echoes raw compressed data.
+@derive(Show, Eq)
+pub enum CompressError {
+    RatioExceeded { input: u64, output: u64, max_ratio: u64 },
+    OutputTooLarge { seen: u64, max: u64 },
+    DecodeFailed { detail: str },
+    EncodeFailed { detail: str },
+}
+
+/// Derives compression bounds from server limits (`compress_max_ratio` and
+/// `max_body` as the decoded output ceiling).
+pub fn compression_limits(limits: ServerLimits) -> CompressLimits {
+    CompressLimits {
+        max_ratio: limits.compress_max_ratio,
+        max_output_bytes: limits.max_body,
+    }
+}
+
+priv fn compress_ratio_budget(input_len: u64, max_ratio: u64) -> Option<u64> {
+    if max_ratio == 0u64 {
+        return Option.None
+    }
+    if input_len == 0u64 {
+        return Option.Some(0u64)
+    }
+    if input_len > std.u64.MAX / max_ratio {
+        Option.Some(std.u64.MAX)
+    } else {
+        Option.Some(input_len * max_ratio)
+    }
+}
+
+priv fn compress_error_detail(err: http.ResponseError) -> str {
+    match err {
+        http.ResponseError.Status => "status",
+        http.ResponseError.BodyTooLarge { seen: _, max: _ } => "body too large",
+        http.ResponseError.Decode { detail } => detail.clone(),
+        http.ResponseError.Malformed { detail } => detail.clone(),
+    }
+}
+
+/// Bounded decode of an HTTP `Content-Encoding` payload (`gzip`, `deflate`,
+/// `zstd`, `identity`). Enforces both the inflate ratio (`output <= input *
+/// max_ratio` when nonzero) and the absolute output cap. Bombs and malformed
+/// streams return typed `CompressError`.
+pub fn bounded_decode_content(encoding: str, data: [u8], limits: CompressLimits) -> Vec<u8> fails { CompressError } {
+    let ratio_budget: Option<u64> = compress_ratio_budget(data.len(), limits.max_ratio)
+    let cap: u64 = match ratio_budget {
+        .Some(rb) => {
+            if limits.max_output_bytes == 0u64 {
+                rb
+            } else if rb < limits.max_output_bytes {
+                rb
+            } else {
+                limits.max_output_bytes
+            }
+        },
+        .None => if limits.max_output_bytes == 0u64 { std.u64.MAX } else { limits.max_output_bytes },
+    }
+    let decoded: Vec<u8> = try {
+        http.decode_content(encoding, data, cap)?
+    } catch {
+        http.ResponseError.BodyTooLarge { seen, max: _ } => {
+            let ratio_limited: bool = ratio_budget is .Some(rb) && (limits.max_output_bytes == 0u64 || rb <= limits.max_output_bytes)
+            if ratio_limited {
+                fail CompressError.RatioExceeded {
+                    input: data.len(),
+                    output: seen,
+                    max_ratio: limits.max_ratio,
+                }
+            }
+            fail CompressError.OutputTooLarge { seen, max: limits.max_output_bytes }
+        },
+        err => fail CompressError.DecodeFailed { detail: compress_error_detail(err) },
+    }
+    if ratio_budget is .Some(rb) && decoded.len() > rb {
+        fail CompressError.RatioExceeded {
+            input: data.len(),
+            output: decoded.len(),
+            max_ratio: limits.max_ratio,
+        }
+    }
+    if limits.max_output_bytes > 0u64 && decoded.len() > limits.max_output_bytes {
+        fail CompressError.OutputTooLarge { seen: decoded.len(), max: limits.max_output_bytes }
+    }
+    decoded
+}
+
+/// HTTP status for a compression failure: ratio/output bombs map to 413,
+/// malformed input to 400.
+pub fn compress_error_status(err: CompressError) -> u16 {
+    match err {
+        CompressError.RatioExceeded { .. } => 413u16,
+        CompressError.OutputTooLarge { .. } => 413u16,
+        CompressError.DecodeFailed { .. } => 400u16,
+        CompressError.EncodeFailed { .. } => 500u16,
+    }
+}
+
+/// Sanitized RFC 9457 outcome for a bounded compression failure.
+pub fn compress_error_response(err: CompressError) -> Response {
+    let status: u16 = compress_error_status(err)
+    if status == 413u16 {
+        Response.problem(
+            413u16,
+            "payload_too_large",
+            "Payload Too Large",
+            "compressed payload exceeds configured limits",
+        )
+    } else if status == 400u16 {
+        Response.problem(
+            400u16,
+            "invalid_content_encoding",
+            "Bad Request",
+            "malformed or unsupported compressed payload",
+        )
+    } else {
+        Response.problem(
+            500u16,
+            "internal_error",
+            "Internal Server Error",
+            "response compression failed",
+        )
+    }
+}
+
+priv fn compress_check_output(seen: u64, limits: CompressLimits) -> () fails { CompressError } {
+    if limits.max_output_bytes > 0u64 && seen > limits.max_output_bytes {
+        fail CompressError.OutputTooLarge { seen, max: limits.max_output_bytes }
+    }
+}
+
+/// Bounded gzip encode; rejects output past `max_output_bytes`.
+pub fn bounded_gzip_encode(data: [u8], limits: CompressLimits) -> Vec<u8> fails { CompressError } {
+    let out: Vec<u8> = std.compress.gzip.compress(data)
+    compress_check_output(out.len(), limits)?
+    out
+}
+
+/// Bounded zlib/deflate encode; rejects output past `max_output_bytes`.
+pub fn bounded_deflate_encode(data: [u8], limits: CompressLimits) -> Vec<u8> fails { CompressError } {
+    let out: Vec<u8> = std.compress.deflate.deflate_zlib(data)
+    compress_check_output(out.len(), limits)?
+    out
+}
+
+/// Bounded zstd encode; rejects output past `max_output_bytes`.
+pub fn bounded_zstd_encode(data: [u8], limits: CompressLimits) -> Vec<u8> fails { CompressError } {
+    let out: Vec<u8> = std.compress.zstd.compress(data)
+    compress_check_output(out.len(), limits)?
+    out
+}
+
+/// Encodes `data` with `encoding` (`gzip`/`deflate`/`zstd`) under the caps.
+pub fn bounded_encode_content(encoding: str, data: [u8], limits: CompressLimits) -> Vec<u8> fails { CompressError } {
+    if encoding == "gzip" {
+        return bounded_gzip_encode(data, limits)?
+    }
+    if encoding == "deflate" {
+        return bounded_deflate_encode(data, limits)?
+    }
+    if encoding == "zstd" {
+        return bounded_zstd_encode(data, limits)?
+    }
+    fail CompressError.EncodeFailed { detail: "unsupported response encoding" }
+}
+
+/// Minimum body size considered for dynamic response compression.
+pub const COMPRESS_MIN_BYTES: u64 = 1_024
+
+/// Whether `content_type` is a compressible text/structured type.
+pub fn compressible_content_type(content_type: str) -> bool {
+    let ct: str = std.text.ascii_lower_str(content_type.trim())
+    if ct.starts_with("text/") {
+        return true
+    }
+    ct == "application/json"
+        || ct.starts_with("application/json;")
+        || ct == "application/javascript"
+        || ct == "application/xml"
+        || ct == "image/svg+xml"
+        || ct.starts_with("application/problem+json")
+}
+
+priv fn accept_encoding_q(token: str) -> Option<(str, u64)> {
+    let text: str = token.trim()
+    if text.len() == 0u64 {
+        return .None
+    }
+    let parts: Vec<str> = text.split(";")
+    let coding: str = std.text.ascii_lower_str((parts.get_cloned(0u64) ?? "").trim())
+    if coding.len() == 0u64 {
+        return .None
+    }
+    let q_milli: u64 = 1_000u64
+    let i: u64 = 1u64
+    while i < parts.len() {
+        let param: str = parts.get_cloned(i) ?? ""
+        let trimmed: str = param.trim().clone()
+        if trimmed.starts_with("q=") || trimmed.starts_with("Q=") {
+            let raw: str = trimmed[2..].trim().clone()
+            let parsed: f64 = try {
+                std.num.parse_f64(raw)?
+            } catch {
+                std.Malformed { .. } => -1.0,
+            }
+            if parsed < 0.0 || parsed > 1.0 {
+                return .None
+            }
+            let scaled: f64 = parsed * 1000.0
+            q_milli = scaled.to_i64().to_u64()
+        }
+        i += 1u64
+    }
+    .Some((coding, q_milli))
+}
+
+priv fn accept_encoding_rank(accept_encoding: str, coding: str) -> Option<u64> {
+    let best: Option<u64> = .None
+    let wildcard: Option<u64> = .None
+    for part in accept_encoding.split(",") {
+        match accept_encoding_q(part) {
+            .Some(pair) => {
+                let name: str = pair.0
+                let q: u64 = pair.1
+                if name == coding {
+                    match best {
+                        .Some(prev) => if q > prev { best = .Some(q) },
+                        .None => best = .Some(q),
+                    }
+                } else if name == "*" {
+                    match wildcard {
+                        .Some(prev) => if q > prev { best = .Some(q) },
+                        .None => wildcard = .Some(q),
+                    }
+                }
+            },
+            .None => (),
+        }
+    }
+    match best {
+        .Some(q) => .Some(q),
+        .None => wildcard,
+    }
+}
+
+/// Deterministic response compression negotiation: chooses the first accepted
+/// coding in `zstd` > `gzip` > `deflate` order with `q > 0`. Only compressible
+/// content types and bodies of at least `COMPRESS_MIN_BYTES` qualify; returns
+/// `None` for identity. Callers must emit `Vary: Accept-Encoding` when the
+/// decision depends on `Accept-Encoding`.
+pub fn negotiate_compression(
+    accept_encoding: str,
+    content_type: str,
+    body_len: u64,
+    limits: CompressLimits,
+) -> Option<str> {
+    if body_len < COMPRESS_MIN_BYTES || !compressible_content_type(content_type) {
+        return .None
+    }
+    if limits.max_ratio == 0u64 {
+        return .None
+    }
+    let order: Vec<str> = ["zstd", "gzip", "deflate"]
+    for coding in order {
+        match accept_encoding_rank(accept_encoding, coding) {
+            .Some(q) => if q > 0u64 { return .Some(coding.clone()) },
+            .None => (),
+        }
+    }
+    .None
+}
+
+/// Slow-client protection timeouts derived from `[server.limits]`.
+/// Conservative defaults (template): idle 60s, read-progress 30s, write 30s,
+/// linger 2s; explicit `0` disables the corresponding timeout.
+@derive(Copy, Show, Eq)
+pub struct SlowClientConfig {
+    pub idle_ms: u64,
+    pub read_progress_ms: u64,
+    pub write_ms: u64,
+    pub linger_ms: u64,
+}
+
+/// Maps slow-client protection timeouts from `[server.limits]`.
+pub fn slow_client_config(limits: ServerLimits) -> SlowClientConfig {
+    SlowClientConfig {
+        idle_ms: limits.idle_ms,
+        read_progress_ms: limits.read_progress_ms,
+        write_ms: limits.write_ms,
+        linger_ms: limits.linger_ms,
+    }
+}
+
+/// Validation error for route/group limit merge or body-plan selection.
+@derive(Show, Eq)
+pub struct LimitError {
+    pub field: str,
+    pub message: str,
+}
+
+/// Per-route effective limits: server limits with `routes.blood` `RouteLimits`
+/// overrides applied (route/group precedence was resolved at parse time,
+/// outer→inner then targeted route). `body_plan` is `None` when the route did
+/// not name an explicit plan.
+@derive(Show, Eq)
+pub struct EffectiveRouteLimits {
+    pub max_body: u64,
+    pub max_chunked_wire: u64,
+    pub body_buffer_bytes: u64,
+    pub body_spool_bytes: u64,
+    pub body_plan: Option<str>,
+    pub read_progress_ms: u64,
+    pub write_ms: u64,
+}
+
+/// Whether `name` is one of the four supported body plan names.
+pub fn validate_body_plan_name(name: str) -> bool {
+    name == "buffer" || name == "spool" || name == "pipe" || name == "worker"
+}
+
+/// Merges effective server limits with one route's resolved overrides
+/// (precedence: framework defaults < base `[server.limits]` < selected profile
+/// < group outer→inner < targeted route). Validates the `body_plan` name.
+pub fn merge_route_limits(server: ServerLimits, route: RouteLimits) -> Result<EffectiveRouteLimits, LimitError> {
+    let max_body: u64 = match route.max_body {
+        .Some(v) => v,
+        .None => server.max_body,
+    }
+    let max_chunked_wire: u64 = match route.max_chunked_wire {
+        .Some(v) => v,
+        .None => server.max_chunked_wire,
+    }
+    let body_buffer_bytes: u64 = match route.body_buffer_bytes {
+        .Some(v) => v,
+        .None => server.body_buffer_bytes,
+    }
+    let body_spool_bytes: u64 = match route.body_spool_bytes {
+        .Some(v) => v,
+        .None => server.body_spool_bytes,
+    }
+    let read_progress_ms: u64 = match route.read_progress_ms {
+        .Some(v) => v,
+        .None => server.read_progress_ms,
+    }
+    let write_ms: u64 = match route.write_ms {
+        .Some(v) => v,
+        .None => server.write_ms,
+    }
+    let body_plan: Option<str> = match route.body_plan.clone() {
+        .Some(v) => {
+            if !validate_body_plan_name(v) {
+                return Result.Err(LimitError {
+                    field: "body_plan",
+                    message: "unknown body_plan; expected buffer, spool, pipe or worker",
+                })
+            }
+            .Some(v)
+        },
+        .None => .None,
+    }
+    Result.Ok(EffectiveRouteLimits {
+        max_body,
+        max_chunked_wire,
+        body_buffer_bytes,
+        body_spool_bytes,
+        body_plan,
+        read_progress_ms,
+        write_ms,
+    })
+}
+
+/// Selected body plan: `kind` is `buffer`/`spool`/`pipe`/`worker`; `max_bytes`
+/// is the plan's byte ceiling (`0` means unbounded only where documented;
+/// `spool` never allows `0`).
+@derive(Show, Eq)
+pub struct BodyPlanChoice {
+    pub kind: str,
+    pub max_bytes: u64,
+}
+
+priv fn plan_cap(max_body: u64, other: u64) -> u64 {
+    if max_body == 0u64 {
+        other
+    } else if other == 0u64 {
+        max_body
+    } else if other < max_body {
+        other
+    } else {
+        max_body
+    }
+}
+
+/// Selects the body plan from the effective route limits and a declared
+/// content length (`None` = streaming/chunked -> `pipe` when supported).
+/// Thresholds are inclusive: `size <= body_buffer_bytes` -> `buffer`;
+/// `buffer < size <= body_spool_bytes` -> `spool` (explicit positive
+/// `max_bytes`); larger up to `max_body` -> `worker`. `spool` without a
+/// positive `max_bytes` and a body over `max_body` are rejected.
+pub fn select_body_plan(limits: EffectiveRouteLimits, content_length: Option<u64>) -> Result<BodyPlanChoice, LimitError> {
+    let explicit: Option<str> = limits.body_plan.clone()
+    let forced_spool: bool = match explicit.clone() {
+        .Some(p) => p == "spool",
+        .None => false,
+    }
+    if forced_spool {
+        if limits.body_spool_bytes == 0u64 {
+            return Result.Err(LimitError {
+                field: "body_spool_bytes",
+                message: "spool body_plan requires a positive max_bytes",
+            })
+        }
+        let cap: u64 = plan_cap(limits.max_body, limits.body_spool_bytes)
+        if cap == 0u64 {
+            return Result.Err(LimitError {
+                field: "body_spool_bytes",
+                message: "spool body_plan requires a positive max_bytes",
+            })
+        }
+        return Result.Ok(BodyPlanChoice { kind: "spool", max_bytes: cap })
+    }
+    match explicit {
+        .Some(p) => {
+            if p == "buffer" {
+                return Result.Ok(BodyPlanChoice {
+                    kind: "buffer",
+                    max_bytes: plan_cap(limits.max_body, limits.body_buffer_bytes),
+                })
+            }
+            if p == "pipe" {
+                return Result.Ok(BodyPlanChoice { kind: "pipe", max_bytes: limits.max_body })
+            }
+            if p == "worker" {
+                return Result.Ok(BodyPlanChoice { kind: "worker", max_bytes: limits.max_body })
+            }
+        },
+        .None => (),
+    }
+    let size: u64 = match content_length {
+        .Some(n) => n,
+        .None => return Result.Ok(BodyPlanChoice { kind: "pipe", max_bytes: limits.max_body }),
+    }
+    if limits.max_body > 0u64 && size > limits.max_body {
+        return Result.Err(LimitError {
+            field: "max_body",
+            message: "request body exceeds max_body",
+        })
+    }
+    if limits.body_buffer_bytes > 0u64 && size <= limits.body_buffer_bytes {
+        return Result.Ok(BodyPlanChoice {
+            kind: "buffer",
+            max_bytes: plan_cap(limits.max_body, limits.body_buffer_bytes),
+        })
+    }
+    if limits.body_spool_bytes > 0u64 && size <= limits.body_spool_bytes {
+        return Result.Ok(BodyPlanChoice {
+            kind: "spool",
+            max_bytes: plan_cap(limits.max_body, limits.body_spool_bytes),
+        })
+    }
+    Result.Ok(BodyPlanChoice { kind: "worker", max_bytes: limits.max_body })
+}
+
+/// Maps effective route limits onto `http.RoutePolicy` for a Reply route.
+/// Explicit `body_plan` names select the matching `pkg/http` `BodyPlan`;
+/// default is `Worker` with the effective `max_body` cap. `0` is passed
+/// through literally.
+pub fn route_policy_for(limits: EffectiveRouteLimits) -> http.RoutePolicy {
+    let max_body: Option<u64> = Option.Some(limits.max_body)
+    let plan_name: str = match limits.body_plan.clone() {
+        .Some(p) => p,
+        .None => "worker",
+    }
+    let body_plan: http.BodyPlan = if plan_name == "buffer" {
+        http.BodyPlan.Buffer { max_bytes: max_body }
+    } else if plan_name == "spool" {
+        http.BodyPlan.Spool { max_bytes: plan_cap(limits.max_body, limits.body_spool_bytes) }
+    } else if plan_name == "pipe" {
+        http.BodyPlan.Pipe
+    } else {
+        http.BodyPlan.Worker { max_bytes: max_body }
+    }
+    http.RoutePolicy {
+        route_kind: http.RouteKind.Reply,
+        max_body,
+        body_plan,
+    }
+}

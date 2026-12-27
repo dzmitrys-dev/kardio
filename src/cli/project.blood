@@ -760,3 +760,544 @@ pub fn resolve_secret_sources(refs: Vec<SecretRef>, env_lookup: Map<str, str>, f
     }
     .Ok(out)
 }
+
+// ---------------------------------------------------------------------------
+// Effective configuration resolver (Plan 02-13, D-19/D-20/T-02-60).
+//
+// One shared rule for runtime, `kardio check` and `kardio check --deploy`:
+// effective config = base tables + selected `[profiles.<profile>]` tables
+// with nested overrides (base keys retained unless overridden, deepest wins).
+// Templates and generated apps keep base defaults; profiles may flatten server
+// keys (`[profiles.prod] bind = ...`) or nest them (`[profiles.prod.server.limits]`).
+// ---------------------------------------------------------------------------
+
+/// Effective `[server]` settings from the merged base + selected profile.
+@derive(Show, Eq)
+pub struct ServerSettingsConfig {
+    pub bind: str = "127.0.0.1:4000",
+    pub tls: str = "proxy",
+    pub runtime: str = "generated",
+    pub workers: kardio.Workers = kardio.Workers.Auto,
+    pub max_conns: u64 = 10_000,
+    pub max_in_flight: u64 = 64,
+    pub drain_ms: u64 = 5_000,
+    pub allowed_hosts: Vec<str> = [],
+    pub allowed_origins: Vec<str> = [],
+    pub trusted_proxy_cidrs: Vec<str> = [],
+    pub health_details_token: Option<str> = .None,
+}
+
+/// Effective `[channels]` settings from the merged base + selected profile.
+@derive(Show, Eq)
+pub struct ChannelsConfig {
+    pub adapter: str = "memory",
+    pub mode: str = "realtime",
+}
+
+/// Effective `[security]` settings from the merged base + selected profile.
+/// `crypto` is `"live"` (default) or `"memory"` (test only; deploy checks
+/// reject `"memory"` in production via `crypto_memory_in_prod`). `secret_refs`
+/// keeps the raw `env:VAR` / `file:/path` references for `validate_secret_refs`.
+@derive(Show, Eq)
+pub struct SecurityConfig {
+    pub cookie_secure: bool = true,
+    pub cookie_same_site: str = "lax",
+    pub csp: str = "nonce",
+    pub csrf: str = "token_origin",
+    pub csrf_allow_same_site: bool = false,
+    pub crypto: str = "live",
+    pub secret_refs: Vec<str> = [],
+    pub trust_inbound_ids: bool = false,
+    pub trace_response_header: bool = false,
+}
+
+/// Merged effective configuration for the selected profile. This is the single
+/// source consumed by runtime startup, `check --deploy` (Plan 02-18) and the
+/// pkg/http limits mapping (`limits.blood`). `zero_flags` lists `[server.limits]`
+/// keys explicitly set to `0` (disabled/unbounded) in the merged view.
+@derive(Show, Eq)
+pub struct EffectiveConfig {
+    pub app_name: str,
+    pub profile: str,
+    pub base_url: str,
+    pub server: ServerSettingsConfig,
+    pub limits: kardio.ServerLimits,
+    pub channels: ChannelsConfig,
+    pub security: SecurityConfig,
+    pub zero_flags: Vec<str>,
+}
+
+priv fn eff_invalid(message: str) -> CliError {
+    CliError {
+        kind: .Config,
+        code: CODE_CONFIG_INVALID.clone(),
+        message: message.clone(),
+        hint: "fix the invalid kardio.toml configuration value",
+    }
+}
+
+priv fn eff_get(table: Option<toml.Value>, key: str) -> Option<toml.Value> {
+    match table {
+        .Some(t) => t.get(key),
+        .None => Option.None,
+    }
+}
+
+priv fn eff_pick3(
+    first: Option<toml.Value>,
+    second: Option<toml.Value>,
+    third: Option<toml.Value>,
+    key: str,
+) -> Option<toml.Value> {
+    match eff_get(first, key) {
+        .Some(v) => Option.Some(v),
+        .None => match eff_get(second, key) {
+            .Some(v) => Option.Some(v),
+            .None => eff_get(third, key),
+        },
+    }
+}
+
+priv fn eff_pick2(first: Option<toml.Value>, second: Option<toml.Value>, key: str) -> Option<toml.Value> {
+    match eff_get(first, key) {
+        .Some(v) => Option.Some(v),
+        .None => eff_get(second, key),
+    }
+}
+
+priv fn eff_read_str(val: Option<toml.Value>, key: str, fallback: str) -> str fails { CliError } {
+    match val {
+        .None => fallback.clone(),
+        .Some(toml.Value.Str { v }) => v.clone(),
+        .Some(_) => {
+            let m = "`"
+            m.push(key)
+            m.push("` must be a string")
+            fail eff_invalid(m)
+        },
+    }
+}
+
+priv fn eff_read_bool(val: Option<toml.Value>, key: str, fallback: bool) -> bool fails { CliError } {
+    match val {
+        .None => fallback,
+        .Some(toml.Value.Bool { v }) => v,
+        .Some(_) => {
+            let m = "`"
+            m.push(key)
+            m.push("` must be a boolean")
+            fail eff_invalid(m)
+        },
+    }
+}
+
+priv fn eff_read_u64(val: Option<toml.Value>, key: str, fallback: u64) -> u64 fails { CliError } {
+    match val {
+        .None => fallback,
+        .Some(toml.Value.Int { v }) => {
+            if v < 0i64 {
+                let m = "`"
+                m.push(key)
+                m.push("` must be a non-negative integer")
+                fail eff_invalid(m)
+            }
+            v.to_u64()
+        },
+        .Some(_) => {
+            let m = "`"
+            m.push(key)
+            m.push("` must be a non-negative integer")
+            fail eff_invalid(m)
+        },
+    }
+}
+
+priv fn eff_read_str_list(val: Option<toml.Value>, key: str, fallback: Vec<str>) -> Vec<str> fails { CliError } {
+    match val {
+        .None => fallback.clone(),
+        .Some(toml.Value.Array { items }) => {
+            let out: Vec<str> = []
+            for item in items {
+                match item {
+                    toml.Value.Str { v } => out.push(v.clone()),
+                    _ => {
+                        let m = "`"
+                        m.push(key)
+                        m.push("` must be an array of strings")
+                        fail eff_invalid(m)
+                    },
+                }
+            }
+            out
+        },
+        .Some(_) => {
+            let m = "`"
+            m.push(key)
+            m.push("` must be an array of strings")
+            fail eff_invalid(m)
+        },
+    }
+}
+
+priv fn eff_read_workers(val: Option<toml.Value>) -> kardio.Workers fails { CliError } {
+    match val {
+        .None => kardio.Workers.Auto,
+        .Some(toml.Value.Str { v }) => {
+            let text: str = v.trim().clone()
+            if text == "auto" {
+                return kardio.Workers.Auto
+            }
+            let parsed: (u64, bool) = try {
+                (std.num.parse_u64(text)?, true)
+            } catch {
+                std.Malformed { .. } => (0u64, false),
+                std.Overflow { .. } => (0u64, false),
+            }
+            if !parsed.1 || parsed.0 == 0u64 || parsed.0 > kardio.SERVER_MAX_WORKERS {
+                fail eff_invalid("`workers` must be \"auto\" or a positive integer")
+            }
+            kardio.Workers.Fixed(parsed.0)
+        },
+        .Some(toml.Value.Int { v }) => {
+            if v <= 0i64 || v.to_u64() > kardio.SERVER_MAX_WORKERS {
+                fail eff_invalid("`workers` must be \"auto\" or a positive integer")
+            }
+            kardio.Workers.Fixed(v.to_u64())
+        },
+        .Some(_) => fail eff_invalid("`workers` must be \"auto\" or a positive integer"),
+    }
+}
+
+priv fn eff_read_token(val: Option<toml.Value>) -> Option<str> fails { CliError } {
+    match val {
+        .None => Option.None,
+        .Some(toml.Value.Str { v }) => {
+            if v.trim().len() == 0u64 {
+                Option.None
+            } else {
+                Option.Some(v.clone())
+            }
+        },
+        .Some(_) => fail eff_invalid("`health_details_token` must be a string"),
+    }
+}
+
+priv fn eff_limits_get(
+    prof_server_limits: Option<toml.Value>,
+    prof_root_limits: Option<toml.Value>,
+    base_limits: Option<toml.Value>,
+    key: str,
+) -> Option<toml.Value> {
+    eff_pick3(prof_server_limits, prof_root_limits, base_limits, key)
+}
+
+priv fn eff_read_limits(
+    prof_server_limits: Option<toml.Value>,
+    prof_root_limits: Option<toml.Value>,
+    base_limits: Option<toml.Value>,
+) -> kardio.ServerLimits fails { CliError } {
+    let d: kardio.ServerLimits = kardio.ServerLimits {}
+    kardio.ServerLimits {
+        max_head: eff_read_u64(eff_limits_get(prof_server_limits, prof_root_limits, base_limits, "max_head"), "max_head", d.max_head)?,
+        max_headers: eff_read_u64(eff_limits_get(prof_server_limits, prof_root_limits, base_limits, "max_headers"), "max_headers", d.max_headers)?,
+        max_body: eff_read_u64(eff_limits_get(prof_server_limits, prof_root_limits, base_limits, "max_body"), "max_body", d.max_body)?,
+        max_chunked_wire: eff_read_u64(eff_limits_get(prof_server_limits, prof_root_limits, base_limits, "max_chunked_wire"), "max_chunked_wire", d.max_chunked_wire)?,
+        idle_ms: eff_read_u64(eff_limits_get(prof_server_limits, prof_root_limits, base_limits, "idle_ms"), "idle_ms", d.idle_ms)?,
+        read_progress_ms: eff_read_u64(eff_limits_get(prof_server_limits, prof_root_limits, base_limits, "read_progress_ms"), "read_progress_ms", d.read_progress_ms)?,
+        write_ms: eff_read_u64(eff_limits_get(prof_server_limits, prof_root_limits, base_limits, "write_ms"), "write_ms", d.write_ms)?,
+        linger_ms: eff_read_u64(eff_limits_get(prof_server_limits, prof_root_limits, base_limits, "linger_ms"), "linger_ms", d.linger_ms)?,
+        body_buffer_bytes: eff_read_u64(eff_limits_get(prof_server_limits, prof_root_limits, base_limits, "body_buffer_bytes"), "body_buffer_bytes", d.body_buffer_bytes)?,
+        body_spool_bytes: eff_read_u64(eff_limits_get(prof_server_limits, prof_root_limits, base_limits, "body_spool_bytes"), "body_spool_bytes", d.body_spool_bytes)?,
+        compress_max_ratio: eff_read_u64(eff_limits_get(prof_server_limits, prof_root_limits, base_limits, "compress_max_ratio"), "compress_max_ratio", d.compress_max_ratio)?,
+        ws_max_frame_bytes: eff_read_u64(eff_limits_get(prof_server_limits, prof_root_limits, base_limits, "ws_max_frame_bytes"), "ws_max_frame_bytes", d.ws_max_frame_bytes)?,
+        ws_max_message_bytes: eff_read_u64(eff_limits_get(prof_server_limits, prof_root_limits, base_limits, "ws_max_message_bytes"), "ws_max_message_bytes", d.ws_max_message_bytes)?,
+        ws_max_queue_bytes: eff_read_u64(eff_limits_get(prof_server_limits, prof_root_limits, base_limits, "ws_max_queue_bytes"), "ws_max_queue_bytes", d.ws_max_queue_bytes)?,
+        sse_max_queue_bytes: eff_read_u64(eff_limits_get(prof_server_limits, prof_root_limits, base_limits, "sse_max_queue_bytes"), "sse_max_queue_bytes", d.sse_max_queue_bytes)?,
+        sse_heartbeat_ms: eff_read_u64(eff_limits_get(prof_server_limits, prof_root_limits, base_limits, "sse_heartbeat_ms"), "sse_heartbeat_ms", d.sse_heartbeat_ms)?,
+        h2_max_streams: eff_read_u64(eff_limits_get(prof_server_limits, prof_root_limits, base_limits, "h2_max_streams"), "h2_max_streams", d.h2_max_streams)?,
+        h2_max_body: eff_read_u64(eff_limits_get(prof_server_limits, prof_root_limits, base_limits, "h2_max_body"), "h2_max_body", d.h2_max_body)?,
+        h2_max_buffered: eff_read_u64(eff_limits_get(prof_server_limits, prof_root_limits, base_limits, "h2_max_buffered"), "h2_max_buffered", d.h2_max_buffered)?,
+    }
+}
+
+/// Resolves the effective config from an already-parsed `kardio.toml` tree.
+/// `profile_override` (for example `Some("prod")` in `check --deploy`) wins
+/// over `[app] profile`. Only the selected profile's tables are merged; other
+/// profiles (`dev`/`test`/`prod`) stay isolated.
+pub fn resolve_effective_config(parsed: toml.Value, profile_override: Option<str>) -> EffectiveConfig fails { CliError } {
+    let app_table: Option<toml.Value> = parsed.get_table("app")
+    let base_server: Option<toml.Value> = parsed.get_table("server")
+    let base_limits: Option<toml.Value> = eff_get(base_server, "limits")
+    let base_channels: Option<toml.Value> = parsed.get_table("channels")
+    let base_security: Option<toml.Value> = parsed.get_table("security")
+    let base_profile: str = eff_read_str(eff_get(app_table, "profile"), "profile", "dev")?
+    let selected_profile: str = match profile_override {
+        .Some(p) => if p.trim().len() > 0u64 { p.trim().clone() } else { base_profile.clone() },
+        .None => base_profile,
+    }
+    if selected_profile.len() == 0u64 || selected_profile.len() > 64u64 {
+        fail eff_invalid("`profile` must be a non-empty name")
+    }
+    let profile_root: Option<toml.Value> = match parsed.get_table("profiles") {
+        .Some(p) => p.get_table(selected_profile),
+        .None => Option.None,
+    }
+    let profile_server: Option<toml.Value> = eff_get(profile_root, "server")
+    let profile_server_limits: Option<toml.Value> = eff_get(profile_server, "limits")
+    let profile_root_limits: Option<toml.Value> = eff_get(profile_root, "limits")
+    let profile_channels: Option<toml.Value> = eff_get(profile_root, "channels")
+    let profile_security: Option<toml.Value> = eff_get(profile_root, "security")
+
+    let bind: str = eff_read_str(
+        eff_pick3(profile_server, profile_root, base_server, "bind"),
+        "bind",
+        "127.0.0.1:4000",
+    )?
+    let tls: str = eff_read_str(
+        eff_pick3(profile_server, profile_root, base_server, "tls"),
+        "tls",
+        "proxy",
+    )?
+    let runtime: str = eff_read_str(
+        eff_pick3(profile_server, profile_root, base_server, "runtime"),
+        "runtime",
+        "generated",
+    )?
+    if runtime != "generated" && runtime != "custom" {
+        fail eff_invalid("`runtime` must be \"generated\" or \"custom\"")
+    }
+    let workers: kardio.Workers = eff_read_workers(eff_pick3(profile_server, profile_root, base_server, "workers"))?
+    let max_conns: u64 = eff_read_u64(
+        eff_pick3(profile_server, profile_root, base_server, "max_conns"),
+        "max_conns",
+        10_000u64,
+    )?
+    if max_conns == 0u64 {
+        fail eff_invalid("`max_conns` must be positive")
+    }
+    let max_in_flight: u64 = eff_read_u64(
+        eff_pick3(profile_server, profile_root, base_server, "max_in_flight"),
+        "max_in_flight",
+        64u64,
+    )?
+    if max_in_flight == 0u64 {
+        fail eff_invalid("`max_in_flight` must be positive")
+    }
+    let drain_ms: u64 = eff_read_u64(
+        eff_pick3(profile_server, profile_root, base_server, "drain_ms"),
+        "drain_ms",
+        5_000u64,
+    )?
+    let allowed_hosts: Vec<str> = eff_read_str_list(
+        eff_pick3(profile_server, profile_root, base_server, "allowed_hosts"),
+        "allowed_hosts",
+        [],
+    )?
+    let allowed_origins: Vec<str> = eff_read_str_list(
+        eff_pick3(profile_server, profile_root, base_server, "allowed_origins"),
+        "allowed_origins",
+        [],
+    )?
+    let trusted_proxy_cidrs: Vec<str> = eff_read_str_list(
+        eff_pick3(profile_server, profile_root, base_server, "trusted_proxy_cidrs"),
+        "trusted_proxy_cidrs",
+        [],
+    )?
+    let health_details_token: Option<str> = eff_read_token(eff_pick3(profile_server, profile_root, base_server, "health_details_token"))?
+
+    let limits: kardio.ServerLimits = eff_read_limits(profile_server_limits, profile_root_limits, base_limits)?
+    let zero_flags: Vec<str> = kardio.zero_limit_flags(limits)
+
+    let channels_adapter: str = eff_read_str(
+        eff_pick2(profile_channels, base_channels, "adapter"),
+        "channels.adapter",
+        "memory",
+    )?
+    let channels_mode: str = eff_read_str(
+        eff_pick2(profile_channels, base_channels, "mode"),
+        "channels.mode",
+        "realtime",
+    )?
+    if channels_mode != "basic" && channels_mode != "realtime" {
+        fail eff_invalid("`channels.mode` must be \"basic\" or \"realtime\"")
+    }
+
+    let cookie_secure: bool = eff_read_bool(
+        eff_pick2(profile_security, base_security, "cookie_secure"),
+        "security.cookie_secure",
+        true,
+    )?
+    let cookie_same_site: str = eff_read_str(
+        eff_pick2(profile_security, base_security, "cookie_same_site"),
+        "security.cookie_same_site",
+        "lax",
+    )?
+    if cookie_same_site != "lax" && cookie_same_site != "strict" && cookie_same_site != "none" {
+        fail eff_invalid("`security.cookie_same_site` must be \"lax\", \"strict\" or \"none\"")
+    }
+    let csp: str = eff_read_str(
+        eff_pick2(profile_security, base_security, "csp"),
+        "security.csp",
+        "nonce",
+    )?
+    if csp != "nonce" && csp != "off" {
+        fail eff_invalid("`security.csp` must be \"nonce\" or \"off\"")
+    }
+    let csrf: str = eff_read_str(
+        eff_pick2(profile_security, base_security, "csrf"),
+        "security.csrf",
+        "token_origin",
+    )?
+    if csrf != "token_origin" && csrf != "off" {
+        fail eff_invalid("`security.csrf` must be \"token_origin\" or \"off\"")
+    }
+    let csrf_allow_same_site: bool = eff_read_bool(
+        eff_pick2(profile_security, base_security, "csrf_allow_same_site"),
+        "security.csrf_allow_same_site",
+        false,
+    )?
+    let crypto: str = eff_read_str(
+        eff_pick2(profile_security, base_security, "crypto"),
+        "security.crypto",
+        "live",
+    )?
+    if crypto != "live" && crypto != "memory" {
+        fail eff_invalid("`security.crypto` must be \"live\" or \"memory\"")
+    }
+    let secret_refs: Vec<str> = eff_read_str_list(
+        eff_pick2(profile_security, base_security, "secret_refs"),
+        "security.secret_refs",
+        [],
+    )?
+    let trust_inbound_ids: bool = eff_read_bool(
+        eff_pick2(profile_security, base_security, "trust_inbound_ids"),
+        "security.trust_inbound_ids",
+        false,
+    )?
+    let trace_response_header: bool = eff_read_bool(
+        eff_pick2(profile_security, base_security, "trace_response_header"),
+        "security.trace_response_header",
+        false,
+    )?
+    let base_url: str = eff_read_str(
+        eff_pick2(profile_root, app_table, "base_url"),
+        "base_url",
+        "http://127.0.0.1:4000",
+    )?
+    let app_name: str = eff_read_str(eff_get(app_table, "name"), "name", "")?
+
+    EffectiveConfig {
+        app_name,
+        profile: selected_profile,
+        base_url,
+        server: ServerSettingsConfig {
+            bind,
+            tls,
+            runtime,
+            workers,
+            max_conns,
+            max_in_flight,
+            drain_ms,
+            allowed_hosts,
+            allowed_origins,
+            trusted_proxy_cidrs,
+            health_details_token,
+        },
+        limits,
+        channels: ChannelsConfig {
+            adapter: channels_adapter,
+            mode: channels_mode,
+        },
+        security: SecurityConfig {
+            cookie_secure,
+            cookie_same_site,
+            csp,
+            csrf,
+            csrf_allow_same_site,
+            crypto,
+            secret_refs,
+            trust_inbound_ids,
+            trace_response_header,
+        },
+        zero_flags,
+    }
+}
+
+/// Parses `kardio.toml` text and resolves the effective config for the
+/// selected profile (`profile_override` wins over `[app] profile`).
+pub fn parse_effective_config(text: str, profile_override: Option<str>) -> EffectiveConfig fails { CliError } {
+    let parsed: toml.Value = try {
+        toml.parse(text)?
+    } catch {
+        toml.Error { .. } => fail eff_invalid("kardio.toml is not valid TOML"),
+    }
+    resolve_effective_config(parsed, profile_override)?
+}
+
+/// Loads `kardio.toml` under `root` and resolves the effective config for the
+/// selected profile. Missing or malformed files fail with the stable config
+/// codes (exit 2).
+pub fn load_effective_config(root: str, profile_override: Option<str>) -> EffectiveConfig needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+    let config_path: str = std.path.join(root, "kardio.toml")
+    if !std.sys.Fs.exists(config_path)? {
+        fail config_missing_error()
+    }
+    let text: str = try {
+        std.sys.Fs.read_text(config_path)?
+    } catch {
+        std.Malformed { .. } => fail eff_invalid("kardio.toml is not valid UTF-8"),
+        _ => ?,
+    }
+    parse_effective_config(text, profile_override)?
+}
+
+/// `check --deploy` helper: parse text and force the merged `prod` profile.
+pub fn parse_prod_effective_config(text: str) -> EffectiveConfig fails { CliError } {
+    parse_effective_config(text, Option.Some("prod"))?
+}
+
+/// `check --deploy` helper: load `kardio.toml` and force the merged `prod` profile.
+pub fn load_prod_effective_config(root: str) -> EffectiveConfig needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+    load_effective_config(root, Option.Some("prod"))?
+}
+
+/// Maps the effective config onto runtime `ServerSettings` (no duplicate
+/// defaults; `limits` is passed through verbatim).
+pub fn effective_server_settings(eff: EffectiveConfig) -> kardio.ServerSettings {
+    let EffectiveConfig { app_name: _, profile: _, base_url: _, server, limits, channels: _, security: _, zero_flags: _ } = eff
+    kardio.ServerSettings {
+        bind: server.bind.clone(),
+        tls: server.tls.clone(),
+        workers: server.workers,
+        max_conns: server.max_conns,
+        max_in_flight: server.max_in_flight,
+        retry_after_secs: kardio.SERVER_DEFAULT_RETRY_AFTER_SECS,
+        drain_ms: server.drain_ms,
+        handshake_timeout_ms: kardio.SERVER_DEFAULT_HANDSHAKE_TIMEOUT_MS,
+        limits,
+    }
+}
+
+/// Maps the effective config onto `kardio.SecuritySettings` (Plan 02-09/11
+/// contract) for `Security.Custom(...)`.
+pub fn effective_security_settings(eff: EffectiveConfig) -> kardio.SecuritySettings {
+    let EffectiveConfig { app_name: _, profile, base_url, server, limits: _, channels: _, security, zero_flags: _ } = eff
+    let csp_mode: kardio.CspMode = if security.csp == "off" { kardio.CspMode.Off } else { kardio.CspMode.Nonce }
+    kardio.SecuritySettings {
+        csp: csp_mode,
+        cookie_secure: security.cookie_secure,
+        cookie_same_site: security.cookie_same_site.clone(),
+        csrf: security.csrf.clone(),
+        csrf_allow_same_site: security.csrf_allow_same_site,
+        allowed_hosts: server.allowed_hosts.clone(),
+        allowed_origins: server.allowed_origins.clone(),
+        trusted_proxy_cidrs: server.trusted_proxy_cidrs.clone(),
+        base_url: base_url.clone(),
+        bind: server.bind.clone(),
+        memory_host: "localhost",
+        tls: server.tls.clone(),
+        profile: kardio.security_profile_from_name(profile),
+        trust_inbound_ids: security.trust_inbound_ids,
+        trace_response_header: security.trace_response_header,
+    }
+}

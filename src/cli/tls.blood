@@ -122,28 +122,14 @@ priv fn tl_patch_for(text: str, toml_path: str, value: str) -> Option<Patch> {
     }
 }
 
-priv fn tl_invalid(message: str) -> CliError {
-    CliError {
-        kind: .Config,
-        code: CODE_CONFIG_INVALID.clone(),
-        message: message.clone(),
-        hint: "fix the TOML syntax in kardio.toml",
-    }
-}
-
-priv fn tl_table(parsed: toml.Value, key: str) -> toml.Value {
-    match parsed.get_table(key) {
-        .Some(v) => v,
-        .None => toml.Value.Table { entries: [] },
-    }
-}
-
 /// Production TLS boundary warnings (TLS-01, D-15). The active profile
-/// comes from `[app] profile`; only `prod` warns. Effective `[server]`
-/// values are overridden by `[profiles.prod]` keys. Direct (non-proxy)
-/// TLS in prod warns with a `kardio.toml` patch; a non-loopback plaintext
-/// bind warns only when no proxy is declared (`tls != "proxy"`). Dev and
-/// test profiles never warn.
+/// comes from `[app] profile` (or the explicit config passed in); only `prod`
+/// warns. Effective `[server]` values are resolved through the shared
+/// effective-config resolver (base + `[profiles.<profile>]` nested/flat
+/// overrides), never ad-hoc profile reads. Direct (non-proxy) TLS in prod
+/// warns with a `kardio.toml` patch; a non-loopback plaintext bind warns only
+/// when no proxy is declared (`tls != "proxy"`). Dev and test profiles never
+/// warn.
 pub fn tls_warnings(root: str, config: ProjectConfig) -> Vec<Diagnostic> needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
     if config.profile != "prod" {
         return []
@@ -155,35 +141,12 @@ pub fn tls_warnings(root: str, config: ProjectConfig) -> Vec<Diagnostic> needs {
     let text = try {
         std.sys.Fs.read_text(path)?
     } catch {
-        std.Malformed { .. } => fail tl_invalid("kardio.toml is not valid UTF-8"),
+        std.Malformed { .. } => fail eff_invalid("kardio.toml is not valid UTF-8"),
         _ => ?,
     }
-    let parsed = try {
-        toml.parse(text)?
-    } catch {
-        toml.Error { .. } => fail tl_invalid("kardio.toml is not valid TOML"),
-    }
-    let server = tl_table(parsed, "server")
-    let profiles = tl_table(parsed, "profiles")
-    let prod = tl_table(profiles, "prod")
-    let effective_tls = match prod.get_str("tls") {
-        .Some(s) => s,
-        .None => {
-            match server.get_str("tls") {
-                .Some(s) => s,
-                .None => "proxy",
-            }
-        },
-    }
-    let effective_bind = match prod.get_str("bind") {
-        .Some(s) => s,
-        .None => {
-            match server.get_str("bind") {
-                .Some(s) => s,
-                .None => "127.0.0.1:4000",
-            }
-        },
-    }
+    let eff: EffectiveConfig = parse_effective_config(text, Option.Some(config.profile.clone()))?
+    let effective_tls: str = eff.server.tls.clone()
+    let effective_bind: str = eff.server.bind.clone()
     let diags: Vec<Diagnostic> = []
     if effective_tls != "proxy" {
         diags.push(tl_diag(

@@ -1,0 +1,727 @@
+namespace kardio
+
+priv fn lt_parse(text: str, profile: Option<str>) -> Result<kardio.cli.EffectiveConfig, kardio.cli.CliError> {
+    let result: Result<kardio.cli.EffectiveConfig, kardio.cli.CliError> = try {
+        Result.Ok(kardio.cli.parse_effective_config(text, profile)?)
+    } catch {
+        err => Result.Err(err)
+    }
+    result
+}
+
+priv fn lt_rejects(text: str, profile: Option<str>) -> bool {
+    match lt_parse(text, profile) {
+        .Ok(_) => false,
+        .Err(err) => err.code == kardio.cli.CODE_CONFIG_INVALID.clone(),
+    }
+}
+
+
+priv fn lt_empty_config() -> kardio.cli.EffectiveConfig {
+    kardio.cli.EffectiveConfig {
+        app_name: "",
+        profile: "",
+        base_url: "",
+        server: kardio.cli.ServerSettingsConfig {},
+        limits: ServerLimits {},
+        channels: kardio.cli.ChannelsConfig {},
+        security: kardio.cli.SecurityConfig {},
+        zero_flags: [],
+    }
+}
+
+priv fn lt_repeat(byte: u8, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < n {
+        out.push(byte)
+        i += 1u64
+    }
+    out
+}
+
+test "effective config merges base and selected profile with nested overrides" {
+    let text: str = """
+[app]
+name = "shop"
+mode = "fullstack"
+profile = "dev"
+base_url = "http://127.0.0.1:4000"
+
+[server]
+bind = "127.0.0.1:4000"
+tls = "proxy"
+workers = "auto"
+max_conns = 100
+max_in_flight = 8
+drain_ms = 1500
+allowed_hosts = ["base.example"]
+allowed_origins = ["https://base.example"]
+trusted_proxy_cidrs = ["10.0.0.0/8"]
+
+[server.limits]
+max_body = 1000
+max_headers = 8
+read_progress_ms = 4000
+
+[channels]
+adapter = "memory"
+mode = "basic"
+
+[security]
+cookie_secure = true
+csp = "nonce"
+csrf = "token_origin"
+crypto = "live"
+secret_refs = []
+
+[profiles.test]
+bind = "127.0.0.1:9999"
+
+[profiles.prod]
+bind = "0.0.0.0:8080"
+tls = "direct-dev"
+
+[profiles.prod.server.limits]
+max_body = 2048
+read_progress_ms = 5000
+
+[profiles.prod.channels]
+adapter = "postgres"
+mode = "realtime"
+
+[profiles.prod.security]
+cookie_secure = false
+csp = "off"
+crypto = "memory"
+csrf_allow_same_site = true
+secret_refs = ["env:KARDIO_SECRET_KEY"]
+"""
+    let dev: kardio.cli.EffectiveConfig = match lt_parse(text, Option.None) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; lt_empty_config() }
+    }
+    assert dev.profile == "dev"
+    assert dev.app_name == "shop"
+    assert dev.base_url == "http://127.0.0.1:4000"
+    assert dev.server.bind == "127.0.0.1:4000"
+    assert dev.server.tls == "proxy"
+    assert dev.server.runtime == "generated"
+    assert dev.server.workers == kardio.Workers.Auto
+    assert dev.server.max_conns == 100u64
+    assert dev.server.max_in_flight == 8u64
+    assert dev.server.drain_ms == 1500u64
+    assert dev.server.allowed_hosts == ["base.example"]
+    assert dev.server.allowed_origins == ["https://base.example"]
+    assert dev.server.trusted_proxy_cidrs == ["10.0.0.0/8"]
+    assert dev.limits.max_body == 1000u64
+    assert dev.limits.max_headers == 8u64
+    assert dev.limits.max_head == 8192u64
+    assert dev.limits.read_progress_ms == 4000u64
+    assert dev.limits.max_chunked_wire == 16_384u64
+    assert dev.limits.sse_heartbeat_ms == 15_000u64
+    assert dev.channels.adapter == "memory"
+    assert dev.channels.mode == "basic"
+    assert dev.security.cookie_secure
+    assert dev.security.csp == "nonce"
+    assert dev.security.csrf == "token_origin"
+    assert dev.security.crypto == "live"
+    assert dev.security.secret_refs.is_empty()
+    assert dev.zero_flags.is_empty()
+
+    // Explicit profile override wins over [app] profile; nested profile tables
+    // override base keys and leave untouched base keys intact.
+    let prod: kardio.cli.EffectiveConfig = match lt_parse(text, Option.Some("prod")) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; dev.clone() }
+    }
+    assert prod.profile == "prod"
+    assert prod.server.bind == "0.0.0.0:8080"
+    assert prod.server.tls == "direct-dev"
+    assert prod.server.max_conns == 100u64
+    assert prod.limits.max_body == 2048u64
+    assert prod.limits.max_headers == 8u64
+    assert prod.limits.read_progress_ms == 5000u64
+    assert prod.limits.max_head == 8192u64
+    assert prod.channels.adapter == "postgres"
+    assert prod.channels.mode == "realtime"
+    assert !prod.security.cookie_secure
+    assert prod.security.csp == "off"
+    assert prod.security.crypto == "memory"
+    assert prod.security.csrf_allow_same_site
+    assert prod.security.secret_refs == ["env:KARDIO_SECRET_KEY"]
+
+    // Profile isolation: test sees only its own override plus base values;
+    // prod-only nested overrides never leak into dev/test.
+    let test_cfg: kardio.cli.EffectiveConfig = match lt_parse(text, Option.Some("test")) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; dev.clone() }
+    }
+    assert test_cfg.profile == "test"
+    assert test_cfg.server.bind == "127.0.0.1:9999"
+    assert test_cfg.server.tls == "proxy"
+    assert test_cfg.limits.max_body == 1000u64
+    assert test_cfg.channels.adapter == "memory"
+    assert test_cfg.channels.mode == "basic"
+    assert test_cfg.security.crypto == "live"
+    assert test_cfg.security.secret_refs.is_empty()
+
+    // Missing keys fall back to safe positive template defaults.
+    let minimal: kardio.cli.EffectiveConfig = match lt_parse("[app]\nname = \"tiny\"\nprofile = \"dev\"\n", Option.None) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; dev.clone() }
+    }
+    assert minimal.limits.max_body == 1_048_576u64
+    assert minimal.limits.max_chunked_wire == 16_384u64
+    assert minimal.limits.read_progress_ms == 30_000u64
+    assert minimal.limits.sse_heartbeat_ms > 0u64
+    assert minimal.limits.body_buffer_bytes == 65_536u64
+    assert minimal.limits.body_spool_bytes == 1_048_576u64
+    assert minimal.security.crypto == "live"
+    assert minimal.channels.mode == "realtime"
+    assert minimal.server.bind == "127.0.0.1:4000"
+    assert minimal.zero_flags.is_empty()
+
+    // `--deploy` helper forces the merged prod profile.
+    let deploy: kardio.cli.EffectiveConfig = match lt_parse(text, Option.Some("prod")) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; prod.clone() }
+    }
+    assert deploy.profile == "prod"
+    assert deploy.limits.max_body == 2048u64
+}
+
+test "effective config validates crypto limits workers and zero semantics" {
+    assert lt_rejects("[app]\nprofile = \"dev\"\n[security]\ncrypto = \"nope\"\n", Option.None)
+    assert lt_rejects("[app]\nprofile = \"dev\"\n[security]\ncrypto = \"live\"\n", Option.None) == false
+    assert lt_rejects("[app]\nprofile = \"dev\"\n[security]\ncrypto = \"memory\"\n", Option.None) == false
+    assert lt_rejects("[app]\nprofile = \"dev\"\n[server]\nmax_conns = 0\n", Option.None)
+    assert lt_rejects("[app]\nprofile = \"dev\"\n[server]\nmax_in_flight = 0\n", Option.None)
+    assert lt_rejects("[app]\nprofile = \"dev\"\n[server]\nworkers = \"nope\"\n", Option.None)
+    assert lt_rejects("[app]\nprofile = \"dev\"\n[server]\nworkers = 0\n", Option.None)
+    assert lt_rejects("[app]\nprofile = \"dev\"\n[server]\nworkers = -2\n", Option.None)
+    assert lt_rejects("[app]\nprofile = \"dev\"\n[server]\nworkers = \"2\"\n", Option.None) == false
+    assert lt_rejects("[app]\nprofile = \"dev\"\n[channels]\nmode = \"turbo\"\n", Option.None)
+    assert lt_rejects("[app]\nprofile = \"dev\"\n[server]\nruntime = \"other\"\n", Option.None)
+    assert lt_rejects("[app]\nprofile = \"dev\"\n[security]\ncsp = \"unsafe\"\n", Option.None)
+    assert lt_rejects("[app]\nprofile = \"dev\"\n[security]\ncsrf = \"maybe\"\n", Option.None)
+    assert lt_rejects("[app]\nprofile = \"dev\"\n[security]\ncookie_same_site = \"weird\"\n", Option.None)
+    assert lt_rejects("[app]\nprofile = \"dev\"\n[server.limits]\nmax_body = -1\n", Option.None)
+    assert lt_rejects("[app]\nprofile = \"dev\"\n[server.limits]\nmax_headers = \"many\"\n", Option.None)
+    assert lt_rejects("[app]\nprofile = \"dev\"\n[server]\nallowed_hosts = [1]\n", Option.None)
+
+    // Explicit zero passes through (disabled/unbounded) and is recorded for
+    // deploy checks; defaults stay positive.
+    let zero_text: str = "[app]\nprofile = \"dev\"\n[server.limits]\nmax_body = 0\nsse_heartbeat_ms = 0\nws_max_frame_bytes = 0\n"
+    let eff: kardio.cli.EffectiveConfig = match lt_parse(zero_text, Option.None) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; lt_empty_config() }
+    }
+    assert eff.limits.max_body == 0u64
+    assert eff.limits.sse_heartbeat_ms == 0u64
+    assert eff.limits.ws_max_frame_bytes == 0u64
+    assert eff.limits.max_head == 8192u64
+    assert eff.zero_flags.contains("max_body")
+    assert eff.zero_flags.contains("sse_heartbeat_ms")
+    assert eff.zero_flags.contains("ws_max_frame_bytes")
+    assert !eff.zero_flags.contains("max_head")
+    let hc: http.Config = to_http_config(eff.limits)
+    assert hc.max_body == 0u64
+    assert zero_limit_flags(ServerLimits {}).is_empty()
+    assert zero_limit_flags(ServerLimits { idle_ms: 0u64, h2_max_streams: 0u64 }) == ["idle_ms", "h2_max_streams"]
+}
+
+test "route limits merge validates body plans and selects threshold boundaries" {
+    let server: ServerLimits = ServerLimits {
+        max_body: 4096u64,
+        body_buffer_bytes: 100u64,
+        body_spool_bytes: 500u64,
+        max_chunked_wire: 2048u64,
+        read_progress_ms: 7000u64,
+        write_ms: 8000u64,
+    }
+    let merged: EffectiveRouteLimits = match merge_route_limits(server, RouteLimits {
+        max_body: Option.Some(2048u64),
+        body_buffer_bytes: Option.Some(120u64),
+        body_spool_bytes: Option.Some(600u64),
+        body_plan: Option.None,
+        max_chunked_wire: Option.Some(1024u64),
+        read_progress_ms: Option.Some(9000u64),
+        write_ms: Option.Some(10000u64),
+    }) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; EffectiveRouteLimits { max_body: 0, max_chunked_wire: 0, body_buffer_bytes: 0, body_spool_bytes: 0, body_plan: Option.None, read_progress_ms: 0, write_ms: 0 } }
+    }
+    assert merged.max_body == 2048u64
+    assert merged.body_buffer_bytes == 120u64
+    assert merged.body_spool_bytes == 600u64
+    assert merged.max_chunked_wire == 1024u64
+    assert merged.read_progress_ms == 9000u64
+    assert merged.write_ms == 10000u64
+
+    // Inclusive thresholds: at cap accepted, one over moves to the next plan.
+    let at_buffer: BodyPlanChoice = match select_body_plan(merged, Option.Some(120u64)) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; BodyPlanChoice { kind: "", max_bytes: 0 } }
+    }
+    assert at_buffer.kind == "buffer"
+    let over_buffer: BodyPlanChoice = match select_body_plan(merged, Option.Some(121u64)) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; BodyPlanChoice { kind: "", max_bytes: 0 } }
+    }
+    assert over_buffer.kind == "spool"
+    assert over_buffer.max_bytes == 600u64
+    let at_spool: BodyPlanChoice = match select_body_plan(merged, Option.Some(600u64)) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; BodyPlanChoice { kind: "", max_bytes: 0 } }
+    }
+    assert at_spool.kind == "spool"
+    let over_spool: BodyPlanChoice = match select_body_plan(merged, Option.Some(601u64)) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; BodyPlanChoice { kind: "", max_bytes: 0 } }
+    }
+    assert over_spool.kind == "worker"
+    let at_max: BodyPlanChoice = match select_body_plan(merged, Option.Some(2048u64)) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; BodyPlanChoice { kind: "", max_bytes: 0 } }
+    }
+    assert at_max.kind == "worker"
+    let over_max_rejected: bool = match select_body_plan(merged, Option.Some(2049u64)) {
+        .Ok(_) => false,
+        .Err(err) => err.field == "max_body",
+    }
+    assert over_max_rejected
+    // Streaming/chunked (unknown length) selects Pipe; explicit plan overrides.
+    let streaming: BodyPlanChoice = match select_body_plan(merged, Option.None) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; BodyPlanChoice { kind: "", max_bytes: 0 } }
+    }
+    assert streaming.kind == "pipe"
+
+    let buffer_override: EffectiveRouteLimits = match merge_route_limits(server, RouteLimits { body_plan: Option.Some("buffer") }) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; merged.clone() }
+    }
+    let forced_buffer: BodyPlanChoice = match select_body_plan(buffer_override, Option.Some(2000u64)) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; BodyPlanChoice { kind: "", max_bytes: 0 } }
+    }
+    assert forced_buffer.kind == "buffer"
+
+    // Unknown body plan names are rejected at merge time.
+    let bad_plan: bool = match merge_route_limits(server, RouteLimits { body_plan: Option.Some("firehose") }) {
+        .Ok(_) => false,
+        .Err(err) => err.field == "body_plan",
+    }
+    assert bad_plan
+
+    // Spool without a positive max_bytes is rejected.
+    let no_spool: EffectiveRouteLimits = match merge_route_limits(ServerLimits { max_body: 4096u64, body_buffer_bytes: 100u64, body_spool_bytes: 0u64 }, RouteLimits { body_plan: Option.Some("spool") }) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; merged.clone() }
+    }
+    let spool_rejected: bool = match select_body_plan(no_spool, Option.Some(200u64)) {
+        .Ok(_) => false,
+        .Err(err) => err.field == "body_spool_bytes",
+    }
+    assert spool_rejected
+    // Auto selection skips zero spool cap and falls through to Worker.
+    let no_plan: EffectiveRouteLimits = match merge_route_limits(ServerLimits { max_body: 4096u64, body_buffer_bytes: 100u64, body_spool_bytes: 0u64 }, RouteLimits {}) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; merged.clone() }
+    }
+    let auto_no_spool: BodyPlanChoice = match select_body_plan(no_plan, Option.Some(200u64)) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; BodyPlanChoice { kind: "", max_bytes: 0 } }
+    }
+    assert auto_no_spool.kind == "worker"
+
+    // Route/group override precedence: outer < inner < targeted route.
+    let outer: kardio.cli.LimitOverrides = kardio.cli.LimitOverrides {
+        max_body: Option.Some(500u64),
+        max_chunked_wire: Option.Some(300u64),
+        body_buffer_bytes: Option.Some(50u64),
+        body_spool_bytes: Option.Some(400u64),
+        body_plan: Option.None,
+        read_progress_ms: Option.Some(1000u64),
+        write_ms: Option.Some(2000u64),
+    }
+    let inner: kardio.cli.LimitOverrides = kardio.cli.LimitOverrides {
+        max_body: Option.Some(600u64),
+        max_chunked_wire: Option.None,
+        body_buffer_bytes: Option.None,
+        body_spool_bytes: Option.None,
+        body_plan: Option.Some("spool"),
+        read_progress_ms: Option.Some(3000u64),
+        write_ms: Option.None,
+    }
+    let targeted: kardio.cli.LimitOverrides = kardio.cli.LimitOverrides {
+        max_body: Option.Some(700u64),
+        max_chunked_wire: Option.None,
+        body_buffer_bytes: Option.None,
+        body_spool_bytes: Option.None,
+        body_plan: Option.None,
+        read_progress_ms: Option.None,
+        write_ms: Option.Some(4000u64),
+    }
+    let blocks: Vec<kardio.cli.LimitBlock> = [
+        kardio.cli.LimitBlock { line: 1u64, targeted: false, target_method: "", target_path: "", scope_start: 0u64, scope_end: 0u64, scope_depth: 0u64, values: outer, issues: [] },
+        kardio.cli.LimitBlock { line: 2u64, targeted: false, target_method: "", target_path: "", scope_start: 0u64, scope_end: 10u64, scope_depth: 1u64, values: inner, issues: [] },
+        kardio.cli.LimitBlock { line: 3u64, targeted: true, target_method: "POST", target_path: "/upload", scope_start: 0u64, scope_end: 0u64, scope_depth: 0u64, values: targeted, issues: [] },
+    ]
+    let resolved: kardio.cli.LimitOverrides = kardio.cli.resolve_limits(blocks.clone(), 5u64, "POST", "/upload")
+    assert resolved.max_body == Option.Some(700u64)
+    assert resolved.max_chunked_wire == Option.Some(300u64)
+    assert resolved.body_plan == Option.Some("spool")
+    assert resolved.read_progress_ms == Option.Some(3000u64)
+    assert resolved.write_ms == Option.Some(4000u64)
+    let other_route: kardio.cli.LimitOverrides = kardio.cli.resolve_limits(blocks.clone(), 5u64, "GET", "/other")
+    assert other_route.max_body == Option.Some(600u64)
+    assert other_route.write_ms == Option.Some(2000u64)
+
+    // Mapping to pkg/http RoutePolicy preserves the selected plan and cap.
+    let policy: http.RoutePolicy = route_policy_for(merged)
+    assert policy.max_body == Option.Some(2048u64)
+    assert policy.body_plan == http.BodyPlan.Worker { max_bytes: Option.Some(2048u64) }
+    let spool_policy: http.RoutePolicy = route_policy_for(buffer_override)
+    assert spool_policy.body_plan == http.BodyPlan.Buffer { max_bytes: Option.Some(4096u64) }
+}
+
+test "server limits map to pkg http config structs and slow client settings" {
+    let l: ServerLimits = ServerLimits {
+        max_head: 123u64,
+        max_headers: 12u64,
+        max_body: 4567u64,
+        max_chunked_wire: 890u64,
+        idle_ms: 111u64,
+        read_progress_ms: 222u64,
+        write_ms: 333u64,
+        linger_ms: 444u64,
+        body_buffer_bytes: 555u64,
+        body_spool_bytes: 666u64,
+        compress_max_ratio: 77u64,
+        ws_max_frame_bytes: 888u64,
+        ws_max_message_bytes: 999u64,
+        ws_max_queue_bytes: 1010u64,
+        sse_max_queue_bytes: 1111u64,
+        sse_heartbeat_ms: 1212u64,
+        h2_max_streams: 13u64,
+        h2_max_body: 1414u64,
+        h2_max_buffered: 1515u64,
+    }
+    let hc: http.Config = to_http_config(l)
+    assert hc.max_head == 123u64
+    assert hc.max_headers == 12u64
+    assert hc.max_body == 4567u64
+    assert hc.max_chunked_wire == 890u64
+    assert hc.idle_ms == 111u64
+    assert hc.read_progress_ms == 222u64
+    assert hc.write_ms == 333u64
+    assert hc.linger_ms == 444u64
+    let applied: http.Config = apply_server_limits(l)
+    assert applied.max_body == 4567u64
+    assert applied.max_headers == 12u64
+
+    let settings: ServerSettings = ServerSettings {
+        max_conns: 909u64,
+        max_in_flight: 17u64,
+        retry_after_secs: 3u64,
+        drain_ms: 4321u64,
+        handshake_timeout_ms: 9876u64,
+        limits: l.clone(),
+    }
+    let sc: http.ServerConfig = to_server_config(settings)
+    assert sc.max_conns == 909u64
+    assert sc.drain_ms == 4321u64
+    assert sc.handshake_timeout_ms == 9876u64
+    assert sc.config.max_body == 4567u64
+    let offload: http.OffloadOptions = to_offload_options(settings)
+    assert offload.max_in_flight == 17u64
+    assert offload.retry_after_secs == Option.Some(3u64)
+
+    let h2: http.H2Config = to_h2_config(l)
+    assert h2.max_streams == 13u32
+    assert h2.max_body == 1414u64
+    assert h2.max_buffered == 1515u64
+    assert to_h2_config(ServerLimits { h2_max_streams: 5_000_000_000u64 }).max_streams == std.u32.MAX
+
+    let sse: http.SseConfig = to_sse_config(l)
+    assert sse.max_queue_bytes == 1111u64
+    assert sse.heartbeat_ms == 1212u64
+    assert sse.write_timeout_ms == 333u64
+    let default_sse: http.SseConfig = to_sse_config(default_server_limits())
+    assert default_sse.heartbeat_ms > 0u64
+    let hub: http.SseHubConfig = to_sse_hub_config(l)
+    assert hub.max_pending_per_conn == SSE_HUB_MAX_PENDING_PER_CONN
+    assert hub.max_topics == SSE_HUB_MAX_TOPICS
+    assert hub.max_topics_per_conn == SSE_HUB_MAX_TOPICS_PER_CONN
+    assert hub.max_pending_per_conn > 0u64 && hub.max_topics > 0u64 && hub.max_topics_per_conn > 0u64
+
+    let ws: WsLimits = to_ws_limits(l)
+    assert ws.max_frame_bytes == 888u64
+    assert ws.max_message_bytes == 999u64
+    assert ws.max_queue_bytes == 1010u64
+
+    let slow: SlowClientConfig = slow_client_config(l)
+    assert slow.idle_ms == 111u64
+    assert slow.read_progress_ms == 222u64
+    assert slow.write_ms == 333u64
+    assert slow.linger_ms == 444u64
+
+    let cl: CompressLimits = compression_limits(l)
+    assert cl.max_ratio == 77u64
+    assert cl.max_output_bytes == 4567u64
+    assert compression_limits(default_server_limits()).max_ratio == 100u64
+
+    // Zero passes through untouched on the wire config (never a hidden default).
+    let z: http.Config = to_http_config(ServerLimits { max_body: 0u64, idle_ms: 0u64, write_ms: 0u64 })
+    assert z.max_body == 0u64
+    assert z.idle_ms == 0u64
+    assert z.write_ms == 0u64
+}
+
+test "bounded compression decode and encode enforce ratio and size guards" {
+    let payload: Vec<u8> = lt_repeat(65u8, 4_096u64)
+    let gz: Vec<u8> = std.compress.gzip.compress(payload)
+    let clen: u64 = gz.len()
+    let outlen: u64 = payload.len()
+    assert clen > 0u64 && outlen == 4_096u64
+
+    // Round trip through bounded helpers.
+    let ok_limits: CompressLimits = CompressLimits { max_ratio: 0u64, max_output_bytes: 0u64 }
+    let decoded: Vec<u8> = bounded_decode_content("gzip", gz, ok_limits)?
+    assert decoded.len() == outlen
+    assert std.bytes.eq(decoded, payload)
+    let deflated: Vec<u8> = bounded_encode_content("deflate", payload, ok_limits)?
+    let inflated: Vec<u8> = bounded_decode_content("deflate", deflated, ok_limits)?
+    assert std.bytes.eq(inflated, payload)
+    let zstd_bytes: Vec<u8> = bounded_encode_content("zstd", payload, ok_limits)?
+    let unzstd: Vec<u8> = bounded_decode_content("zstd", zstd_bytes, ok_limits)?
+    assert std.bytes.eq(unzstd, payload)
+
+    // Ratio boundary: ceil(outlen/clen) is the smallest integer ratio that
+    // admits the payload; one less is rejected as RatioExceeded.
+    let ceil_ratio: u64 = (outlen + clen - 1u64) / clen
+    assert ceil_ratio >= 2u64
+    let at_ratio: Vec<u8> = bounded_decode_content("gzip", gz, CompressLimits { max_ratio: ceil_ratio, max_output_bytes: 0u64 })?
+    assert at_ratio.len() == outlen
+    let ratio_over: bool = try {
+        let _ = bounded_decode_content("gzip", gz, CompressLimits { max_ratio: ceil_ratio - 1u64, max_output_bytes: 0u64 })?
+        false
+    } catch {
+        CompressError.RatioExceeded { .. } => true,
+        CompressError.OutputTooLarge { .. } => false,
+        CompressError.DecodeFailed { .. } => false,
+        CompressError.EncodeFailed { .. } => false,
+    }
+    assert ratio_over
+    assert compress_error_status(CompressError.RatioExceeded { input: 1u64, output: 2u64, max_ratio: 1u64 }) == 413u16
+
+    // Absolute output cap boundary: at cap accepted, one under rejected.
+    let at_out: Vec<u8> = bounded_decode_content("gzip", gz, CompressLimits { max_ratio: 0u64, max_output_bytes: outlen })?
+    assert at_out.len() == outlen
+    let output_over: bool = try {
+        let _ = bounded_decode_content("gzip", gz, CompressLimits { max_ratio: 0u64, max_output_bytes: outlen - 1u64 })?
+        false
+    } catch {
+        CompressError.OutputTooLarge { .. } => true,
+        CompressError.RatioExceeded { .. } => false,
+        CompressError.DecodeFailed { .. } => false,
+        CompressError.EncodeFailed { .. } => false,
+    }
+    assert output_over
+
+    // Inflate bomb (highly compressible large payload) rejected.
+    let bomb_payload: Vec<u8> = lt_repeat(65u8, 200_000u64)
+    let bomb: Vec<u8> = std.compress.gzip.compress(bomb_payload)
+    let bomb_rejected: bool = try {
+        let _ = bounded_decode_content("gzip", bomb, CompressLimits { max_ratio: 0u64, max_output_bytes: 1_024u64 })?
+        false
+    } catch {
+        CompressError.OutputTooLarge { .. } => true,
+        CompressError.RatioExceeded { .. } => true,
+        CompressError.DecodeFailed { .. } => false,
+        CompressError.EncodeFailed { .. } => false,
+    }
+    assert bomb_rejected
+    let malformed_rejected: bool = try {
+        let _ = bounded_decode_content("gzip", std.bytes.of_str("not gzip"), CompressLimits { max_ratio: 0u64, max_output_bytes: 1_024u64 })?
+        false
+    } catch {
+        CompressError.DecodeFailed { .. } => true,
+        CompressError.RatioExceeded { .. } => false,
+        CompressError.OutputTooLarge { .. } => false,
+        CompressError.EncodeFailed { .. } => false,
+    }
+    assert malformed_rejected
+    let encode_too_large: bool = try {
+        let _ = bounded_encode_content("gzip", payload, CompressLimits { max_ratio: 0u64, max_output_bytes: 1u64 })?
+        false
+    } catch {
+        CompressError.OutputTooLarge { .. } => true,
+        CompressError.RatioExceeded { .. } => false,
+        CompressError.DecodeFailed { .. } => false,
+        CompressError.EncodeFailed { .. } => false,
+    }
+    assert encode_too_large
+    let resp: Response = compress_error_response(CompressError.OutputTooLarge { seen: 10u64, max: 5u64 })
+    assert resp.status == 413u16
+    let bad_resp: Response = compress_error_response(CompressError.DecodeFailed { detail: "bad" })
+    assert bad_resp.status == 400u16
+
+    // Deterministic negotiation preference zstd > gzip > deflate, q=0 and
+    // identity respected, only compressible types over the threshold.
+    let limits: CompressLimits = CompressLimits { max_ratio: 100u64, max_output_bytes: 1_048_576u64 }
+    assert negotiate_compression("gzip, zstd", "application/json", 2_000u64, limits) == Option.Some("zstd")
+    assert negotiate_compression("gzip, deflate", "text/html", 2_000u64, limits) == Option.Some("gzip")
+    assert negotiate_compression("deflate", "text/plain", 2_000u64, limits) == Option.Some("deflate")
+    assert negotiate_compression("zstd;q=0, gzip", "application/json", 2_000u64, limits) == Option.Some("gzip")
+    assert negotiate_compression("gzip", "image/png", 2_000u64, limits) is Option.None
+    assert negotiate_compression("gzip", "application/json", 100u64, limits) is Option.None
+    assert negotiate_compression("identity", "application/json", 2_000u64, limits) is Option.None
+    assert negotiate_compression("*", "application/json", 2_000u64, limits) == Option.Some("zstd")
+    assert compressible_content_type("text/css") && compressible_content_type("application/json; charset=utf-8")
+    assert !compressible_content_type("image/png")
+}
+
+test "effective config helpers map runtime and security settings" {
+    let text: str = """
+[app]
+name = "shop"
+profile = "prod"
+base_url = "https://shop.example"
+
+[server]
+bind = "127.0.0.1:4100"
+tls = "proxy"
+workers = 3
+max_conns = 55
+max_in_flight = 11
+drain_ms = 2500
+allowed_hosts = ["shop.example"]
+allowed_origins = ["https://shop.example"]
+trusted_proxy_cidrs = ["127.0.0.1/32"]
+
+[server.limits]
+max_body = 2222
+
+[security]
+cookie_secure = true
+cookie_same_site = "strict"
+csp = "nonce"
+csrf = "token_origin"
+crypto = "live"
+secret_refs = ["env:KARDIO_SECRET_KEY"]
+trust_inbound_ids = true
+trace_response_header = true
+"""
+    let eff: kardio.cli.EffectiveConfig = match lt_parse(text, Option.None) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; lt_empty_config() }
+    }
+    let settings: ServerSettings = kardio.cli.effective_server_settings(eff)
+    assert settings.bind == "127.0.0.1:4100"
+    assert settings.tls == "proxy"
+    assert settings.workers == Workers.Fixed(3u64)
+    assert settings.max_conns == 55u64
+    assert settings.max_in_flight == 11u64
+    assert settings.drain_ms == 2500u64
+    assert settings.limits.max_body == 2222u64
+    let hc: http.Config = http_config(settings)
+    assert hc.max_body == 2222u64
+    assert hc.max_head == 8192u64
+
+    let sec: SecuritySettings = kardio.cli.effective_security_settings(eff)
+    assert sec.profile == SecurityProfile.Prod
+    assert sec.cookie_secure
+    assert sec.cookie_same_site == "strict"
+    assert sec.csp == CspMode.Nonce
+    assert sec.csrf == "token_origin"
+    assert sec.allowed_hosts == ["shop.example"]
+    assert sec.allowed_origins == ["https://shop.example"]
+    assert sec.trusted_proxy_cidrs == ["127.0.0.1/32"]
+    assert sec.base_url == "https://shop.example"
+    assert sec.bind == "127.0.0.1:4100"
+    assert sec.tls == "proxy"
+    assert sec.trust_inbound_ids
+    assert sec.trace_response_header
+
+    let off_text: str = "[app]\nprofile = \"prod\"\n[security]\ncsp = \"off\"\ncsrf = \"off\"\n"
+    let off_eff: kardio.cli.EffectiveConfig = match lt_parse(off_text, Option.None) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; eff.clone() }
+    }
+    let off_sec: SecuritySettings = kardio.cli.effective_security_settings(off_eff)
+    assert off_sec.csp == CspMode.Off
+    assert off_sec.csrf == "off"
+}
+
+test "tls warnings consume merged effective prod values" {
+    provide { std.sys.MemFs } {
+        let text: str = """
+[app]
+name = "myapp"
+mode = "fullstack"
+profile = "prod"
+
+[server]
+tls = "proxy"
+bind = "127.0.0.1:4000"
+
+[profiles.prod]
+tls = "direct-dev"
+bind = "0.0.0.0:4000"
+"""
+        std.sys.Fs.write("kardio.toml", std.bytes.of_str(text))?
+        let cfg: kardio.cli.ProjectConfig = kardio.cli.load_config(".")?
+        let diags: Vec<kardio.cli.Diagnostic> = kardio.cli.tls_warnings(".", cfg)?
+        assert diags.len() == 2u64
+        let has_direct: bool = false
+        let has_bind: bool = false
+        for d in diags {
+            if d.code == kardio.cli.CODE_TLS_DIRECT_IN_PROD {
+                has_direct = true
+                assert d.severity == kardio.cli.Severity.Warning
+            }
+            if d.code == kardio.cli.CODE_TLS_NONLOOPBACK_BIND {
+                has_bind = true
+            }
+        }
+        assert has_direct && has_bind
+
+        // Nested [profiles.prod.server] overrides resolve identically.
+        let nested: str = """
+[app]
+name = "myapp"
+mode = "fullstack"
+profile = "prod"
+
+[server]
+tls = "proxy"
+bind = "127.0.0.1:4000"
+
+[profiles.prod.server]
+tls = "direct-dev"
+bind = "0.0.0.0:4000"
+"""
+        std.sys.Fs.write("kardio.toml", std.bytes.of_str(nested))?
+        let cfg2: kardio.cli.ProjectConfig = kardio.cli.load_config(".")?
+        let diags2: Vec<kardio.cli.Diagnostic> = kardio.cli.tls_warnings(".", cfg2)?
+        assert diags2.len() == 2u64
+
+        // Base values win when the profile does not override them.
+        let clean: str = """
+[app]
+name = "myapp"
+mode = "fullstack"
+profile = "prod"
+
+[server]
+tls = "proxy"
+bind = "127.0.0.1:4000"
+"""
+        std.sys.Fs.write("kardio.toml", std.bytes.of_str(clean))?
+        let cfg3: kardio.cli.ProjectConfig = kardio.cli.load_config(".")?
+        assert kardio.cli.tls_warnings(".", cfg3)?.is_empty()
+    }
+}
