@@ -15,11 +15,11 @@ Requirements for initial release. Each maps to exactly one roadmap phase.
 
 The ideology in `PROJECT.md`, as testable requirements. Research: `docs/research/magic-and-performance.md`.
 
-- [ ] **DX-01**: A route, channel or stream in `app/routes.blood` names only its method, path and handler (D-34: `get "/users/:id" => get_user`, `channel "/rooms/:room_id" => room`, `stream "/orders/:id/events" => order_events`; legacy inline declarations error with a verified patch); its parameters, result, `needs` and `fails` are written once, in the handler function, and every tool reads them from there
+- [x] **DX-01**: A route, channel or stream in `app/routes.blood` names only its method, path and handler (D-34: `get "/users/:id" => get_user`, `channel "/rooms/:room_id" => room`, `stream "/orders/:id/events" => order_events`; legacy inline declarations error with a verified patch); its parameters, result, `needs` and `fails` are written once, in the handler function, and every tool reads them from there
 - [ ] **DX-02**: One `kardio.Db` call locks a row, applies a function and saves the result in one transaction
 - [ ] **DX-03**: `kardio explain <symbol>` shows the convention that applies, its source and how to override it; a default can be changed by config, by replacing one function or layer, or by ejecting one unit, without taking over the rest
 - [ ] **DX-04**: Reference tasks measure hand-written lines, files touched and repeated facts per feature; CI fails on an unapproved increase
-- [ ] **TOOL-01**: Kardio, its templates and docs target Blood 0.0.24 before Phase 3 starts (D-35)
+- [x] **TOOL-01**: Kardio, its templates and docs target Blood 0.0.24 before Phase 3 starts (D-35)
 
 ### CLI & Agent Contract
 
@@ -54,7 +54,7 @@ The ideology in `PROJECT.md`, as testable requirements. Research: `docs/research
 
 ### Docs & Contract Reconciliation (from Phase 2)
 
-- [ ] **DOCS-01**: Before later generators multiply contract drift, reconcile `docs/SPEC.md`, `docs/CLI.md`, `README.md`, `ROADMAP.md`, `.planning/*`, and `templates/*` (D-33; after TOOL-01 and before runtime API work): include the admin contract in SPEC/CLI/README/templates and root ROADMAP; define `kardio.Mail`/`kardio.MailError`; fix SPEC §4.3 `fails`; define `kardio sync` browser-client scope/paths (`app/assets/kardio-client.js`, Phase 9); add `[app] base_url`, `[admin]`, capability keys, consistent profile keys, and production `channels.adapter = "postgres"`; name the TLS override flag (`--allow-direct-tls`) and unify WASM flag naming (`--target wasm32`); make `kardio check` scope-aware; link the research report from affected docs; keep `templates/SKILLS.md` library-served auth + `--eject <screen>` wording
+- [x] **DOCS-01**: Before later generators multiply contract drift, reconcile `docs/SPEC.md`, `docs/CLI.md`, `README.md`, `ROADMAP.md`, `.planning/*`, and `templates/*` (D-33; after TOOL-01 and before runtime API work): include the admin contract in SPEC/CLI/README/templates and root ROADMAP; define `kardio.Mail`/`kardio.MailError`; fix SPEC §4.3 `fails`; define `kardio sync` browser-client scope/paths (`app/assets/kardio-client.js`, Phase 9); add `[app] base_url`, `[admin]`, capability keys, consistent profile keys, and production `channels.adapter = "postgres"`; name the TLS override flag (`--allow-direct-tls`) and unify WASM flag naming (`--target wasm32`); make `kardio check` scope-aware; link the research report from affected docs; keep `templates/SKILLS.md` library-served auth + `--eject <screen>` wording
 
 ### App Modes
 
@@ -73,13 +73,13 @@ The ideology in `PROJECT.md`, as testable requirements. Research: `docs/research
 
 ### HTTP & Routing
 
-- [ ] **HTTP-01**: `kardio.Http` is the default server layer over Blood's `pkg/http`, binding `127.0.0.1` or a Unix socket by default; `kardio.Http.Memory` exercises the same routes in memory with no Docker, ports, or network
+- [x] **HTTP-01**: `kardio.Http` is the default server layer over Blood's `pkg/http`, binding `127.0.0.1` or a Unix socket by default; `kardio.Http.Memory` exercises the same routes in memory with no Docker, ports, or network
 - [x] **HTTP-02**: `app/routes.blood` is the only route table for HTTP routes, middleware, and channels; `kardio check` rejects duplicate routes, unreferenced actions, handlers without routes, and routes pointing at undeclared actions
 - [x] **HTTP-03**: `kardio check` lowers the route table into plain compile-time dispatch tables with no runtime route parser; headers, path params, and body slices reach handlers as borrowed `view str` / `view [u8]` without extra allocation
 - [x] **HTTP-04**: Handlers accept typed request bodies via `kardio.Json<T>` and return 201 responses via `kardio.Created<T>`; decode failures go through the validation boundary returning `kardio.ValidationError` instead of trapping
 - [x] **HTTP-05**: Middleware is declared in `app/routes.blood` around route groups and applies to the group's routes, never ad hoc inside handlers
 - [x] **HTTP-06**: HTTP requests execute in structured scopes; dropping the client connection cancels the request scope and its child tasks, including in-flight `needs` calls
-- [ ] **HTTP-07**: The default `kardio.Http` runtime runs one process with sharded non-blocking `pkg/http` reactors (SO_REUSEPORT) and a bounded `std.tasks.PoolTasks` worker pool configured by `[server] workers` (`auto` = logical cores), `max_conns`, `max_in_flight`, and `drain_ms`; the generated app starts it with no user bootstrap code, handlers stay synchronous `needs`/`fails` functions in request scopes, overload returns `503` with `Retry-After`, SIGTERM/SIGINT drains in-flight work within `drain_ms`, and the same routes run in memory through `kardio.Http.Memory`
+- [x] **HTTP-07**: The default `kardio.Http` runtime runs one process with sharded non-blocking `pkg/http` reactors (SO_REUSEPORT) and a bounded `std.tasks.PoolTasks` worker pool configured by `[server] workers` (`auto` = logical cores), `max_conns`, `max_in_flight`, and `drain_ms`; the generated app starts it with no user bootstrap code, handlers stay synchronous `needs`/`fails` functions in request scopes, overload returns `503` with `Retry-After`, SIGTERM/SIGINT drains in-flight work within `drain_ms`, and the same routes run in memory through `kardio.Http.Memory`
 - [x] **HTTP-08**: Every service reachable from a handler executed on a worker thread is a `shareable service` with thread-safe state; `kardio.Db`, `kardio.Queue`, and `kardio.Hub` (including `Db.Memory`, `Queue.Inline`, `Hub.Memory`) are shareable by contract, `kardio check` rejects non-shareable worker-reachable effects, and non-shareable `std.sys.Env`/`sql.Db` are not exposed in handler `needs` (environment is read at startup into layer state; SQL layers own shareable pool wrappers)
 - [x] **HTTP-09**: Sessions, flash, and CSRF are explicit request primitives (no ambient globals): server/cookie session stores with rotation on login/privilege change, revocation/sign-out-everywhere, secure cookie flags (`HttpOnly`, `Secure`, `SameSite`), and CSRF verification by token plus `Origin`/`Sec-Fetch-Site` checks; tests use fixed clock/layers
 - [x] **HTTP-10**: HTTP robustness defaults protect every app out of the box: max header/request-line sizes, body caps with Buffer/Spool/Pipe/Worker plans and temp-file cleanup, idle/write timeouts, compression and inflate-ratio limits, HTTP/2 stream caps, WebSocket frame/message limits, and slow-client protection
@@ -90,7 +90,7 @@ The ideology in `PROJECT.md`, as testable requirements. Research: `docs/research
 
 ### Realtime Channels
 
-- [ ] **RT-01**: WebSocket channels are declared in `app/routes.blood` with per-connection state and explicit `needs`/`fails` contracts; `kardio check` rejects a channel whose state machine has no model spec when `channels` is marked `realtime`
+- [x] **RT-01**: WebSocket channels are declared in `app/routes.blood` with per-connection state and explicit `needs`/`fails` contracts; `kardio check` rejects a channel whose state machine has no model spec when `channels` is marked `realtime`
 - [x] **RT-02**: Channel connections use structured request/connection scopes so disconnects cancel in-flight channel work and propagate cancellation to `needs` calls
 - [x] **RT-03**: SSE is a first-class typed route kind in `app/routes.blood` over `pkg/http` SSE (`Outcome.Sse`, `SseWriter`, `SseHub`) with `kardio.Hub` fan-out, heartbeats, message-size limits, bounded per-connection queues, and slow-consumer disconnects; WebSocket upgrades use the `DetachedConn` connection scope, and idle SSE/WebSocket connections do not hold request workers while waiting on sockets
 
@@ -362,27 +362,27 @@ Which phases cover which requirements. Updated during roadmap creation.
 | CLI-09 | Phase 1 | Complete |
 | CLI-10 | Phase 7 | Pending |
 | CLI-11 | Phase 12 | Pending |
-| DOCS-01 | Phase 2 | Pending |
+| DOCS-01 | Phase 2 | Complete |
 | MODE-01 | Phase 1 | Complete |
 | MODE-02 | Phase 1 | Complete |
 | MODE-03 | Phase 1 | Complete |
 | EFFECT-01 | Phase 1 | Complete |
 | TLS-01 | Phase 1 | Complete |
 | TEST-01 | Phase 1 | Complete |
-| HTTP-01 | Phase 2 | Pending |
+| HTTP-01 | Phase 2 | Complete |
 | HTTP-02 | Phase 2 | Complete |
 | HTTP-03 | Phase 2 | Complete |
 | HTTP-04 | Phase 2 | Complete |
 | HTTP-05 | Phase 2 | Complete |
 | HTTP-06 | Phase 2 | Complete |
-| HTTP-07 | Phase 2 | Pending |
+| HTTP-07 | Phase 2 | Complete |
 | HTTP-08 | Phase 2 | Complete |
 | HTTP-09 | Phase 2 | Complete |
 | HTTP-10 | Phase 2 | Complete |
 | HTTP-11 | Phase 2 | Complete |
 | HTTP-12 | Phase 2 | Complete |
 | HTTP-13 | Phase 2 | Complete |
-| RT-01 | Phase 2 | Pending |
+| RT-01 | Phase 2 | Complete |
 | RT-02 | Phase 2 | Complete |
 | RT-03 | Phase 2 | Complete |
 | HUB-01 | Phase 9 | Pending |
@@ -492,11 +492,11 @@ Which phases cover which requirements. Updated during roadmap creation.
 | HARD-04 | Phase 12 | Pending |
 | API-01 | Phase 12 | Pending |
 | API-02 | Phase 12 | Pending |
-| DX-01 | Phase 2 | Pending |
+| DX-01 | Phase 2 | Complete |
 | DX-02 | Phase 3 | Pending |
 | DX-03 | Phase 5 | Pending |
 | DX-04 | Phase 12 | Pending |
-| TOOL-01 | Phase 2 | Pending |
+| TOOL-01 | Phase 2 | Complete |
 | DB-06 | Phase 3 | Pending |
 | HTTP-14 | Phase 5.2 | Pending |
 | CONF-01 | Phase 5.2 | Pending |

@@ -3,17 +3,17 @@ gsd_state_version: "1.0"
 milestone: v0.4.1
 current_phase: 02
 current_phase_name: HTTP, Routing, and Channels
-status: executing
-stopped_at: Phase 3 context gathered
-last_updated: "2026-12-27T14:53:00.982Z"
+status: verifying
+stopped_at: Completed 02-20-PLAN.md
+last_updated: "2026-12-27T15:11:31.992Z"
 last_activity: 2026-12-27
 last_activity_desc: Phase 02 execution started
-state_head: 9ff1261d77effc05299ddaf36abdc8eaa2330b1f
+state_head: 4d62c657e039130a3bf0b825aa741da915da5cc1
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 27
-  completed_plans: 26
+  completed_plans: 27
 ---
 
 # Project State
@@ -29,7 +29,7 @@ See: .planning/PROJECT.md (updated 2026-12-26)
 
 Phase: 02 (HTTP, Routing, and Channels) — EXECUTING
 Plan: 20 of 20
-Status: Ready to execute
+Status: Phase complete — ready for verification
 Last activity: 2026-12-27 — Phase 02 execution started
 
 Progress: [█░░░░░░░░░] 6%
@@ -76,6 +76,7 @@ Progress: [█░░░░░░░░░] 6%
 | Phase 02 P17 | 19min | 3 tasks | 16 files |
 | Phase 02 P18 | 32 min | 3 tasks | 17 files |
 | Phase 02 P19 | 41 min | 3 tasks | 30 files |
+| Phase 02 P20 | 45 min | 3 tasks | 73 files |
 
 ## Accumulated Context
 
@@ -154,6 +155,10 @@ Recent decisions affecting current work:
 - [Phase 02]: Plan 02-19: [server] runtime generated|custom parsing/checks with kardio::startup::invalid_contract/invalid_entry; startup contract_version stale literal gets verified patch; managed generated refresh covers server/http_helpers, deleted tracked files regenerate and hand-edited files refuse with generated::user_edited
 - [Phase 02]: Plan 02-19: deprecation registry stores deprecated_since/deprecated_on/remove_not_before/removed_in; deprecated config/symbol usage warns exit 0, removed/past-removal errors exit 1 with hint+verified patch; stale generated markers warn without overwrite, template_version=0 errors with marker patch; unknown config keys stay accepted
 - [Phase 02]: Plan 02-19: generated Http.Memory helpers (<verb>_<handler>, HelperResponse, helper_decode/text, query/header/cookie encoding, call/call_with) lowered from handler contracts; lowering fixes dispatch_advance SessionStore needs and exhaustive fails catch arms (no unreachable fallback)
+- [Phase 02]: Workspace fixture uses root workspace.blood + v0.0.24 package.lock; temp-copy materializer copies real kardio package/fixture app with no symlinks
+- [Phase 02]: Scaffolds include JSON create example (kardio.Json/Created 201, ValidationError 422) in both fullstack and API modes; 25/22 files
+- [Phase 02]: Phase 2 acceptance gate enforces routes/map/deploy/template/schema checks and 22 requirement-to-test mappings; docs/site/recordings refreshed
+- [Phase 02]: Open limitations: native Http.run build fork-capture ownership error/entry mismatch blocks socket smoke; middleware non-empty needs needs continuation redesign; std.crypto unaudited
 
 ### Roadmap Evolution
 
@@ -185,9 +190,9 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-27T14:53:00.718Z
-Stopped at: Phase 3 context gathered
-Resume file: .planning/phases/03-models-migrations-and-database/03-CONTEXT.md
+Last session: 2026-12-27T15:11:31.883Z
+Stopped at: Completed 02-20-PLAN.md
+Resume file: None
 
 ## Rebuild Log
 
