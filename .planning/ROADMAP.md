@@ -183,6 +183,10 @@ Plans:
   7. An app that depends on `kardio` needs no grant for `tui` or `terminal`.
   8. The request for a star prints at most once for each user, goes to stderr, and never appears in CI, a pipe or `--json` (`docs/research/star-invitations.md`).
   9. `kardio --help` starts at most 1 ms slower, and the binary grows by less than 1 MB.
+  10. Each defect left open by Phase 2 is fixed, with a test that fails without the fix (numbers from the first `02-REVIEW.md`, commit `cacd351`): WR-01 the telemetry key has no shard id, so two requests can swap trace ids; WR-06 an unknown profile such as `staging` or `production` starts with a temporary key; WR-07 a long placeholder secret is accepted; WR-08 a slow readiness check blocks a reactor thread; WR-11 `br;q=0, *` still gets Brotli; WR-15 the start page of a new fullstack app is sent as `text/plain`; WR-16 broken WebSocket upgrades are never removed, and after 256 of them no new one is accepted; WR-18 `If-Match` and `If-Range` compare with another ETag; IN-04 `activate` and `open_descriptor` in `src/http/sse.blood` are two copies of one body.
+  11. Each of the 37 open assumptions in `02-30-SUMMARY.md` has a test or other proof, or is struck out with a reason.
+  12. The set of 12 seeded defects for `verify.breaks` exists and runs in CI, because the gate of every later phase needs it.
+**Debt from Phase 2**: criteria 10-12. The owner put it here on 2026-12-27. Do it before the CLI work: the defects are in code that is already public. Two other items go to the phases that need them: middleware with its own `needs` to Phase 6, a check behind a real Caddy and nginx to Phase 7.
 **Prototype first**: move the CLI to its own package and check `blood build` and CI.
 **Plans**: TBD
 **UI hint**: no
@@ -343,7 +347,7 @@ Plans:
 **Depends on**: Phase 2, Phase 3, Phase 5, Phase 5.2
 **Requirements**: CRYPTO-02, AUTH-01, AUTH-02, AUTH-03, AUTH-04, AUTH-05, AUTH-06, AUTH-07, AUTH-08, AUTHZ-01, AUTHZ-02, AUTHZ-03, AUTHZ-04, AUTHZ-05, AUTHZ-06
 **Research inputs**: `docs/research/authentication.md`, `docs/research/authorization.md`.
-**Prototype first**: SQL generated from the body of a rule function, library routes with ejected overrides, and an RS256/ES256 adapter for ID tokens. No sample in the research has been compiled.
+**Prototype first**: middleware that declares its own `needs` (debt from Phase 2: `kardio.Next` is a stored `fn`, which cannot carry them), SQL generated from the body of a rule function, library routes with ejected overrides, and an RS256/ES256 adapter for ID tokens. No sample in the research has been compiled.
 **Success Criteria** (what must be TRUE):
   1. After `kardio gen auth` a user can register, log in and out, verify an address, reset a password and end other sessions, with no further edits; the app owns only its user model, policy, migration and test. Production also needs mail settings.
   2. `kardio gen auth --eject <screen>` moves one screen into the app; the others keep coming from the library, and library routes are listed in `kardio routes` and `kardio map`.
@@ -379,6 +383,7 @@ Plans:
   14. A release app refuses to start with a missing URL, credentials made by `kardio dev`, or a memory driver.
   15. A one-off data task runs once and resumes after a deploy.
   16. An upgrade to the next version and a rollback both work while jobs wait and users are logged in (`docs/research/stability-policy.md`).
+  17. A test runs an app behind a real Caddy and a real nginx: HTTPS, client address, WebSocket, SSE and a clean restart (debt from Phase 2).
 **Plans**: TBD
 **UI hint**: no
 
