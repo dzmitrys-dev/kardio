@@ -135,7 +135,7 @@ priv fn exchange_route_dispatch(
 ///    committed for non-5xx replies (success, redirects and 4xx errors);
 ///    5xx replies and `Abort` discard the draft without a cookie.
 /// Built-in health routes bypass session handling entirely.
-priv fn exchange_dispatch_with_session(
+priv fn exchange_dispatch_prepared(
     route_id: u64,
     kreq: Request,
     kbody: BodyState,
@@ -158,6 +158,118 @@ priv fn exchange_dispatch_with_session(
         { r => exchange_route_dispatch(route_id, r, kbody.clone()) },
     )
     session_apply_boundary(handle, move dispatched)
+}
+
+/// Resolves effective route limits for `route_id` by merging the route's
+/// resolved `RouteLimits` overrides with the configured server limits.
+priv fn exchange_route_limits(route_id: u64, server_limits: ServerLimits) -> EffectiveRouteLimits needs { Routes } {
+    let specs: Vec<RouteSpec> = Routes.route_specs()
+    for spec in specs {
+        if spec.id == route_id {
+            return match merge_route_limits(server_limits, spec.limits) {
+                .Ok(v) => v,
+                .Err(_) => route_limits_default(server_limits),
+            }
+        }
+    }
+    route_limits_default(server_limits)
+}
+
+/// Maps the selected body-plan choice onto `kardio.BodyPlan`.
+priv fn exchange_body_plan(
+    route_limits: EffectiveRouteLimits,
+    body_len: u64,
+) -> Result<BodyPlan, UploadError> {
+    if route_limits.max_body > 0u64 && body_len > route_limits.max_body {
+        return Result.Err(UploadError.BodyTooLarge { size: body_len, limit: route_limits.max_body })
+    }
+    let choice: BodyPlanChoice = match select_body_plan(route_limits, Option.Some(body_len)) {
+        .Ok(c) => c,
+        .Err(err) => {
+            if err.field == "body_spool_bytes" {
+                return Result.Err(UploadError.InvalidSpoolPlan { detail: err.message.clone() })
+            }
+            return Result.Err(UploadError.BodyTooLarge { size: body_len, limit: route_limits.max_body })
+        },
+    }
+    let plan: BodyPlan = if choice.kind == "buffer" {
+        BodyPlan.Buffer
+    } else if choice.kind == "spool" {
+        BodyPlan.Spool { max_bytes: choice.max_bytes }
+    } else if choice.kind == "pipe" {
+        BodyPlan.Pipe
+    } else {
+        BodyPlan.Worker
+    }
+    if !validate_body_plan(plan) {
+        return Result.Err(UploadError.InvalidSpoolPlan { detail: "invalid body plan" })
+    }
+    Result.Ok(plan)
+}
+
+/// Body-checked dispatch for the default in-memory exchange (no filesystem
+/// dependency): size/plan limits are enforced before handlers run; `Spool`
+/// plans stay in memory here and spill to a real temp file only through the
+/// spooling layer used by the production runtime and spool tests.
+priv fn exchange_dispatch_with_session(
+    route_id: u64,
+    kreq: Request,
+    kbody: BodyState,
+    server_limits: ServerLimits,
+) -> HttpOutcome needs { Routes, Health, SessionStore, Security } {
+    if is_builtin_health_route_id(route_id) {
+        return exchange_route_dispatch(route_id, kreq, kbody)
+    }
+    let route_limits: EffectiveRouteLimits = exchange_route_limits(route_id, server_limits)
+    let body_len: u64 = kreq.body_view().len()
+    let plan: BodyPlan = match exchange_body_plan(route_limits, body_len) {
+        .Ok(p) => p,
+        .Err(err) => return HttpOutcome.Reply(upload_problem(err)),
+    }
+    let store: BodyStore = try {
+        create_body_store_memory(plan, kreq.body_view(), route_limits.max_body)?
+    } catch {
+        err => return HttpOutcome.Reply(upload_problem(err)),
+    }
+    let state: BodyState = store.state()
+    let bound: Request = kreq.with_upload_limits(upload_limits_from_server(server_limits))
+    exchange_dispatch_prepared(route_id, bound, state)
+}
+
+/// Spooling body-checked dispatch used by the production runtime/memory
+/// spooling layer: enforces the same caps, spills `Spool` plans into a
+/// deterministic temp file under `spool_root`, and always cleans the file on
+/// success, handler error, validation error or `Abort`.
+priv fn exchange_dispatch_with_session_spooling(
+    route_id: u64,
+    kreq: Request,
+    kbody: BodyState,
+    server_limits: ServerLimits,
+    shard_id: u64,
+    spool_root: str,
+    conn_id: u64,
+    request_id: u64,
+) -> HttpOutcome needs { Routes, Health, SessionStore, Security, std.sys.Fs } {
+    if is_builtin_health_route_id(route_id) {
+        return exchange_route_dispatch(route_id, kreq, kbody)
+    }
+    let route_limits: EffectiveRouteLimits = exchange_route_limits(route_id, server_limits)
+    let body_len: u64 = kreq.body_view().len()
+    let plan: BodyPlan = match exchange_body_plan(route_limits, body_len) {
+        .Ok(p) => p,
+        .Err(err) => return HttpOutcome.Reply(upload_problem(err)),
+    }
+    let spool_name: str = spool_file_name(shard_id, conn_id, request_id)
+    let store: BodyStore = try {
+        create_body_store_spooling(plan, kreq.body_view(), route_limits.max_body, spool_root, spool_name)?
+    } catch {
+        err => return HttpOutcome.Reply(upload_problem(err)),
+    }
+    let state: BodyState = store.state()
+    let bound: Request = kreq.with_upload_limits(upload_limits_from_server(server_limits))
+    let outcome: HttpOutcome = exchange_dispatch_prepared(route_id, bound, state)
+    BodyStore.cleanup(move store)
+    outcome
 }
 
 /// Early `check_head` gate: creates the validated request/trace context and
@@ -251,10 +363,11 @@ priv fn exchange_on_close(meta: http.RequestMeta, reason: http.StreamCloseReason
 
 /// Dispatches one matched request inline on the reactor thread through
 /// `kardio.Routes` and translates the outcome back to `pkg/http`.
-priv fn exchange_handle_inline(
+priv fn exchange_handle_inline_with(
     meta: http.RequestMeta,
     mut req: http.Request,
     body: http.CompletedBody,
+    server_limits: ServerLimits,
 ) -> http.Outcome needs { Routes, Security, Health, SessionStore } {
     if meta.match_status == 405u16 {
         let allow: str = req.allow.clone()
@@ -291,7 +404,80 @@ priv fn exchange_handle_inline(
         let kreq: Request = request_from_http(local)
         let kbody: BodyState = body_state_from_completed(body)
         let route_id: u64 = meta.route_id.to_u64()
-        let dispatched: HttpOutcome = exchange_dispatch_with_session(route_id, kreq, kbody)
+        let dispatched: HttpOutcome = exchange_dispatch_with_session(route_id, kreq, kbody, server_limits)
+        apply_cors_to_outcome(kreq, move dispatched, Security.cors_config())
+    }
+    let http.Request {
+        head: _,
+        body_span: _,
+        trailers: _,
+        params: _,
+        param_count: _,
+        route_id: _,
+        match_status: _,
+        allow,
+        pattern,
+        rx,
+    } = move local
+    req.allow = move allow
+    req.pattern = move pattern
+    req.rx = move rx
+    outcome_to_http(move secured)
+}
+
+/// Spooling variant of inline handle used by layers that declare
+/// `std.sys.Fs`: identical dispatch with deterministic temp-file spill and
+/// cleanup.
+priv fn exchange_handle_inline_spooling(
+    meta: http.RequestMeta,
+    mut req: http.Request,
+    body: http.CompletedBody,
+    server_limits: ServerLimits,
+    shard_id: u64,
+    spool_root: str,
+) -> http.Outcome needs { Routes, Security, Health, SessionStore, std.sys.Fs } {
+    if meta.match_status == 405u16 {
+        let allow: str = req.allow.clone()
+        let kreq_early: Request = request_from_http(req)
+        let res: http.Response = http.Response.wrong_method(allow)
+        http.apply_cors(Request.wire(kreq_early), Request.rx_view(kreq_early), mut res, Security.cors_config())
+        return http.Outcome.Reply(res)
+    }
+    if meta.match_status == 404u16 || meta.route_id == http.NO_ROUTE {
+        let kreq_early: Request = request_from_http(req)
+        let res: http.Response = http.Response.status(404u16)
+        http.apply_cors(Request.wire(kreq_early), Request.rx_view(kreq_early), mut res, Security.cors_config())
+        return http.Outcome.Reply(res)
+    }
+    let held_allow: str = std.mem.take(mut req.allow)
+    let held_pattern: str = std.mem.take(mut req.pattern)
+    let held_rx: std.bytes.Bytes = std.mem.take(mut req.rx)
+    let local: http.Request = http.Request {
+        head: req.head,
+        body_span: req.body_span,
+        trailers: req.trailers,
+        params: req.params,
+        param_count: req.param_count,
+        route_id: req.route_id,
+        match_status: req.match_status,
+        allow: move held_allow,
+        pattern: move held_pattern,
+        rx: move held_rx,
+    }
+    let secured: HttpOutcome = {
+        let kreq: Request = request_from_http(local)
+        let kbody: BodyState = body_state_from_completed(body)
+        let route_id: u64 = meta.route_id.to_u64()
+        let dispatched: HttpOutcome = exchange_dispatch_with_session_spooling(
+            route_id,
+            kreq,
+            kbody,
+            server_limits,
+            shard_id,
+            spool_root,
+            meta.conn_id.raw(),
+            meta.request_id,
+        )
         apply_cors_to_outcome(kreq, move dispatched, Security.cors_config())
     }
     let http.Request {
@@ -326,7 +512,7 @@ pub layer HttpExchange: http.Exchange needs { Routes, Security, Telemetry, Crypt
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
-        exchange_handle_inline(meta, mut req, body)
+        exchange_handle_inline_with(meta, mut req, body, default_server_limits())
     }
 
     fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
@@ -354,7 +540,7 @@ pub layer HttpExchange.Shard(shard_id: u64): http.Exchange needs { Routes, Reque
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
         let _ = shard_id
-        exchange_handle_inline(meta, mut req, body)
+        exchange_handle_inline_with(meta, mut req, body, default_server_limits())
     }
 
     fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
@@ -386,7 +572,7 @@ pub layer HttpExchange.ShardConfigured(shard_id: u64, limits: ServerLimits): htt
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
         let _ = shard_id
-        exchange_handle_inline(meta, mut req, body)
+        exchange_handle_inline_with(meta, mut req, body, limits)
     }
 
     fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
@@ -416,8 +602,116 @@ pub layer HttpWorkerHandler: http.WorkerHandler needs { Routes, Security, Teleme
         }
         let kreq: Request = request_from_http(req)
         let kbody: BodyState = body_state_from_completed(body)
-        let outcome: HttpOutcome = exchange_dispatch_with_session(meta.route_id.to_u64(), kreq, kbody)
+        let outcome: HttpOutcome = exchange_dispatch_with_session(meta.route_id.to_u64(), kreq, kbody, default_server_limits())
         let secured: HttpOutcome = apply_cors_to_outcome(kreq, move outcome, Security.cors_config())
         outcome_to_http(move secured)
+    }
+}
+
+/// Spooling worker handler used by the production runtime: same dispatch as
+/// `HttpWorkerHandler` with deterministic temp-file cleanup on every exit.
+pub layer HttpWorkerHandler.Spooling(limits: ServerLimits, spool_root: str): http.WorkerHandler needs { Routes, Security, Telemetry, Crypto, Health, SessionStore, std.sys.Clock, std.sys.Fs } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        match Telemetry.peek_context(request_trace_key(meta)) {
+            .Some(ctx) => {
+                Telemetry.emit(worker_offload_event(ctx, std.sys.Clock.now()))
+                Telemetry.add_counter("worker.offloaded", 1u64, [])
+            },
+            .None => (),
+        }
+        let kreq: Request = request_from_http(req)
+        let kbody: BodyState = body_state_from_completed(body)
+        let outcome: HttpOutcome = exchange_dispatch_with_session_spooling(
+            meta.route_id.to_u64(),
+            kreq,
+            kbody,
+            limits,
+            0u64,
+            spool_root,
+            meta.conn_id.raw(),
+            meta.request_id,
+        )
+        let secured: HttpOutcome = apply_cors_to_outcome(kreq, move outcome, Security.cors_config())
+        outcome_to_http(move secured)
+    }
+}
+
+/// Spooling per-shard exchange layer for the production runtime. Declares
+/// `std.sys.Fs` for temp-file spill/cleanup and cleans deterministic spool
+/// files on close/disconnect.
+pub layer HttpExchange.ShardSpooling(shard_id: u64, limits: ServerLimits, spool_root: str): http.Exchange needs { Routes, RequestScopes, Security, Telemetry, Crypto, Health, SessionStore, std.sys.Clock, std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let _ = shard_id
+        exchange_register_routes_with(mut b, limits)?
+    }
+
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        let _ = shard_id
+        exchange_check_head(meta, req)
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        exchange_handle_inline_spooling(meta, mut req, body, limits, shard_id, spool_root)
+    }
+
+    fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
+        exchange_on_send(meta, mut head)
+        let key: RequestKey = RequestKey.for_request(shard_id, meta.conn_id, meta)
+        let _ = RequestScopes.remove(key)
+    }
+
+    fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
+        let key: RequestKey = RequestKey.for_request(shard_id, meta.conn_id, meta)
+        let _ = RequestScopes.cancel(key)
+        cleanup_spool_for_request(spool_root, shard_id, meta.conn_id.raw(), meta.request_id)
+        exchange_on_close(meta, reason)
+    }
+}
+
+/// Configured non-shard exchange carrying resolved server limits (used by
+/// `Http.Memory` and tests for configured body caps without filesystem spill).
+pub layer HttpExchange.Configured(limits: ServerLimits): http.Exchange needs { Routes, Security, Telemetry, Crypto, Health, SessionStore, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        exchange_register_routes_with(mut b, limits)?
+    }
+
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        exchange_check_head(meta, req)
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        exchange_handle_inline_with(meta, mut req, body, limits)
+    }
+
+    fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
+        exchange_on_send(meta, mut head)
+    }
+
+    fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
+        exchange_on_close(meta, reason)
+    }
+}
+
+/// Spooling non-shard exchange used by `Http.Memory.Spooling` tests.
+pub layer HttpExchange.ConfiguredSpooling(limits: ServerLimits, spool_root: str): http.Exchange needs { Routes, Security, Telemetry, Crypto, Health, SessionStore, std.sys.Clock, std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        exchange_register_routes_with(mut b, limits)?
+    }
+
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        exchange_check_head(meta, req)
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        exchange_handle_inline_spooling(meta, mut req, body, limits, 0u64, spool_root)
+    }
+
+    fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
+        exchange_on_send(meta, mut head)
+    }
+
+    fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
+        cleanup_spool_for_request(spool_root, 0u64, meta.conn_id.raw(), meta.request_id)
+        exchange_on_close(meta, reason)
     }
 }

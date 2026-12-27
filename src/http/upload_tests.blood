@@ -1,0 +1,763 @@
+namespace kardio
+
+// ---------------------------------------------------------------------------
+// Upload / body plan / multipart tests (Plan 02-13 Task 2, HTTP-10/HTTP-13).
+// ---------------------------------------------------------------------------
+
+@derive(Show, Eq)
+priv struct UtPart {
+    name: str,
+    filename: Option<str>,
+    content_type: Option<str>,
+    bytes: Vec<u8>,
+}
+
+priv fn ut_part_field(name: str, value: str) -> UtPart {
+    UtPart { name: name.clone(), filename: Option.None, content_type: Option.None, bytes: std.bytes.of_str(value) }
+}
+
+priv fn ut_part_file(name: str, filename: str, content_type: str, bytes: Vec<u8>) -> UtPart {
+    UtPart { name: name.clone(), filename: Option.Some(filename.clone()), content_type: Option.Some(content_type.clone()), bytes: bytes.clone() }
+}
+
+priv fn ut_boundary_body(boundary: str, parts: Vec<UtPart>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for part in parts {
+        out.push_bytes(std.bytes.of_str("--"))
+        out.push_bytes(std.bytes.of_str(boundary))
+        out.push_bytes(std.bytes.of_str("\r\n"))
+        out.push_bytes(std.bytes.of_str("Content-Disposition: form-data; name=\""))
+        out.push_bytes(std.bytes.of_str(part.name))
+        out.push_bytes(std.bytes.of_str("\""))
+        match part.filename {
+            .Some(fname) => {
+                out.push_bytes(std.bytes.of_str("; filename=\""))
+                out.push_bytes(std.bytes.of_str(fname))
+                out.push_bytes(std.bytes.of_str("\""))
+            },
+            .None => (),
+        }
+        out.push_bytes(std.bytes.of_str("\r\n"))
+        match part.content_type {
+            .Some(ct) => {
+                out.push_bytes(std.bytes.of_str("Content-Type: "))
+                out.push_bytes(std.bytes.of_str(ct))
+                out.push_bytes(std.bytes.of_str("\r\n"))
+            },
+            .None => (),
+        }
+        out.push_bytes(std.bytes.of_str("\r\n"))
+        out.push_bytes(part.bytes)
+        out.push_bytes(std.bytes.of_str("\r\n"))
+    }
+    out.push_bytes(std.bytes.of_str("--"))
+    out.push_bytes(std.bytes.of_str(boundary))
+    out.push_bytes(std.bytes.of_str("--\r\n"))
+    out
+}
+
+priv fn ut_parse(
+    content_type: str,
+    body: [u8],
+    options: MultipartOptions,
+) -> Result<MultipartForm, UploadError> {
+    let result: Result<MultipartForm, UploadError> = try {
+        Result.Ok(parse_multipart(content_type, body, options)?)
+    } catch {
+        err => Result.Err(err)
+    }
+    result
+}
+
+priv fn ut_mem_store(plan: BodyPlan, bytes: [u8], max_body: u64) -> Result<BodyStore, UploadError> {
+    let result: Result<BodyStore, UploadError> = try {
+        Result.Ok(create_body_store_memory(plan, bytes, max_body)?)
+    } catch {
+        err => Result.Err(err)
+    }
+    result
+}
+
+priv fn ut_spool_store(
+    plan: BodyPlan,
+    bytes: [u8],
+    max_body: u64,
+    root: str,
+    name: str,
+) -> Result<BodyStore, UploadError> needs { std.sys.Fs } {
+    let result: Result<BodyStore, UploadError> = try {
+        Result.Ok(create_body_store_spooling(plan, bytes, max_body, root, name)?)
+    } catch {
+        err => Result.Err(err)
+    }
+    result
+}
+
+priv fn ut_read_store(store: BodyStore) -> Result<Vec<u8>, UploadError> needs { std.sys.Fs } {
+    let result: Result<Vec<u8>, UploadError> = try {
+        Result.Ok(BodyStore.read_bytes(store)?)
+    } catch {
+        err => Result.Err(err)
+    }
+    result
+}
+
+priv fn ut_spool_entries() -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
+    let exists: bool = try {
+        std.sys.Fs.exists("spool")?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists {
+        return []
+    }
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list("spool")?
+    } catch {
+        std.sys.IoError { .. } => [],
+    }
+    entries
+}
+
+priv fn ut_empty_form() -> MultipartForm {
+    MultipartForm { fields: [], files: [] }
+}
+
+priv fn ut_empty_bytes() -> Vec<u8> {
+    []
+}
+
+priv fn ut_exists(path: str) -> bool needs { std.sys.Fs } {
+    let exists: bool = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    exists
+}
+
+// ---------------------------------------------------------------------------
+// Routes used by the in-memory upload pipeline tests.
+// ---------------------------------------------------------------------------
+
+priv const UT_ROUTE_UPLOAD: u64 = 1u64
+priv const UT_ROUTE_LIMIT: u64 = 2u64
+priv const UT_ROUTE_SPOOL: u64 = 3u64
+priv const UT_ROUTE_ABORT: u64 = 4u64
+priv const UT_ROUTE_RAW: u64 = 5u64
+
+priv fn ut_spec(id: u64, method: str, path: str, limits: RouteLimits) -> RouteSpec {
+    RouteSpec {
+        id,
+        method: method.clone(),
+        kind: RouteKind.Reply,
+        path: path.clone(),
+        pattern: path.clone(),
+        handler: "ut_handler",
+        middleware: [],
+        limits: limits.clone(),
+        builtin: false,
+    }
+}
+
+priv fn ut_form_summary(form: Multipart, raw_len: u64) -> str {
+    let out: str = "fields="
+    let first: bool = true
+    for f in form.form.fields {
+        if !first {
+            out.push(",")
+        }
+        first = false
+        out.push(f.name)
+        out.push("=")
+        out.push(f.value)
+    }
+    out.push(";files=")
+    first = true
+    for f in form.form.files {
+        if !first {
+            out.push(",")
+        }
+        first = false
+        out.push(f.field)
+        out.push(":")
+        out.push(f.filename)
+        out.push(":")
+        out.push(f.content_type)
+        out.push(":")
+        std.text.push_u64(mut out, f.size)
+    }
+    out.push(";raw=")
+    std.text.push_u64(mut out, raw_len)
+    out
+}
+
+priv fn ut_handle_upload(req: Request) -> HttpOutcome {
+    let result: Result<Multipart, UploadError> = extract_multipart(req)
+    match result {
+        .Ok(form) => {
+            let raw_len: u64 = req.body_view().len()
+            let text: str = ut_form_summary(form, raw_len)
+            HttpOutcome.Reply(Response.text(200u16, text))
+        },
+        .Err(err) => HttpOutcome.Reply(upload_problem(err)),
+    }
+}
+
+priv fn ut_handle_raw(req: Request) -> HttpOutcome {
+    let body: [u8] = extract_raw_body(req)
+    HttpOutcome.Reply(Response.text(200u16, std.bytes.to_str(body) ?? ""))
+}
+
+priv layer UtRoutes: Routes {
+    fn route_specs() -> Vec<RouteSpec> {
+        [
+            ut_spec(UT_ROUTE_UPLOAD, "POST", "/upload", RouteLimits {}),
+            ut_spec(UT_ROUTE_LIMIT, "POST", "/limit", RouteLimits { max_body: Option.Some(32u64), body_plan: Option.Some("buffer") }),
+            ut_spec(UT_ROUTE_SPOOL, "POST", "/spool", RouteLimits { body_plan: Option.Some("spool") }),
+            ut_spec(UT_ROUTE_ABORT, "POST", "/abort", RouteLimits { body_plan: Option.Some("spool") }),
+            ut_spec(UT_ROUTE_RAW, "POST", "/raw", RouteLimits {}),
+        ]
+    }
+
+    fn dispatch(route_id: u64, req: Request, _body: BodyState) -> HttpOutcome {
+        match route_id {
+            UT_ROUTE_UPLOAD => ut_handle_upload(req),
+            UT_ROUTE_LIMIT => HttpOutcome.Reply(Response.text(200u16, "handled")),
+            UT_ROUTE_SPOOL => HttpOutcome.Reply(Response.text(200u16, "spooled")),
+            UT_ROUTE_ABORT => HttpOutcome.Abort,
+            UT_ROUTE_RAW => ut_handle_raw(req),
+            _ => HttpOutcome.Reply(Response.problem(404u16, "not_found", "Not Found", "route not found")),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests.
+// ---------------------------------------------------------------------------
+
+test "body store plans enforce caps spool max and cleanup" {
+    provide { std.sys.MemFs } {
+        assert validate_body_plan(BodyPlan.Buffer)
+        assert validate_body_plan(BodyPlan.Pipe)
+        assert validate_body_plan(BodyPlan.Worker)
+        assert validate_body_plan(BodyPlan.Spool { max_bytes: 1u64 })
+        assert !validate_body_plan(BodyPlan.Spool { max_bytes: 0u64 })
+
+        // Memory plan: exact max_body accepted, one over rejected.
+        let ok_mem: BodyStore = match ut_mem_store(BodyPlan.Buffer, std.bytes.of_str("abcd"), 4u64) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; BodyStore.Memory { bytes: [] } }
+        }
+        assert BodyStore.len(ok_mem) == 4u64
+        assert !BodyStore.is_spooled(ok_mem)
+        let too_big: bool = match ut_mem_store(BodyPlan.Buffer, std.bytes.of_str("abcde"), 4u64) {
+            .Ok(_) => false,
+            .Err(err) => upload_error_status(err) == 413u16 && upload_error_code(err) == "payload_too_large",
+        }
+        assert too_big
+        // Spool without max_bytes is rejected at creation/validation.
+        let bad_spool: bool = match ut_mem_store(BodyPlan.Spool { max_bytes: 0u64 }, std.bytes.of_str("a"), 10u64) {
+            .Ok(_) => false,
+            .Err(err) => upload_error_status(err) == 413u16,
+        }
+        assert bad_spool
+        let bad_spool_fs: bool = match ut_spool_store(BodyPlan.Spool { max_bytes: 0u64 }, std.bytes.of_str("a"), 10u64, "spool", "x-1.part") {
+            .Ok(_) => false,
+            .Err(err) => upload_error_status(err) == 413u16,
+        }
+        assert bad_spool_fs
+
+        // Spool spills to a deterministic file under the configured root;
+        // exact max_bytes accepted, one over rejected.
+        let spool_name: str = spool_file_name(1u64, 2u64, 3u64)
+        let spooled: BodyStore = match ut_spool_store(BodyPlan.Spool { max_bytes: 4u64 }, std.bytes.of_str("abcd"), 4u64, "spool", spool_name) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; BodyStore.Memory { bytes: [] } }
+        }
+        assert BodyStore.is_spooled(spooled)
+        assert BodyStore.len(spooled) == 4u64
+        let path: str = spool_path_for("spool", 1u64, 2u64, 3u64)
+        assert path.len() > 0u64
+        assert ut_exists(path)
+        let read_back: Vec<u8> = match ut_read_store(spooled) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; [] }
+        }
+        assert std.bytes.to_str(read_back)? == "abcd"
+        match spooled.state() {
+            BodyState.Spooled { path: p, len } => {
+                assert p == path
+                assert len == 4u64
+            },
+            _ => assert false,
+        }
+        let over_spool: bool = match ut_spool_store(BodyPlan.Spool { max_bytes: 4u64 }, std.bytes.of_str("abcde"), 10u64, "spool", spool_file_name(1u64, 2u64, 4u64)) {
+            .Ok(_) => false,
+            .Err(err) => upload_error_status(err) == 413u16 && upload_error_code(err) == "upload_part_too_large" || upload_error_code(err) == "payload_too_large",
+        }
+        assert over_spool
+        BodyStore.cleanup(spooled)
+        assert !ut_exists(path)
+        // cleanup is idempotent and path naming is collision-free/safe.
+        BodyStore.cleanup(BodyStore.Memory { bytes: [] })
+        assert spool_path_for("spool", 1u64, 2u64, 3u64) != spool_path_for("spool", 1u64, 2u64, 4u64)
+        assert spool_path_for("spool", 1u64, 2u64, 3u64) != spool_path_for("spool", 2u64, 2u64, 3u64)
+        assert !spool_file_name(1u64, 2u64, 3u64).contains("/")
+        // cleanup_spool_for_request removes a deterministic request file.
+        let req_name: str = spool_file_name(9u64, 8u64, 7u64)
+        let req_path: str = spool_path_for("spool", 9u64, 8u64, 7u64)
+        let _ = ut_spool_store(BodyPlan.Spool { max_bytes: 10u64 }, std.bytes.of_str("hi"), 10u64, "spool", req_name)?
+        assert ut_exists(req_path)
+        cleanup_spool_for_request("spool", 9u64, 8u64, 7u64)
+        assert !ut_exists(req_path)
+        cleanup_spool_for_request("spool", 9u64, 8u64, 7u64)
+        // reading a missing spool file fails typed.
+        let gone: bool = match ut_read_store(BodyStore.Spooled { path: req_path, len: 2u64 }) {
+            .Ok(_) => false,
+            .Err(err) => upload_error_status(err) == 500u16,
+        }
+        assert gone
+    }
+}
+
+test "body store defaults bind to server limits and zero is unbounded only where stated" {
+    let limits: UploadLimits = upload_limits_from_server(ServerLimits { max_body: 2048u64 })
+    assert limits.max_body == 2048u64
+    assert limits.max_part_bytes == 2048u64
+    assert limits.max_parts == 64u64
+    assert limits.max_header_bytes == 8192u64
+    let defaults: UploadLimits = default_upload_limits()
+    assert defaults.max_body == 1_048_576u64
+    assert defaults.max_parts > 0u64
+    // Zero max_body disables the total cap in body stores.
+    let store: BodyStore = match ut_mem_store(BodyPlan.Buffer, std.bytes.of_str("abcdef"), 0u64) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; BodyStore.Memory { bytes: [] } }
+    }
+    assert BodyStore.len(store) == 6u64
+}
+
+test "multipart parser accepts valid forms preserves order and handles boundaries" {
+    let boundary: str = "boundary123"
+    let ct: str = "multipart/form-data; boundary=boundary123"
+    let png: Vec<u8> = [0x89u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8, 1u8, 2u8, 3u8]
+    let parts: Vec<UtPart> = [
+        ut_part_field("title", "hello"),
+        ut_part_field("note", "héllo ⚡"),
+        ut_part_file("avatar", "photo.png", "image/png", png),
+        ut_part_file("doc", "note.txt", "text/plain", std.bytes.of_str("plain text")),
+    ]
+    let body: Vec<u8> = ut_boundary_body(boundary, parts)
+    let options: MultipartOptions = default_multipart_options(default_upload_limits())
+    let form: MultipartForm = match ut_parse(ct, body, options) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; ut_empty_form() }
+    }
+    assert form.fields.len() == 2u64
+    assert form.files.len() == 2u64
+    assert (form.fields.get_cloned(0u64) ?? MultipartField { name: "", value: "" }).name == "title"
+    assert (form.fields.get_cloned(0u64) ?? MultipartField { name: "", value: "" }).value == "hello"
+    assert (form.fields.get_cloned(1u64) ?? MultipartField { name: "", value: "" }).name == "note"
+    assert (form.fields.get_cloned(1u64) ?? MultipartField { name: "", value: "" }).value == "héllo ⚡"
+    assert (form.fields.get_cloned(1u64) ?? MultipartField { name: "", value: "" }).value.len() > 7u64
+    let f0: UploadedFile = (form.files.get_cloned(0u64) ?? UploadedFile { field: "", filename: "", content_type: "", bytes: [], size: 0u64 })
+    assert f0.field == "avatar"
+    assert f0.filename == "photo.png"
+    assert f0.content_type == "image/png"
+    assert f0.size == png.len()
+    assert std.bytes.eq(f0.bytes, png)
+    let f1: UploadedFile = (form.files.get_cloned(1u64) ?? UploadedFile { field: "", filename: "", content_type: "", bytes: [], size: 0u64 })
+    assert f1.field == "doc"
+    assert f1.filename == "note.txt"
+    assert f1.content_type == "text/plain"
+    assert f1.size == 10u64
+
+    // Empty form: closing boundary only, with and without trailing CRLF.
+    let empty1: Vec<u8> = std.bytes.of_str("--boundary123--")
+    let ef1: MultipartForm = match ut_parse(ct, empty1, options) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; ut_empty_form() }
+    }
+    assert ef1.fields.is_empty() && ef1.files.is_empty()
+    let empty2: Vec<u8> = std.bytes.of_str("--boundary123--\r\n")
+    let ef2: MultipartForm = match ut_parse(ct, empty2, options) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; ut_empty_form() }
+    }
+    assert ef2.fields.is_empty() && ef2.files.is_empty()
+    // Quoted boundary and trailing boundary at end (no final CRLF).
+    let quoted_ct: str = "multipart/form-data; boundary=\"boundary123\""
+    let no_final_crlf: Vec<u8> = std.bytes.of_str("--boundary123\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nvalue\r\n--boundary123--")
+    let qf: MultipartForm = match ut_parse(quoted_ct, no_final_crlf, options) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; ut_empty_form() }
+    }
+    assert qf.fields.len() == 1u64 && (qf.fields.get_cloned(0u64) ?? MultipartField { name: "", value: "" }).value == "value"
+    // Empty file with an allowed text type is accepted with size 0.
+    let empty_file_parts: Vec<UtPart> = [ut_part_file("empty", "empty.txt", "text/plain", ut_empty_bytes())]
+    let ef_body: Vec<u8> = ut_boundary_body(boundary, empty_file_parts)
+    let eff: MultipartForm = match ut_parse(ct, ef_body, options) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; ut_empty_form() }
+    }
+    assert eff.files.len() == 1u64 && (eff.files.get_cloned(0u64) ?? UploadedFile { field: "", filename: "", content_type: "", bytes: [], size: 0u64 }).size == 0u64
+    // Sanitized traversal filenames become safe basenames.
+    assert sanitize_upload_filename("../evil.txt") == Result.Ok("evil.txt")
+    assert sanitize_upload_filename("/etc/passwd") == Result.Ok("passwd")
+    assert sanitize_upload_filename("a\\b\\c.txt") == Result.Ok("c.txt")
+    let trav_parts: Vec<UtPart> = [ut_part_file("up", "../../secret.txt", "text/plain", std.bytes.of_str("ok"))]
+    let trav_body: Vec<u8> = ut_boundary_body(boundary, trav_parts)
+    let trav: MultipartForm = match ut_parse(ct, trav_body, options) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; ut_empty_form() }
+    }
+    let tf: UploadedFile = (trav.files.get_cloned(0u64) ?? UploadedFile { field: "", filename: "", content_type: "", bytes: [], size: 0u64 })
+    assert tf.filename == "secret.txt"
+    assert !tf.filename.contains("..") && !tf.filename.contains("/")
+}
+
+test "multipart parser enforces boundaries caps MIME magic and duplicate rules" {
+    let boundary: str = "b123"
+    let ct: str = "multipart/form-data; boundary=b123"
+    let options: MultipartOptions = default_multipart_options(default_upload_limits())
+
+    // Part count: exact cap accepted, one over rejected (413).
+    let two: Vec<UtPart> = [ut_part_field("a", "1"), ut_part_field("b", "2")]
+    let two_body: Vec<u8> = ut_boundary_body(boundary, two)
+    let cap2: MultipartOptions = MultipartOptions { max_parts: 2u64 }
+    let r2 = ut_parse(ct, two_body, cap2)
+    assert r2 is Result.Ok(_)
+    let three: Vec<UtPart> = [ut_part_field("a", "1"), ut_part_field("b", "2"), ut_part_field("c", "3")]
+    let three_body: Vec<u8> = ut_boundary_body(boundary, three)
+    let over_parts: bool = match ut_parse(ct, three_body, cap2) {
+        .Ok(_) => false,
+        .Err(err) => upload_error_status(err) == 413u16 && upload_error_code(err) == "multipart_too_many_parts",
+    }
+    assert over_parts
+
+    // Part size boundary (exact accepted, one over 413).
+    let one_body: Vec<u8> = ut_boundary_body(boundary, [ut_part_field("v", "abcde")])
+    let size5: MultipartOptions = MultipartOptions { max_part_bytes: 5u64 }
+    assert ut_parse(ct, one_body.clone(), size5) is Result.Ok(_)
+    let size4: MultipartOptions = MultipartOptions { max_part_bytes: 4u64 }
+    let over_part: bool = match ut_parse(ct, one_body.clone(), size4) {
+        .Ok(_) => false,
+        .Err(err) => upload_error_status(err) == 413u16 && upload_error_code(err) == "upload_part_too_large",
+    }
+    assert over_part
+
+    // Total body cap boundary.
+    let body_len: u64 = one_body.len()
+    let total_exact: MultipartOptions = MultipartOptions { max_body: body_len }
+    assert ut_parse(ct, one_body.clone(), total_exact) is Result.Ok(_)
+    let total_under: MultipartOptions = MultipartOptions { max_body: body_len - 1u64 }
+    let over_total: bool = match ut_parse(ct, one_body.clone(), total_under) {
+        .Ok(_) => false,
+        .Err(err) => upload_error_status(err) == 413u16 && upload_error_code(err) == "payload_too_large",
+    }
+    assert over_total
+
+    // Header size and header count caps.
+    let big_header_body: Vec<u8> = ut_boundary_body(boundary, [ut_part_field("a", "1")])
+    let tiny_hdr: MultipartOptions = MultipartOptions { max_header_bytes: 4u64 }
+    let hdr_over: bool = match ut_parse(ct, big_header_body.clone(), tiny_hdr) {
+        .Ok(_) => false,
+        .Err(err) => upload_error_status(err) == 413u16 && upload_error_code(err) == "multipart_headers_too_large",
+    }
+    assert hdr_over
+    let one_hdr: MultipartOptions = MultipartOptions { max_headers_per_part: 0u64 }
+    let many_hdr: bool = match ut_parse(ct, big_header_body, one_hdr) {
+        .Ok(_) => false,
+        .Err(err) => upload_error_status(err) == 413u16 && upload_error_code(err) == "multipart_headers_too_large",
+    }
+    assert many_hdr
+
+    // Missing/invalid boundary and malformed structure.
+    let no_ct: bool = match ut_parse("application/json", one_body.clone(), options) {
+        .Ok(_) => false,
+        .Err(err) => upload_error_status(err) == 422u16 && upload_error_code(err) == "multipart_invalid",
+    }
+    assert no_ct
+    let missing_boundary: bool = match ut_parse(ct, std.bytes.of_str("no boundary here"), options) {
+        .Ok(_) => false,
+        .Err(err) => upload_error_status(err) == 422u16 && upload_error_code(err) == "multipart_missing_boundary",
+    }
+    assert missing_boundary
+    let empty_body: bool = match ut_parse(ct, ut_empty_bytes(), options) {
+        .Ok(_) => false,
+        .Err(err) => upload_error_code(err) == "multipart_missing_boundary",
+    }
+    assert empty_body
+    let long_boundary: str = "abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijab"
+    assert long_boundary.len() > 70u64
+    let long_ct: str = "multipart/form-data; boundary="
+    long_ct.push(long_boundary)
+    let bad_b: bool = match ut_parse(long_ct, one_body.clone(), options) {
+        .Ok(_) => false,
+        .Err(err) => upload_error_code(err) == "multipart_invalid",
+    }
+    assert bad_b
+    let missing_closing: Vec<u8> = std.bytes.of_str("--b123\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nvalue")
+    let bad_close: bool = match ut_parse(ct, missing_closing, options) {
+        .Ok(_) => false,
+        .Err(err) => upload_error_code(err) == "multipart_invalid",
+    }
+    assert bad_close
+    let malformed_header: Vec<u8> = std.bytes.of_str("--b123\r\nBadHeaderWithoutColon\r\n\r\nvalue\r\n--b123--\r\n")
+    let bad_hdr: bool = match ut_parse(ct, malformed_header, options) {
+        .Ok(_) => false,
+        .Err(err) => upload_error_code(err) == "multipart_invalid",
+    }
+    assert bad_hdr
+    let folded_header: Vec<u8> = std.bytes.of_str("--b123\r\nContent-Disposition: form-data;\r\n name=\"a\"\r\n\r\nvalue\r\n--b123--\r\n")
+    let bad_fold: bool = match ut_parse(ct, folded_header, options) {
+        .Ok(_) => false,
+        .Err(err) => upload_error_code(err) == "multipart_invalid",
+    }
+    assert bad_fold
+
+    // MIME allowlist and magic checks.
+    let html_file: Vec<u8> = ut_boundary_body(boundary, [ut_part_file("page", "x.html", "text/html", std.bytes.of_str("<html></html>"))])
+    let bad_mime: bool = match ut_parse(ct, html_file, options) {
+        .Ok(_) => false,
+        .Err(err) => upload_error_status(err) == 422u16 && upload_error_code(err) == "upload_unsupported_media_type",
+    }
+    assert bad_mime
+    let exe_file: Vec<u8> = ut_boundary_body(boundary, [ut_part_file("run", "x.exe", "application/x-executable", std.bytes.of_str("MZ"))])
+    let bad_exe: bool = match ut_parse(ct, exe_file, options) {
+        .Ok(_) => false,
+        .Err(err) => upload_error_code(err) == "upload_unsupported_media_type",
+    }
+    assert bad_exe
+    let disguised_png: Vec<u8> = ut_boundary_body(boundary, [ut_part_file("img", "photo.png", "image/png", std.bytes.of_str("<html>not png</html>"))])
+    let bad_magic: bool = match ut_parse(ct, disguised_png, options) {
+        .Ok(_) => false,
+        .Err(err) => upload_error_status(err) == 422u16 && upload_error_code(err) == "upload_magic_mismatch",
+    }
+    assert bad_magic
+    let disguised_html: Vec<u8> = ut_boundary_body(boundary, [ut_part_file("doc", "note.txt", "text/plain", std.bytes.of_str("<!DOCTYPE html><html></html>"))])
+    let html_as_text: bool = match ut_parse(ct, disguised_html, options) {
+        .Ok(_) => false,
+        .Err(err) => upload_error_code(err) == "upload_magic_mismatch",
+    }
+    assert html_as_text
+    let mz_bytes: Vec<u8> = [77u8, 90u8, 144u8, 0u8]
+    let disguised_exe_text: Vec<u8> = ut_boundary_body(boundary, [ut_part_file("doc", "note.txt", "text/plain", mz_bytes)])
+    let exe_as_text: bool = match ut_parse(ct, disguised_exe_text, options) {
+        .Ok(_) => false,
+        .Err(err) => upload_error_code(err) == "upload_magic_mismatch",
+    }
+    assert exe_as_text
+    let bad_json: Vec<u8> = ut_boundary_body(boundary, [ut_part_file("data", "x.json", "application/json", std.bytes.of_str("<html>"))])
+    let json_html: bool = match ut_parse(ct, bad_json, options) {
+        .Ok(_) => false,
+        .Err(err) => upload_error_code(err) == "upload_magic_mismatch",
+    }
+    assert json_html
+    let good_json: Vec<u8> = ut_boundary_body(boundary, [ut_part_file("data", "x.json", "application/json", std.bytes.of_str("{\"a\":1}"))])
+    assert ut_parse(ct, good_json, options) is Result.Ok(_)
+    let custom_options: MultipartOptions = MultipartOptions {
+        allow_mime: ["application/x-custom"],
+        check_magic: false,
+    }
+    let custom_file: Vec<u8> = ut_boundary_body(boundary, [ut_part_file("blob", "x.bin", "application/x-custom", std.bytes.of_str("raw"))])
+    assert ut_parse(ct, custom_file, custom_options) is Result.Ok(_)
+
+    // Filename and duplicate rules.
+    assert sanitize_upload_filename("") == Result.Err(UploadError.InvalidFilename { field: "filename" })
+    assert sanitize_upload_filename("..") == Result.Err(UploadError.InvalidFilename { field: "filename" })
+    assert sanitize_upload_filename("bad\u{0}name.txt") == Result.Err(UploadError.InvalidFilename { field: "filename" })
+    assert sanitize_upload_filename("bad\u{1}name.txt") == Result.Err(UploadError.InvalidFilename { field: "filename" })
+    let dup_danger: Vec<UtPart> = [ut_part_field("_csrf", "a"), ut_part_field("_csrf", "b")]
+    let dup_danger_body: Vec<u8> = ut_boundary_body(boundary, dup_danger)
+    let dup_err: bool = match ut_parse(ct, dup_danger_body, options) {
+        .Ok(_) => false,
+        .Err(err) => upload_error_status(err) == 422u16 && upload_error_code(err) == "upload_duplicate_field",
+    }
+    assert dup_err
+    let dup_normal: Vec<UtPart> = [ut_part_field("tag", "a"), ut_part_field("tag", "b")]
+    let dup_normal_body: Vec<u8> = ut_boundary_body(boundary, dup_normal)
+    let dn: MultipartForm = match ut_parse(ct, dup_normal_body, options) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; ut_empty_form() }
+    }
+    assert dn.fields.len() == 2u64
+    let dup_file: Vec<UtPart> = [
+        ut_part_file("avatar", "a.txt", "text/plain", std.bytes.of_str("a")),
+        ut_part_file("avatar", "b.txt", "text/plain", std.bytes.of_str("b")),
+    ]
+    let dup_file_body: Vec<u8> = ut_boundary_body(boundary, dup_file)
+    let df_err: bool = match ut_parse(ct, dup_file_body, options) {
+        .Ok(_) => false,
+        .Err(err) => upload_error_code(err) == "upload_duplicate_field",
+    }
+    assert df_err
+    // Invalid UTF-8 field value.
+    let bad_utf8_bytes: Vec<u8> = [0xffu8, 0xfeu8]
+    let bad_utf8: Vec<UtPart> = [ut_part_field("a", "ok")]
+    let mut_utf_parts: Vec<UtPart> = [UtPart { name: "a", filename: Option.None, content_type: Option.None, bytes: bad_utf8_bytes }]
+    let _ = bad_utf8
+    let bad_utf8_body: Vec<u8> = ut_boundary_body(boundary, mut_utf_parts)
+    let utf_err: bool = match ut_parse(ct, bad_utf8_body, options) {
+        .Ok(_) => false,
+        .Err(err) => upload_error_code(err) == "upload_invalid_utf8",
+    }
+    assert utf_err
+}
+
+test "upload extraction and Http.Memory multipart pipeline" {
+    provide { SessionStore.Memory, UtRoutes, Crypto.Memory, Security.Default, Health.Memory, Http.Memory, Telemetry.None, std.sys.Clock.Fixed } {
+        let boundary: str = "pipelineBoundary"
+        let ct: str = "multipart/form-data; boundary=pipelineBoundary"
+        let parts: Vec<UtPart> = [
+            ut_part_field("title", "hello"),
+            ut_part_file("avatar", "../photo.png", "image/png", [0x89u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8, 7u8]),
+        ]
+        let body: Vec<u8> = ut_boundary_body(boundary, parts)
+        let headers: Vec<(str, str)> = [("Content-Type", ct)]
+        let res: TestResponse = Http.call("POST", "/upload", headers, body)
+        assert res.status == 200u16
+        let text: str = TestResponse.body_text(res)?
+        assert text.contains("title=hello")
+        assert text.contains("avatar:photo.png:image/png:9")
+        assert text.contains("raw=")
+
+        // Malformed multipart maps to a 422 problem and never sees the handler.
+        let malformed: Vec<u8> = std.bytes.of_str("not-a-multipart-body")
+        let bad: TestResponse = Http.call("POST", "/upload", headers, malformed)
+        assert bad.status == 422u16
+        assert TestResponse.body_text(bad)?.contains("multipart_missing_boundary")
+
+        // Oversize body is rejected with 413 before the handler (handler would
+        // return "handled" with status 200).
+        let too_much: Vec<u8> = std.bytes.of_str("012345678901234567890123456789012345")
+        assert too_much.len() > 32u64
+        let limited: TestResponse = Http.call("POST", "/limit", [("Content-Type", "application/octet-stream")], too_much)
+        assert limited.status == 413u16
+        let limited_body: str = TestResponse.body_text(limited)?
+        assert !limited_body.contains("handled")
+        let exact: Vec<u8> = std.bytes.of_str("01234567890123456789012345678901")
+        let accepted: TestResponse = Http.call("POST", "/limit", [], exact)
+        assert accepted.status == 200u16
+        assert TestResponse.body_text(accepted)? == "handled"
+
+        // Raw body bytes remain unaffected by extraction.
+        let raw: TestResponse = Http.call("POST", "/raw", [], std.bytes.of_str("raw bytes"))
+        assert raw.status == 200u16 && TestResponse.body_text(raw)? == "raw bytes"
+    }
+}
+
+test "multipart handler error and permission responses map to problem responses" {
+    provide { SessionStore.Memory, UtRoutes, Crypto.Memory, Security.Default, Health.Memory, Http.Memory, Telemetry.None, std.sys.Clock.Fixed } {
+        let boundary: str = "errBoundary"
+        let ct: str = "multipart/form-data; boundary=errBoundary"
+        let bad_mime: Vec<u8> = ut_boundary_body(boundary, [ut_part_file("page", "x.html", "text/html", std.bytes.of_str("<html>"))])
+        let res: TestResponse = Http.call("POST", "/upload", [("Content-Type", ct.clone())], bad_mime)
+        assert res.status == 422u16
+        assert TestResponse.body_text(res)?.contains("upload_unsupported_media_type")
+        let bad_magic: Vec<u8> = ut_boundary_body(boundary, [ut_part_file("img", "x.png", "image/png", std.bytes.of_str("not png"))])
+        let res2: TestResponse = Http.call("POST", "/upload", [("Content-Type", ct)], bad_magic)
+        assert res2.status == 422u16
+        assert TestResponse.body_text(res2)?.contains("upload_magic_mismatch")
+    }
+}
+
+test "spooling Http.Memory cleans temp files on success error abort and oversize" {
+    provide {
+        SessionStore.Memory,
+        UtRoutes,
+        Crypto.Memory,
+        Security.Default,
+        Health.Memory,
+        Http.Memory.Spooling(ServerLimits { body_spool_bytes: 4096u64, max_body: 4096u64 }, "spool"),
+        Telemetry.None,
+        std.sys.Clock.Fixed,
+        std.sys.MemFs,
+    } {
+        let boundary: str = "spoolBoundary"
+        let ct: str = "multipart/form-data; boundary=spoolBoundary"
+        let parts: Vec<UtPart> = [ut_part_field("title", "spooled")]
+        let body: Vec<u8> = ut_boundary_body(boundary, parts)
+        // Success path: spool file created then cleaned.
+        let ok: TestResponse = Http.call("POST", "/spool", [("Content-Type", ct.clone())], body.clone())
+        assert ok.status == 200u16
+        assert ut_spool_entries().is_empty()
+        // Validation error path.
+        let malformed: Vec<u8> = std.bytes.of_str("bad multipart")
+        let err_res: TestResponse = Http.call("POST", "/upload", [("Content-Type", ct.clone())], malformed)
+        assert err_res.status == 422u16
+        assert ut_spool_entries().is_empty()
+        // Handler Abort path (spool plan) still cleans.
+        let abort_res: TestResponse = Http.call("POST", "/abort", [("Content-Type", ct.clone())], body)
+        assert abort_res.status != 200u16
+        assert ut_spool_entries().is_empty()
+        // Oversize body is rejected before spooling; no residue.
+        let big_text: str = ""
+        let bi: u64 = 0
+        while bi < 5_000u64 {
+            big_text.push("A")
+            bi += 1u64
+        }
+        let big_body: Vec<u8> = ut_boundary_body(boundary, [ut_part_field("big", big_text)])
+        let big_res: TestResponse = Http.call("POST", "/spool", [("Content-Type", ct)], big_body)
+        assert big_res.status == 413u16
+        assert ut_spool_entries().is_empty()
+    }
+}
+
+test "exchange close hook cleans deterministic spool file for request" {
+    provide {
+        SessionStore.Memory,
+        UtRoutes,
+        Crypto.Memory,
+        Security.Default,
+        Health.Memory,
+        HttpExchange.ShardSpooling(4u64, ServerLimits { body_spool_bytes: 1024u64 }, "spool"),
+        RequestScopes.Memory,
+        Telemetry.None,
+        std.sys.Clock.Fixed,
+        std.sys.MemFs,
+    } {
+        let meta: http.RequestMeta = http.RequestMeta {
+            request_id: 9u64,
+            conn_id: http.ConnId { slot: 77u32, gen: 1u32 },
+            route_id: 3u32,
+        }
+        let conn_raw: u64 = meta.conn_id.raw()
+        let spool_name: str = spool_file_name(4u64, conn_raw, 9u64)
+        let path: str = spool_path_for("spool", 4u64, conn_raw, 9u64)
+        let _ = ut_spool_store(BodyPlan.Spool { max_bytes: 1024u64 }, std.bytes.of_str("partial"), 1024u64, "spool", spool_name)?
+        assert ut_exists(path)
+        let key: RequestKey = RequestKey.for_request(4u64, meta.conn_id, meta)
+        let src_opt: Option<std.tasks.CancelSource> = RequestScopes.register(key)
+        let src: std.tasks.CancelSource = match move src_opt {
+            .Some(s) => s,
+            .None => {
+                assert false
+                std.tasks.CancelSource.new()
+            },
+        }
+        assert !src.is_cancelled()
+        http.Exchange.on_close(meta, http.StreamCloseReason.PeerClosed)
+        assert src.is_cancelled()
+        assert !ut_exists(path)
+        src.close()
+    }
+}
+
+test "multipart lowering classifies Multipart parameter and emits upload_problem extraction" {
+    assert kardio.cli.an_param_wrapper_kind("kardio.Multipart") == "multipart"
+    assert kardio.cli.an_param_wrapper_kind("Multipart") == "multipart"
+    let too_big: Response = upload_problem(UploadError.BodyTooLarge { size: 10u64, limit: 5u64 })
+    assert too_big.status == 413u16
+    let too_big_body: Vec<u8> = match too_big.body {
+        ResponseBody.Text(t) => std.bytes.of_str(t),
+        _ => [],
+    }
+    assert std.bytes.to_str(too_big_body)?.contains("payload_too_large")
+    let bad_part: Response = upload_problem(UploadError.MagicMismatch { field: "f", mime: "text/html" })
+    assert bad_part.status == 422u16
+    assert upload_error_status(UploadError.SpoolIoFailed { detail: "x" }) == 500u16
+    assert upload_error_code(UploadError.PartTooLarge { field: "f", limit: 1u64 }) == "upload_part_too_large"
+}

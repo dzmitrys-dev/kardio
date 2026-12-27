@@ -1,0 +1,1081 @@
+namespace kardio
+
+/// Upload/body-plan limits carried on each request (Copy so `Request` stays
+/// Copy). `max_body == 0` means unbounded; multipart part limits are bounded
+/// positive defaults. `spool_root` is a filesystem concern kept out of this
+/// Copy struct and supplied explicitly to spool helpers.
+@derive(Copy, Show, Eq)
+pub struct UploadLimits {
+    pub max_body: u64 = 1_048_576,
+    pub max_parts: u64 = 64,
+    pub max_part_bytes: u64 = 1_048_576,
+    pub max_header_bytes: u64 = 8_192,
+}
+
+/// Default spool root relative to the app working directory.
+pub const BODY_SPOOL_ROOT_DEFAULT: str = "var/spool"
+
+/// Default multipart/upload limits (safe positive defaults matching the
+/// template's `max_body`).
+pub fn default_upload_limits() -> UploadLimits {
+    UploadLimits {}
+}
+
+/// Derives upload limits from resolved `[server.limits]`: the total body cap
+/// and per-part cap reuse `max_body`; part count/header caps stay conservative
+/// framework defaults. Zero `max_body` disables the total cap.
+pub fn upload_limits_from_server(limits: ServerLimits) -> UploadLimits {
+    UploadLimits {
+        max_body: limits.max_body,
+        max_parts: 64u64,
+        max_part_bytes: limits.max_body,
+        max_header_bytes: 8_192u64,
+    }
+}
+
+/// Declarative body plan selected for a request (Task 2). `Spool { max_bytes }`
+/// always carries a positive explicit cap; unbounded spool is forbidden.
+@derive(Copy, Show, Eq)
+pub enum BodyPlan {
+    Buffer,
+    Spool { max_bytes: u64 },
+    Pipe,
+    Worker,
+}
+
+/// Whether a body plan is valid (`Spool` requires `max_bytes > 0`).
+pub fn validate_body_plan(plan: BodyPlan) -> bool {
+    match plan {
+        BodyPlan.Buffer => true,
+        BodyPlan.Spool { max_bytes } => max_bytes > 0u64,
+        BodyPlan.Pipe => true,
+        BodyPlan.Worker => true,
+    }
+}
+
+/// Typed upload/body errors mapped to 413 (size/limits) or 422 (validation,
+/// malformed multipart, MIME/magic/filename/duplicate rules) problem responses.
+@derive(Show, Eq)
+pub enum UploadError {
+    BodyTooLarge { size: u64, limit: u64 },
+    SpoolIoFailed { detail: str },
+    InvalidSpoolPlan { detail: str },
+    MissingBoundary,
+    InvalidBoundary { detail: str },
+    MalformedPart { detail: str },
+    TooManyParts { limit: u64 },
+    PartTooLarge { field: str, limit: u64 },
+    HeaderTooLarge { limit: u64 },
+    TooManyHeaders { limit: u64 },
+    UnsupportedMediaType { field: str, mime: str },
+    MagicMismatch { field: str, mime: str },
+    InvalidFilename { field: str },
+    DuplicateField { field: str },
+    InvalidUtf8 { field: str },
+}
+
+/// Deterministic HTTP status for an upload error: 413 for size/limit
+/// violations, 422 for validation/parse failures, 500 for internal spool I/O.
+pub fn upload_error_status(err: UploadError) -> u16 {
+    match err {
+        UploadError.BodyTooLarge { .. } => 413u16,
+        UploadError.SpoolIoFailed { .. } => 500u16,
+        UploadError.InvalidSpoolPlan { .. } => 413u16,
+        UploadError.MissingBoundary => 422u16,
+        UploadError.InvalidBoundary { .. } => 422u16,
+        UploadError.MalformedPart { .. } => 422u16,
+        UploadError.TooManyParts { .. } => 413u16,
+        UploadError.PartTooLarge { .. } => 413u16,
+        UploadError.HeaderTooLarge { .. } => 413u16,
+        UploadError.TooManyHeaders { .. } => 413u16,
+        UploadError.UnsupportedMediaType { .. } => 422u16,
+        UploadError.MagicMismatch { .. } => 422u16,
+        UploadError.InvalidFilename { .. } => 422u16,
+        UploadError.DuplicateField { .. } => 422u16,
+        UploadError.InvalidUtf8 { .. } => 422u16,
+    }
+}
+
+/// Stable problem code for an upload error.
+pub fn upload_error_code(err: UploadError) -> str {
+    match err {
+        UploadError.BodyTooLarge { .. } => "payload_too_large",
+        UploadError.SpoolIoFailed { .. } => "internal_error",
+        UploadError.InvalidSpoolPlan { .. } => "payload_too_large",
+        UploadError.MissingBoundary => "multipart_missing_boundary",
+        UploadError.InvalidBoundary { .. } => "multipart_invalid",
+        UploadError.MalformedPart { .. } => "multipart_invalid",
+        UploadError.TooManyParts { .. } => "multipart_too_many_parts",
+        UploadError.PartTooLarge { .. } => "upload_part_too_large",
+        UploadError.HeaderTooLarge { .. } => "multipart_headers_too_large",
+        UploadError.TooManyHeaders { .. } => "multipart_headers_too_large",
+        UploadError.UnsupportedMediaType { .. } => "upload_unsupported_media_type",
+        UploadError.MagicMismatch { .. } => "upload_magic_mismatch",
+        UploadError.InvalidFilename { .. } => "upload_invalid_filename",
+        UploadError.DuplicateField { .. } => "upload_duplicate_field",
+        UploadError.InvalidUtf8 { .. } => "upload_invalid_utf8",
+    }
+}
+
+/// Sanitized RFC 9457 problem response for an upload failure. Never echoes
+/// raw multipart bytes, filenames, field values or secrets.
+pub fn upload_problem(err: UploadError) -> Response {
+    let status: u16 = upload_error_status(err)
+    let code: str = upload_error_code(err)
+    let title: str = match status {
+        413u16 => "Payload Too Large",
+        422u16 => "Unprocessable Entity",
+        _ => "Internal Server Error",
+    }
+    let detail: str = match status {
+        413u16 => "request body or upload limits exceeded",
+        422u16 => "invalid or unsupported upload request",
+        _ => "upload handling failed",
+    }
+    Response.problem(status, code, title, detail)
+}
+
+/// Owned multipart field.
+@derive(Show, Eq)
+pub struct MultipartField {
+    pub name: str,
+    pub value: str,
+}
+
+/// One owned uploaded file (no execution; filename sanitized to a basename).
+@derive(Show, Eq)
+pub struct UploadedFile {
+    pub field: str,
+    pub filename: str,
+    pub content_type: str,
+    pub bytes: Vec<u8>,
+    pub size: u64,
+}
+
+/// Parsed multipart form (owned values; fields and files preserve part order).
+@derive(Show, Eq)
+pub struct MultipartForm {
+    pub fields: Vec<MultipartField>,
+    pub files: Vec<UploadedFile>,
+}
+
+/// Typed handler parameter wrapper for multipart requests
+/// (`form: kardio.Multipart`); lowering extracts it with
+/// `kardio.extract_multipart(req)`.
+@derive(Show, Eq)
+pub struct Multipart {
+    pub form: MultipartForm,
+}
+
+/// All text fields in part order.
+pub fn Multipart.fields(m: Multipart) -> Vec<MultipartField> {
+    m.form.fields.clone()
+}
+
+/// All uploaded files in part order.
+pub fn Multipart.files(m: Multipart) -> Vec<UploadedFile> {
+    m.form.files.clone()
+}
+
+/// First text field named `name`.
+pub fn Multipart.field(m: Multipart, name: str) -> Option<str> {
+    for f in m.form.fields {
+        if f.name == name {
+            return .Some(f.value.clone())
+        }
+    }
+    .None
+}
+
+/// First uploaded file for field `name`.
+pub fn Multipart.file(m: Multipart, name: str) -> Option<UploadedFile> {
+    for f in m.form.files {
+        if f.field == name {
+            return .Some(f.clone())
+        }
+    }
+    .None
+}
+
+/// Parser bounds and safety policy for multipart uploads.
+@derive(Show, Eq)
+pub struct MultipartOptions {
+    pub max_body: u64 = 1_048_576,
+    pub max_parts: u64 = 64,
+    pub max_part_bytes: u64 = 1_048_576,
+    pub max_header_bytes: u64 = 8_192,
+    pub max_headers_per_part: u64 = 32,
+    pub allow_mime: Vec<str> = [
+        "application/json",
+        "application/pdf",
+        "image/gif",
+        "image/jpeg",
+        "image/png",
+        "image/webp",
+        "text/csv",
+        "text/plain",
+    ],
+    pub check_magic: bool = true,
+}
+
+/// Default multipart safety policy from request upload limits. The default
+/// MIME allowlist includes common safe text/image/PDF types and excludes
+/// executable, script, HTML and generic binary types.
+pub fn default_multipart_options(limits: UploadLimits) -> MultipartOptions {
+    MultipartOptions {
+        max_body: limits.max_body,
+        max_parts: limits.max_parts,
+        max_part_bytes: limits.max_part_bytes,
+        max_header_bytes: limits.max_header_bytes,
+        max_headers_per_part: 32u64,
+        allow_mime: [
+            "application/json",
+            "application/pdf",
+            "image/gif",
+            "image/jpeg",
+            "image/png",
+            "image/webp",
+            "text/csv",
+            "text/plain",
+        ],
+        check_magic: true,
+    }
+}
+
+priv fn mp_bytes_of(text: str) -> Vec<u8> {
+    std.bytes.of_str(text)
+}
+
+priv fn mp_eq_at(hay: [u8], at: u64, needle: [u8]) -> bool {
+    if at + needle.len() > hay.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < needle.len() {
+        if hay[at + i] != needle[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn mp_find_from(hay: [u8], needle: [u8], from: u64) -> Option<u64> {
+    let n: u64 = needle.len()
+    if n == 0u64 || hay.len() < n {
+        return .None
+    }
+    let limit: u64 = hay.len() - n
+    let i: u64 = from
+    while i <= limit {
+        if mp_eq_at(hay, i, needle) {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn mp_valid_utf8(data: [u8]) -> bool {
+    let ok: bool = try {
+        std.bytes.validate_utf8(data)?
+        true
+    } catch {
+        std.Malformed { .. } => false,
+    }
+    ok
+}
+
+priv fn mp_has_nul(data: [u8]) -> bool {
+    let i: u64 = 0
+    while i < data.len() {
+        if data[i] == 0u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn mp_trim_ows_range(data: [u8], mut start: u64, mut end: u64) -> (u64, u64) {
+    while start < end && (data[start] == 32u8 || data[start] == 9u8) {
+        start += 1u64
+    }
+    while end > start && (data[end - 1u64] == 32u8 || data[end - 1u64] == 9u8) {
+        end -= 1u64
+    }
+    (start, end)
+}
+
+priv fn mp_mime_base(mime: str) -> str {
+    let trimmed: str = mime.trim()
+    let parts: Vec<str> = trimmed.split(";")
+    let base: str = (parts.get_cloned(0u64) ?? "").trim().clone()
+    std.text.ascii_lower_str(base)
+}
+
+priv fn mp_boundary_valid(boundary: str) -> bool {
+    let n: u64 = boundary.len()
+    if n == 0u64 || n > 70u64 {
+        return false
+    }
+    let i: u64 = 0
+    while i < n {
+        let b: u8 = boundary.byte(i)
+        let alnum: bool = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        let allowed: bool = b == '\'' || b == '(' || b == ')' || b == '+' || b == '_' || b == ','
+            || b == '-' || b == '.' || b == '/' || b == ':' || b == '=' || b == '?'
+        if !alnum && !allowed {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn mp_extract_boundary(content_type: str) -> Result<str, UploadError> {
+    let parts: Vec<str> = content_type.split(";")
+    if parts.is_empty() {
+        return Result.Err(UploadError.MissingBoundary)
+    }
+    let media: str = std.text.ascii_lower_str((parts.get_cloned(0u64) ?? "").trim())
+    if media != "multipart/form-data" {
+        return Result.Err(UploadError.InvalidBoundary { detail: "expected multipart/form-data" })
+    }
+    let i: u64 = 1u64
+    while i < parts.len() {
+        let param: str = (parts.get_cloned(i) ?? "").trim().clone()
+        if param.len() > 0u64 {
+            let eq: Option<u64> = try {
+                Option.Some(param.find("=")?)
+            } catch {
+                std.NotFound { .. } => Option.None,
+            }
+            match eq {
+                .Some(at) => {
+                    let key: str = std.text.ascii_lower_str(param[0..at].trim())
+                    if key == "boundary" {
+                        let mut_raw: str = param[at + 1u64..].trim().clone()
+                        let raw: str = if mut_raw.len() >= 2u64 && mut_raw.starts_with("\"") && mut_raw.ends_with("\"") {
+                            mut_raw[1u64..mut_raw.len() - 1u64].clone()
+                        } else {
+                            mut_raw.clone()
+                        }
+                        if !mp_boundary_valid(raw) {
+                            return Result.Err(UploadError.InvalidBoundary { detail: "invalid multipart boundary" })
+                        }
+                        return Result.Ok(raw)
+                    }
+                },
+                .None => (),
+            }
+        }
+        i += 1u64
+    }
+    Result.Err(UploadError.MissingBoundary)
+}
+
+priv fn mp_parse_disposition(value: str) -> Result<(str, Option<str>), UploadError> {
+    let parts: Vec<str> = value.split(";")
+    let kind: str = std.text.ascii_lower_str((parts.get_cloned(0u64) ?? "").trim())
+    if kind != "form-data" {
+        return Result.Err(UploadError.MalformedPart { detail: "unsupported Content-Disposition" })
+    }
+    let name_opt: Option<str> = .None
+    let filename_opt: Option<str> = .None
+    let i: u64 = 1u64
+    while i < parts.len() {
+        let param: str = (parts.get_cloned(i) ?? "").trim().clone()
+        if param.len() > 0u64 {
+            let eq: Option<u64> = try {
+                Option.Some(param.find("=")?)
+            } catch {
+                std.NotFound { .. } => Option.None,
+            }
+            match eq {
+                .Some(at) => {
+                    let key: str = std.text.ascii_lower_str(param[0..at].trim())
+                    let val_raw: str = param[at + 1u64..].trim().clone()
+                    let value_trimmed: str = if val_raw.len() >= 2u64 && val_raw.starts_with("\"") && val_raw.ends_with("\"") {
+                        val_raw[1u64..val_raw.len() - 1u64].clone()
+                    } else {
+                        val_raw.clone()
+                    }
+                    let vlen: u64 = value_trimmed.len()
+                    let j: u64 = 0
+                    while j < vlen {
+                        if value_trimmed.byte(j) == 0u8 || value_trimmed.byte(j) < 0x20u8 || value_trimmed.byte(j) == 0x7fu8 {
+                            return Result.Err(UploadError.MalformedPart { detail: "control byte in Content-Disposition" })
+                        }
+                        j += 1u64
+                    }
+                    if key == "name" {
+                        if name_opt is .Some(_) {
+                            return Result.Err(UploadError.MalformedPart { detail: "duplicate field name" })
+                        }
+                        if value_trimmed.len() == 0u64 || value_trimmed.len() > 128u64 {
+                            return Result.Err(UploadError.MalformedPart { detail: "invalid field name" })
+                        }
+                        name_opt = .Some(value_trimmed.clone())
+                    } else if key == "filename" {
+                        if filename_opt is .Some(_) {
+                            return Result.Err(UploadError.MalformedPart { detail: "duplicate filename" })
+                        }
+                        filename_opt = .Some(value_trimmed.clone())
+                    }
+                },
+                .None => (),
+            }
+        }
+        i += 1u64
+    }
+    match name_opt {
+        .Some(name) => Result.Ok((name, filename_opt)),
+        .None => Result.Err(UploadError.MalformedPart { detail: "missing field name" }),
+    }
+}
+
+priv fn mp_header_name_valid(data: [u8]) -> bool {
+    if data.len() == 0u64 || data.len() > 128u64 {
+        return false
+    }
+    let i: u64 = 0
+    while i < data.len() {
+        let b: u8 = data[i]
+        let ok: bool = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == '-' || b == '_' || b == '.' || b == '+' || b == '!'
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn mp_parse_header_line(line: [u8]) -> Result<(str, str), UploadError> {
+    if line.len() == 0u64 || line[0u64] == 32u8 || line[0u64] == 9u8 {
+        return Result.Err(UploadError.MalformedPart { detail: "folded header line" })
+    }
+    let colon_opt: Option<u64> = mp_find_colon(line)
+    match colon_opt {
+        .Some(at) => {
+            if !mp_header_name_valid(line[0..at]) {
+                return Result.Err(UploadError.MalformedPart { detail: "invalid part header name" })
+            }
+            for b in line {
+                if b < 0x20u8 && b != 9u8 || b == 0x7fu8 {
+                    return Result.Err(UploadError.MalformedPart { detail: "control byte in part header" })
+                }
+            }
+            let name: str = try {
+                std.bytes.to_str(line[0..at])?
+            } catch {
+                std.Malformed { .. } => return Result.Err(UploadError.MalformedPart { detail: "invalid part header" }),
+            }
+            let t0: u64 = at + 1u64
+            let t1: u64 = line.len()
+            let (v0, v1): (u64, u64) = mp_trim_ows_range(line, mut t0, mut t1)
+            let value: str = try {
+                std.bytes.to_str(line[v0..v1])?
+            } catch {
+                std.Malformed { .. } => return Result.Err(UploadError.MalformedPart { detail: "invalid part header" }),
+            }
+            Result.Ok((name, value))
+        },
+        .None => Result.Err(UploadError.MalformedPart { detail: "part header missing colon" }),
+    }
+}
+
+priv fn mp_find_colon(line: [u8]) -> Option<u64> {
+    let i: u64 = 0
+    while i < line.len() {
+        if line[i] == 58u8 {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn mp_find_line_end(body: [u8], from: u64) -> Option<u64> {
+    let i: u64 = from
+    while i + 1u64 < body.len() {
+        if body[i] == 13u8 && body[i + 1u64] == 10u8 {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Sanitizes a multipart filename to a safe basename: strips any path
+/// components (`/` and `\\`), rejects NUL/control bytes and empty/`.`/`..`
+/// names, and bounds the result to 255 bytes. Never executes or resolves the
+/// uploaded name.
+pub fn sanitize_upload_filename(raw: str) -> Result<str, UploadError> {
+    let n: u64 = raw.len()
+    let i: u64 = 0
+    while i < n {
+        let b: u8 = raw.byte(i)
+        if b == 0u8 || b < 0x20u8 || b == 0x7fu8 {
+            return Result.Err(UploadError.InvalidFilename { field: "filename" })
+        }
+        i += 1u64
+    }
+    let start: u64 = 0u64
+    let j: u64 = 0u64
+    while j < n {
+        let b: u8 = raw.byte(j)
+        if b == '/' || b == '\\' {
+            start = j + 1u64
+        }
+        j += 1u64
+    }
+    let name: str = raw[start..].trim().clone()
+    if name.len() == 0u64 || name.len() > 255u64 || name == "." || name == ".." {
+        return Result.Err(UploadError.InvalidFilename { field: "filename" })
+    }
+    Result.Ok(name)
+}
+
+priv fn mp_starts_with_bytes(data: [u8], prefix: [u8]) -> bool {
+    if data.len() < prefix.len() {
+        return false
+    }
+    mp_eq_at(data, 0u64, prefix)
+}
+
+priv fn mp_looks_like_html(value: str) -> bool {
+    let text: str = std.text.ascii_lower_str(value.trim())
+    text.starts_with("<!doctype") || text.starts_with("<html") || text.starts_with("<script")
+        || text.starts_with("<body") || text.starts_with("<?php") || text.starts_with("<svg")
+}
+
+priv fn mp_magic_ok(mime: str, data: [u8]) -> bool {
+    let base: str = mp_mime_base(mime)
+    if base == "image/png" {
+        return mp_starts_with_bytes(data, [0x89u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8])
+    }
+    if base == "image/jpeg" {
+        return mp_starts_with_bytes(data, [0xffu8, 0xd8u8, 0xffu8])
+    }
+    if base == "image/gif" {
+        return mp_starts_with_bytes(data, mp_bytes_of("GIF87a")) || mp_starts_with_bytes(data, mp_bytes_of("GIF89a"))
+    }
+    if base == "image/webp" {
+        return data.len() >= 12u64 && mp_eq_at(data, 0u64, mp_bytes_of("RIFF")) && mp_eq_at(data, 8u64, mp_bytes_of("WEBP"))
+    }
+    if base == "application/pdf" {
+        return mp_starts_with_bytes(data, mp_bytes_of("%PDF-"))
+    }
+    if base == "application/json" {
+        if mp_has_nul(data) || !mp_valid_utf8(data) {
+            return false
+        }
+        let text: str = try {
+            std.bytes.to_str(data)?
+        } catch {
+            std.Malformed { .. } => return false,
+        }
+        let trimmed: str = text.trim().clone()
+        if trimmed.len() == 0u64 {
+            return true
+        }
+        if mp_looks_like_html(trimmed) {
+            return false
+        }
+        return trimmed.starts_with("{") || trimmed.starts_with("[")
+    }
+    if base == "text/plain" || base == "text/csv" {
+        if mp_has_nul(data) || !mp_valid_utf8(data) {
+            return false
+        }
+        let text: str = try {
+            std.bytes.to_str(data)?
+        } catch {
+            std.Malformed { .. } => return false,
+        }
+        return !mp_looks_like_html(text)
+    }
+    true
+}
+
+priv fn mp_mime_allowed(mime: str, allow: Vec<str>) -> bool {
+    let base: str = mp_mime_base(mime)
+    for allowed in allow {
+        if mp_mime_base(allowed) == base {
+            return true
+        }
+    }
+    false
+}
+
+priv fn mp_dangerous_field(name: str) -> bool {
+    let n: str = std.text.ascii_lower_str(name)
+    n == "_csrf" || n == "csrf" || n == "password" || n == "token" || n == "secret"
+        || n == "action" || n == "method" || n == "redirect" || n == "next"
+}
+
+priv fn mp_vec_contains(items: Vec<str>, value: str) -> bool {
+    for item in items {
+        if item == value {
+            return true
+        }
+    }
+    false
+}
+
+/// Parses a `multipart/form-data` body over bounded byte slices. Enforces
+/// boundary syntax and length (1..=70), part count cap (exact at-cap accepted,
+/// one over rejected), per-part header byte/header-line caps, per-part/total
+/// size caps, MIME allowlist, magic/content checks, filename sanitization and
+/// the duplicate dangerous-field rule. Values are owned; fields and files keep
+/// input part order. An empty body (or a body with no closing boundary) is
+/// rejected; a body containing only the closing boundary is a valid empty form.
+pub fn parse_multipart(
+    content_type: str,
+    body: [u8],
+    options: MultipartOptions,
+) -> MultipartForm fails { UploadError } {
+    if options.max_body > 0u64 && body.len() > options.max_body {
+        fail UploadError.BodyTooLarge { size: body.len(), limit: options.max_body }
+    }
+    let boundary: str = match mp_extract_boundary(content_type) {
+        .Ok(v) => v,
+        .Err(err) => fail err,
+    }
+    let delim: Vec<u8> = mp_bytes_of("--")
+    delim.push_bytes(mp_bytes_of(boundary))
+    let marker: Vec<u8> = mp_bytes_of("\r\n--")
+    marker.push_bytes(mp_bytes_of(boundary))
+    let fields: Vec<MultipartField> = []
+    let files: Vec<UploadedFile> = []
+    let seen_files: Vec<str> = []
+    let seen_danger: Vec<str> = []
+    let allow_mimes: Vec<str> = options.allow_mime.clone()
+
+    // Locate the first boundary line at body start or after a newline
+    // (preamble is skipped).
+    let first: Option<u64> = mp_find_boundary_line(body, delim, 0u64)
+    let first_at: u64 = match first {
+        .Some(at) => at,
+        .None => fail UploadError.MissingBoundary,
+    }
+    let mut_pos: u64 = first_at + delim.len()
+    // Empty form: closing boundary immediately (`--boundary--`).
+    if mut_pos + 1u64 < body.len() && body[mut_pos] == '-' && body[mut_pos + 1u64] == '-' {
+        return MultipartForm { fields, files }
+    }
+    // Otherwise the boundary must be followed by CRLF.
+    if mut_pos + 1u64 >= body.len() || body[mut_pos] != 13u8 || body[mut_pos + 1u64] != 10u8 {
+        fail UploadError.MalformedPart { detail: "boundary must end with CRLF" }
+    }
+    mut_pos += 2u64
+
+    let part_count: u64 = 0u64
+    let done: bool = false
+    while !done {
+        if part_count >= options.max_parts {
+            fail UploadError.TooManyParts { limit: options.max_parts }
+        }
+        // Headers up to the empty CRLF line.
+        let hdr_start: u64 = mut_pos
+        let hdr_limit: u64 = hdr_start + options.max_header_bytes
+        let mut_pos_local: u64 = mut_pos
+        let disposition: Option<str> = .None
+        let part_ct: Option<str> = .None
+        let header_count: u64 = 0u64
+        let headers_done: bool = false
+        while !headers_done {
+            let line_end_at: Option<u64> = mp_find_line_end(body, mut_pos_local)
+            let line_end: u64 = match line_end_at {
+                .Some(v) => {
+                    if v > hdr_limit {
+                        fail UploadError.HeaderTooLarge { limit: options.max_header_bytes }
+                    }
+                    v
+                },
+                .None => fail UploadError.MalformedPart { detail: "truncated part headers" },
+            }
+            if line_end + 2u64 > hdr_limit {
+                fail UploadError.HeaderTooLarge { limit: options.max_header_bytes }
+            }
+            let line: [u8] = body[mut_pos_local..line_end]
+            mut_pos_local = line_end + 2u64
+            if line.len() == 0u64 {
+                headers_done = true
+                continue
+            }
+            header_count += 1u64
+            if header_count > options.max_headers_per_part {
+                fail UploadError.TooManyHeaders { limit: options.max_headers_per_part }
+            }
+            let parsed: Result<(str, str), UploadError> = mp_parse_header_line(line)
+            let pair: (str, str) = match parsed {
+                .Ok(p) => p,
+                .Err(err) => fail err,
+            }
+            let hname: str = std.text.ascii_lower_str(pair.0)
+            if hname == "content-disposition" {
+                if disposition is .Some(_) {
+                    fail UploadError.MalformedPart { detail: "duplicate Content-Disposition" }
+                }
+                disposition = .Some(pair.1.clone())
+            } else if hname == "content-type" {
+                if part_ct is .Some(_) {
+                    fail UploadError.MalformedPart { detail: "duplicate Content-Type" }
+                }
+                part_ct = .Some(pair.1.clone())
+            }
+        }
+        let disp_value: str = match disposition {
+            .Some(v) => v,
+            .None => fail UploadError.MalformedPart { detail: "missing Content-Disposition" },
+        }
+        let disp: Result<(str, Option<str>), UploadError> = mp_parse_disposition(disp_value)
+        let parsed_disp: (str, Option<str>) = match disp {
+            .Ok(v) => v,
+            .Err(err) => fail err,
+        }
+        let field_name: str = parsed_disp.0
+        let filename_raw: Option<str> = parsed_disp.1
+        mut_pos = mut_pos_local
+        let part_start: u64 = mut_pos
+        let next_at: Option<u64> = mp_find_from(body, marker, part_start)
+        let next_marker: u64 = match next_at {
+            .Some(v) => v,
+            .None => fail UploadError.MalformedPart { detail: "missing closing boundary" },
+        }
+        let part_len: u64 = next_marker - part_start
+        if part_len > options.max_part_bytes {
+            fail UploadError.PartTooLarge { field: field_name.clone(), limit: options.max_part_bytes }
+        }
+        let part_bytes: [u8] = body[part_start..next_marker]
+        // Boundary line after the marker: closing `--` or another part's CRLF.
+        let after: u64 = next_marker + 2u64 + delim.len()
+        if after + 1u64 < body.len() && body[after] == '-' && body[after + 1u64] == '-' {
+            done = true
+            mut_pos = after + 2u64
+        } else if after + 1u64 < body.len() && body[after] == 13u8 && body[after + 1u64] == 10u8 {
+            mut_pos = after + 2u64
+        } else {
+            fail UploadError.MalformedPart { detail: "malformed boundary delimiter" }
+        }
+
+        match filename_raw {
+            .Some(raw_name) => {
+                let safe_name: str = match sanitize_upload_filename(raw_name) {
+                    .Ok(v) => v,
+                    .Err(_) => fail UploadError.InvalidFilename { field: field_name.clone() },
+                }
+                if mp_vec_contains(seen_files, field_name) {
+                    fail UploadError.DuplicateField { field: field_name.clone() }
+                }
+                seen_files.push(field_name.clone())
+                let declared_ct: str = match part_ct {
+                    .Some(v) => v,
+                    .None => "",
+                }
+                let base_mime: str = mp_mime_base(declared_ct)
+                if !mp_mime_allowed(declared_ct, allow_mimes) {
+                    fail UploadError.UnsupportedMediaType { field: field_name.clone(), mime: base_mime }
+                }
+                if options.check_magic && !mp_magic_ok(base_mime, part_bytes) {
+                    fail UploadError.MagicMismatch { field: field_name.clone(), mime: base_mime }
+                }
+                let bytes_out: Vec<u8> = []
+                let bi: u64 = 0
+                while bi < part_len {
+                    bytes_out.push(part_bytes[bi])
+                    bi += 1u64
+                }
+                files.push(UploadedFile {
+                    field: field_name.clone(),
+                    filename: safe_name,
+                    content_type: base_mime,
+                    bytes: bytes_out,
+                    size: part_len,
+                })
+            },
+            .None => {
+                if mp_dangerous_field(field_name) && mp_vec_contains(seen_danger, field_name) {
+                    fail UploadError.DuplicateField { field: field_name.clone() }
+                }
+                if mp_dangerous_field(field_name) {
+                    seen_danger.push(field_name.clone())
+                }
+                if mp_has_nul(part_bytes) || !mp_valid_utf8(part_bytes) {
+                    fail UploadError.InvalidUtf8 { field: field_name.clone() }
+                }
+                let value: str = try {
+                    std.bytes.to_str(part_bytes)?
+                } catch {
+                    std.Malformed { .. } => fail UploadError.InvalidUtf8 { field: field_name.clone() },
+                }
+                fields.push(MultipartField { name: field_name, value })
+            },
+        }
+        part_count += 1u64
+        let _ = mut_pos
+    }
+    MultipartForm { fields, files }
+}
+
+priv fn mp_find_boundary_line(body: [u8], delim: [u8], from: u64) -> Option<u64> {
+    let search_from: u64 = from
+    let found: Option<u64> = mp_find_from(body, delim, search_from)
+    match found {
+        .Some(at) => {
+            if at == 0u64 {
+                return .Some(at)
+            }
+            if body[at - 1u64] == 10u8 {
+                return .Some(at)
+            }
+            // Continue after this occurrence.
+            mp_find_boundary_line(body, delim, at + 1u64)
+        },
+        .None => .None,
+    }
+}
+
+/// Parses the request's `Content-Type` + body as multipart with the request's
+/// upload limits (bound by the exchange from `[server.limits]`).
+pub fn multipart_from_request(req: Request) -> MultipartForm fails { UploadError } {
+    let ct: str = match req.header("Content-Type") {
+        .Some(v) => v,
+        .None => fail UploadError.MissingBoundary,
+    }
+    let options: MultipartOptions = default_multipart_options(req.upload_limits())
+    parse_multipart(ct, req.body_view(), options)?
+}
+
+/// Owned body storage for one request: in-memory bytes or a bounded temp file
+/// under a spool root. `Spooled` files are cleaned on every exit path by
+/// `BodyStore.cleanup` (idempotent) and by deterministic request-scope cleanup.
+@derive(Show, Eq)
+pub enum BodyStore {
+    Memory { bytes: Vec<u8> },
+    Spooled { path: str, len: u64 },
+}
+
+/// Byte length of either storage form.
+pub fn BodyStore.len(store: BodyStore) -> u64 {
+    match store {
+        BodyStore.Memory { bytes } => bytes.len(),
+        BodyStore.Spooled { path: _, len } => len,
+    }
+}
+
+/// Whether this store currently holds a temp file.
+pub fn BodyStore.is_spooled(store: BodyStore) -> bool {
+    match store {
+        BodyStore.Memory { bytes: _ } => false,
+        BodyStore.Spooled { .. } => true,
+    }
+}
+
+/// Copies/reads the stored bytes. Spooled stores read from disk under the
+/// configured root; missing/corrupt spool files fail typed.
+pub fn BodyStore.read_bytes(store: BodyStore) -> Vec<u8> needs { std.sys.Fs } fails { UploadError } {
+    match store {
+        BodyStore.Memory { bytes } => bytes.clone(),
+        BodyStore.Spooled { path, len } => {
+            let data: Vec<u8> = try {
+                std.sys.Fs.read(path)?
+            } catch {
+                std.sys.IoError { .. } => fail UploadError.SpoolIoFailed { detail: "spool read failed" },
+            }
+            if data.len() != len {
+                fail UploadError.SpoolIoFailed { detail: "spool size mismatch" }
+            }
+            data
+        },
+    }
+}
+
+/// Mirrors a `BodyStore` into the runtime `BodyState` passed to dispatch.
+pub fn BodyStore.state(store: BodyStore) -> BodyState {
+    match store {
+        BodyStore.Memory { bytes } => if bytes.len() == 0u64 { BodyState.Empty } else { BodyState.Buffered },
+        BodyStore.Spooled { path, len } => BodyState.Spooled { path: path.clone(), len },
+    }
+}
+
+/// Removes a spooled temp file (idempotent; memory stores are a no-op).
+pub fn BodyStore.cleanup(move store: BodyStore) needs { std.sys.Fs } {
+    match move store {
+        BodyStore.Memory { bytes: _ } => (),
+        BodyStore.Spooled { path, len: _ } => remove_spool_file(path),
+    }
+}
+
+priv fn remove_spool_file(path: str) needs { std.sys.Fs } {
+    if path.len() == 0u64 {
+        return
+    }
+    let exists: bool = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if exists {
+        let _: bool = try {
+            std.sys.Fs.remove(path)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+}
+
+priv fn spool_name_valid(name: str) -> bool {
+    if name.len() == 0u64 || name.len() > 128u64 {
+        return false
+    }
+    for i in 0..name.len() {
+        let b: u8 = name.byte(i)
+        let ok: bool = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == '-' || b == '_' || b == '.'
+        if !ok || b == 0u8 {
+            return false
+        }
+    }
+    name != "." && name != ".." && !name.starts_with("..")
+}
+
+/// Deterministic safe temp-file basename for a request (shard/conn/request id).
+pub fn spool_file_name(shard_id: u64, conn_id: u64, request_id: u64) -> str {
+    let out: str = "kardio-"
+    std.text.push_u64(mut out, shard_id)
+    out.push("-")
+    std.text.push_u64(mut out, conn_id)
+    out.push("-")
+    std.text.push_u64(mut out, request_id)
+    out.push(".part")
+    out
+}
+
+/// Path of the deterministic spool file for one request under `spool_root`.
+pub fn spool_path_for(spool_root: str, shard_id: u64, conn_id: u64, request_id: u64) -> str {
+    let root: str = if spool_root.len() == 0u64 { BODY_SPOOL_ROOT_DEFAULT.clone() } else { spool_root.trim().clone() }
+    let name: str = spool_file_name(shard_id, conn_id, request_id)
+    if !spool_name_valid(name) {
+        return ""
+    }
+    std.path.join(root, name)
+}
+
+/// Removes the deterministic spool file for a request if present; used by
+/// exchange close/disconnect hooks (idempotent with `BodyStore.cleanup`).
+pub fn cleanup_spool_for_request(spool_root: str, shard_id: u64, conn_id: u64, request_id: u64) needs { std.sys.Fs } {
+    let path: str = spool_path_for(spool_root, shard_id, conn_id, request_id)
+    remove_spool_file(path)
+}
+
+priv fn spool_plan_limit(plan: BodyPlan) -> Result<u64, UploadError> {
+    match plan {
+        BodyPlan.Spool { max_bytes } => {
+            if max_bytes == 0u64 {
+                Result.Err(UploadError.InvalidSpoolPlan { detail: "spool requires a positive max_bytes" })
+            } else {
+                Result.Ok(max_bytes)
+            }
+        },
+        BodyPlan.Buffer => Result.Ok(0u64),
+        BodyPlan.Pipe => Result.Ok(0u64),
+        BodyPlan.Worker => Result.Ok(0u64),
+    }
+}
+
+/// Creates an in-memory `BodyStore`, enforcing the plan's `Spool` max_bytes
+/// and the total `max_body` cap (0 = unbounded). Used by the default
+/// in-memory exchange before dispatch (no filesystem required).
+pub fn create_body_store_memory(plan: BodyPlan, bytes: [u8], max_body: u64) -> BodyStore fails { UploadError } {
+    if !validate_body_plan(plan) {
+        fail UploadError.InvalidSpoolPlan { detail: "spool requires a positive max_bytes" }
+    }
+    let spool_limit: u64 = match spool_plan_limit(plan) {
+        .Ok(v) => v,
+        .Err(err) => fail err,
+    }
+    if max_body > 0u64 && bytes.len() > max_body {
+        fail UploadError.BodyTooLarge { size: bytes.len(), limit: max_body }
+    }
+    if spool_limit > 0u64 && bytes.len() > spool_limit {
+        fail UploadError.BodyTooLarge { size: bytes.len(), limit: spool_limit }
+    }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < bytes.len() {
+        out.push(bytes[i])
+        i += 1u64
+    }
+    BodyStore.Memory { bytes: out }
+}
+
+/// Creates a `BodyStore` over the filesystem: `Spool` plans spill into a
+/// temp file under `spool_root` with a deterministic request name; other
+/// plans stay in memory with the same caps. Any write failure removes no
+/// partial state and returns typed `SpoolIoFailed`.
+pub fn create_body_store_spooling(
+    plan: BodyPlan,
+    bytes: [u8],
+    max_body: u64,
+    spool_root: str,
+    spool_name: str,
+) -> BodyStore needs { std.sys.Fs } fails { UploadError } {
+    if !validate_body_plan(plan) {
+        fail UploadError.InvalidSpoolPlan { detail: "spool requires a positive max_bytes" }
+    }
+    if max_body > 0u64 && bytes.len() > max_body {
+        fail UploadError.BodyTooLarge { size: bytes.len(), limit: max_body }
+    }
+    match plan {
+        BodyPlan.Spool { max_bytes } => {
+            if max_bytes == 0u64 {
+                fail UploadError.InvalidSpoolPlan { detail: "spool requires a positive max_bytes" }
+            }
+            if bytes.len() > max_bytes {
+                fail UploadError.BodyTooLarge { size: bytes.len(), limit: max_bytes }
+            }
+            if !spool_name_valid(spool_name) {
+                fail UploadError.SpoolIoFailed { detail: "invalid spool file name" }
+            }
+            let root: str = if spool_root.len() == 0u64 { BODY_SPOOL_ROOT_DEFAULT.clone() } else { spool_root.trim().clone() }
+            if root.contains("..") {
+                fail UploadError.SpoolIoFailed { detail: "invalid spool root" }
+            }
+            try {
+                std.sys.Fs.make_dir_all(root)?
+            } catch {
+                std.sys.IoError { .. } => fail UploadError.SpoolIoFailed { detail: "cannot create spool root" },
+            }
+            let path: str = std.path.join(root, spool_name)
+            let out: Vec<u8> = []
+            let i: u64 = 0
+            while i < bytes.len() {
+                out.push(bytes[i])
+                i += 1u64
+            }
+            try {
+                std.sys.Fs.write(path, out)?
+            } catch {
+                std.sys.IoError { .. } => fail UploadError.SpoolIoFailed { detail: "cannot write spool file" },
+            }
+            BodyStore.Spooled { path, len: bytes.len() }
+        },
+        BodyPlan.Buffer => {
+            let store: BodyStore = create_body_store_memory(BodyPlan.Buffer, bytes, max_body)?
+            store
+        },
+        BodyPlan.Pipe => {
+            let store: BodyStore = create_body_store_memory(BodyPlan.Pipe, bytes, max_body)?
+            store
+        },
+        BodyPlan.Worker => {
+            let store: BodyStore = create_body_store_memory(BodyPlan.Worker, bytes, max_body)?
+            store
+        },
+    }
+}

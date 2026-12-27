@@ -354,6 +354,66 @@ priv fn memory_client_policy(
     }
 }
 
+priv fn memory_prepare_call(
+    state: std.sync.Mutex<MemoryState>,
+    client: TestClient,
+    method: str,
+    path: str,
+    headers: Vec<(str, str)>,
+    body: [u8],
+) -> Result<(http.TestReq, u64), TestResponse> needs { std.sys.Clock } {
+    let host: str = ""
+    let https: bool = false
+    match memory_client_policy(state, client.id) {
+        .Some(p) => {
+            host = p.0
+            https = p.1
+        },
+        .None => return Result.Err(TestResponse {
+            status: 501u16,
+            headers: [],
+            body: std.bytes.of_str("unknown client"),
+        }),
+    }
+    let _ = https
+    let meth: http.Method = match memory_method(method) {
+        .Some(m) => m,
+        .None => return Result.Err(TestResponse {
+            status: 501u16,
+            headers: [],
+            body: std.bytes.of_str("unsupported method"),
+        }),
+    }
+    let now_ns: u64 = std.sys.Clock.now()
+    let headers_out: Vec<(str, str)> = headers.clone()
+    if !memory_header_has(headers_out, "Host") {
+        headers_out.push(("Host", host.clone()))
+    }
+    if !memory_header_has(headers_out, "Cookie") {
+        match memory_cookie_header_for(state, client.id, path, now_ns) {
+            .Some(cookie_header) => headers_out.push(("Cookie", move cookie_header)),
+            .None => (),
+        }
+    }
+    let treq: http.TestReq = memory_test_request(meth, path, headers_out, body)
+    Result.Ok((treq, now_ns))
+}
+
+priv fn memory_finish_call(
+    state: std.sync.Mutex<MemoryState>,
+    client_id: u64,
+    res: http.TestRes,
+    now_ns: u64,
+) -> TestResponse {
+    let out: TestResponse = memory_test_response(res)
+    for pair in out.headers.clone() {
+        if pair.0.eq_ignore_ascii_case("Set-Cookie") {
+            memory_store_set_cookie(state, client_id, pair.1, now_ns)
+        }
+    }
+    out
+}
+
 priv fn memory_call_on(
     state: std.sync.Mutex<MemoryState>,
     client: TestClient,
@@ -362,50 +422,36 @@ priv fn memory_call_on(
     headers: Vec<(str, str)>,
     body: [u8],
 ) -> TestResponse needs { Routes, Security, Telemetry, Crypto, Health, SessionStore, std.sys.Clock } {
-    let host: str = ""
-    let https: bool = false
-    match memory_client_policy(state, client.id) {
-        .Some(p) => {
-            host = p.0
-            https = p.1
-        },
-        .None => return TestResponse {
-            status: 501u16,
-            headers: [],
-            body: std.bytes.of_str("unknown client"),
-        },
+    let prepared = memory_prepare_call(state, client, method, path, headers, body)
+    let pair: (http.TestReq, u64) = match prepared {
+        .Ok(v) => v,
+        .Err(err_resp) => return err_resp,
     }
-    let _ = https
-    let meth: http.Method = match memory_method(method) {
-        .Some(m) => m,
-        .None => return TestResponse {
-            status: 501u16,
-            headers: [],
-            body: std.bytes.of_str("unsupported method"),
-        },
-    }
-    let now_ns: u64 = std.sys.Clock.now()
-    let mut_headers: Vec<(str, str)> = headers.clone()
-    if !memory_header_has(mut_headers, "Host") {
-        mut_headers.push(("Host", host.clone()))
-    }
-    if !memory_header_has(mut_headers, "Cookie") {
-        match memory_cookie_header_for(state, client.id, path, now_ns) {
-            .Some(cookie_header) => mut_headers.push(("Cookie", move cookie_header)),
-            .None => (),
-        }
-    }
-    let treq: http.TestReq = memory_test_request(meth, path, mut_headers, body)
     let res: http.TestRes = provide { HttpExchange } {
-        http.call_exchange(treq)
+        http.call_exchange(pair.0)
     }
-    let out: TestResponse = memory_test_response(res)
-    for pair in out.headers.clone() {
-        if pair.0.eq_ignore_ascii_case("Set-Cookie") {
-            memory_store_set_cookie(state, client.id, pair.1, now_ns)
-        }
+    memory_finish_call(state, client.id, res, pair.1)
+}
+
+priv fn memory_call_on_spooling(
+    state: std.sync.Mutex<MemoryState>,
+    client: TestClient,
+    method: str,
+    path: str,
+    headers: Vec<(str, str)>,
+    body: [u8],
+    limits: ServerLimits,
+    spool_root: str,
+) -> TestResponse needs { Routes, Security, Telemetry, Crypto, Health, SessionStore, std.sys.Clock, std.sys.Fs } {
+    let prepared = memory_prepare_call(state, client, method, path, headers, body)
+    let pair: (http.TestReq, u64) = match prepared {
+        .Ok(v) => v,
+        .Err(err_resp) => return err_resp,
     }
-    out
+    let res: http.TestRes = provide { HttpExchange.ConfiguredSpooling(limits, spool_root.clone()) } {
+        http.call_exchange(pair.0)
+    }
+    memory_finish_call(state, client.id, res, pair.1)
 }
 
 /// Deterministic in-memory `Http` layer. Each call runs the same
@@ -441,5 +487,36 @@ pub layer Http.Memory: Http needs { Routes, Security, Telemetry, Crypto, Health,
 
     fn call_client(client: TestClient, method: str, path: str, headers: Vec<(str, str)>, body: [u8]) -> TestResponse {
         memory_call_on(state, client, method, path, headers, body)
+    }
+}
+
+/// Spooling in-memory `Http` layer: same pipeline as `Http.Memory`, with
+/// deterministic temp-file spill + cleanup under `spool_root` and configured
+/// server limits (used by upload/spool tests; no sockets or ports).
+pub layer Http.Memory.Spooling(limits: ServerLimits, spool_root: str): Http needs { Routes, Security, Telemetry, Crypto, Health, SessionStore, std.sys.Clock, std.sys.Fs } {
+    let state: std.sync.Mutex<MemoryState> = new_memory_state()
+
+    fn call(method: str, path: str, headers: Vec<(str, str)>, body: [u8]) -> TestResponse {
+        memory_call_on_spooling(state, TestClient { id: MEMORY_DEFAULT_CLIENT_ID }, method, path, headers, body, limits, spool_root)
+    }
+
+    fn client(host: str, https: bool) -> TestClient {
+        state.with { mut s =>
+            if s.clients.len() >= MEMORY_MAX_CLIENTS {
+                return TestClient { id: MEMORY_DEFAULT_CLIENT_ID }
+            }
+            let id: u64 = s.clients.len()
+            s.clients.push(MemoryClient {
+                id,
+                host: host.trim().clone(),
+                https,
+                cookies: [],
+            })
+            TestClient { id }
+        }
+    }
+
+    fn call_client(client: TestClient, method: str, path: str, headers: Vec<(str, str)>, body: [u8]) -> TestResponse {
+        memory_call_on_spooling(state, client, method, path, headers, body, limits, spool_root)
     }
 }
