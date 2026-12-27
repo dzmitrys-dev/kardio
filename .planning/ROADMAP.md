@@ -98,7 +98,7 @@ Plans:
   12. Contract docs are reconciled before later generators multiply drift: admin appears in SPEC/CLI/README/templates/root ROADMAP; `kardio.Mail`/`kardio.MailError` are defined; SPEC §4.3 fixes `fails`; `kardio sync` browser-client scope/paths, `[app] base_url`, `[admin]`, capability/profile keys, prod channels adapter, TLS override, and WASM flag naming are consistent; `kardio check` phase/scope behavior is documented.
   13. A route in `app/routes.blood` names only its method, path and handler; parameters, result, `needs` and `fails` are written once, in the handler function. The same holds for channels and streams. `kardio check`, `routes` and `map` read the contract from the handler, and `kardio gen` writes no second copy.
   14. The repository, templates and docs target Blood 0.0.24 before Phase 3 starts; this may be a separate first step of this phase.
-**Plans:** 15/20 plans executed
+**Plans:** 16/20 plans executed
 
 Plans:
 **Wave 1**
@@ -141,7 +141,7 @@ Plans:
 - [x] 02-14-PLAN.md — Minimal Hub, typed topics, SSE streams
 
 **Wave 13** *(blocked on Wave 12 completion)*
-- [ ] 02-16-PLAN.md — WebSocket realtime multiplexer, connection scopes, drain
+- [x] 02-16-PLAN.md — WebSocket realtime multiplexer, connection scopes, drain
 
 **Wave 14** *(blocked on Wave 13 completion)*
 - [ ] 02-17-PLAN.md — Phase 2 static checks and introspection
@@ -448,7 +448,7 @@ Phases execute in numeric order: 1 → 2 → 2.1 → 2.2 → 3 → 3.1 → 4 →
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
 | 1. CLI and Agent Contract | 7/7 | Complete    | 2026-12-26 |
-| 2. HTTP, Routing, and Channels | 15/20 | In Progress | - |
+| 2. HTTP, Routing, and Channels | 16/20 | In Progress | - |
 | 2.1. CLI Output and Questions | 0/0 | Not started | - |
 | 2.2. Releases and Upgrades | 0/0 | Not started | - |
 | 3. Models, Migrations, and Database | 0/0 | Not started | - |

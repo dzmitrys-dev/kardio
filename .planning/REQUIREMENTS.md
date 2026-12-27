@@ -91,8 +91,8 @@ The ideology in `PROJECT.md`, as testable requirements. Research: `docs/research
 ### Realtime Channels
 
 - [ ] **RT-01**: WebSocket channels are declared in `app/routes.blood` with per-connection state and explicit `needs`/`fails` contracts; `kardio check` rejects a channel whose state machine has no model spec when `channels` is marked `realtime`
-- [ ] **RT-02**: Channel connections use structured request/connection scopes so disconnects cancel in-flight channel work and propagate cancellation to `needs` calls
-- [ ] **RT-03**: SSE is a first-class typed route kind in `app/routes.blood` over `pkg/http` SSE (`Outcome.Sse`, `SseWriter`, `SseHub`) with `kardio.Hub` fan-out, heartbeats, message-size limits, bounded per-connection queues, and slow-consumer disconnects; WebSocket upgrades use the `DetachedConn` connection scope, and idle SSE/WebSocket connections do not hold request workers while waiting on sockets
+- [x] **RT-02**: Channel connections use structured request/connection scopes so disconnects cancel in-flight channel work and propagate cancellation to `needs` calls
+- [x] **RT-03**: SSE is a first-class typed route kind in `app/routes.blood` over `pkg/http` SSE (`Outcome.Sse`, `SseWriter`, `SseHub`) with `kardio.Hub` fan-out, heartbeats, message-size limits, bounded per-connection queues, and slow-consumer disconnects; WebSocket upgrades use the `DetachedConn` connection scope, and idle SSE/WebSocket connections do not hold request workers while waiting on sockets
 
 ### Realtime Hub
 
@@ -383,8 +383,8 @@ Which phases cover which requirements. Updated during roadmap creation.
 | HTTP-12 | Phase 2 | Pending |
 | HTTP-13 | Phase 2 | Complete |
 | RT-01 | Phase 2 | Pending |
-| RT-02 | Phase 2 | Pending |
-| RT-03 | Phase 2 | Pending |
+| RT-02 | Phase 2 | Complete |
+| RT-03 | Phase 2 | Complete |
 | HUB-01 | Phase 9 | Pending |
 | HUB-02 | Phase 9 | Pending |
 | HUB-03 | Phase 9 | Pending |

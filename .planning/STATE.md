@@ -4,16 +4,16 @@ milestone: v0.4.1
 current_phase: 02
 current_phase_name: HTTP, Routing, and Channels
 status: executing
-stopped_at: Completed 02-14-PLAN.md
-last_updated: "2026-12-27T11:53:27.730Z"
+stopped_at: Completed 02-16-PLAN.md
+last_updated: "2026-12-27T12:38:16.008Z"
 last_activity: 2026-12-27
 last_activity_desc: Phase 02 execution started
-state_head: 9d4cb912e28c63740a0f950f642339e206e61dca
+state_head: e1be054ad478b12bd40cb66a37275fa5ce9c4a87
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 27
-  completed_plans: 21
+  completed_plans: 23
 ---
 
 # Project State
@@ -28,7 +28,7 @@ See: .planning/PROJECT.md (updated 2026-12-26)
 ## Current Position
 
 Phase: 02 (HTTP, Routing, and Channels) — EXECUTING
-Plan: 16 of 20
+Plan: 17 of 20
 Status: Ready to execute
 Last activity: 2026-12-27 — Phase 02 execution started
 
@@ -72,6 +72,7 @@ Progress: [█░░░░░░░░░] 6%
 | Phase 02 P13 | 20min | 3 tasks | 18 files |
 | Phase 02 P15 | 25min | 3 tasks | 28 files |
 | Phase 02 P14 | 13min | 3 tasks | 23 files |
+| Phase 02 P16 | 26min | 3 tasks | 24 files |
 
 ## Accumulated Context
 
@@ -137,6 +138,10 @@ Recent decisions affecting current work:
 - [Phase 02]: SseFilter is a typed declarative predicate (fn pointers are not Portable in shareable service state); topic constructors/table are generated from channel/stream routes for handlers and jobs
 - [Phase 02]: SSE descriptors stage in handler dispatch, activate Hub subscriptions in Exchange.on_send, clean up in on_close; HubSseHub keys connections by (shard_id, conn_id) and drain queues a typed server-draining event
 - [Phase 02]: SSE-aware exchange layers isolate SseRuntime from base HttpExchange/Http.Memory providers; routes --json exposes channel/stream route_kind and topic constructor
+- [Phase 02]: WebSocket upgrade handshake validates RFC 6455 headers/key/Host-Origin/TLS at Exchange (no 101 on rejection), staged by ShardSpoolingAssetsSse with DetachedConn handed to RealtimeRuntime.on_upgrade
+- [Phase 02]: RealtimeRuntime is a shareable registry with Memory and Poll-driven Live layers; per-connection scopes use RequestKey.for_connection and per-job byte/limit caps outside request workers
+- [Phase 02]: Generated channel lifecycle adapters decode/encode typed events, map declared fails to 1008/4400/1011 close codes, emit typed error events, and keep direct replies distinct from explicit Hub broadcasts
+- [Phase 02]: Drain uses RuntimeDrainHooks for SSE and realtime: sends kardio.server_draining/reconnect, rejects upgrades, force-closes at drain_ms with 1012; TLS direct-dev WebSockets unsupported and TLS terminates at proxy
 
 ### Roadmap Evolution
 
@@ -168,8 +173,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-27T11:53:27.638Z
-Stopped at: Completed 02-14-PLAN.md
+Last session: 2026-12-27T12:38:15.908Z
+Stopped at: Completed 02-16-PLAN.md
 Resume file: None
 
 ## Rebuild Log
