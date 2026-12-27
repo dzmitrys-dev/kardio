@@ -560,9 +560,11 @@ priv fn exchange_handle_inline_spooling(
     outcome_to_http(move secured)
 }
 
-/// Records a stream descriptor for `meta` (staged between handler dispatch
-/// and `Exchange.on_send`) and rejects new streams once drain has started.
-priv fn exchange_stage_sse(meta: http.RequestMeta, move outcome: HttpOutcome) -> HttpOutcome needs { SseRuntime } {
+/// Records a stream descriptor for `meta` on the owning `shard_id` (staged
+/// between handler dispatch and `Exchange.on_send`) and rejects new streams
+/// once drain has started. The key is shard-qualified: reactor-local
+/// conn/request/start ids collide across shards sharing one `SseRuntime`.
+priv fn exchange_stage_sse(meta: http.RequestMeta, shard_id: u64, move outcome: HttpOutcome) -> HttpOutcome needs { SseRuntime } {
     match move outcome {
         HttpOutcome.Sse(desc) => {
             if SseRuntime.is_draining() {
@@ -571,7 +573,7 @@ priv fn exchange_stage_sse(meta: http.RequestMeta, move outcome: HttpOutcome) ->
                         .with_header("Retry-After", "5"),
                 )
             }
-            SseRuntime.stage(sse_stream_key(meta), desc)
+            SseRuntime.stage(sse_stream_key(meta, shard_id), desc)
             HttpOutcome.Sse(move desc)
         },
         HttpOutcome.Upgrade(pending) => HttpOutcome.Upgrade(move pending),
@@ -626,6 +628,7 @@ priv fn exchange_handle_inline_sse(
     mut req: http.Request,
     body: http.CompletedBody,
     server_limits: ServerLimits,
+    shard_id: u64,
 ) -> http.Outcome needs { Routes, Security, Health, SessionStore, SseRuntime } {
     if meta.match_status == 405u16 {
         let allow: str = req.allow.clone()
@@ -677,7 +680,7 @@ priv fn exchange_handle_inline_sse(
     req.allow = move allow
     req.pattern = move pattern
     req.rx = move rx
-    let staged: HttpOutcome = exchange_stage_sse(meta, move secured)
+    let staged: HttpOutcome = exchange_stage_sse(meta, shard_id, move secured)
     outcome_to_http_with_limits(move staged, server_limits)
 }
 
@@ -755,7 +758,7 @@ priv fn exchange_handle_inline_spooling_sse(
     req.allow = move allow
     req.pattern = move pattern
     req.rx = move rx
-    let staged: HttpOutcome = exchange_stage_sse(meta, move secured)
+    let staged: HttpOutcome = exchange_stage_sse(meta, shard_id, move secured)
     let staged_realtime: HttpOutcome = exchange_stage_realtime(meta, shard_id, move staged)
     outcome_to_http_with_limits(move staged_realtime, server_limits)
 }
@@ -763,7 +766,7 @@ priv fn exchange_handle_inline_spooling_sse(
 /// SSE-aware configured exchange used by `Http.Memory.Sse` deterministic
 /// tests (no shard scopes, no filesystem). `on_send` activates the staged
 /// stream descriptor and `on_close` unsubscribes/cleans up.
-pub layer HttpExchange.ConfiguredSse(limits: ServerLimits): http.Exchange needs { Routes, Security, Telemetry, Crypto, Health, SessionStore, SseRuntime, std.sys.Clock } {
+pub layer HttpExchange.ConfiguredSse(limits: ServerLimits, shard_id: u64): http.Exchange needs { Routes, Security, Telemetry, Crypto, Health, SessionStore, SseRuntime, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         exchange_register_routes_with(mut b, limits)?
     }
@@ -773,23 +776,32 @@ pub layer HttpExchange.ConfiguredSse(limits: ServerLimits): http.Exchange needs 
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
-        exchange_handle_inline_sse(meta, mut req, body, limits)
+        exchange_handle_inline_sse(meta, mut req, body, limits, shard_id)
     }
 
     fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
-        let _ = sse_open_stream(meta, 0u64)
+        let _ = sse_open_stream(meta, shard_id)
         exchange_on_send(meta, mut head)
     }
 
     fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
-        sse_close_stream(meta, reason)
+        sse_close_stream(meta, shard_id, reason)
         exchange_on_close(meta, reason)
     }
 }
 
 /// SSE-aware worker handler used by the production runtime: runs dispatch in
-/// the worker scope, stages any SSE descriptor and returns `Outcome.Sse`; the
-/// reactor then activates it in `on_send` and cleans it in `on_close`.
+/// the worker scope and returns `Outcome.Sse` unstaged. It deliberately does
+/// not stage the descriptor: a worker handle has no owning-shard identity, so
+/// any key it built could collide with another shard's identical
+/// reactor-local ids. Hook trace (pkg/http 0.0.24): stream routes register
+/// with the default `Buffer` body plan (`RouterBuilder.add_stream`) and
+/// `answer_stream` offloads only `BodyPlan.Worker` requests, so SSE requests
+/// never reach this handler in production — they dispatch inline through the
+/// shard exchange (`ShardSpoolingAssetsSse.handle`), which is the single
+/// shard-qualified staging point, and activate in that shard's `on_send`.
+/// If stream routes ever become Worker-plan, this handler must gain the
+/// owning shard (broker lane) before it may stage.
 pub layer HttpWorkerHandler.SpoolingSse(limits: ServerLimits, spool_root: str): http.WorkerHandler needs { Routes, Security, Telemetry, Crypto, Health, SessionStore, SseRuntime, std.sys.Clock, std.sys.Fs } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
         match Telemetry.peek_context(request_trace_key(meta)) {
@@ -812,8 +824,8 @@ pub layer HttpWorkerHandler.SpoolingSse(limits: ServerLimits, spool_root: str): 
             meta.request_id,
         )
         let secured: HttpOutcome = apply_cors_to_outcome(kreq, move outcome, Security.cors_config())
-        let staged: HttpOutcome = exchange_stage_sse(meta, move secured)
-        outcome_to_http_with_limits(move staged, limits)
+        // Unstaged by design (see layer doc): no shard identity in worker scope.
+        outcome_to_http_with_limits(move secured, limits)
     }
 }
 
@@ -847,7 +859,7 @@ pub layer HttpExchange.ShardSpoolingAssetsSse(shard_id: u64, limits: ServerLimit
     }
 
     fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
-        sse_close_stream(meta, reason)
+        sse_close_stream(meta, shard_id, reason)
         let key: RequestKey = RequestKey.for_request(shard_id, meta.conn_id, meta)
         let _ = RequestScopes.cancel(key)
         cleanup_spool_for_request(spool_root, shard_id, meta.conn_id.raw(), meta.request_id)

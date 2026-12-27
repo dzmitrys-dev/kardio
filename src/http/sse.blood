@@ -500,14 +500,19 @@ priv fn sse_sanitize_last_event_id(raw: str) -> str {
 /// between handler dispatch and `Exchange.on_send`.
 @derive(Copy, Show, Eq)
 pub struct SseStreamKey {
+    pub shard_id: u64,
     pub conn_id: u64,
     pub request_id: u64,
     pub start_ns: u64,
 }
 
-/// Builds the stream request key from `pkg/http` request metadata.
-pub fn sse_stream_key(meta: http.RequestMeta) -> SseStreamKey {
+/// Builds the shard-qualified stream request key from `pkg/http` request
+/// metadata. `conn_id`/`request_id`/`start_ns` are reactor-local, so the
+/// owning shard id is part of the identity: one shared `SseRuntime` across
+/// shards must never match a descriptor staged by another shard.
+pub fn sse_stream_key(meta: http.RequestMeta, shard_id: u64) -> SseStreamKey {
     SseStreamKey {
+        shard_id,
         conn_id: meta.conn_id.raw(),
         request_id: meta.request_id,
         start_ns: meta.start_ns,
@@ -617,7 +622,7 @@ pub fn sse_stream_telemetry_event(
 /// Opens the staged SSE stream on `on_send` for `meta`/`shard_id`, emitting
 /// stream-open telemetry. Returns whether a descriptor was activated.
 pub fn sse_open_stream(meta: http.RequestMeta, shard_id: u64) -> bool needs { SseRuntime, Telemetry, std.sys.Clock } {
-    let key: SseStreamKey = sse_stream_key(meta)
+    let key: SseStreamKey = sse_stream_key(meta, shard_id)
     let connection: ConnectionKey = ConnectionKey.new(shard_id, meta.conn_id.raw())
     let result: SseOpenResult = SseRuntime.activate(key, connection)
     if result == SseOpenResult.Opened {
@@ -632,8 +637,8 @@ pub fn sse_open_stream(meta: http.RequestMeta, shard_id: u64) -> bool needs { Ss
 
 /// Closes the SSE stream on `on_close`: unsubscribes/cleans up and emits
 /// stream-close telemetry with the deterministic close reason (no secrets).
-pub fn sse_close_stream(meta: http.RequestMeta, reason: http.StreamCloseReason) needs { SseRuntime, Telemetry, std.sys.Clock } {
-    SseRuntime.close_request(sse_stream_key(meta))
+pub fn sse_close_stream(meta: http.RequestMeta, shard_id: u64, reason: http.StreamCloseReason) needs { SseRuntime, Telemetry, std.sys.Clock } {
+    SseRuntime.close_request(sse_stream_key(meta, shard_id))
     let now_ns: u64 = std.sys.Clock.now()
     let reason_name: str = sse_close_reason_name(reason)
     let event: TelemetryEvent = sse_stream_telemetry_event("stream_close", meta, Option.Some(reason_name.clone()), now_ns)
@@ -752,7 +757,7 @@ priv fn sse_conn_key_eq(a: ConnectionKey, b: ConnectionKey) -> bool {
 }
 
 priv fn sse_stream_key_eq(a: SseStreamKey, b: SseStreamKey) -> bool {
-    a.conn_id == b.conn_id && a.request_id == b.request_id && a.start_ns == b.start_ns
+    a.shard_id == b.shard_id && a.conn_id == b.conn_id && a.request_id == b.request_id && a.start_ns == b.start_ns
 }
 
 priv fn sse_find_conn(conns: [SseConnState], connection: ConnectionKey) -> Option<u64> {
