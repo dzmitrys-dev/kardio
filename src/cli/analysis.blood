@@ -50,6 +50,133 @@ pub struct StreamInfo {
     pub error_mappings: kardio.FailsMapping,
 }
 
+/// Route-derived Hub topic helpers (D-17): stable constructor names and
+/// path-parameter lists shared by analysis metadata and lowering.
+const AN_TOPIC_IDENT_MAX: u64 = 192u64
+
+priv fn an_topic_ident_piece(raw: str) -> str {
+    let lowered: str = std.text.ascii_lower_str(raw)
+    let out: str = ""
+    for i in 0..lowered.len() {
+        let b: u8 = lowered.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' {
+            out.push(lowered[i..i + 1u64].clone())
+        } else {
+            out.push("_")
+        }
+    }
+    out
+}
+
+/// Path parameter names (`:name` / `*name`) in declaration order.
+pub fn topic_param_names(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let body: str = if path.starts_with("/") { path[1..].clone() } else { path.clone() }
+    if body.len() == 0u64 {
+        return out
+    }
+    for seg in body.split("/") {
+        if seg.starts_with(":") || seg.starts_with("*") {
+            let name: str = seg[1..].clone()
+            if name.len() > 0u64 {
+                out.push(name)
+            }
+        }
+    }
+    out
+}
+
+/// Stable topic constructor base name for a declared path:
+/// `/orders/:id/events` -> `orders_id_events_topic`, `/` -> `root_topic`.
+pub fn topic_constructor_base(path: str) -> str {
+    let out: str = ""
+    let body: str = if path.starts_with("/") { path[1..].clone() } else { path.clone() }
+    if body.len() > 0u64 {
+        for seg in body.split("/") {
+            if seg.len() == 0u64 {
+                continue
+            }
+            let raw_name: str = if seg.starts_with(":") || seg.starts_with("*") { seg[1..].clone() } else { seg.clone() }
+            let piece: str = an_topic_ident_piece(raw_name)
+            if piece.len() == 0u64 {
+                continue
+            }
+            if out.len() > 0u64 {
+                out.push("_")
+            }
+            out.push(piece)
+        }
+    }
+    if out.len() == 0u64 {
+        out.push("root")
+    }
+    if out.len() > AN_TOPIC_IDENT_MAX {
+        out = out[0..AN_TOPIC_IDENT_MAX].clone()
+    }
+    let b0: u8 = out.byte(0u64)
+    if b0 >= '0' && b0 <= '9' {
+        let prefixed: str = "t_"
+        prefixed.push(out)
+        out = prefixed
+    }
+    out.push("_topic")
+    out
+}
+
+priv fn an_unique_topic_constructor(names: Vec<str>, base: str, kind: str) -> str {
+    if !names.contains(base.clone()) {
+        return base.clone()
+    }
+    let with_kind: str = base.clone()
+    with_kind.push("_")
+    with_kind.push(kind)
+    if !names.contains(with_kind.clone()) {
+        return with_kind.clone()
+    }
+    loop (n: u64 = 2u64) {
+        let candidate: str = with_kind.clone()
+        candidate.push("_")
+        std.text.push_u64(mut candidate, n)
+        if !names.contains(candidate.clone()) {
+            break candidate
+        }
+        continue(n + 1u64)
+    }
+}
+
+/// Deterministic topic constructor metadata for declared channels and streams.
+pub fn build_topic_specs(channels: Vec<ChannelDecl>, streams: Vec<StreamDecl>) -> Vec<kardio.TopicSpec> {
+    let used: Vec<str> = []
+    let out: Vec<kardio.TopicSpec> = []
+    for c in channels {
+        let base: str = topic_constructor_base(c.path)
+        let name: str = an_unique_topic_constructor(used, base, "channel")
+        used.push(name.clone())
+        out.push(kardio.TopicSpec {
+            constructor: name,
+            path: c.path.clone(),
+            kind: "channel",
+            params: topic_param_names(c.path),
+        })
+    }
+    for s in streams {
+        let base: str = topic_constructor_base(s.path)
+        let name: str = an_unique_topic_constructor(used, base, "stream")
+        used.push(name.clone())
+        out.push(kardio.TopicSpec {
+            constructor: name,
+            path: s.path.clone(),
+            kind: "stream",
+            params: topic_param_names(s.path),
+        })
+    }
+    out.sort_by { a, b =>
+        let o1 = a.constructor.cmp(b.constructor)
+        o1.then(a.path.cmp(b.path))
+    }
+    out
+}
+
 /// One `migrations/*.sql` file.
 @derive(Show, Eq)
 pub struct MigrationInfo {
@@ -116,6 +243,8 @@ pub struct ProjectGraph {
     pub routes: Vec<RouteInfo>,
     pub channels: Vec<ChannelInfo>,
     pub streams: Vec<StreamInfo>,
+    /// Route-derived typed Hub topic constructors (channels + streams).
+    pub topics: Vec<kardio.TopicSpec>,
     pub models: Vec<ModelDecl>,
     pub jobs: Vec<JobDecl>,
     pub migrations: Vec<MigrationInfo>,
@@ -737,6 +866,8 @@ pub fn analyze_project(root: str, config: ProjectConfig) -> ProjectGraph needs {
         o1.then(a.handler.cmp(b.handler))
     }
 
+    let topics: Vec<kardio.TopicSpec> = build_topic_specs(scan.channels, scan.streams)
+
     let migrations: Vec<MigrationInfo> = []
     for rel in an_list_sql_files(root)? {
         migrations.push(an_migration_info(rel))
@@ -750,6 +881,7 @@ pub fn analyze_project(root: str, config: ProjectConfig) -> ProjectGraph needs {
         routes,
         channels,
         streams,
+        topics,
         models,
         jobs,
         migrations,
@@ -1011,6 +1143,7 @@ pub fn supplement_compiler_data(root: str, move graph: ProjectGraph) -> ProjectG
         routes,
         channels,
         streams: graph.streams.clone(),
+        topics: graph.topics.clone(),
         models: graph.models.clone(),
         jobs,
         migrations: graph.migrations.clone(),

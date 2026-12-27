@@ -530,3 +530,46 @@ test "lower_routes extracts kardio Session parameter and propagates SessionStore
     assert !lowered.contains("extract_path")
     assert !lowered.contains("decode_json<")
 }
+
+test "lowering generates typed topic constructors and metadata from channel and stream routes" {
+    let text = "channel \"/rooms/:room_id\" => room\nstream \"/orders/:id/events\" => order_events\n"
+    let scan = parse_route_file("app/routes.blood", text)?
+    let sig = HandlerSig {
+        name: "order_events",
+        file: "app/actions/order_events.blood",
+        input_type: .None,
+        output_type: "kardio.Sse<app.OrderEvent>",
+        needs: [],
+        fails: [],
+        params: [HandlerParam { name: "id", type_name: "u64" }],
+    }
+    let lowered = lower_routes(scan.routes, scan.channels, scan.streams, scan.blocks, [], [sig], [])
+    assert lowered.contains("kind: kardio.RouteKind.Sse")
+    assert lowered.contains("kind: kardio.RouteKind.Upgrade")
+    assert lowered.contains("pub fn rooms_room_id_topic(room_id: str) -> kardio.Topic {")
+    assert lowered.contains("key.push(kardio.topic_escape_param(room_id))")
+    assert lowered.contains("pub fn orders_id_events_topic(id: u64) -> kardio.Topic {")
+    let interp: str = "key.push(kardio.topic_escape_param(\""
+    interp.push("$")
+    interp.push("{id}\"))")
+    assert lowered.contains(interp)
+    assert lowered.contains("pub fn topic_table() -> Vec<kardio.TopicSpec> {")
+    assert lowered.contains("kardio.TopicSpec { constructor: \"orders_id_events_topic\", path: \"/orders/:id/events\", kind: \"stream\", params: [\"id\"] }")
+    assert lowered.contains("kardio.TopicSpec { constructor: \"rooms_room_id_topic\", path: \"/rooms/:room_id\", kind: \"channel\", params: [\"room_id\"] }")
+    assert lowered.contains("fn topic_specs() -> Vec<kardio.TopicSpec> {")
+    assert lowered.contains("topic_table()")
+    let sig2 = HandlerSig {
+        name: "order_events",
+        file: "app/actions/order_events.blood",
+        input_type: .None,
+        output_type: "kardio.Sse<app.OrderEvent>",
+        needs: [],
+        fails: [],
+        params: [HandlerParam { name: "id", type_name: "u64" }],
+    }
+    let again = lower_routes(scan.routes, scan.channels, scan.streams, scan.blocks, [], [sig2], [])
+    assert lowered == again
+    assert topic_constructor_base("/orders/:id/events") == "orders_id_events_topic"
+    assert topic_constructor_base("/") == "root_topic"
+    assert topic_param_names("/orders/:id/events") == ["id"]
+}

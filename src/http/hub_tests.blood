@@ -1,0 +1,286 @@
+namespace kardio
+
+// ---------------------------------------------------------------------------
+// Hub core tests (RT-03; D-16, D-17).
+//
+// Deterministic in-process tests: explicit `provide { Hub.Memory }` state,
+// no ambient handle, bounded queues/caps, FIFO fan-out, serialize-before-
+// enqueue and typed overflow signals.
+// ---------------------------------------------------------------------------
+
+priv fn ht_topic(key: str) -> Topic {
+    topic_from_key(key)
+}
+
+priv fn ht_sub(topic: Topic, connection: ConnectionKey) -> Result<HubSubscription, HubErrorKind> needs { Hub } {
+    let result: Result<HubSubscription, HubErrorKind> = try {
+        Result.Ok<HubSubscription, HubErrorKind>(Hub.subscribe(topic, connection)?)
+    } catch {
+        err => Result.Err<HubSubscription, HubErrorKind>(err.kind),
+    }
+    match result {
+        .Ok(sub) => Result.Ok(sub),
+        .Err(kind) => Result.Err(kind),
+    }
+}
+
+priv fn ht_broadcast(topic: Topic, payload: Vec<u8>) -> Result<u64, HubErrorKind> needs { Hub } {
+    let result: Result<u64, HubErrorKind> = try {
+        Result.Ok<u64, HubErrorKind>(Hub.broadcast(topic, payload)?)
+    } catch {
+        err => Result.Err<u64, HubErrorKind>(err.kind),
+    }
+    match result {
+        .Ok(n) => Result.Ok(n),
+        .Err(kind) => Result.Err(kind),
+    }
+}
+
+priv fn ht_broadcast_message(topic: Topic, message: HubMessage) -> Result<u64, HubErrorKind> needs { Hub } {
+    let result: Result<u64, HubErrorKind> = try {
+        Result.Ok<u64, HubErrorKind>(Hub.broadcast_message(topic, message)?)
+    } catch {
+        err => Result.Err<u64, HubErrorKind>(err.kind),
+    }
+    match result {
+        .Ok(n) => Result.Ok(n),
+        .Err(kind) => Result.Err(kind),
+    }
+}
+
+priv fn ht_bytes(text: str) -> Vec<u8> {
+    std.bytes.of_str(text)
+}
+
+test "topics reject wildcards and escape path parameters" {
+    let escaped: str = topic_escape_param("a/b*c\nd")
+    assert escaped == "a%2Fb%2Ac%0Ad"
+    let topic: Topic = topic_from_key("orders/1/events")
+    assert Topic.name(topic) == "orders/1/events"
+    assert Topic.matches(topic, topic_from_key("orders/1/events"))
+    // Wildcards and control characters can never enter a topic key.
+    let forged: Topic = topic_from_key("orders/*/events\n")
+    assert Topic.name(forged) == "orders/%2A/events%0A"
+    assert topic_parse_key("orders/*/events") is Option.None
+    assert topic_parse_key("orders/%2A/events") is Option.Some(_)
+    assert topic_parse_key("") is Option.None
+    assert Topic.name(topic_from_key("")) == "root"
+    let long: str = "a"
+    for _ in 0..300 {
+        long.push("b")
+    }
+    let capped: Topic = topic_from_key(long)
+    assert Topic.name(capped).len() == HUB_MAX_TOPIC_BYTES
+}
+
+test "subscribe broadcast delivers FIFO bytes to multiple subscribers and unsubscribe stops delivery" {
+    provide { Hub.Memory } {
+        let topic: Topic = ht_topic("rooms/42")
+        let c1: ConnectionKey = ConnectionKey.new(1u64, 7u64)
+        let c2: ConnectionKey = ConnectionKey.new(2u64, 7u64)
+        let s1: HubSubscription = Hub.subscribe(topic, c1)?
+        let s2: HubSubscription = Hub.subscribe(topic, c2)?
+        // Re-subscribing the same (connection, topic) is idempotent.
+        let s1_again: HubSubscription = Hub.subscribe(topic, c1)?
+        assert s1_again.id == s1.id
+        assert Hub.subscription_count(topic) == 2u64
+        assert Hub.connection_subscription_count(c1) == 1u64
+        assert Hub.topic_count() == 1u64
+        assert Hub.subscription_total() == 2u64
+
+        let n1: u64 = Hub.broadcast(topic, ht_bytes("first"))?
+        assert n1 == 2u64
+        let n2: u64 = Hub.broadcast(topic, ht_bytes("second"))?
+        assert n2 == 2u64
+        let d1: Vec<HubMessage> = Hub.drain(s1)
+        let d2: Vec<HubMessage> = Hub.drain(s2)
+        assert d1.len() == 2u64
+        assert d2.len() == 2u64
+        assert std.bytes.to_str(d1[0].data.clone())? == "first"
+        assert std.bytes.to_str(d1[1].data.clone())? == "second"
+        assert std.bytes.to_str(d2[0].data.clone())? == "first"
+        assert std.bytes.to_str(d2[1].data.clone())? == "second"
+        assert Hub.queue_len(s1) == 0u64
+        assert Hub.queue_bytes(s1) == 0u64
+
+        // Unsubscribe removes immediately; later broadcasts do not deliver.
+        Hub.unsubscribe(s1)
+        assert !Hub.is_subscribed(s1)
+        assert Hub.is_subscribed(s2)
+        let n3: u64 = Hub.broadcast(topic, ht_bytes("third"))?
+        assert n3 == 1u64
+        assert Hub.drain(s1).is_empty()
+        let d2b: Vec<HubMessage> = Hub.drain(s2)
+        assert d2b.len() == 1u64
+        assert std.bytes.to_str(d2b[0].data.clone())? == "third"
+        // No subscribers left after the last unsubscribe: broadcast is a no-op.
+        Hub.unsubscribe(s2)
+        assert Hub.broadcast(topic, ht_bytes("fourth"))? == 0u64
+        assert Hub.subscription_total() == 0u64
+        assert Hub.topic_count() == 0u64
+    }
+}
+
+test "bounded queues overflow deterministically and enforce topic connection and message caps" {
+    let cfg: HubConfig = HubConfig {
+        max_pending_per_subscription: 2u64,
+        max_queue_bytes: 64u64,
+        max_message_bytes: 8u64,
+        max_topics: 2u64,
+        max_subscribers_per_topic: 1u64,
+        max_topics_per_connection: 1u64,
+    }
+    provide { Hub.MemoryBounded(cfg) } {
+        let t1: Topic = ht_topic("t/1")
+        let t2: Topic = ht_topic("t/2")
+        let t3: Topic = ht_topic("t/3")
+        let c1: ConnectionKey = ConnectionKey.new(1u64, 1u64)
+        let c2: ConnectionKey = ConnectionKey.new(1u64, 2u64)
+        let s1: HubSubscription = Hub.subscribe(t1, c1)?
+        // Per-connection cap (1 topic per connection).
+        match ht_sub(t2, c1) {
+            .Ok(_) => assert false,
+            .Err(kind) => assert kind == HubErrorKind.ConnectionLimit,
+        }
+        // Per-topic subscriber cap (1 subscriber per topic).
+        match ht_sub(t1, c2) {
+            .Ok(_) => assert false,
+            .Err(kind) => assert kind == HubErrorKind.SubscriberLimit,
+        }
+        let s2: HubSubscription = Hub.subscribe(t2, c2)?
+        // Per-hub topic cap (2 topics).
+        let c3: ConnectionKey = ConnectionKey.new(2u64, 1u64)
+        match ht_sub(t3, c3) {
+            .Ok(_) => assert false,
+            .Err(kind) => assert kind == HubErrorKind.TopicLimit,
+        }
+        // Message larger than max_message_bytes is rejected atomically.
+        match ht_broadcast(t1, ht_bytes("123456789")) {
+            .Ok(_) => assert false,
+            .Err(kind) => assert kind == HubErrorKind.MessageTooLarge,
+        }
+        assert Hub.queue_len(s1) == 0u64
+        // Two messages fit; the third overflows the slow subscriber queue.
+        assert Hub.broadcast(t1, ht_bytes("a"))? == 1u64
+        assert Hub.broadcast(t1, ht_bytes("b"))? == 1u64
+        assert Hub.queue_len(s1) == 2u64
+        assert Hub.queue_bytes(s1) == 2u64
+        assert Hub.broadcast(t1, ht_bytes("c"))? == 0u64
+        assert Hub.queue_len(s1) == 2u64
+        assert Hub.is_overflowed(s1)
+        assert Hub.take_overflow(s1) == Option.Some(HubErrorKind.QueueFull)
+        assert !Hub.is_overflowed(s1)
+        let drained: Vec<HubMessage> = Hub.drain(s1)
+        assert drained.len() == 2u64
+        assert std.bytes.to_str(drained[0].data.clone())? == "a"
+        assert std.bytes.to_str(drained[1].data.clone())? == "b"
+        let _ = s2
+    }
+}
+
+test "serialize before broadcast shares identical bytes and preserves metadata" {
+    provide { Hub.Memory } {
+        let topic: Topic = ht_topic("orders/9/events")
+        let c1: ConnectionKey = ConnectionKey.new(1u64, 11u64)
+        let c2: ConnectionKey = ConnectionKey.new(1u64, 12u64)
+        let s1: HubSubscription = Hub.subscribe(topic, c1)?
+        let s2: HubSubscription = Hub.subscribe(topic, c2)?
+
+        let payload: Vec<u8> = hub_serialize(42u64)
+        assert std.bytes.to_str(payload.clone())? == "42"
+        let message: HubMessage = hub_message_json("order_updated", 42u64)
+        assert message.event == "order_updated"
+        let n: u64 = Hub.broadcast_message(topic, message)?
+        assert n == 2u64
+        let d1: Vec<HubMessage> = Hub.drain(s1)
+        let d2: Vec<HubMessage> = Hub.drain(s2)
+        assert d1.len() == 1u64
+        assert d2.len() == 1u64
+        assert d1[0].data == payload
+        assert d2[0].data == payload
+        assert d1[0].event == "order_updated"
+        assert d2[0].event == "order_updated"
+        // Data-only broadcast leaves metadata empty.
+        assert Hub.broadcast(topic, ht_bytes("raw"))? == 2u64
+        let raw1: Vec<HubMessage> = Hub.drain(s1)
+        assert raw1[0].event == ""
+        assert raw1[0].id == ""
+        assert raw1[0].retry_ms is Option.None
+        let _ = Hub.drain(s2)
+        let meta: HubMessage = hub_message_meta("tick", "17", Option.Some(1500u64), ht_bytes("x"))
+        assert meta.event == "tick" && meta.id == "17" && meta.retry_ms == Option.Some(1500u64)
+    }
+}
+
+test "fresh provide states are isolated and explicit close rejects further ops" {
+    let topic: Topic = ht_topic("iso/1")
+    let connection: ConnectionKey = ConnectionKey.new(1u64, 1u64)
+    let count_first: u64 = 0u64
+    provide { Hub.Memory } {
+        let s: HubSubscription = Hub.subscribe(topic, connection)?
+        assert Hub.broadcast(topic, ht_bytes("x"))? == 1u64
+        assert Hub.subscription_total() == 1u64
+        count_first = Hub.drain(s).len()
+        assert count_first == 1u64
+    }
+    assert count_first == 1u64
+    provide { Hub.Memory } {
+        // Fresh layer state: no subscriptions or queued messages survive.
+        assert Hub.subscription_total() == 0u64
+        assert Hub.topic_count() == 0u64
+        assert Hub.broadcast(topic, ht_bytes("x"))? == 0u64
+        let s: HubSubscription = Hub.subscribe(topic, connection)?
+        assert Hub.is_subscribed(s)
+        Hub.close()
+        assert Hub.is_closed()
+        assert Hub.subscription_total() == 0u64
+        match ht_broadcast(topic, ht_bytes("x")) {
+            .Ok(_) => assert false,
+            .Err(kind) => assert kind == HubErrorKind.Closed,
+        }
+        match ht_sub(topic, connection) {
+            .Ok(_) => assert false,
+            .Err(kind) => assert kind == HubErrorKind.Closed,
+        }
+    }
+}
+
+test "concurrent subscribe broadcast drain and unsubscribe are mutex-safe under deterministic tasks" {
+    provide { Hub.Memory, std.tasks.Tasks.Deterministic } {
+        let topic: Topic = ht_topic("concurrent/room")
+        let s_main: HubSubscription = Hub.subscribe(topic, ConnectionKey.new(1u64, 1u64))?
+        let ok: bool = scope {
+            let publisher = fork {
+                let _ = ht_broadcast(topic, ht_bytes("fanout"))
+            }
+            let subscriber = fork {
+                let sub: Result<HubSubscription, HubErrorKind> = ht_sub(topic, ConnectionKey.new(1u64, 2u64))
+                assert sub is Result.Ok(_)
+            }
+            std.tasks.Task.join_ok<()>(move publisher)
+            std.tasks.Task.join_ok<()>(move subscriber)
+            true
+        }
+        assert ok
+        let drained: Vec<HubMessage> = Hub.drain(s_main)
+        assert drained.len() == 1u64
+        assert std.bytes.to_str(drained[0].data.clone())? == "fanout"
+        Hub.unsubscribe(s_main)
+        assert !Hub.is_subscribed(s_main)
+    }
+}
+
+test "hub service errors document closed default layer and active hub isolation across shards" {
+    let topic: Topic = ht_topic("rooms/7")
+    provide { Hub.Memory } {
+        let shard1: HubSubscription = Hub.subscribe(topic, ConnectionKey.new(1u64, 5u64))?
+        let shard2: HubSubscription = Hub.subscribe(topic, ConnectionKey.new(2u64, 5u64))?
+        assert shard1.id != shard2.id
+        assert Hub.broadcast(topic, ht_bytes("all-shards"))? == 2u64
+        // Connection keys with equal reactor-local ids stay distinct across shards.
+        assert Hub.clear_connection(ConnectionKey.new(1u64, 5u64)) == 1u64
+        assert !Hub.is_subscribed(shard1)
+        assert Hub.is_subscribed(shard2)
+        assert Hub.drain(shard2).len() == 1u64
+    }
+}

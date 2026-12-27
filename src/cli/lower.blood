@@ -593,6 +593,115 @@ priv fn lower_middleware_wrapper(
     out
 }
 
+priv fn lower_topic_spec_entry(ts: kardio.TopicSpec) -> str {
+    let out: str = "kardio.TopicSpec { constructor: \""
+    out.push(lower_escape(ts.constructor))
+    out.push("\", path: \"")
+    out.push(lower_escape(ts.path))
+    out.push("\", kind: \"")
+    out.push(lower_escape(ts.kind))
+    out.push("\", params: [")
+    let first: bool = true
+    for p in ts.params {
+        if !first {
+            out.push(", ")
+        }
+        first = false
+        out.push("\"")
+        out.push(lower_escape(p))
+        out.push("\"")
+    }
+    out.push("] }")
+    out
+}
+
+priv fn lower_topic_param_type(
+    kind: str,
+    path: str,
+    param_name: str,
+    streams: Vec<StreamDecl>,
+    handlers: Vec<HandlerSig>,
+) -> str {
+    if kind != "stream" {
+        return "str"
+    }
+    for s in streams {
+        if s.path != path {
+            continue
+        }
+        match find_handler_sig(handlers, s.handler) {
+            .Some(sig) => {
+                for p in sig.params {
+                    if p.name == param_name {
+                        let t: str = p.type_name.trim().clone()
+                        if t == "str" || t == "u64" || t == "i64" || t == "f64" || t == "bool" {
+                            return t
+                        }
+                        return "str"
+                    }
+                }
+            },
+            .None => (),
+        }
+    }
+    "str"
+}
+
+priv fn lower_topic_constructor(ts: kardio.TopicSpec, streams: Vec<StreamDecl>, handlers: Vec<HandlerSig>) -> str {
+    let out: str = "pub fn "
+    out.push(ts.constructor)
+    out.push("(")
+    let first: bool = true
+    for p in ts.params.clone() {
+        let t: str = lower_topic_param_type(ts.kind, ts.path, p, streams, handlers)
+        if !first {
+            out.push(", ")
+        }
+        first = false
+        out.push(p)
+        out.push(": ")
+        out.push(t)
+    }
+    out.push(") -> kardio.Topic {\n")
+    let body: str = if ts.path.starts_with("/") { ts.path[1..].clone() } else { ts.path.clone() }
+    if body.len() == 0u64 {
+        out.push("    kardio.topic_from_key(\"\")\n}\n")
+        return out
+    }
+    out.push("    let key: str = \"\"\n")
+    let segs: Vec<str> = body.split("/")
+    let seg_idx: u64 = 0
+    for seg in segs {
+        if seg.len() == 0u64 {
+            seg_idx += 1u64
+            continue
+        }
+        if seg_idx > 0u64 {
+            out.push("    key.push(\"/\")\n")
+        }
+        if seg.starts_with(":") || seg.starts_with("*") {
+            let pname: str = seg[1..].clone()
+            let ptype: str = lower_topic_param_type(ts.kind, ts.path, pname, streams, handlers)
+            if ptype == "str" {
+                out.push("    key.push(kardio.topic_escape_param(")
+                out.push(pname)
+                out.push("))\n")
+            } else {
+                out.push("    key.push(kardio.topic_escape_param(\"$${")
+                out.push(pname)
+                out.push("}\"))\n")
+            }
+        } else {
+            out.push("    key.push(\"")
+            out.push(lower_escape(seg))
+            out.push("\")\n")
+        }
+        seg_idx += 1u64
+    }
+    out.push("    kardio.topic_from_key(move key)\n}\n")
+    out
+}
+
 /// Builds the per-route chain entry name: the outermost middleware wrapper
 /// (`route_<id>_after_0`) when middleware exists, else the dispatch adapter.
 priv fn lower_chain_entry(id: u64, mw_count: u64) -> str {
@@ -688,6 +797,18 @@ pub fn lower_routes(
         out.push(",\n")
     }
     out.push("    ]\n}\n")
+    let topic_specs: Vec<kardio.TopicSpec> = build_topic_specs(channels, streams)
+    out.push("\npub fn topic_table() -> Vec<kardio.TopicSpec> {\n    [\n")
+    for ts in topic_specs.clone() {
+        out.push("        ")
+        out.push(lower_topic_spec_entry(ts))
+        out.push(",\n")
+    }
+    out.push("    ]\n}\n")
+    for ts in topic_specs.clone() {
+        out.push("\n")
+        out.push(lower_topic_constructor(ts, streams, handlers))
+    }
     let any_session: bool = lower_entries_have_session(entries, handlers)
     let rid: u64 = 0
     for e in entries.clone() {
@@ -753,7 +874,7 @@ pub fn lower_routes(
         out.push(lower_spec_entry(idx, e))
         out.push(",\n")
     }
-    out.push("        ]\n    }\n\n    fn dispatch(route_id: u64, req: kardio.Request, _body: kardio.BodyState) -> kardio.HttpOutcome {\n        match route_id {\n")
+    out.push("        ]\n    }\n\n    fn topic_specs() -> Vec<kardio.TopicSpec> {\n        topic_table()\n    }\n\n    fn dispatch(route_id: u64, req: kardio.Request, _body: kardio.BodyState) -> kardio.HttpOutcome {\n        match route_id {\n")
     idx = 0
     for e in entries.clone() {
         idx += 1u64
