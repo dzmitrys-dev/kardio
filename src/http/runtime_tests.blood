@@ -1,159 +1,5 @@
 namespace kardio
 
-@derive(Show, Eq, std.Json)
-priv struct TestUser {
-    pub id: u64,
-    pub email: str,
-}
-
-@derive(Show, Eq, std.Json)
-priv struct NewTestUser {
-    pub email: str,
-}
-
-priv fn rt_create_user(req: Request) -> Created<TestUser> fails { ValidationError } {
-    let body: Json<NewTestUser> = extract_json<NewTestUser>(req)?
-    if body.value.email.len() == 0u64 {
-        fail ValidationError { field: "email", message: "must not be empty" }
-    }
-    Created { value: TestUser { id: 1u64, email: body.value.email.clone() } }
-}
-
-priv fn rt_create_outcome(req: Request) -> HttpOutcome {
-    let result: Result<Created<TestUser>, ValidationError> = try rt_create_user(req)
-    match result {
-        .Ok(created) => HttpOutcome.Reply(response_from_created(created)),
-        .Err(err) => HttpOutcome.Reply(validation_problem(err)),
-    }
-}
-
-priv fn rt_get_outcome(req: Request) -> HttpOutcome {
-    let raw: str = match req.param("id") {
-        .Some(v) => v,
-        .None => return HttpOutcome.Reply(Response.problem(404u16, "not_found", "Not Found", "missing id")),
-    }
-    let decoded: str = ""
-    let decoded_res: Result<(), std.Malformed> = try std.url.decode_segment(raw, mut decoded)
-    if decoded_res.is_err() {
-        return HttpOutcome.Reply(Response.problem(422u16, "validation_error", "Unprocessable Content", "invalid id"))
-    }
-    let parsed: (u64, bool) = try {
-        (std.num.parse_u64(decoded)?, true)
-    } catch {
-        std.Malformed { .. } => (0u64, false),
-        std.Overflow { .. } => (0u64, false),
-    }
-    if !parsed.1 {
-        return HttpOutcome.Reply(Response.problem(422u16, "validation_error", "Unprocessable Content", "invalid id"))
-    }
-    HttpOutcome.Reply(Response.json(200u16, TestUser { id: parsed.0, email: "ada@example.com" }))
-}
-
-priv layer TestRoutes: Routes {
-    fn route_specs() -> Vec<RouteSpec> {
-        [
-            RouteSpec {
-                id: 1u64,
-                method: "POST",
-                kind: .Reply,
-                path: "/users",
-                pattern: "/users",
-                handler: "test_create_user",
-                middleware: [],
-                limits: RouteLimits {},
-            },
-            RouteSpec {
-                id: 2u64,
-                method: "GET",
-                kind: .Reply,
-                path: "/users/:id",
-                pattern: "/users/{id}",
-                handler: "test_get_user",
-                middleware: [],
-                limits: RouteLimits {},
-            },
-        ]
-    }
-
-    fn dispatch(route_id: u64, req: Request, _body: BodyState) -> HttpOutcome {
-        match route_id {
-            1u64 => rt_create_outcome(req),
-            2u64 => rt_get_outcome(req),
-            _ => HttpOutcome.Reply(Response.problem(404u16, "not_found", "Not Found", "route not found")),
-        }
-    }
-}
-
-test "runtime memory post users returns 201 created json" {
-    provide { TestRoutes, Http.Memory } {
-        let raw = "{\"email\":\"ada@example.com\"}"
-        let body: [u8] = raw
-        let headers: Vec<(str, str)> = [("Content-Type", "application/json")]
-        let res = Http.call("POST", "/users", headers, body)
-        assert res.status == 201u16
-        assert TestResponse.header(res, "Content-Type") == .Some("application/json")
-        let parsed = std.json.decode<TestUser>(TestResponse.body_text(res)?)?
-        assert parsed.id == 1u64
-        assert parsed.email == "ada@example.com"
-    }
-}
-
-test "runtime memory get users id returns typed json" {
-    provide { TestRoutes, Http.Memory } {
-        let res = Http.call("GET", "/users/42", [], b"")
-        assert res.status == 200u16
-        let parsed = std.json.decode<TestUser>(TestResponse.body_text(res)?)?
-        assert parsed.id == 42u64
-        assert parsed.email == "ada@example.com"
-    }
-}
-
-test "runtime memory unknown path returns 404" {
-    provide { TestRoutes, Http.Memory } {
-        let res = Http.call("GET", "/missing", [], b"")
-        assert res.status == 404u16
-    }
-}
-
-test "runtime memory wrong method returns 405 with allow" {
-    provide { TestRoutes, Http.Memory } {
-        let res = Http.call("DELETE", "/users", [], b"")
-        assert res.status == 405u16
-        assert TestResponse.header(res, "Allow") == .Some("POST")
-    }
-}
-
-test "runtime memory invalid json maps to validation boundary outcome" {
-    provide { TestRoutes, Http.Memory } {
-        let raw = "{\"email\":"
-        let body: [u8] = raw
-        let headers: Vec<(str, str)> = [("Content-Type", "application/json")]
-        let res = Http.call("POST", "/users", headers, body)
-        assert res.status == 422u16
-        assert TestResponse.header(res, "Content-Type") == .Some("application/problem+json")
-        let problem: ProblemBody = std.json.decode<ProblemBody>(TestResponse.body_text(res)?)?
-        assert problem.code == "validation_error"
-        assert problem.status == 422u16
-        assert problem.field is .Some(f) && f.len() > 0u64
-        assert problem.detail.contains("invalid value for")
-    }
-}
-
-test "runtime memory malformed path param returns validation error" {
-    provide { TestRoutes, Http.Memory } {
-        let res = Http.call("GET", "/users/not-a-number", [], b"")
-        assert res.status == 422u16
-        assert TestResponse.header(res, "Content-Type") == .Some("application/problem+json")
-    }
-}
-
-test "runtime memory unknown method returns 501" {
-    provide { TestRoutes, Http.Memory } {
-        let res = Http.call("BREW", "/users", [], b"")
-        assert res.status == 501u16
-    }
-}
-
 test "route pattern helper normalizes params and rejects invalid patterns" {
     assert normalize_route_pattern("/") == .Some("/")
     assert normalize_route_pattern("/users") == .Some("/users")
@@ -165,4 +11,87 @@ test "route pattern helper normalizes params and rejects invalid patterns" {
     assert normalize_route_pattern("/files/*rest/more").is_none()
     assert normalize_route_pattern("/users//x").is_none()
     assert normalize_route_pattern("users/:id").is_none()
+}
+
+// ---------------------------------------------------------------------------
+// Shared worker broker, server settings and overload behavior (Plan 02-07).
+// ---------------------------------------------------------------------------
+
+test "runtime settings defaults bind parsing and worker sizing" {
+    let defaults: ServerSettings = ServerSettings {}
+    assert defaults.bind == "127.0.0.1:4000"
+    assert defaults.tls == "proxy"
+    assert defaults.workers == Workers.Auto
+    assert defaults.max_conns == 10_000u64
+    assert defaults.max_in_flight == 64u64
+    assert defaults.retry_after_secs == 1u64
+    assert defaults.drain_ms == 5_000u64
+    assert defaults.max_body == 1_048_576u64
+
+    assert parse_bind("127.0.0.1:4000") == Option.Some(BindTarget.Tcp { addr: http.LOOPBACK, port: 4000u16 })
+    assert parse_bind("localhost:8080") == Option.Some(BindTarget.Tcp { addr: http.LOOPBACK, port: 8080u16 })
+    assert parse_bind("0.0.0.0:4000") == Option.Some(BindTarget.Tcp { addr: 0u32, port: 4000u16 })
+    assert parse_bind("unix:/tmp/kardio.sock") == Option.Some(BindTarget.Unix { path: "/tmp/kardio.sock" })
+    assert parse_bind("127.0.0.1") is Option.None
+    assert parse_bind("127.0.0.1:not-a-port") is Option.None
+    assert parse_bind("127.0.0.1:70000") is Option.None
+    assert parse_bind("unix:") is Option.None
+    assert parse_bind("") is Option.None
+
+    let loopback: BindTarget = parse_bind("127.0.0.1:4000") ?? BindTarget.Tcp { addr: 0u32, port: 0u16 }
+    assert bind_is_loopback(loopback)
+    let public: BindTarget = parse_bind("0.0.0.0:4000") ?? BindTarget.Tcp { addr: http.LOOPBACK, port: 0u16 }
+    assert !bind_is_loopback(public)
+    let unix_target: BindTarget = parse_bind("unix:/tmp/kardio.sock") ?? BindTarget.Unix { path: "" }
+    assert bind_is_loopback(unix_target)
+
+    // `workers` sizes only handler workers; shards stay fixed to logical cores.
+    assert resolve_workers(Workers.Auto, 8u64) == Option.Some(8u64)
+    assert resolve_workers(Workers.Fixed(2u64), 8u64) == Option.Some(2u64)
+    assert resolve_workers(Workers.Fixed(0u64), 8u64) is Option.None
+    assert resolve_workers(Workers.Fixed(4097u64), 8u64) is Option.None
+    assert shard_count_for(loopback, 8u64) == 8u64
+    assert shard_count_for(unix_target, 8u64) == 1u64
+
+    assert settings_error(ServerSettings {}) is Option.None
+    assert settings_error(ServerSettings { bind: "nope" }) is Option.Some(_)
+    assert settings_error(ServerSettings { workers: Workers.Fixed(0u64) }) is Option.Some(_)
+    assert settings_error(ServerSettings { max_conns: 0u64 }) is Option.Some(_)
+    assert settings_error(ServerSettings { max_in_flight: 0u64 }) is Option.Some(_)
+    assert startup_exit_code(ServerSettings {}) == 0u8
+    assert startup_exit_code(ServerSettings { bind: "nope" }) != 0u8
+
+    let hcfg: http.Config = http_config(defaults)
+    assert hcfg.max_body == 1_048_576u64
+    assert hcfg.max_head == 8_192u64
+    assert hcfg.max_headers == 32u64
+    assert hcfg.max_chunked_wire == 16_384u64
+    assert hcfg.idle_ms == 60_000u64
+    assert hcfg.write_ms == 30_000u64
+    let opts: http.OffloadOptions = offload_options(defaults)
+    assert opts.max_in_flight == 64u64
+    assert opts.retry_after_secs is Option.Some(1u64)
+    let scfg: http.ServerConfig = server_config(defaults, http.LOOPBACK, 4000u16, true)
+    assert scfg.addr == http.LOOPBACK
+    assert scfg.port == 4000u16
+    assert scfg.reuseport
+    assert scfg.max_conns == 10_000u64
+    assert scfg.drain_ms == 5_000u64
+}
+
+test "overload response carries 503 service unavailable and retry-after" {
+    let err: http.Overloaded = http.Overloaded {
+        in_flight: 2u64,
+        max_in_flight: 2u64,
+        retry_after_secs: Option.Some(3u64),
+    }
+    let resp: http.Response = overload_response(err)
+    assert resp.status == 503u16
+    assert resp.header("Retry-After") == Option.Some("3")
+
+    let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    http.write_overloaded_503(mut tx, [], Option.Some(3u64), true)
+    let text: str = tx.to_str() ?? ""
+    assert text.contains("503 Service Unavailable")
+    assert text.contains("Retry-After: 3")
 }

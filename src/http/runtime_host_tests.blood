@@ -1,0 +1,466 @@
+namespace kardio
+
+@derive(Show, Eq, std.Json)
+priv struct TestUser {
+    pub id: u64,
+    pub email: str,
+}
+
+@derive(Show, Eq, std.Json)
+priv struct NewTestUser {
+    pub email: str,
+}
+
+priv fn rt_create_user(req: Request) -> Created<TestUser> fails { ValidationError } {
+    let body: Json<NewTestUser> = extract_json<NewTestUser>(req)?
+    if body.value.email.len() == 0u64 {
+        fail ValidationError { field: "email", message: "must not be empty" }
+    }
+    Created { value: TestUser { id: 1u64, email: body.value.email.clone() } }
+}
+
+priv fn rt_create_outcome(req: Request) -> HttpOutcome {
+    let result: Result<Created<TestUser>, ValidationError> = try rt_create_user(req)
+    match result {
+        .Ok(created) => HttpOutcome.Reply(response_from_created(created)),
+        .Err(err) => HttpOutcome.Reply(validation_problem(err)),
+    }
+}
+
+priv fn rt_get_outcome(req: Request) -> HttpOutcome {
+    let raw: str = match req.param("id") {
+        .Some(v) => v,
+        .None => return HttpOutcome.Reply(Response.problem(404u16, "not_found", "Not Found", "missing id")),
+    }
+    let decoded: str = ""
+    let decoded_res: Result<(), std.Malformed> = try std.url.decode_segment(raw, mut decoded)
+    if decoded_res.is_err() {
+        return HttpOutcome.Reply(Response.problem(422u16, "validation_error", "Unprocessable Content", "invalid id"))
+    }
+    let parsed: (u64, bool) = try {
+        (std.num.parse_u64(decoded)?, true)
+    } catch {
+        std.Malformed { .. } => (0u64, false),
+        std.Overflow { .. } => (0u64, false),
+    }
+    if !parsed.1 {
+        return HttpOutcome.Reply(Response.problem(422u16, "validation_error", "Unprocessable Content", "invalid id"))
+    }
+    HttpOutcome.Reply(Response.json(200u16, TestUser { id: parsed.0, email: "ada@example.com" }))
+}
+
+priv layer TestRoutes: Routes {
+    fn route_specs() -> Vec<RouteSpec> {
+        [
+            RouteSpec {
+                id: 1u64,
+                method: "POST",
+                kind: .Reply,
+                path: "/users",
+                pattern: "/users",
+                handler: "test_create_user",
+                middleware: [],
+                limits: RouteLimits {},
+            },
+            RouteSpec {
+                id: 2u64,
+                method: "GET",
+                kind: .Reply,
+                path: "/users/:id",
+                pattern: "/users/{id}",
+                handler: "test_get_user",
+                middleware: [],
+                limits: RouteLimits {},
+            },
+        ]
+    }
+
+    fn dispatch(route_id: u64, req: Request, _body: BodyState) -> HttpOutcome {
+        match route_id {
+            1u64 => rt_create_outcome(req),
+            2u64 => rt_get_outcome(req),
+            _ => HttpOutcome.Reply(Response.problem(404u16, "not_found", "Not Found", "route not found")),
+        }
+    }
+}
+
+test "runtime memory post users returns 201 created json" {
+    provide { TestRoutes, Http.Memory } {
+        let raw = "{\"email\":\"ada@example.com\"}"
+        let body: [u8] = raw
+        let headers: Vec<(str, str)> = [("Content-Type", "application/json")]
+        let res = Http.call("POST", "/users", headers, body)
+        assert res.status == 201u16
+        assert TestResponse.header(res, "Content-Type") == .Some("application/json")
+        let parsed = std.json.decode<TestUser>(TestResponse.body_text(res)?)?
+        assert parsed.id == 1u64
+        assert parsed.email == "ada@example.com"
+    }
+}
+
+test "runtime memory get users id returns typed json" {
+    provide { TestRoutes, Http.Memory } {
+        let res = Http.call("GET", "/users/42", [], b"")
+        assert res.status == 200u16
+        let parsed = std.json.decode<TestUser>(TestResponse.body_text(res)?)?
+        assert parsed.id == 42u64
+        assert parsed.email == "ada@example.com"
+    }
+}
+
+test "runtime memory unknown path returns 404" {
+    provide { TestRoutes, Http.Memory } {
+        let res = Http.call("GET", "/missing", [], b"")
+        assert res.status == 404u16
+    }
+}
+
+test "runtime memory wrong method returns 405 with allow" {
+    provide { TestRoutes, Http.Memory } {
+        let res = Http.call("DELETE", "/users", [], b"")
+        assert res.status == 405u16
+        assert TestResponse.header(res, "Allow") == .Some("POST")
+    }
+}
+
+test "runtime memory invalid json maps to validation boundary outcome" {
+    provide { TestRoutes, Http.Memory } {
+        let raw = "{\"email\":"
+        let body: [u8] = raw
+        let headers: Vec<(str, str)> = [("Content-Type", "application/json")]
+        let res = Http.call("POST", "/users", headers, body)
+        assert res.status == 422u16
+        assert TestResponse.header(res, "Content-Type") == .Some("application/problem+json")
+        let problem: ProblemBody = std.json.decode<ProblemBody>(TestResponse.body_text(res)?)?
+        assert problem.code == "validation_error"
+        assert problem.status == 422u16
+        assert problem.field is .Some(f) && f.len() > 0u64
+        assert problem.detail.contains("invalid value for")
+    }
+}
+
+test "runtime memory malformed path param returns validation error" {
+    provide { TestRoutes, Http.Memory } {
+        let res = Http.call("GET", "/users/not-a-number", [], b"")
+        assert res.status == 422u16
+        assert TestResponse.header(res, "Content-Type") == .Some("application/problem+json")
+    }
+}
+
+test "runtime memory unknown method returns 501" {
+    provide { TestRoutes, Http.Memory } {
+        let res = Http.call("BREW", "/users", [], b"")
+        assert res.status == 501u16
+    }
+}
+
+priv shareable service BrokerCounter {
+    fn dispatches() -> u64
+    fn reset()
+}
+
+priv layer BrokerRoutes: Routes, BrokerCounter {
+    let count: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+
+    fn route_specs() -> Vec<RouteSpec> {
+        [
+            RouteSpec {
+                id: 1u64,
+                method: "POST",
+                kind: .Reply,
+                path: "/ok",
+                pattern: "/ok",
+                handler: "ok",
+                middleware: [],
+                limits: RouteLimits {},
+            },
+            RouteSpec {
+                id: 2u64,
+                method: "GET",
+                kind: .Reply,
+                path: "/bad",
+                pattern: "/bad",
+                handler: "bad",
+                middleware: [],
+                limits: RouteLimits {},
+            },
+        ]
+    }
+
+    fn dispatch(route_id: u64, _req: Request, _body: BodyState) -> HttpOutcome {
+        count.with { mut c => c += 1u64 }
+        match route_id {
+            1u64 => HttpOutcome.Reply(Response.text(200u16, "ok")),
+            2u64 => HttpOutcome.Reply(Response.problem(422u16, "validation_error", "Unprocessable Content", "bad")),
+            _ => HttpOutcome.Reply(Response.problem(404u16, "not_found", "Not Found", "missing")),
+        }
+    }
+
+    fn dispatches() -> u64 {
+        count.with { c => c }
+    }
+
+    fn reset() {
+        count.with { mut c => c = 0u64 }
+    }
+}
+
+priv fn rt_empty_http_request() -> http.Request {
+    let empty: std.bytes.Bytes = std.bytes.Bytes.new()
+    let sp: std.bytes.Span = std.bytes.Span { off: 0u32, len: 0u32 }
+    let head: http.RequestHead = http.RequestHead {
+        method: http.Method.Get,
+        target: sp,
+        path_len: 0u32,
+        minor: 1u8,
+        headers: sp,
+        header_count: 0u32,
+        content_length: 0u64,
+        chunked: false,
+        keep_alive: false,
+    }
+    http.Request.from_wire(http.WireRequest { head, body: sp, trailers: sp }, move empty)
+}
+
+priv fn rt_parse_http_request(raw: str, route_id: u32) -> http.Request {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    rx.push_str(raw)
+    let scan: u64 = 0u64
+    match http.next_request(rx.view_of(), mut scan, rx.len()) {
+        http.Parsed.Whole { req } => {
+            let parsed: http.Request = http.Request.from_wire(req, move rx)
+            parsed.route_id = route_id
+            parsed.match_status = 200u16
+            parsed
+        },
+        _ => {
+            assert false
+            rt_empty_http_request()
+        },
+    }
+}
+
+priv fn rt_meta(req: http.Request, conn: http.ConnId, request_id: u64) -> http.RequestMeta {
+    http.RequestMeta.from_request(req, conn, request_id, 0u64, http.BodyPlan.Buffer {})
+}
+
+
+test "worker broker admits bounded jobs overloads and releases slots once" {
+    provide {
+        BrokerRoutes,
+        HttpWorkerHandler,
+        WorkerBroker.Live(BrokerConfig { max_in_flight: 1u64, retry_after_secs: 2u64 }),
+        std.tasks.Tasks.Deterministic,
+    } {
+        let wake1: http.OffloadWake = http.OffloadWake.none()
+        assert WorkerBroker.claim_reactor(0u64, 7u64, move wake1)
+        let conn: http.ConnId = http.ConnId { slot: 1u32, gen: 1u32 }
+        let req1: http.Request = rt_parse_http_request("POST /ok HTTP/1.1\r\nHost: x\r\n\r\n", 1u32)
+        let meta1: http.RequestMeta = rt_meta(req1, conn, 1u64)
+        let admitted1: Result<(), (http.Overloaded, http.Request)> =
+            WorkerBroker.try_submit(0u64, 7u64, conn, meta1, move req1, http.CompletedBody.Empty)
+        assert admitted1 is Result.Ok(_)
+        assert WorkerBroker.in_flight() == 1u64
+
+        // Duplicate admission for the same (shard, conn, request id) is rejected
+        // while the first is in flight and does not consume another slot.
+        let req_dup: http.Request = rt_parse_http_request("POST /ok HTTP/1.1\r\nHost: x\r\n\r\n", 1u32)
+        let meta_dup: http.RequestMeta = rt_meta(req_dup, conn, 1u64)
+        let dup: Result<(), (http.Overloaded, http.Request)> =
+            WorkerBroker.try_submit(0u64, 7u64, conn, meta_dup, move req_dup, http.CompletedBody.Empty)
+        assert dup is Result.Err(_)
+        assert WorkerBroker.in_flight() == 1u64
+
+        // A distinct request above max_in_flight sheds with 503 + Retry-After
+        // and hands the untouched request back.
+        let req2: http.Request = rt_parse_http_request("POST /ok HTTP/1.1\r\nHost: x\r\n\r\n", 1u32)
+        let meta2: http.RequestMeta = rt_meta(req2, conn, 2u64)
+        let shed: Result<(), (http.Overloaded, http.Request)> =
+            WorkerBroker.try_submit(0u64, 7u64, conn, meta2, move req2, http.CompletedBody.Empty)
+        match shed {
+            .Ok(_) => assert false,
+            .Err(overloaded) => {
+                let err: http.Overloaded = overloaded.0
+                let back: http.Request = overloaded.1
+                assert err.in_flight == 1u64
+                assert err.max_in_flight == 1u64
+                assert err.retry_after_secs == Option.Some(2u64)
+                let resp: http.Response = overload_response(err)
+                assert resp.status == 503u16
+                assert resp.header("Retry-After") == Option.Some("2")
+                assert back.route_id == 1u32
+            },
+        }
+        assert WorkerBroker.in_flight() == 1u64
+
+        assert WorkerBroker.run_one()
+        assert BrokerCounter.dispatches() == 1u64
+        // The completed outcome still holds its slot until the owning reactor
+        // drains it, so admission remains bounded.
+        assert WorkerBroker.in_flight() == 1u64
+        let out: Vec<http.OffloadResult<http.Outcome>> = Vec.new()
+        let drained: u64 = WorkerBroker.drain_into(7u64, mut out)
+        assert drained == 1u64
+        assert WorkerBroker.in_flight() == 0u64
+        let status: u16 = 0u16
+        for item in move out {
+            assert item.conn == conn
+            match move item.value {
+                http.Outcome.Reply(res) => {
+                    status = res.status
+                    assert res.body is http.Body.Text(_)
+                },
+                _ => assert false,
+            }
+        }
+        assert status == 200u16
+        let empty_out: Vec<http.OffloadResult<http.Outcome>> = Vec.new()
+        assert WorkerBroker.drain_into(7u64, mut empty_out) == 0u64
+
+        // The slot is released exactly once: a fresh request id is admitted and
+        // an error outcome releases its slot the same way.
+        let req3: http.Request = rt_parse_http_request("GET /bad HTTP/1.1\r\nHost: x\r\n\r\n", 2u32)
+        let meta3: http.RequestMeta = rt_meta(req3, conn, 3u64)
+        let admitted3: Result<(), (http.Overloaded, http.Request)> =
+            WorkerBroker.try_submit(0u64, 7u64, conn, meta3, move req3, http.CompletedBody.Empty)
+        assert admitted3 is Result.Ok(_)
+        assert WorkerBroker.run_one()
+        assert BrokerCounter.dispatches() == 2u64
+        let out_bad: Vec<http.OffloadResult<http.Outcome>> = Vec.new()
+        assert WorkerBroker.drain_into(7u64, mut out_bad) == 1u64
+        let bad_status: u16 = 0u16
+        for item in move out_bad {
+            match move item.value {
+                http.Outcome.Reply(res) => bad_status = res.status,
+                _ => assert false,
+            }
+        }
+        assert bad_status == 422u16
+        assert WorkerBroker.in_flight() == 0u64
+
+        WorkerBroker.release_reactor(7u64)
+        WorkerBroker.close()
+    }
+}
+
+test "worker broker routes completions to the originating shard lane" {
+    provide {
+        BrokerRoutes,
+        HttpWorkerHandler,
+        WorkerBroker.Live(BrokerConfig { max_in_flight: 4u64, retry_after_secs: 1u64 }),
+        std.tasks.Tasks.Deterministic,
+    } {
+        let wake_a: http.OffloadWake = http.OffloadWake.none()
+        let wake_b: http.OffloadWake = http.OffloadWake.none()
+        assert WorkerBroker.claim_reactor(0u64, 10u64, move wake_a)
+        assert WorkerBroker.claim_reactor(1u64, 20u64, move wake_b)
+
+        let conn_a: http.ConnId = http.ConnId { slot: 1u32, gen: 1u32 }
+        let conn_b: http.ConnId = http.ConnId { slot: 2u32, gen: 1u32 }
+        let req_a: http.Request = rt_parse_http_request("POST /ok HTTP/1.1\r\nHost: a\r\n\r\n", 1u32)
+        let meta_a: http.RequestMeta = rt_meta(req_a, conn_a, 1u64)
+        let sub_a: Result<(), (http.Overloaded, http.Request)> =
+            WorkerBroker.try_submit(0u64, 10u64, conn_a, meta_a, move req_a, http.CompletedBody.Empty)
+        assert sub_a is Result.Ok(_)
+        let req_b: http.Request = rt_parse_http_request("POST /ok HTTP/1.1\r\nHost: b\r\n\r\n", 1u32)
+        let meta_b: http.RequestMeta = rt_meta(req_b, conn_b, 1u64)
+        let sub_b: Result<(), (http.Overloaded, http.Request)> =
+            WorkerBroker.try_submit(1u64, 20u64, conn_b, meta_b, move req_b, http.CompletedBody.Empty)
+        assert sub_b is Result.Ok(_)
+
+        assert WorkerBroker.run_one()
+        assert WorkerBroker.run_one()
+        assert WorkerBroker.in_flight() == 2u64
+
+        let out_a: Vec<http.OffloadResult<http.Outcome>> = Vec.new()
+        assert WorkerBroker.drain_into(10u64, mut out_a) == 1u64
+        assert out_a.len() == 1u64
+        assert out_a[0].conn == conn_a
+        assert WorkerBroker.in_flight() == 1u64
+
+        let out_b: Vec<http.OffloadResult<http.Outcome>> = Vec.new()
+        assert WorkerBroker.drain_into(20u64, mut out_b) == 1u64
+        assert out_b.len() == 1u64
+        assert out_b[0].conn == conn_b
+        assert WorkerBroker.in_flight() == 0u64
+
+        WorkerBroker.release_reactor(10u64)
+        WorkerBroker.release_reactor(20u64)
+        WorkerBroker.close()
+    }
+}
+
+test "worker broker close rejects admission and drops queued work without dispatch" {
+    provide {
+        BrokerRoutes,
+        HttpWorkerHandler,
+        WorkerBroker.Live(BrokerConfig { max_in_flight: 2u64, retry_after_secs: 1u64 }),
+        std.tasks.Tasks.Deterministic,
+    } {
+        let wake: http.OffloadWake = http.OffloadWake.none()
+        assert WorkerBroker.claim_reactor(0u64, 5u64, move wake)
+        let conn: http.ConnId = http.ConnId { slot: 1u32, gen: 1u32 }
+        let req_a: http.Request = rt_parse_http_request("POST /ok HTTP/1.1\r\nHost: x\r\n\r\n", 1u32)
+        let meta_a: http.RequestMeta = rt_meta(req_a, conn, 1u64)
+        assert (WorkerBroker.try_submit(0u64, 5u64, conn, meta_a, move req_a, http.CompletedBody.Empty) is Result.Ok(_))
+        let req_b: http.Request = rt_parse_http_request("POST /ok HTTP/1.1\r\nHost: x\r\n\r\n", 1u32)
+        let meta_b: http.RequestMeta = rt_meta(req_b, conn, 2u64)
+        assert (WorkerBroker.try_submit(0u64, 5u64, conn, meta_b, move req_b, http.CompletedBody.Empty) is Result.Ok(_))
+        assert WorkerBroker.in_flight() == 2u64
+        assert BrokerCounter.dispatches() == 0u64
+
+        WorkerBroker.close()
+        assert WorkerBroker.is_closed()
+        assert WorkerBroker.in_flight() == 0u64
+        assert !WorkerBroker.run_one()
+        assert BrokerCounter.dispatches() == 0u64
+    }
+}
+
+test "broker dispatch matches Http.Memory route outcome" {
+    let raw = "{\"email\":\"ada@example.com\"}"
+    let raw_req = "POST /users HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 27\r\n\r\n{\"email\":\"ada@example.com\"}"
+    let expected_status: u16 = 201u16
+    let expected_email: str = "ada@example.com"
+    provide { TestRoutes, Http.Memory } {
+        let body: [u8] = raw
+        let headers: Vec<(str, str)> = [("Content-Type", "application/json")]
+        let mem_res: TestResponse = Http.call("POST", "/users", headers, body)
+        assert mem_res.status == expected_status
+        provide {
+            TestRoutes,
+            HttpWorkerHandler,
+            WorkerBroker.Live(BrokerConfig { max_in_flight: 1u64, retry_after_secs: 1u64 }),
+            std.tasks.Tasks.Deterministic,
+        } {
+            let wake: http.OffloadWake = http.OffloadWake.none()
+            assert WorkerBroker.claim_reactor(0u64, 9u64, move wake)
+            let conn: http.ConnId = http.ConnId { slot: 1u32, gen: 1u32 }
+            let req: http.Request = rt_parse_http_request(raw_req, 1u32)
+            let meta: http.RequestMeta = rt_meta(req, conn, 1u64)
+            assert (WorkerBroker.try_submit(0u64, 9u64, conn, meta, move req, http.CompletedBody.Buffered) is Result.Ok(_))
+            assert WorkerBroker.run_one()
+            let out: Vec<http.OffloadResult<http.Outcome>> = Vec.new()
+            assert WorkerBroker.drain_into(9u64, mut out) == 1u64
+            let got_status: u16 = 0u16
+            let got_body: str = ""
+            for item in move out {
+                match move item.value {
+                    http.Outcome.Reply(res) => {
+                        got_status = res.status
+                        match move res.body {
+                            http.Body.Text(text) => got_body = text,
+                            _ => assert false,
+                        }
+                    },
+                    _ => assert false,
+                }
+            }
+            assert got_status == mem_res.status
+            let decoded: TestUser = std.json.decode<TestUser>(got_body)?
+            assert decoded.email == expected_email
+            WorkerBroker.release_reactor(9u64)
+            WorkerBroker.close()
+        }
+    }
+}
