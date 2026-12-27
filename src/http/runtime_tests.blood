@@ -422,3 +422,29 @@ test "runtime drain flips health readiness before listener shutdown and rejects 
         assert Http.call("GET", "/health/ready", [], b"").status == 503u16
     }
 }
+
+test "settings health token alone does not enable details without custom health layer" {
+    // Direct composition (Http.run needs Health from its caller): the
+    // settings reference alone creates no details; only a caller-provided
+    // Health.Custom with the resolved token does (generated composition).
+    let settings: ServerSettings = ServerSettings { health_details_token: Option.Some("env:KARDIO_HEALTH_TOKEN") }
+    assert settings.health_details_token == Option.Some("env:KARDIO_HEALTH_TOKEN")
+    provide {
+        SessionStore.Memory,
+        RuntimeHealthRoutes,
+        Crypto.Memory,
+        Security.Default,
+        Http.Memory,
+        Telemetry.None,
+        std.sys.Clock.Fixed,
+        Health.Memory,
+    } {
+        assert Health.register_check("db", 100u64, 0u64, true)
+        let headers: Vec<(str, str)> = [("X-Health-Token", "health-token-0123456789")]
+        let res: TestResponse = Http.call("GET", "/health/ready", headers, b"")
+        assert res.status == 200u16
+        let body: str = TestResponse.body_text(res)?
+        assert body == "{\"status\":\"ok\"}"
+        assert !body.contains("db")
+    }
+}
