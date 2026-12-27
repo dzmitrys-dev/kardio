@@ -10,7 +10,7 @@ Kardio is a full-stack web framework for [Blood](https://github.com/anomalyco/bl
 routing, validated models, migrations, background jobs, realtime channels and an Action Cable-style
 hub, auth/account lifecycle and default-deny authorization, typed server-rendered HTML views with SEO
 primitives, mail/notifications, storage/uploads, cache/rate limits, HTTP hardening, observability and
-health checks, an automatic Alpine.js admin panel, an agent-friendly scaffold generator and a
+health checks, an automatic admin panel, an agent-friendly scaffold generator and a
 single-binary build.
 
 Fullstack is the default app mode (`kardio new <app>`): generated apps include typed views, assets,
@@ -636,11 +636,11 @@ Fullstack apps can enable the automatic admin panel over `kardio.Table` models, 
 database schema (tables, columns, primary/foreign keys, enums, nullability, refinements,
 relationships). Resources are configurable (labels, columns, ordering, filters/scopes,
 field/cell renderers, read-only/masking) and extensible with dashboards/widgets, custom pages/views,
-and row/member/bulk actions (including two-step danger actions), server-rendered with embedded
-Alpine.js assets and no Node.js build step. Admin is fullstack-only; API-mode apps reject admin
+and row/member/bulk actions (including two-step danger actions), server-rendered with the
+same Blood components as app pages and no Node.js build step. Admin is fullstack-only; API-mode apps reject admin
 artifacts with a `kardio check` diagnostic.
 
-Admin uses `@alpinejs/csp` with logic in `Alpine.data` (no `unsafe-eval`), keyed lists with stable
+Admin works under a strict CSP (no `unsafe-eval`) and uses no Alpine.js. It has lists with stable
 IDs, touched-field validation UX, loading/disabled submits, and never re-renders passwords. Security
 is default-deny: authentication/authorization hooks, CSRF on every mutation, schema-allowlisted
 identifiers with bound values, masked/read-only fields rejecting writes, and attributed before/after

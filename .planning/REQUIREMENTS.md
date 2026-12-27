@@ -32,6 +32,11 @@ The ideology in `PROJECT.md`, as testable requirements. Research: `docs/research
 - [x] **CLI-07**: `kardio map [--json]` returns app mode, routes, channels, models, jobs, migrations, and the connecting graph (`route -> input type -> needs -> fails -> tables -> jobs`) conforming to `schemas/map.schema.json`
 - [x] **CLI-08**: `kardio routes [--json]` lists routes, channels, and hub stream declarations as compiled: method/stream, path, handler, input/output type, `needs`, `fails`, mode metadata, and middleware
 - [x] **CLI-09**: `kardio test [TARGET...] [--changed] [--json]` runs only tests reachable from targets or files changed in git since the last green run, runs `pkg/verify` invariant specs, reports shrunk counterexamples with a replay token, and exits `2` on zero matches
+- [ ] **CLI-12**: The CLI is a package of its own; the `kardio` library does not depend on `tui` or `terminal`
+- [ ] **CLI-13**: One function picks the output mode; `--plain` and `--no-input` work on every command, and pipes, CI and `--json` never get escape codes or questions
+- [ ] **CLI-14**: Human output uses shared printed blocks over `pkg/tui` with the real terminal width and cleaned text; `check` shows a source excerpt
+- [ ] **CLI-15**: `kardio new` without arguments asks for name, mode and database on a terminal; every question has an equal flag
+- [ ] **CLI-16**: `kardio dev --tui` shows check, server, database, worker and log; the line log stays the default and uses the same events
 
 ### Docs & Contract Reconciliation (from Phase 2)
 
@@ -82,6 +87,7 @@ The ideology in `PROJECT.md`, as testable requirements. Research: `docs/research
 - [ ] **HUB-03**: Subscriptions support presence, authorization hooks on subscribe/broadcast, backpressure and slow-consumer limits, message-size limits, and cancellation on disconnect, with typed failures in `fails`
 - [ ] **HUB-04**: `kardio gen`/`kardio sync` keep a minimal browser ES-module client aligned with declared channels/streams (reconnect/heartbeat, typed payloads); `pkg/verify` model specs cover hub/channel state machines, `kardio check` rejects realtime declarations without a model spec, and `kardio test` runs those specs
 - [ ] **HUB-05**: Realtime reliability and limits: catch-up cursors (`Last-Event-ID`/`last_seen_id`), outbox-backed critical events because PostgreSQL `NOTIFY` is at-most-once/~8 KB, per-transport/topic/fan-out/message limits, presence-key sanitization, serialize-before-broadcast, and reconnect/heartbeat tests
+- [ ] **HUB-06**: A live region fetches itself again on a topic signal, with merged signals and a random delay
 
 ### Cryptography, Secrets & Security
 
@@ -155,6 +161,17 @@ The ideology in `PROJECT.md`, as testable requirements. Research: `docs/research
 - [ ] **SEO-02**: Fullstack apps generate `sitemap.xml` and `robots.txt` from declared indexable routes; 301/308 redirects and 404/410 responses are first-class; `kardio check` validates canonical/sitemap consistency and duplicate metadata
 - [ ] **SEO-03**: Fullstack HTML responses support ETag/Last-Modified caching and correct status/content-type semantics, and `kardio build` preserves SEO/asset metadata; API-mode apps reject SEO-specific artifacts
 - [ ] **I18N-01**: One catalog file per language, language chosen per request, translated validation and error pages; `kardio check` reports missing keys (was ECO-02)
+- [ ] **WEB-04**: `kardio gen resource` writes the model, migration, seven actions, the views `index`, `show`, `form` and `item`, and tests; all pass check, test and lint
+- [ ] **WEB-05**: Inputs, limits and errors come from the model; a new field needs no view edit by default
+- [ ] **WEB-06**: Library components have design tokens, a dark theme and accessible controls, and can be ejected one at a time
+- [ ] **WEB-07**: Views use `html.strict`; `kardio check` reports HTML built from strings, the lenient form and `raw_trusted`
+- [ ] **WEB-08**: Links and forms can update a region of the page through the same routes, and work without JavaScript
+- [ ] **WEB-09**: Live validation reuses the model rules and never runs the handler
+- [ ] **WEB-10**: Deferred parts of a page load by GET and have a fallback
+- [ ] **WEB-11**: The browser script has a size budget in CI and needs no `unsafe-eval`
+- [ ] **WEB-12**: Local JavaScript modules get an import map, integrity hashes and nonces
+- [ ] **WEB-13**: Islands (web components, React, Vue, Svelte) take typed props and survive page updates
+- [ ] **SEO-04**: The return type sets the rendering mode (server, static or client), and `kardio check` enforces the SEO rules of each mode
 
 ### Models & Validation
 
@@ -239,16 +256,17 @@ The ideology in `PROJECT.md`, as testable requirements. Research: `docs/research
 
 ### Admin Panel
 
-- [ ] **ADMIN-01**: Before implementation, a research/design artifact compares ActiveAdmin (Rails), Django Admin, Administrate, Filament/Nova-style analogues, and `sqlx-admin`; it decides and records the automatic resource-discovery contract, configuration DSL, Alpine.js widget/action/view extension model, authentication/authorization and auditing defaults, asset-embedding approach, and what is borrowed from `sqlx-admin` (license-compatible)
+- [ ] **ADMIN-01**: Before implementation, a research/design artifact compares ActiveAdmin (Rails), Django Admin, Administrate, Filament/Nova-style analogues, and `sqlx-admin`; it decides and records the automatic resource-discovery contract, configuration DSL, widget/action/view extension model, authentication/authorization and auditing defaults, asset-embedding approach, and what is borrowed from `sqlx-admin` (license-compatible)
 - [ ] **ADMIN-02**: The admin panel auto-discovers resources from `kardio.Table` models, shared migrations, and database schema (tables, columns, primary/foreign keys, enums, nullability, refinements, relationships) and exposes list/detail/create/edit/delete with pagination, sorting, search, filters, typed inputs (FK combobox, tri-state nullable, enums, timestamps, JSON), and field-level validation messages — with no per-resource boilerplate required
-- [ ] **ADMIN-03**: The admin UI is server-rendered HTML enhanced with Alpine.js and embedded assets (no Node.js build step), consistent with fullstack views/assets; it is a fullstack-mode capability, and API-mode apps omit/reject admin artifacts with a `kardio check` contract diagnostic
+- [ ] **ADMIN-03**: The admin UI is server-rendered HTML from Blood views with the shared components and embedded assets (no Node.js build step); it is a fullstack-mode capability, and API-mode apps omit/reject admin artifacts with a `kardio check` contract diagnostic
 - [ ] **ADMIN-04**: Admin resources are flexibly configurable (labels, columns, ordering, filters/scopes, per-field/per-cell renderers, read-only fields, masking) and extensible with custom dashboards/widgets (cards, counters, tables, charts with accessible data tables), custom pages/views composed with safe `pkg/html` builders, row/member/bulk actions (including two-step danger actions), and custom field/cell renderers — all escaped by default and without forking built-in templates
 - [ ] **ADMIN-05**: Admin security and audit are safe by default: authentication and per-resource/per-action authorization hooks with default-deny (no ambient access; explicit `needs`/`fails`), CSRF on every mutation, schema-allowlisted identifiers and bound values (no raw SQL from admin input), read-only mode, masked columns refusing writes, and an attributed before/after audit log recorded in the same transaction as each mutation
 - [ ] **ADMIN-06**: `kardio` integration: `kardio.toml` `[admin]`/`app/admin/` configuration plus `kardio new`/`kardio gen` scaffolds admin wiring/widgets/examples where applicable; `kardio check` validates admin config (unknown tables/columns/widgets, missing auth/authorization guard, unsafe masking or raw SQL, mode violations); `kardio map --json`/`kardio sync` include admin resources/widgets/actions; `kardio build --release` embeds admin assets
 - [ ] **ADMIN-07**: Verification and release readiness: deterministic tests exercise discovery, CRUD, filters, widgets/actions/views, authz denial, CSRF, masking, and audit through `provide`/in-memory HTTP with no Docker, ports, or network; a fullstack app with the admin panel passes `blood check`, `blood test`, and `blood lint`; docs/spec/templates (`SPEC.md`, `CLI.md`, `SKILLS.md`, `README.md`) describe the admin contract before release
-- [ ] **ADMIN-08**: Admin runtime hardening: Alpine CSP build (`@alpinejs/csp` + `Alpine.data`, no `unsafe-eval`), keyed lists with stable IDs, touched-field validation UX, loading/disabled submits, passwords never re-rendered, jobs/mail/metrics cards, audit in the same transaction, asset manifest/SRI, and deterministic CSP checks
+- [ ] **ADMIN-08**: Admin runtime hardening: strict CSP without `unsafe-eval`, lists with stable IDs, touched-field validation UX, loading/disabled submits, passwords never re-rendered, jobs/mail/metrics cards, audit in the same transaction, asset manifest/SRI, and deterministic CSP checks
 - [ ] **AUDIT-01**: The audit log also covers marked models changed by app code
 - [ ] **DATA-01**: CSV import and export stream rows, reuse model validation and report errors by row
+- [ ] **ADMIN-09**: The admin uses the shared components and browser script, without Alpine.js or a second UI library
 
 ### Hardening & Ecosystem
 
@@ -260,6 +278,8 @@ The ideology in `PROJECT.md`, as testable requirements. Research: `docs/research
 - [ ] **API-01**: Compile-time OpenAPI 3.1 emitted from `app/routes.blood`/typed contracts (`kardio openapi`), problem+json schemas, JSON/HTML/Markdown content negotiation for typed structures, and versioned snapshots
 - [ ] **API-02**: `kardio gen client ts` generates a typed TypeScript client aligned with declared routes/channels/streams and OpenAPI
 - [ ] **API-03**: A route group can declare deprecation and end dates
+- [ ] **API-04**: A Vite app works in `kardio dev`, and its build is embedded in the release binary
+- [ ] **API-05**: Inertia is an optional package without server rendering
 
 ## v2 Requirements
 
@@ -286,6 +306,7 @@ Deferred to future release. Tracked but not in current roadmap.
 - **ECO-01**: Optional AI/vector/search package (`kardio.Ai` effect + typed pgvector helpers), JSON:API serializer, and search helpers stay outside core effects
 - **ECO-03**: Admin UI for feature flags and a tenant product feature matrix (the core moved to FLAG-01)
 - **ECO-04**: Enterprise identity beyond AUTH-07: per-customer SSO connections managed inside the app, SCIM, acting as an OAuth2/OIDC server, passkey attestation; SAML stays with an external broker
+- **LIVE-01**: View state held on the server, as in Phoenix LiveView: decide after Phase 10, only if real screens cannot be built with regions (`docs/research/views-and-interactivity.md`)
 - **ACT-01**: `Entity`, a record with behaviour that handles one request at a time (an analogue of Microsoft Orleans without a cluster): prototype after Phase 3, decide after Phase 7 by the criteria in `docs/research/virtual-actors.md`
 - **ECO-05**: Media pipeline (image/video variants), job batches/DAG UI, retention pruning, precompressed assets/CDN integration
 
@@ -357,8 +378,8 @@ Which phases cover which requirements. Updated during roadmap creation.
 | HUB-05 | Phase 9 | Pending |
 | CRYPTO-01 | Phase 2 | Pending |
 | CRYPTO-02 | Phase 6 | Pending |
-| SEC-02 | Phase 5 | Pending |
-| SEC-03 | Phase 5 | Pending |
+| SEC-02 | Phase 5.2 | Pending |
+| SEC-03 | Phase 5.2 | Pending |
 | SEC-04 | Phase 5 | Pending |
 | AUTH-01 | Phase 6 | Pending |
 | AUTH-02 | Phase 6 | Pending |
@@ -374,18 +395,18 @@ Which phases cover which requirements. Updated during roadmap creation.
 | AUTHZ-04 | Phase 6 | Pending |
 | AUTHZ-05 | Phase 6 | Pending |
 | AUTHZ-06 | Phase 6 | Pending |
-| MAIL-01 | Phase 5 | Pending |
-| MAIL-02 | Phase 5 | Pending |
+| MAIL-01 | Phase 5.2 | Pending |
+| MAIL-02 | Phase 5.2 | Pending |
 | MAIL-03 | Phase 7 | Pending |
-| MAIL-04 | Phase 5 | Pending |
+| MAIL-04 | Phase 5.2 | Pending |
 | NOTIF-01 | Phase 9 | Pending |
-| FILE-01 | Phase 5 | Pending |
-| FILE-02 | Phase 5 | Pending |
-| FILE-03 | Phase 5 | Pending |
-| CACHE-01 | Phase 5 | Pending |
-| CACHE-02 | Phase 5 | Pending |
-| RATE-01 | Phase 5 | Pending |
-| RATE-02 | Phase 5 | Pending |
+| FILE-01 | Phase 5.2 | Pending |
+| FILE-02 | Phase 5.2 | Pending |
+| FILE-03 | Phase 5.2 | Pending |
+| CACHE-01 | Phase 5.2 | Pending |
+| CACHE-02 | Phase 5.2 | Pending |
+| RATE-01 | Phase 5.2 | Pending |
+| RATE-02 | Phase 5.2 | Pending |
 | OBS-01 | Phase 2 | Pending |
 | OBS-02 | Phase 7 | Pending |
 | OBS-03 | Phase 10 | Pending |
@@ -463,10 +484,10 @@ Which phases cover which requirements. Updated during roadmap creation.
 | DX-04 | Phase 12 | Pending |
 | TOOL-01 | Phase 2 | Pending |
 | DB-06 | Phase 3 | Pending |
-| HTTP-14 | Phase 5 | Pending |
-| CONF-01 | Phase 5 | Pending |
-| CACHE-03 | Phase 5 | Pending |
-| OUT-01 | Phase 5 | Pending |
+| HTTP-14 | Phase 5.2 | Pending |
+| CONF-01 | Phase 5.2 | Pending |
+| CACHE-03 | Phase 5.2 | Pending |
+| OUT-01 | Phase 5.2 | Pending |
 | I18N-01 | Phase 5 | Pending |
 | HOOK-01 | Phase 7 | Pending |
 | HOOK-02 | Phase 7 | Pending |
@@ -486,13 +507,33 @@ Which phases cover which requirements. Updated during roadmap creation.
 | DEV-06 | Phase 3.1 | Pending |
 | DEPLOY-03 | Phase 7 | Pending |
 | DEPLOY-04 | Phase 7 | Pending |
+| CLI-12 | Phase 2.1 | Pending |
+| CLI-13 | Phase 2.1 | Pending |
+| CLI-14 | Phase 2.1 | Pending |
+| CLI-15 | Phase 2.1 | Pending |
+| CLI-16 | Phase 3.1 | Pending |
+| WEB-04 | Phase 5 | Pending |
+| WEB-05 | Phase 5 | Pending |
+| WEB-06 | Phase 5 | Pending |
+| WEB-07 | Phase 5 | Pending |
+| WEB-08 | Phase 5.1 | Pending |
+| WEB-09 | Phase 5.1 | Pending |
+| WEB-10 | Phase 5.1 | Pending |
+| WEB-11 | Phase 5.1 | Pending |
+| WEB-12 | Phase 5.1 | Pending |
+| WEB-13 | Phase 5.1 | Pending |
+| SEO-04 | Phase 5 | Pending |
+| HUB-06 | Phase 9 | Pending |
+| ADMIN-09 | Phase 10 | Pending |
+| API-04 | Phase 12 | Pending |
+| API-05 | Phase 12 | Pending |
 
 **Coverage:**
-- v1 requirements: 170 total
-- Mapped to phases: 170
+- v1 requirements: 190 total
+- Mapped to phases: 190
 - Unmapped: 0 ✓
 
 ---
 
 *Requirements defined: 2026-12-26*
-*Last updated: 2026-12-27: added Phase 3.1 (local development) and the missing batteries from `docs/research/cloud-patterns.md`; earlier the same day the ideology (DX), login providers and SSO, access rules, Redis, events and brokers, microservices; phases 6-9 became 7, 9, 10 and 12*
+*Last updated: 2026-12-27: split Phase 5 into 5, 5.1 and 5.2, added Phase 2.1 (CLI output) and the view, interactivity and admin requirements; earlier the same day added Phase 3.1 (local development) and the missing batteries from `docs/research/cloud-patterns.md`; earlier the same day the ideology (DX), login providers and SSO, access rules, Redis, events and brokers, microservices; phases 6-9 became 7, 9, 10 and 12*

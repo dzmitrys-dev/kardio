@@ -210,7 +210,7 @@ for `provide { ... }` → app-owned generated Blood code → `kardio check`/`che
   headers/CSP/CORS/trusted proxy/Host/Origin allowlists (`allowed_hosts`/`allowed_origins`/
   `trusted_proxy_cidrs`); `check --deploy` fails closed on insecure production defaults.
 - **Mail, notifications, storage, cache, rate limits.** Typed `kardio.Mail`/`kardio.MailError`
-  (Memory/Log/SMTP/API, dev mailbox, queued delivery; Phase 5), typed notifications (db/hub/mail),
+  (Memory/Log/SMTP/API, dev mailbox, queued delivery; Phase 5.2), typed notifications (db/hub/mail),
   `kardio.Storage` (Memory/Local/S3, signed URLs, streaming uploads, image variants via queue),
   `kardio.Cache` (TTL/tags, HTTP caching), `kardio.RateLimit` (`429 + Retry-After`).
 - **Jobs & operations.** Durable queue on PostgreSQL or SQLite, optional Redis/Valkey,
@@ -223,8 +223,8 @@ for `provide { ... }` → app-owned generated Blood code → `kardio check`/`che
 - **Realtime & admin.** SSE/WebSocket route kinds and a minimal in-process `kardio.Hub` core in
   Phase 2; Phase 9 adds the full Action Cable-style hub with presence, authorization, Postgres
   `LISTEN/NOTIFY` adapter, catch-up cursors/limits/outbox-backed events, notifications and the
-  generated browser client at `app/assets/kardio-client.js`. Phase 10 ships the automatic Alpine.js
-  admin panel: auto-discovered `kardio.Table` resources configured via `[admin]` and `app/admin/`,
+  generated browser client at `app/assets/kardio-client.js`. Phase 10 ships the automatic
+  admin panel, written in Blood: auto-discovered `kardio.Table` resources configured via `[admin]` and `app/admin/`,
   embedded assets with no Node build step, CSP-safe runtime, default-deny auth/CSRF/masking/audit
   and ops cards.
 - **API & agent surfaces.** Compile-time OpenAPI 3.1, typed TypeScript client, `kardio query

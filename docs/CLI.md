@@ -425,12 +425,13 @@ also refreshes the generated minimal browser ES-module client at `app/assets/kar
 
 ### Admin panel (Phase 10)
 
-Fullstack apps configure `[admin]` in `kardio.toml` (`enabled`, `path`, `alpine = "csp"`, `audit`)
+Fullstack apps configure `[admin]` in `kardio.toml` (`enabled`, `path`, `audit`)
 and resources/widgets/actions in `app/admin/`. `kardio new`/`kardio gen` scaffold admin wiring;
 `kardio map --json` and `kardio sync` include admin resources/widgets/actions; `kardio check` reports
 missing auth/authz guards, unsafe masking/raw SQL, or admin artifacts in API-mode apps;
-`kardio build --release` embeds admin assets. Admin uses the CSP-safe Alpine build (`@alpinejs/csp`,
-no `unsafe-eval`) and the same transactions/audit as the app.
+`kardio build --release` embeds admin assets. Admin uses the same views,
+components, transactions and audit as the app, and no Alpine.js. The generated `kardio.toml` still has an
+`alpine` key from an earlier plan; nothing reads it, and it will be removed.
 
 ## Local state files
 

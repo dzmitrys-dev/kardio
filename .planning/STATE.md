@@ -89,11 +89,14 @@ Recent decisions affecting current work:
 - Roadmap restructured 2026-12-26: added Phase 4 (Optional ActiveRecord-Style Query Layer), Phase 5 (Fullstack Views, Assets, Forms, and SEO), Phase 7 (Realtime Hub and Broadcasts); existing Jobs/Dev/Build moved from Phase 4 to Phase 6; Hardening moved from Phase 5 to Phase 8; Phase 1 extended with MODE-01..03.
 - Phase 8 added: Automatic Admin Panel (Alpine.js; auto-discovered resources + ActiveAdmin-style widgets/actions/views; auth/CSRF/masking/audit; research-first, borrowing from sqlx-admin); Hardening and Ecosystem renumbered to Phase 9
 - 2026-12-27, approved by the owner: login and access rules split out of Phase 5 into Phase 6; Phase 8 (Redis, events, brokers) and Phase 11 (microservices) added; old Phases 6, 7, 8, 9 are now 7, 9, 10, 12. Older notes use the old numbers.
+- 2026-12-27: Phase 5 split into 5 (views, forms, SEO), 5.1 (interactivity, drop-in JavaScript) and 5.2 (mail, storage, cache, limits); Phase 2.1 (CLI output over `pkg/tui`) added; the admin panel no longer uses Alpine.js. Phase 2 plans that name Alpine are history.
 - 2026-12-27: Phase 2 gained DX-01 (a handler signature is written only in the handler) and TOOL-01 (Blood 0.0.24 before Phase 3).
 
 ### Pending Todos
 
-None yet.
+- Alpine.js left the plan on 2026-12-27. Remove the `alpine` key and the Alpine lines from `templates/kardio.toml`, `templates/SKILLS.md` and `src/cli/templates.blood`, then record `site/demo/shop` again. Nothing reads the key. It waits because Phase 2 plans are changing these files.
+- Once generated apps depend on Kardio, replace the two views built from strings in `src/cli/templates.blood` with `html.strict` (WEB-07).
+- Phase 2.1: which exit code means "cancelled" (the contract allows 0 to 3).
 
 ### Blockers/Concerns
 

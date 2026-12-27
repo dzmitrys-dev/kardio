@@ -5,13 +5,16 @@ propose options. They are not decisions and do not describe what Kardio does tod
 [`docs/SPEC.md`](../SPEC.md) for the design and [`ROADMAP.md`](../../ROADMAP.md) for the plan.
 
 The notes use the phase numbers of the time. On 2026-12-27 login and access rules moved from Phase 5
-to Phase 6, and old Phases 6, 7, 8 and 9 became 7, 9, 10 and 12.
+to Phase 6, and old Phases 6, 7, 8 and 9 became 7, 9, 10 and 12. Later that day Phase 5 was split into 5, 5.1 and 5.2,
+and Phase 2.1 was added.
 
-Code samples are sketches and have not been compiled.
+Code samples are sketches and have not been compiled, unless a note marks them as compiled.
 
 | Note | Question |
 |---|---|
 | [Magic and performance](magic-and-performance.md) | How to leave app authors and coding agents as little code to write as possible |
+| [Views and interactivity](views-and-interactivity.md) | How pages are written, generated and updated, which JavaScript fits in, and why the admin has no Alpine.js |
+| [Terminal UI in the CLI](cli-tui.md) | Where the CLI uses `pkg/tui`, and what scripts and agents get instead |
 | [Authentication](authentication.md) | Login generator, OAuth, OIDC and enterprise SSO |
 | [Authorization](authorization.md) | One rule for both a record check and a list filter |
 | [Jobs and messaging](jobs-and-messaging.md) | Job queue backends, events and message brokers |

@@ -42,6 +42,10 @@ code as possible. See [Principles](README.md#principles).
 - [ ] Sharded reactor + bounded worker pool runtime, structured request/connection scopes, cancellation.
 - [ ] Contract docs reconciliation (`DOCS-01`): admin contract (`[admin]`, `app/admin/`, Phase 10), `kardio.Mail`/`kardio.MailError` (Phase 5), SPEC §4.3 `fails`, `kardio sync` browser client (`app/assets/kardio-client.js`, Phase 9), `base_url`, capability/profile keys, `--allow-direct-tls`, `--target wasm32`, scope-aware `check`, research links.
 
+## Phase 2.1 — CLI output and questions
+
+- [ ] Printed blocks and questions over `pkg/tui`; plain text for pipes and CI, `--json` for agents, never a question without a terminal.
+
 ## Phase 3 — Models, migrations, database, transactions
 
 - [ ] `kardio.Table` codegen: SQL mapping, relations/FK/indexes/enums/JSON/composite keys, typed ops.
@@ -55,6 +59,7 @@ code as possible. See [Principles](README.md#principles).
 
 - [ ] `kardio dev`: check on every save, rebuild on green, start missing databases in Docker or Podman from `kardio.toml`.
 - [ ] Separate data, ports and passwords for every project and worktree; SQLite apps need no containers.
+- [ ] `kardio dev --tui`: one screen for check, server, database, worker and log.
 - [ ] Refused in production: `kardio gen deploy` (Phase 7) writes ordinary systemd files there instead.
 
 ## Phase 4 — Optional ActiveRecord-style query layer
@@ -63,13 +68,24 @@ code as possible. See [Principles](README.md#principles).
 - [ ] Typed query DSL reuses pinned [`linq`](https://github.com/dzmitrys-dev/linq-blood-lang) (optional, recommended) over `pkg/sql` with `kardio.Db`/`sql.Db` bridge.
 - [ ] Shared conformance suite across SQLite/PostgreSQL/memory; no lazy loading/callbacks/dynamic finders.
 
-## Phase 5 — Fullstack views, assets, forms, mail, security, SEO
+## Phase 5 — Views, forms, components, SEO
 
-- [ ] Typed Blood HTML views over `pkg/html`, fingerprinted assets, forms/sessions/CSRF, typed SEO.
-- [ ] Security preflight (`check --deploy`/doctor), secrets/key rotation, encrypted fields, headers/CSP defaults.
+- [ ] Pages are typed Blood functions over `pkg/html`; `kardio gen resource` writes list, show and form pages, and they work without JavaScript.
+- [ ] Inputs and errors come from the model; `kardio gen field` needs no view edit. One component at a time can be ejected.
+- [ ] Fingerprinted assets, sessions and CSRF in forms, typed page metadata, sitemap; the return type picks server, static or client rendering.
+- [ ] One file per language for all visible text.
 - [ ] `kardio explain`: which convention applies, where it comes from, how to override it.
+
+## Phase 5.1 — Interactivity and drop-in JavaScript
+
+- [ ] Links and forms update a region of the page through the same routes: search, filters, live validation, dialogs, sorting.
+- [ ] Web components, islands (React, Vue, Svelte) and any JavaScript module from local files, under a strict CSP.
+
+## Phase 5.2 — Mail, storage, cache, limits
+
+- [ ] Security preflight (`check --deploy`/doctor), secrets/key rotation, encrypted fields, headers/CSP defaults.
 - [ ] `kardio.Mail` (typed `MailMessage`/`kardio.MailError`), `kardio.Storage`/uploads/signed URLs, `kardio.Cache`, `kardio.RateLimit`.
-- [ ] Client for outside APIs with timeouts and retry budget, typed app settings, translations, idempotency keys, one cache load per key.
+- [ ] Client for outside APIs with timeouts and retry budget, typed app settings, idempotency keys, one cache load per key.
 
 ## Phase 6 — Login and access rules (optional modules, recommended)
 
@@ -99,12 +115,13 @@ code as possible. See [Principles](README.md#principles).
 - [ ] Action Cable-style `kardio.Hub` with typed topics/streams, presence, authorization, `Hub.Memory` and PostgreSQL `LISTEN/NOTIFY` `Hub.Postgres` adapters selected via `channels.adapter`.
 - [ ] Reliability/limits: catch-up cursors, outbox, per-transport/topic/message limits, presence sanitization, reconnect/heartbeat.
 - [ ] Typed notifications over db/hub/mail via queue; generated browser client at `app/assets/kardio-client.js` and `pkg/verify` state-machine specs.
+- [ ] A region of a page can follow a topic and refresh itself.
 
 ## Phase 10 — Automatic admin panel
 
-- [ ] Auto-discovered `kardio.Table` resources, ActiveAdmin-style widgets/actions/views/config via `[admin]` and `app/admin/`, embedded Alpine.js assets with no Node build step.
+- [ ] Auto-discovered `kardio.Table` resources, ActiveAdmin-style widgets/actions/views/config via `[admin]` and `app/admin/`, built from the same components as app pages, with no Node build step.
 - [ ] Auth/authz default-deny, CSRF, allowlisted identifiers/bound values, masking/read-only, audit in same transaction.
-- [ ] Alpine CSP build (`@alpinejs/csp`), keyed lists, touched-field form UX, jobs/mail/metrics cards, `kardio.Debug` panel.
+- [ ] Strict CSP, form errors after a field is touched, jobs/mail/metrics cards, `kardio.Debug` panel.
 - [ ] Audit log for app writes; CSV import and export.
 
 ## Phase 11 — Microservices (optional module)
@@ -121,6 +138,7 @@ code as possible. See [Principles](README.md#principles).
 - [ ] Benchmark suite (zero-copy parsing, check loop, binary size).
 - [ ] Reference tasks measure how much code an app author writes; CI blocks growth.
 - [ ] Package publish and HOL listing.
+- [ ] A Vite app inside the release binary; Inertia as an optional package.
 
 ## v2 / deferred
 
