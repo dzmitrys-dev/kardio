@@ -1,17 +1,19 @@
 // The single list of what works and what does not. Update it in the same commit as the code.
-export const summary = 'You can create, check and test an app. You cannot serve it yet: the HTTP server is planned.';
+export const summary =
+  'You can create, check, test and inspect an app, and the Phase 2 HTTP runtime with Http.Memory ships in the library. kardio dev, kardio build and the database are planned.';
 
 export const works = [
-  '`kardio new` creates a fullstack or API app',
+  '`kardio new` creates a fullstack or API app with a JSON create example and `Http.Memory` smoke tests',
   '`kardio gen` writes actions, models, jobs, channels and resources',
-  '`kardio check` verifies routes, layout, `needs`, `fails` and production TLS settings, and offers patches',
-  '`kardio map` and `kardio routes` print the app as text or JSON',
+  '`kardio check` verifies routes, layout, `needs`, `fails`, Phase 2 route/middleware/channel/security/limits rules and production TLS settings, and offers patches',
+  '`kardio check --deploy` runs the production security preflight (secrets, crypto layer, cookies/CSP/CSRF, allowlists, proxy CIDRs and limits)',
+  '`kardio map` and `kardio routes` print the app as text or JSON, including built-in health markers and handler-owned contracts',
   '`kardio test` runs tests, or only the affected ones with `--changed`',
   '`kardio sync` keeps `SKILLS.md` current for agents',
+  'The Phase 2 library runtime covers routing lowering, middleware, sessions/CSRF, security headers/CORS/Host/Origin, HTTP limits, problem+json, `kardio.Crypto`, health/telemetry, minimal Hub, SSE and WebSocket channel modules, upload/static primitives, and a generated server entry calling `kardio.Http.run`',
 ];
 
 export const planned = [
-  { name: 'HTTP server (Phase 2)', what: 'Routing, middleware, sessions/CSRF, security and HTTP hardening, health/telemetry, crypto and SSE/WebSocket channels. Until then an app can be checked and tested, but not served.' },
   { name: 'CLI output and questions (Phase 2.1)', what: 'Readable terminal output and a short dialog in kardio new. Pipes, CI and --json stay plain.' },
   { name: 'Upgrades (Phase 2.2)', what: 'kardio upgrade changes an app to the next version and keeps your edits. New defaults wait until you accept them.' },
   { name: 'Database (Phase 3)', what: 'Models, migrations, generated SQL and transactions for SQLite and PostgreSQL.' },

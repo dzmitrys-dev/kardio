@@ -713,7 +713,7 @@ provide {
 }
 ```
 
-Routes are exercised in memory through `kardio.Http.Memory` (planned) with no Docker, ports or
+Routes are exercised in memory through `kardio.Http.Memory` with no Docker, ports or
 network. Time is fixed, files stay in memory, queues run inline, hub broadcasts stay in-process,
 auth/sessions/mail/storage/cache use deterministic memory layers, and `std.tasks.Tasks.Deterministic`
 supplies deterministic scheduling/virtual time for concurrency tests. `kardio.Db.Memory` covers the

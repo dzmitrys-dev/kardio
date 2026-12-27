@@ -1067,3 +1067,82 @@ All three must pass before a commit.
     jar/session state across helper calls (`Session.set` then `Session.get`), and typed
     query/header encoding. `templates_tests.blood` asserts template/lowering drift for
     `GENERATED_HTTP_HELPERS`, `GENERATED_HTTP_HELPERS_API` and `GENERATED_SERVER`.
+
+- **Phase 2 generated-app workspace fixture, scaffold sync and acceptance gate (Plan 02-20,
+  HTTP-01/HTTP-07/DX-01/RT-01/TOOL-01/DOCS-01).**
+  - **Committed workspace fixture (`tests/fixtures/app_workspace/`).** Blood 0.0.24 workspaces use
+    a `workspace.blood` root manifest (not `package.blood`) plus one root `package.lock`; the
+    fixture therefore commits `workspace.blood` (members `kardio`, `app`; `http` grants) and a
+    generated v0.0.24 root `package.lock` (8 locked deps including `verify`). `app/` is a fullstack
+    generated app with DX-01 arrow routes (`GET /health`, `GET /`, `POST /users`,
+    group `/api` + `middleware "auth"` + `GET /profile`, `channel "/rooms/:room_id" => room`,
+    `stream "/events" => events`), `app/actions/{health,index,create_user,profile,events}.blood`,
+    `app/models/{health,user}.blood`, `app/channels/room.blood` (State/events/lifecycle),
+    `app/middleware/auth.blood`, `app/startup.blood`, generated routes/helpers/models/server/jobs,
+    `kardio.toml` template defaults and deterministic `tests/prelude.blood` (all Phase 2 memory
+    layers). `tests/http_memory_tests.blood` covers `POST /users` 201 Created JSON, 422 validation
+    field errors (empty name, bad email, malformed JSON), `/api/profile` 401/200 middleware
+    short-circuit and pass-through, and built-in `/health/live` + `/health/ready` 200 with
+    `Cache-Control: no-store`; `tests/channels/room_model_tests.blood` is the `pkg/verify`
+    `verify.Model`/`verify.spec` companion spec proving explore/conform/liveness. No symlinks;
+    copied to a temp workspace as real files.
+  - **Runner (`src/cli/workspace_tests.blood`).** `ws_materialize` copies the repo `kardio`
+    package (`src/`, `bin/`, `package.blood` with workspace grants moved to the root
+    `workspace.blood`), the fixture app and the committed root lock into a `TempDir`, then asserts
+    `blood check`/`blood test`/`blood lint --json` (count 0), channel model spec + Http.Memory
+    tests execution, `kardio check`/`routes`/`map`/`test --changed` JSON shapes, builtin health
+    markers, DX-01 contract fields, strict map schema shape, template byte-identity, schema JSON
+    validity, the deploy pass/fail matrix and requirement-to-test coverage. Heavy translated
+    compiler tests carry `@timeout(ms: 120000)` because Blood spawns the compiler per command.
+  - **Lowering fixes found by real generated-app compilation.** Channel event JSON decode uses
+    `try { std.json.decode<T>(event_json)? } catch { ... }` (no bogus `match try`);
+    `topic_from_key(key)` drops the forbidden `move`; middleware and channel catch blocks emit
+    no unreachable `_` arm when declared `fails` is exhaustive; `needs` from handlers and
+    middleware propagate to generated route dispatch/advance/wrapper functions and the
+    `kardio.Routes` layer; channel lifecycle calls use `?` inside `try`; channel event state
+    writes avoid a needless `connection_id.clone()`. Fixture channel lifecycle functions raise
+    `kardio.ChannelError` on invalid state/connection so `fails { kardio.ChannelError }` is
+    exercised; scaffolded routes add `app/models/user.blood` + `app/actions/create_user.blood`
+    (`kardio.Json<app.User>` → `kardio.Created<app.User>`, empty name → 422) and
+    `tests/smoke_tests.blood` exercises `Http.Memory` 201/422 in both modes (25 fullstack / 22 API
+    scaffold files).
+  - **Known limitations (honest status).**
+    - `std.crypto` / TLS are unaudited in Blood 0.0.24; production TLS terminates at the proxy,
+      and direct-dev TLS WebSockets are refused (501 `websocket_tls_unsupported`).
+    - `pkg/http` 0.0.24 produces no `CompletedBody.Spooled` and has no multipart parser; Kardio
+      implements `BodyStore` spool/cleanup and multipart parsing above buffered bodies.
+    - OTel export/trace propagation is deferred to Phase 7 (Phase 2 ships deterministic
+      `Telemetry.Memory`/JSON/pretty sinks); full production `kardio.Hub` (PostgreSQL
+      `LISTEN/NOTIFY`, presence/authz, reliability/outbox, browser client) is deferred to Phase 9
+      (Phase 2 ships the minimal in-process `Hub.Memory` core); persistent DB sessions and full
+      login/authz are Phase 6 (`SessionStore.Memory` in Phase 2).
+    - Production secrets: the template prod profile references `secret_refs =
+      ["env:KARDIO_SECRET_KEY"]`; unset/placeholder values fail closed with
+      `kardio::security::secret_missing` / `secret_placeholder`, literal refs fail
+      `kardio::config::invalid_secret_ref`, and `crypto = "memory"` is rejected in prod/dev with
+      `kardio::security::crypto_memory_in_prod` (`Crypto.Memory` is test-only). `check --deploy`
+      is a static config/security/limits preflight (no network, ports or DB).
+    - Middleware modules must declare both `needs { ... }` and `fails { ... }`. Because Blood
+      0.0.24 stored `fn` pointers (`kardio.Next`) cannot carry `needs`, generated middleware
+      continuation chains currently compile only with an empty `needs { }` row for middleware
+      (the fixture auth middleware declares `needs { }` + `fails { kardio.Unauthorized }`);
+      non-empty middleware needs require a continuation redesign and remain a disclosed gap.
+    - `kardio dev`, `kardio build --release`, `kardio doctor`, `kardio ci` and the manager
+      commands are planned (Phases 3.1/7/12); generated apps include the server entry that calls
+      `kardio.Http.run`, but OS-level socket/SO_REUSEPORT and SIGTERM drain smoke are manual
+      verification rows (see `02-VALIDATION.md` and the 02-20 summary). Attempting the native
+      build on Blood 0.0.24 currently stops before the socket smoke: `blood build` reports an
+      ownership `UseUninit` on the `Http.run` shard `fork` capture in
+      `src/http/runtime.blood`, and the generated program resolves as `app.generated.main` while
+      `package.blood` carries `entry: "app.generated.server.main"`. Both are open follow-ups
+      before a real socket/SIGTERM drain smoke can run.
+  - **Phase 2 requirement-to-test checklist** (enforced by `workspace_tests.blood`; each listed
+    file must exist and contain the named test):
+    `HTTP-01` runtime_tests; `HTTP-02` check_tests; `HTTP-03` routes_tests; `HTTP-04`
+    extract_tests; `HTTP-05` middleware_tests; `HTTP-06` scope_tests; `HTTP-07` runtime_tests;
+    `HTTP-08` checks_phase2_tests; `HTTP-09` session_tests (+ csrf_tests); `HTTP-10` limits_tests;
+    `HTTP-11` problem_tests (+ negotiation_tests); `HTTP-12` security_tests (+ tls_tests);
+    `HTTP-13` upload_tests (+ assets_tests); `CRYPTO-01` crypto_tests; `HEALTH-01` health_tests;
+    `OBS-01` telemetry_tests; `RT-01` channel_tests; `RT-02` realtime_scope_tests; `RT-03`
+    sse_tests (+ realtime_tests); `DOCS-01` templates_tests; `DX-01` parse_tests (+ check/routes/
+    gen_tests); `TOOL-01` toolchain_tests.

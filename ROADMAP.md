@@ -31,16 +31,18 @@ code as possible. See [Principles](README.md#principles).
 
 ## Phase 2 — HTTP, routing, channels, and security primitives
 
-- [ ] `kardio.Http` service and `kardio.Http.Memory` test adapter over `pkg/http`.
-- [ ] Compiled route tree from `app/routes.blood`; zero-copy `view` request slices.
-- [ ] A handler signature written once (`DX-01`): `get "/users/:id" => get_user`, `post "/users" => create_user`, `channel "/rooms/:room_id" => room`, `stream "/orders/:id/events" => order_events`; `app/routes.blood` names only method/kind, path and handler; legacy `@kardio.<verb>`/`@kardio.channel`/`@kardio.stream` declarations error with a verified patch.
-- [ ] Blood 0.0.24 before Phase 3 (`TOOL-01`).
-- [ ] Middleware groups (`app/middleware/`, declaration order), `kardio.Json<T>` / `kardio.Created<T>` wrappers, SSE/WebSocket route kinds (`app/channels/`), `kardio.Startup`/`app/startup.blood`, generated runtime under `app/generated/`.
-- [ ] Phase 2 config keys: `[app] base_url`, `[server] runtime = "generated" | "custom"`, `allowed_hosts`/`allowed_origins`/`trusted_proxy_cidrs`, `[server.limits]` safe defaults, `[security] crypto = "live"` and `secret_refs` (`env:VAR`/`file:/path`; prod `KARDIO_SECRET_KEY`), `[channels] mode = "basic" | "realtime"` with production `channels.adapter = "postgres"`, `[admin]`, `[capabilities]`, `[profiles.<profile>]` overrides.
-- [ ] Sessions/flash/CSRF, HTTP hardening limits, security headers/CSP/CORS/trusted proxy/Host/Origin, deterministic `fails` → HTTP/problem+json, scope-aware `kardio check` (warnings exit 0; `--deploy` fails closed on insecure prod defaults).
-- [ ] `kardio.Crypto` adapter over Blood `std.crypto`; `/health/live|ready` built-ins with a `builtin: true` marker; structured logs/telemetry core.
-- [ ] Sharded reactor + bounded worker pool runtime, structured request/connection scopes, cancellation.
-- [ ] Contract docs reconciliation (`DOCS-01`): admin contract (`[admin]`, `app/admin/`, Phase 10), `kardio.Mail`/`kardio.MailError` (Phase 5), SPEC §4.3 `fails`, `kardio sync` browser client (`app/assets/kardio-client.js`, Phase 9), `base_url`, capability/profile keys, `--allow-direct-tls`, `--target wasm32`, scope-aware `check`, research links.
+- [x] `kardio.Http` service and `kardio.Http.Memory` test adapter over `pkg/http`.
+- [x] Compiled route tree from `app/routes.blood`; zero-copy `view` request slices.
+- [x] A handler signature written once (`DX-01`): `get "/users/:id" => get_user`, `post "/users" => create_user`, `channel "/rooms/:room_id" => room`, `stream "/orders/:id/events" => order_events`; `app/routes.blood` names only method/kind, path and handler; legacy `@kardio.<verb>`/`@kardio.channel`/`@kardio.stream` declarations error with a verified patch.
+- [x] Blood 0.0.24 before Phase 3 (`TOOL-01`).
+- [x] Middleware groups (`app/middleware/`, declaration order), `kardio.Json<T>` / `kardio.Created<T>` wrappers, SSE/WebSocket route kinds (`app/channels/`), `kardio.Startup`/`app/startup.blood`, generated runtime under `app/generated/`.
+- [x] Phase 2 config keys: `[app] base_url`, `[server] runtime = "generated" | "custom"`, `allowed_hosts`/`allowed_origins`/`trusted_proxy_cidrs`, `[server.limits]` safe defaults, `[security] crypto = "live"` and `secret_refs` (`env:VAR`/`file:/path`; prod `KARDIO_SECRET_KEY`), `[channels] mode = "basic" | "realtime"` with production `channels.adapter = "postgres"`, `[admin]`, `[capabilities]`, `[profiles.<profile>]` overrides.
+- [x] Sessions/flash/CSRF, HTTP hardening limits, security headers/CSP/CORS/trusted proxy/Host/Origin, deterministic `fails` → HTTP/problem+json, scope-aware `kardio check` (warnings exit 0; `--deploy` fails closed on insecure prod defaults).
+- [x] `kardio.Crypto` adapter over Blood `std.crypto`; `/health/live|ready` built-ins with a `builtin: true` marker; structured logs/telemetry core.
+- [x] Sharded reactor + bounded worker pool runtime, structured request/connection scopes, cancellation.
+- [x] Contract docs reconciliation (`DOCS-01`): admin contract (`[admin]`, `app/admin/`, Phase 10), `kardio.Mail`/`kardio.MailError` (Phase 5), SPEC §4.3 `fails`, `kardio sync` browser client (`app/assets/kardio-client.js`, Phase 9), `base_url`, capability/profile keys, `--allow-direct-tls`, `--target wasm32`, scope-aware `check`, research links.
+
+Phase 2 is implemented and accepted on Blood 0.0.24: repo, verify fixture and generated-app workspace fixture pass check/test/lint with 0 lint findings. OS-level socket/SO_REUSEPORT + SIGTERM drain and production proxy/TLS preflight remain documented manual smoke steps; `kardio dev`/`build`/database commands stay planned.
 
 ## Phase 2.1 — CLI output and questions
 

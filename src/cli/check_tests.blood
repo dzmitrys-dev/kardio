@@ -1718,3 +1718,52 @@ test "deploy errors never echo secrets and normal check keeps tls warnings exit 
         // temp dir cleaned by the deferred close above
     }
 }
+
+/// Phase 2 acceptance gate: rendered template prod/security defaults and the
+/// deploy pass/fail matrix (configured, pristine, insecure, crypto=memory).
+test "phase 2 acceptance gate deploy matrix and rendered template defaults" {
+    provide { ToolRunner.Live, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-deploy")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = ct_new_app(t.path(), .Fullstack)?
+        let cfg = load_config(root)?
+        let original = ct_deploy_text(root)?
+        assert original.contains("[channels]")
+        assert original.contains("mode = \"realtime\"")
+        assert original.contains("max_head = 8192")
+        assert original.contains("max_chunked_wire = 16384")
+        assert original.contains("allowed_hosts = []")
+        assert original.contains("trusted_proxy_cidrs = []")
+        assert original.contains("crypto = \"live\"")
+        assert original.contains("secret_refs = [\"env:KARDIO_SECRET_KEY\"]")
+
+        let secure = run_check_with_lookups(root, cfg, .None, true, ct_lookups_with_env(ct_deploy_secret()))?
+        assert secure.ok
+        assert secure.summary.checked_contracts == 9
+        assert ct_count(secure.diagnostics, CODE_SECURITY_SECRET_MISSING) == 0
+        assert !std.json.encode(secure).contains(ct_deploy_secret())
+
+        let pristine = run_check_with_lookups(root, cfg, .None, true, empty_deploy_lookups())?
+        assert !pristine.ok
+        assert ct_count(pristine.diagnostics, CODE_SECURITY_SECRET_MISSING) == 1
+        assert ct_find(pristine.diagnostics, CODE_SECURITY_SECRET_MISSING).severity == .Error
+
+        let weak = original.replace("cookie_secure = true", "cookie_secure = false").replace("csp = \"nonce\"", "csp = \"off\"").replace("csrf = \"token_origin\"", "csrf = \"off\"")
+        ct_write(root, "kardio.toml", weak)?
+        let insecure = run_check_with_lookups(root, cfg, .None, true, ct_lookups_with_env(ct_deploy_secret()))?
+        assert !insecure.ok
+        for code in [CODE_SECURITY_COOKIE_INSECURE, CODE_SECURITY_CSP_DISABLED, CODE_SECURITY_CSRF_WEAK] {
+            assert ct_count(insecure.diagnostics, code) == 1
+            assert ct_find(insecure.diagnostics, code).patch.is_some()
+        }
+
+        let mem = original.replace("crypto = \"live\"", "crypto = \"memory\"")
+        ct_write(root, "kardio.toml", mem)?
+        let mem_res = run_check_with_lookups(root, cfg, .None, true, ct_lookups_with_env(ct_deploy_secret()))?
+        assert !mem_res.ok
+        assert ct_count(mem_res.diagnostics, CODE_SECURITY_CRYPTO_MEMORY_IN_PROD) == 1
+        assert ct_find(mem_res.diagnostics, CODE_SECURITY_CRYPTO_MEMORY_IN_PROD).patch.is_some()
+        ct_write(root, "kardio.toml", original)?
+        // temp dir cleaned by the deferred close above
+    }
+}

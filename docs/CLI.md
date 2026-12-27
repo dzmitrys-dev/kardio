@@ -1,13 +1,13 @@
 # Kardio CLI contract
 
-Status: **implemented** for the Phase 1 commands below. This file is the contract; the
+Status: **implemented** for the Phase 1 and Phase 2 commands below. This file is the contract; the
 implementation follows it.
 
-- **Implemented (Phase 1):** `new`, `gen` (action, model, job, channel, resource), `check`, `map`,
-  `routes`, `sync`, `test` (including `--changed`).
-- **Planned:** `db`, `dev`, `build` and everything under
-  [Later-phase commands and flags](#later-phase-commands-and-flags-phase-2). A planned command does
-  not run in Phase 1.
+- **Implemented (Phase 1 and Phase 2):** `new`, `gen` (action, model, job, channel, resource),
+  `check` (including `--deploy`), `map`, `routes`, `sync`, `test` (including `--changed`).
+- **Planned:** `db`, `dev`, `build` and the remaining entries under
+  [Later-phase commands and flags](#later-phase-commands-and-flags-phase-2) except the Phase 2
+  `check --deploy` preflight. A planned command does not run yet.
 
 Binary name: `kardio`.
 
@@ -36,11 +36,17 @@ Defaults to `--mode fullstack`. Creates in `<app>/`:
   `docs/IMPLEMENTATION-NOTES.md`);
 - `.gitignore` (`.blood/`, `var/`, build artifacts, `.kardio/test-state.json`);
 - `SKILLS.md` tailored to the selected mode;
-- app tree (`app/routes.blood`, `app/actions/`, `app/models/`, `app/jobs/`);
+- app tree (`app/routes.blood`, `app/actions/`, `app/models/`, `app/jobs/`), including a JSON
+  create example (`POST /users` -> `app/actions/create_user.blood`,
+  `kardio.Json<app.User>` -> `kardio.Created<app.User>`, empty name -> 422), `app/startup.blood`,
+  generated `app/generated/` runtime entry/routes/Http.Memory helpers, and empty
+  `app/middleware/`, `app/channels/`, `tests/channels/` markers;
 - in fullstack mode: `app/views/`, `app/assets/`, an HTML smoke route (`GET /` ->
   `app/actions/index.blood` -> `app/views/index.blood`), and SEO/forms capabilities;
 - initial migration in `migrations/`;
-- smoke test in `tests/`.
+- deterministic `tests/prelude.blood` (Phase 2 `kardio.*.Memory` layers + `Http.Memory`) and
+  `tests/smoke_tests.blood` exercising health, fullstack view (fullstack only) and JSON
+  create 201 / validation 422 through `kardio.Http.Memory`.
 
 API mode omits `app/views/`, `app/assets/`, the HTML smoke route, and SEO/form/session
 capabilities (the generated fullstack-only capability flags render `false`). Both modes share the
@@ -131,14 +137,15 @@ Scope behavior:
   `secret_missing` or `secret_placeholder`. Scope boundary: `--deploy` is a static
   config/security/limits preflight with no network, ports or database access; connectivity,
   migration, storage and runtime health validation belongs to the later `kardio doctor`
-  command (Phase 5).
+  command (Phase 7).
 - **Scope-aware results**: diagnostics carry the scope they apply to (layout, routes, contracts,
   mode, security, TLS, deploy) and commands analyse only the files reachable from the requested
   `PATH` or project root, keeping output deterministic and sorted by `(file, line, column, code)`.
 
-Phase 1 scope boundary: the SQL-fragment, data-access-style, and schema-vs-`migrations/` checks
-above are planned with Phases 3/5; Phase 1 `check` covers types, route/layout validity,
-`needs`/`fails` contracts, mode artifacts, view/SEO scaffolds, and TLS warnings. Diagnostics are
+Phase 2 scope boundary: the SQL-fragment, data-access-style, and schema-vs-`migrations/` checks
+above are planned with Phases 3/5; the current `check` covers types, route/layout validity,
+`needs`/`fails` contracts, mode artifacts, view/SEO scaffolds, Phase 2 route/middleware/channel/
+security/limits checks and TLS warnings. Diagnostics are
 normalized per `docs/IMPLEMENTATION-NOTES.md` (known cases get stable codes with
 contract/hint/patch; other Blood errors keep file/line/column/message under `kardio::blood::error`
 with no patch). `ok` is true iff there are zero `severity: "error"` diagnostics; warnings alone
@@ -496,9 +503,10 @@ None of these is implemented in Phase 1. They were added by the batteries-includ
 belong to roadmap Phases 2–12 (12-phase order: Phase 6 login and access rules, Phase 7 jobs, OTel
 and build, Phase 9 Hub and browser client, Phase 10 admin, Phase 12 hardening, API and benchmarks).
 
-### `kardio check [--deploy] [--json]`
+### `kardio check --deploy` (implemented in Phase 2)
 
-The Phase 2 deploy preflight subset is implemented above: effective production profile
+The Phase 2 deploy preflight is implemented above (also documented under `kardio check`):
+effective production profile
 evaluation, fail-closed production secrets, crypto-layer selection (`crypto = "memory"` rejected
 for prod), cookie/CSP/CSRF, Host/Origin/CORS allowlists, trusted proxies, TLS escalation and
 limits checks. Planned extensions in later phases add sharing/worker-reachable policy beyond the

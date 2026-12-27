@@ -7,19 +7,34 @@ What changed for people who use Kardio. There is no release yet, and anything ca
 
 ### Works
 
-- `kardio new` creates a fullstack or API app.
+- `kardio new` creates a fullstack or API app with a JSON create example (`POST /users`,
+  `kardio.Json` → `kardio.Created`) and `Http.Memory` smoke tests.
 - `kardio gen` writes actions, models, jobs, channels and resources, and previews them with `--dry-run`.
 - `kardio check` finds undeclared `needs` and `fails`, wrong routes and unsafe production TLS settings,
   and offers patches.
-- `kardio map` and `kardio routes` print the app as text or JSON.
-- `kardio test` runs all tests, or only the affected ones with `--changed`.
+- `kardio check --deploy` runs the production security preflight (secrets, crypto layer,
+  cookies/CSP/CSRF, allowlists, proxy CIDRs and limits).
+- The Phase 2 runtime ships in the `kardio` library: routing lowering, `kardio.Http` /
+  `kardio.Http.Memory`, middleware, session/CSRF primitives, security headers/CORS/Host/Origin,
+  HTTP limits, `problem+json`, `kardio.Crypto`, health/telemetry, minimal `kardio.Hub`, SSE and
+  WebSocket channel modules, upload/static primitives, and the generated `app/generated/server.blood`
+  entry calling `kardio.Http.run`.
+- `kardio map` and `kardio routes` print the app as text or JSON, including built-in health markers
+  and handler-owned contracts.
+- `kardio test` runs all tests (including channel model specs), or only the affected ones with `--changed`.
 - `kardio sync` keeps `SKILLS.md` current.
 
 ### Changed
 
 - A route is one line, `get "/orders/:id" => get_order`, and the signature stays in the handler. `kardio check`
   reports the old form and offers a patch.
+- `kardio new` scaffolds now include `app/actions/create_user.blood` + `app/models/user.blood`, a
+  `POST /users` route, deterministic memory layers in `tests/prelude.blood`, and generated
+  `app/generated/server.blood` + `http_helpers.blood`.
 
 ### Not yet
 
-- There is no HTTP server, so an app cannot be served.
+- `kardio dev`, `kardio build`, the database commands, login/access rules, full production `kardio.Hub`
+  adapters and the admin panel are still planned. The HTTP runtime is pre-alpha; OS-level
+  socket/SIGTERM drain and production proxy/TLS preflight remain manual smoke steps, and `std.crypto`
+  is unaudited.

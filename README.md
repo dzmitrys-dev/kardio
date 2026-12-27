@@ -19,8 +19,9 @@
 </div>
 
 > [!WARNING]
-> **Pre-alpha. There is no HTTP server yet.** Today you can create, check and test an app. You cannot
-> serve it. Do not use Kardio in production; its API, output and file layout will change.
+> **Pre-alpha.** The Phase 2 HTTP runtime, generated server entry and deterministic
+> `kardio.Http.Memory` test pipeline exist, but `kardio dev`, single-binary builds and the database
+> are still planned. Do not use Kardio in production; its API, output and file layout will change.
 
 In a Kardio app each function lists the services it needs and the errors it can return. Blood checks
 those lists. Kardio adds a fixed app layout, code generators, a map of the app, and patches for many
@@ -82,23 +83,33 @@ The [quickstart](https://dzmitrys-dev.github.io/kardio/docs/quickstart/) continu
 
 | Command | What it does |
 |---|---|
-| `kardio new` | Creates a fullstack app, or a JSON API with `--mode api` |
+| `kardio new` | Creates a fullstack app, or a JSON API with `--mode api`; both include a JSON create example and `Http.Memory` smoke tests |
 | `kardio gen` | Writes an action, model, job, channel or resource; `--dry-run` shows the files first |
-| `kardio check` | Checks routes, layout, `needs`, `fails` and production TLS settings, and offers patches |
-| `kardio map`, `kardio routes` | Print the routes, models and jobs, and how they are connected |
+| `kardio check` | Checks routes, layout, `needs`, `fails`, Phase 2 route/middleware/channel/security/limits rules, and production TLS settings, and offers patches |
+| `kardio check --deploy` | Production security preflight: secrets (`KARDIO_SECRET_KEY`), crypto layer, cookies/CSP/CSRF, CORS/Host/Origin/proxy CIDRs and limits |
+| `kardio map`, `kardio routes` | Print the routes, models, channels, streams and jobs, and how they are connected (built-in health markers and handler-owned contracts) |
 | `kardio test` | Runs the tests, or with `--changed` only the affected ones |
 | `kardio sync` | Updates the generated part of `SKILLS.md`, a guide for coding agents |
+
+A generated app also contains a thin `app/generated/server.blood` entry that calls `kardio.Http.run`,
+`app/startup.blood`, generated `kardio.Http.Memory` helpers, and deterministic `kardio.*.Memory`
+test layers. The Phase 2 library runtime covers routing, middleware, sessions/CSRF primitives,
+security headers/Host/Origin/CORS, HTTP limits, `problem+json`, `kardio.Crypto`, health/telemetry,
+minimal in-process `kardio.Hub`, SSE and WebSocket channel modules, and upload/static primitives.
+`std.crypto` remains unaudited, TLS stays at the proxy, and OS-level socket/SIGTERM drain is a
+manual smoke step.
 
 With `--json` each command prints one object that follows a schema in [`schemas/`](schemas). All flags
 and exit codes are in [`docs/CLI.md`](docs/CLI.md).
 
-**Planned, in this order:** HTTP server, database, local development, HTML pages, login, jobs, realtime,
-admin panel. Nothing in this list works yet. See the [roadmap](ROADMAP.md) and the
-[design](docs/SPEC.md).
+**Planned, in this order:** database, local development, HTML pages, login, jobs, full realtime hub
+(PostgreSQL adapter, presence, browser client), admin panel, builds. Nothing in this list works yet.
+See the [roadmap](ROADMAP.md) and the [design](docs/SPEC.md).
 
 ## When to use something else
 
-- **You want to serve requests today.** [Plasma](https://github.com/hlix-ai/plasma) and
+- **You want a production server today.** Kardio's Phase 2 HTTP runtime is pre-alpha and its
+  database, build and dev commands are still planned. [Plasma](https://github.com/hlix-ai/plasma) and
   [Heme](https://github.com/carlosxfelipe/heme) are web frameworks for Blood too. On 27 December 2026
   their READMEs describe a working HTTP server and OpenAPI. We have not tested them.
 - **You go to production soon.** Blood itself is pre-alpha. Use a framework in a stable language.
