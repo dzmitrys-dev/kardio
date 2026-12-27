@@ -43,6 +43,14 @@ for (const name of config.readmeMustName.flatMap((key) => status[key].map((s) =>
   if (!readme.includes(code)) errors.push(`README.md: \`${code}\` is in ${config.status} but not here`);
 }
 
+// Install commands name the version in the manifest.
+const version = read('package.blood').match(/version: "([^"]+)"/)[1];
+for (const file of config.install) {
+  for (const [, found] of read(file).matchAll(/@v(\d+\.\d+\.\d+)/g)) {
+    if (found !== version) errors.push(`${file}: installs v${found}, but package.blood has ${version}`);
+  }
+}
+
 // 4. Code samples come from files that the compiler checks.
 const flat = (code) => code.split('\n').map((l) => l.trim()).filter(Boolean).join('\n');
 const compiled = config.compiled.flatMap(walk).filter((f) => f.endsWith('.blood')).map((f) => flat(read(f)));
