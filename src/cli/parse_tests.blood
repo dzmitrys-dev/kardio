@@ -159,7 +159,7 @@ test "route pattern normalization and param extraction" {
 test "lower_routes preserves middleware order streams and resolved limits" {
     let text = "middleware \"auth\" {\nmiddleware \"zeta\" {\npost \"/invoices\" => create_invoice\n}\n}\nmiddleware \"beta\" {\nmiddleware \"alpha\" {\nchannel \"/chat\" => chat\nstream \"/feed\" => feed\n}\n}\nlimits { max_body = 4096 }\nlimits stream \"/feed\" { body_plan = \"pipe\" }\n"
     let scan = parse_route_file("app/routes.blood", text)?
-    let lowered = lower_routes(scan.routes, scan.channels, scan.streams, scan.blocks)
+    let lowered = lower_routes(scan.routes, scan.channels, scan.streams, scan.blocks, [])
     assert lowered.contains("namespace app\n")
     assert lowered.contains("pub struct GeneratedRoute {")
     assert lowered.contains("pub limits: GeneratedLimits,")
@@ -175,9 +175,118 @@ test "lower_routes preserves middleware order streams and resolved limits" {
     assert lowered.contains("middleware: [\"beta\", \"alpha\"]")
     assert lowered.contains("max_body: .Some(4096)")
     assert lowered.contains("body_plan: .Some(\"pipe\")")
-    let empty = lower_routes([], [], [], [])
+    assert lowered.contains("pub layer Routes: kardio.Routes {")
+    assert lowered.contains("fn route_specs() -> Vec<kardio.RouteSpec> {")
+    assert lowered.contains("kardio.RouteKind.Upgrade")
+    assert lowered.contains("kardio.RouteKind.Sse")
+    assert lowered.contains("match route_id {")
+    let empty = lower_routes([], [], [], [], [])
     assert empty.contains("route_table")
     assert empty.contains("GeneratedLimits")
+    assert empty.contains("pub layer Routes: kardio.Routes {")
+    assert empty.contains("fn route_specs() -> Vec<kardio.RouteSpec> {")
+    assert empty.contains("_ => kardio.HttpOutcome.Reply(kardio.Response.problem(404u16")
+}
+
+test "lower_routes emits kardio Routes layer with normalized patterns and typed dispatch" {
+    let text = "middleware \"auth\" {\npost \"/users\" => create_user\nget \"/users/:id\" => get_user\n}\nchannel \"/rooms/:id\" => room\nstream \"/feed\" => feed\nlimits { max_body = 4096 }\nlimits get \"/users/:id\" { body_plan = \"spool\"; body_spool_bytes = 8192 }\n"
+    let scan = parse_route_file("app/routes.blood", text)?
+    let create_sig = HandlerSig {
+        name: "create_user",
+        file: "app/actions/create_user.blood",
+        input_type: .Some("kardio.Json<app.NewUser>"),
+        output_type: "kardio.Created<app.User>",
+        needs: [],
+        fails: ["kardio.ValidationError"],
+        params: [HandlerParam { name: "body", type_name: "kardio.Json<app.NewUser>" }],
+    }
+    let get_sig = HandlerSig {
+        name: "get_user",
+        file: "app/actions/get_user.blood",
+        input_type: .Some("u64"),
+        output_type: "app.User",
+        needs: [],
+        fails: [],
+        params: [HandlerParam { name: "id", type_name: "u64" }],
+    }
+    let feed_sig = HandlerSig {
+        name: "feed",
+        file: "app/actions/feed.blood",
+        input_type: .None,
+        output_type: "app.FeedEvent",
+        needs: [],
+        fails: [],
+        params: [],
+    }
+    let lowered = lower_routes(scan.routes, scan.channels, scan.streams, scan.blocks, [create_sig, get_sig, feed_sig])
+    assert lowered.contains("pub layer Routes: kardio.Routes {")
+    assert lowered.contains("fn route_specs() -> Vec<kardio.RouteSpec> {")
+    assert lowered.contains("fn dispatch(route_id: u64, req: kardio.Request, _body: kardio.BodyState) -> kardio.HttpOutcome {")
+    assert lowered.contains("pattern: \"/users/{id}\"")
+    assert lowered.contains("path: \"/users/:id\"")
+    assert lowered.contains("pattern: \"/rooms/{id}\"")
+    assert lowered.contains("kind: kardio.RouteKind.Reply")
+    assert lowered.contains("kind: kardio.RouteKind.Upgrade")
+    assert lowered.contains("kind: kardio.RouteKind.Sse")
+    assert lowered.contains("method: \"GET\", kind: kardio.RouteKind.Upgrade")
+    assert lowered.contains("method: \"GET\", kind: kardio.RouteKind.Sse")
+    assert lowered.contains("middleware: [\"auth\"]")
+    assert lowered.contains("max_body: .Some(4096)")
+    assert lowered.contains("body_spool_bytes: .Some(8192)")
+    assert lowered.contains("kardio.extract_json<app.NewUser>(req)")
+    assert lowered.contains("kardio.extract_path_u64(req, \"id\")")
+    assert lowered.contains("app.actions.create_user(p0)")
+    assert lowered.contains("app.actions.get_user(p0)")
+    assert lowered.contains("app.actions.feed()")
+    assert lowered.contains("kardio.response_from_created(result)")
+    assert lowered.contains("kardio.Response.json(200u16, result)")
+    assert lowered.contains("catch {")
+    assert lowered.contains("problem(500u16, \"internal_error\"")
+    assert lowered.contains("\"route not found\"")
+    assert !lowered.contains("fn create_user")
+    assert !lowered.contains("needs {")
+    assert !lowered.contains("fails {")
+}
+
+test "lower_routes extracts query headers cookies raw views and return wrappers" {
+    let text = "get \"/ping\" => ping\nget \"/page\" => page\nget \"/list\" => list\nget \"/hdr\" => hdr\nget \"/ck\" => ck\npost \"/raw\" => raw\npost \"/plain\" => plain\npost \"/role/:id\" => role\n"
+    let scan = parse_route_file("app/routes.blood", text)?
+    let sigs: Vec<HandlerSig> = [
+        HandlerSig { name: "ping", file: "app/actions/ping.blood", input_type: .None, output_type: "()", needs: [], fails: [], params: [] },
+        HandlerSig { name: "page", file: "app/actions/page.blood", input_type: .None, output_type: "kardio.Html", needs: [], fails: [], params: [] },
+        HandlerSig { name: "list", file: "app/actions/list.blood", input_type: .Some("kardio.Query<app.ListQuery>"), output_type: "app.ListResult", needs: [], fails: [], params: [HandlerParam { name: "q", type_name: "kardio.Query<app.ListQuery>" }] },
+        HandlerSig { name: "hdr", file: "app/actions/hdr.blood", input_type: .Some("kardio.Headers<app.HeaderQuery>"), output_type: "app.ListResult", needs: [], fails: [], params: [HandlerParam { name: "h", type_name: "kardio.Headers<app.HeaderQuery>" }] },
+        HandlerSig { name: "ck", file: "app/actions/ck.blood", input_type: .Some("kardio.Cookies<app.CookieQuery>"), output_type: "app.ListResult", needs: [], fails: [], params: [HandlerParam { name: "c", type_name: "kardio.Cookies<app.CookieQuery>" }] },
+        HandlerSig { name: "raw", file: "app/actions/raw.blood", input_type: .Some("view [u8]"), output_type: "str", needs: [], fails: [], params: [HandlerParam { name: "body", type_name: "view [u8]" }] },
+        HandlerSig { name: "plain", file: "app/actions/plain.blood", input_type: .Some("app.Invoice"), output_type: "app.Invoice", needs: [], fails: [], params: [HandlerParam { name: "body", type_name: "app.Invoice" }] },
+        HandlerSig { name: "role", file: "app/actions/role.blood", input_type: .Some("app.Role"), output_type: "app.Invoice", needs: [], fails: [], params: [HandlerParam { name: "id", type_name: "app.Role" }] },
+    ]
+    let lowered = lower_routes(scan.routes, scan.channels, scan.streams, scan.blocks, sigs)
+    assert lowered.contains("kardio.extract_query<app.ListQuery>(req)")
+    assert lowered.contains("kardio.extract_headers<app.HeaderQuery>(req)")
+    assert lowered.contains("kardio.extract_cookies<app.CookieQuery>(req)")
+    assert lowered.contains("kardio.extract_raw_body(req)")
+    assert lowered.contains("kardio.decode_json<app.Invoice>(req.body_view())")
+    assert lowered.contains("kardio.extract_path_enum<app.Role>(req, \"id\")")
+    assert lowered.contains("kardio.Response.no_content()")
+    assert lowered.contains("kardio.response_from_html(result)")
+    assert lowered.contains("kardio.Response.text(200u16, result)")
+    assert lowered.contains("app.actions.raw(p0)")
+    assert lowered.contains("app.actions.plain(p0)")
+    assert lowered.contains("app.actions.role(p0)")
+}
+
+test "lower_routes omits invalid patterns from generated output" {
+    let text = "get \"/bad/:x:y\" => bad\nget \"/ok\" => ok\n"
+    let scan = parse_route_file("app/routes.blood", text)?
+    let sigs: Vec<HandlerSig> = [
+        HandlerSig { name: "bad", file: "app/actions/bad.blood", input_type: .None, output_type: "str", needs: [], fails: [], params: [] },
+        HandlerSig { name: "ok", file: "app/actions/ok.blood", input_type: .None, output_type: "str", needs: [], fails: [], params: [] },
+    ]
+    let lowered = lower_routes(scan.routes, scan.channels, scan.streams, scan.blocks, sigs)
+    assert !lowered.contains("/bad/:x:y")
+    assert !lowered.contains("handler: \"bad\"")
+    assert lowered.contains("handler: \"ok\"")
 }
 
 test "comments and namespace lines are ignored by declaration parsers" {

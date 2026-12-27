@@ -407,3 +407,71 @@ test "routes json exposes group prefixes and resolved limits without route signa
         // temp dir cleaned by the deferred close above
     }
 }
+
+test "handler params resolve in order and lower into typed dispatch" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-routes")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = std.path.join(t.path(), "dispatchproj")
+        std.sys.Fs.make_dir_all(root)?
+        rt_write(root, "kardio.toml", "[app]\nname = \"fixture\"\nmode = \"fullstack\"\nprofile = \"dev\"\n")?
+        let routes_src = "post \"/orders\" => create_order\nget \"/orders/:id\" => get_order\nget \"/search\" => search\n"
+        rt_write(root, "app/routes.blood", routes_src)?
+        rt_write(root, "app/actions/create_order.blood", "namespace app.actions\n\npub fn create_order(body: kardio.Json<app.Order>) -> kardio.Created<app.Order>\n    fails { kardio.ValidationError }\n{\n    kardio.Created { value: body.value }\n}\n")?
+        rt_write(root, "app/actions/get_order.blood", "namespace app.actions\n\npub fn get_order(id: u64) -> app.Order {\n    app.Order { id }\n}\n")?
+        rt_write(root, "app/actions/search.blood", "namespace app.actions\n\npub fn search(q: kardio.Query<app.SearchQuery>) -> app.SearchResult {\n    app.SearchResult { total: q.value.page }\n}\n")?
+        let cfg = load_config(root)?
+        let graph = analyze_project(root, cfg)?
+        assert graph.routes.len() == 3
+        let scan = parse_route_file_lenient("app/routes.blood", routes_src)?
+        let handlers = resolve_action_handlers(root, scan.routes, scan.channels, scan.streams)?
+        assert handlers.len() == 3
+        let mut_get: Option<HandlerSig> = .None
+        let mut_create: Option<HandlerSig> = .None
+        let mut_search: Option<HandlerSig> = .None
+        for h in handlers.clone() {
+            if h.name == "get_order" {
+                mut_get = .Some(h.clone())
+            } else if h.name == "create_order" {
+                mut_create = .Some(h.clone())
+            } else if h.name == "search" {
+                mut_search = .Some(h.clone())
+            }
+        }
+        let get_sig = match mut_get {
+            .Some(s) => s,
+            .None => HandlerSig { name: "", file: "", input_type: .None, output_type: "", needs: [], fails: [], params: [] },
+        }
+        assert get_sig.params.len() == 1
+        assert get_sig.params[0].name == "id"
+        assert get_sig.params[0].type_name == "u64"
+        assert get_sig.output_type == "app.Order"
+        let create_sig = match mut_create {
+            .Some(s) => s,
+            .None => HandlerSig { name: "", file: "", input_type: .None, output_type: "", needs: [], fails: [], params: [] },
+        }
+        assert create_sig.params.len() == 1
+        assert create_sig.params[0].name == "body"
+        assert create_sig.params[0].type_name == "kardio.Json<app.Order>"
+        assert create_sig.output_type == "kardio.Created<app.Order>"
+        assert create_sig.fails == ["kardio.ValidationError"]
+        let search_sig = match mut_search {
+            .Some(s) => s,
+            .None => HandlerSig { name: "", file: "", input_type: .None, output_type: "", needs: [], fails: [], params: [] },
+        }
+        assert search_sig.params[0].type_name == "kardio.Query<app.SearchQuery>"
+        let lowered = lower_routes(scan.routes, scan.channels, scan.streams, scan.blocks, handlers)
+        assert lowered.contains("pub layer Routes: kardio.Routes {")
+        assert lowered.contains("pattern: \"/orders/{id}\"")
+        assert lowered.contains("kardio.extract_path_u64(req, \"id\")")
+        assert lowered.contains("kardio.extract_json<app.Order>(req)")
+        assert lowered.contains("kardio.extract_query<app.SearchQuery>(req)")
+        assert lowered.contains("app.actions.get_order(p0)")
+        assert lowered.contains("app.actions.create_order(p0)")
+        assert lowered.contains("app.actions.search(p0)")
+        assert lowered.contains("kardio.response_from_created(result)")
+        assert lowered.contains("catch {")
+        assert lowered.contains("problem(500u16, \"internal_error\"")
+        // temp dir cleaned by the deferred close above
+    }
+}

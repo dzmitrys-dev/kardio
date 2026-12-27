@@ -251,6 +251,18 @@ environment error envelope with exit `2`.
     opt-in is the true zero-copy path. `pkg/http` 0.0.24 has no public zero-copy `view str`
     accessor for headers or path params (they return owned `str`), so raw `view str` header/param
     views are not offered.
+  - **Route lowering (Plan 02-05):** `lower_routes` emits `app/generated/routes.blood` with the
+    deterministic `GeneratedRoute`/`GeneratedLimits` summary plus a plain-Blood
+    `pub layer Routes: kardio.Routes`. `route_specs()` carries deterministic ids, method,
+    `kardio.RouteKind`, declared path, normalized `pkg/http` pattern, handler, declaration-order
+    middleware and `kardio.RouteLimits` overrides; `dispatch` matches route id, extracts handler
+    parameters with the helpers above, calls the handler once (using `?` when the handler has
+    `fails`), maps `kardio.Created<T>` to 201 JSON, `kardio.Html` to 200 HTML, `()` to 204, `str`
+    to 200 text/plain and other typed values to 200 JSON, and catches failures as sanitized 500
+    problem responses until Plan 02-08 adds canonical mappings. No handler signature appears in
+    `routes.blood`. Until generated apps gain the `kardio` dependency (Plans 02-19/02-20),
+    `PKG_BLOOD` lists `app/generated/routes.blood` as `unloaded` so stdlib-only generated apps
+    still pass `blood check`.
 
 ## Verification
 

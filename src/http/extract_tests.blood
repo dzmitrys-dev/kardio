@@ -535,3 +535,101 @@ test "extract cookies typed fields unquoting and errors" {
         assert mp.1.field == .Some("session_id")
     }
 }
+
+priv fn et_gen_handler(body: Json<EtUserBody>) -> Created<EtUserBody> fails { ValidationError } {
+    let email_text: str = body.value.email.clone()
+    if email_text.len() == 0u64 {
+        fail ValidationError { field: "email", message: "must not be empty" }
+    }
+    Created { value: body.value.clone() }
+}
+
+priv fn et_gen_ping() -> () {}
+
+priv fn et_gen_page() -> Html {
+    Html { body: "<p>ok</p>" }
+}
+
+priv layer EtGeneratedPatternRoutes: Routes {
+    fn route_specs() -> Vec<RouteSpec> {
+        [
+            RouteSpec {
+                id: 1u64,
+                method: "POST",
+                kind: .Reply,
+                path: "/users",
+                pattern: "/users",
+                handler: "gen_create",
+                middleware: [],
+                limits: RouteLimits {},
+            },
+            RouteSpec {
+                id: 2u64,
+                method: "GET",
+                kind: .Reply,
+                path: "/ping",
+                pattern: "/ping",
+                handler: "gen_ping",
+                middleware: [],
+                limits: RouteLimits {},
+            },
+            RouteSpec {
+                id: 3u64,
+                method: "GET",
+                kind: .Reply,
+                path: "/page",
+                pattern: "/page",
+                handler: "gen_page",
+                middleware: [],
+                limits: RouteLimits {},
+            },
+        ]
+    }
+
+    fn dispatch(route_id: u64, req: Request, _body: BodyState) -> HttpOutcome {
+        match route_id {
+            1u64 => {
+                let p0: kardio.Json<EtUserBody> = match try kardio.extract_json<EtUserBody>(req) {
+                    .Ok(v) => v,
+                    .Err(err) => return kardio.HttpOutcome.Reply(kardio.validation_problem(err)),
+                }
+                let outcome: kardio.HttpOutcome = try {
+                    let result = et_gen_handler(p0)?
+                    kardio.HttpOutcome.Reply(kardio.response_from_created(result))
+                } catch {
+                    kardio.ValidationError { .. } => kardio.HttpOutcome.Reply(kardio.Response.problem(500u16, "internal_error", "Internal Server Error", "internal server error")),
+                }
+                outcome
+            },
+            2u64 => {
+                let _ = et_gen_ping()
+                kardio.HttpOutcome.Reply(kardio.Response.no_content())
+            },
+            3u64 => {
+                let result = et_gen_page()
+                kardio.HttpOutcome.Reply(kardio.response_from_html(result))
+            },
+            _ => kardio.HttpOutcome.Reply(kardio.Response.problem(404u16, "not_found", "Not Found", "route not found")),
+        }
+    }
+}
+
+test "generated dispatch pattern compiles and maps created unit and html" {
+    provide { EtGeneratedPatternRoutes, Http.Memory } {
+        let raw = "{\"email\":\"ada@example.com\"}"
+        let body: [u8] = raw
+        let created = Http.call("POST", "/users", et_json_headers(), body)
+        assert created.status == 201u16
+        assert TestResponse.header(created, "Content-Type") == .Some("application/json")
+        let parsed: EtUserBody = std.json.decode<EtUserBody>(TestResponse.body_text(created)?)?
+        assert parsed.email == "ada@example.com"
+
+        let ping = Http.call("GET", "/ping", [], b"")
+        assert ping.status == 204u16
+
+        let page = Http.call("GET", "/page", [], b"")
+        assert page.status == 200u16
+        assert TestResponse.header(page, "Content-Type") == .Some("text/html; charset=utf-8")
+        assert TestResponse.body_text(page)? == "<p>ok</p>"
+    }
+}

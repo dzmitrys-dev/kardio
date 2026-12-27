@@ -690,9 +690,21 @@ priv fn gen_final_routes(root: str, marker_id: str, inner: str) -> str needs { s
     apply_marker_block(existing, marker_id, inner)
 }
 
-priv fn gen_lowered_routes_text(final_text: str) -> str fails { CliError } {
+priv fn gen_lowered_routes_text(root: str, final_text: str, extras: Vec<HandlerSig>) -> str needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
     let scan = parse_route_file_lenient("app/routes.blood", final_text)?
-    lower_routes(scan.routes, scan.channels, scan.streams, scan.blocks)
+    let handlers: Vec<HandlerSig> = resolve_action_handlers(root, scan.routes, scan.channels, scan.streams)?
+    for extra in extras {
+        let exists: bool = false
+        for h in handlers.clone() {
+            if h.name == extra.name {
+                exists = true
+            }
+        }
+        if !exists {
+            handlers.push(extra.clone())
+        }
+    }
+    lower_routes(scan.routes, scan.channels, scan.streams, scan.blocks, handlers)
 }
 
 priv fn gen_plan_action(name: str) -> Vec<GenPlanned> fails { CliError } {
@@ -787,7 +799,7 @@ priv fn gen_plan_channel(root: str, name: str) -> Vec<GenPlanned> needs { std.sy
     let marker_id = "channel "
     marker_id.push(name)
     let final_routes = gen_final_routes(root, marker_id, inner)?
-    let lowered_routes = gen_lowered_routes_text(final_routes)?
+    let lowered_routes = gen_lowered_routes_text(root, final_routes, [])?
     let planned: Vec<GenPlanned> = []
     planned.push(gen_entry(module_path, module_content, true)?)
     planned.push(gen_entry("app/routes.blood", final_routes, false)?)
@@ -861,7 +873,29 @@ priv fn gen_plan_resource(root: str, mode: AppMode, name: str, spec: str) -> Vec
     }
     let all_models = gen_collect_models(root, new_model)?
     planned.push(gen_entry("app/generated/models.blood", lower_models(all_models), true)?)
-    let lowered_routes = gen_lowered_routes_text(final_routes)?
+    let get_fn = "get_"
+    get_fn.push(snake)
+    let create_fn = "create_"
+    create_fn.push(snake)
+    let get_sig = HandlerSig {
+        name: get_fn,
+        file: get_path.clone(),
+        input_type: .Some("u64"),
+        output_type: type_ref.clone(),
+        needs: [],
+        fails: [],
+        params: [HandlerParam { name: "id", type_name: "u64" }],
+    }
+    let create_sig = HandlerSig {
+        name: create_fn,
+        file: create_path.clone(),
+        input_type: .Some(type_ref.clone()),
+        output_type: type_ref.clone(),
+        needs: [],
+        fails: [],
+        params: [HandlerParam { name: "body", type_name: type_ref.clone() }],
+    }
+    let lowered_routes = gen_lowered_routes_text(root, final_routes, [get_sig, create_sig])?
     planned.push(gen_entry("app/generated/routes.blood", lowered_routes, true)?)
     let all_jobs = gen_collect_jobs(root, "", [])?
     planned.push(gen_entry("app/generated/jobs.blood", lower_jobs(all_jobs), true)?)

@@ -108,58 +108,399 @@ priv fn lower_route_entry(method: str, path: str, handler: str, middleware: Vec<
     out
 }
 
+/// Deterministic route entry used while lowering one declaration.
+@derive(Show, Eq)
+priv struct LowerRouteEntry {
+    method: str,
+    http_method: str,
+    kind_name: str,
+    path: str,
+    pattern: str,
+    handler: str,
+    middleware: Vec<str>,
+    limits: LimitOverrides,
+}
+
+priv fn lower_entry_key(e: LowerRouteEntry) -> str {
+    let key: str = e.path.clone()
+    key.push("\n")
+    key.push(e.method)
+    key.push("\n")
+    key.push(e.handler)
+    key
+}
+
+priv fn lower_pname(idx: u64) -> str {
+    let out: str = "p"
+    out.push(lower_u64_text(idx))
+    out
+}
+
+priv fn find_handler_sig(handlers: Vec<HandlerSig>, name: str) -> Option<HandlerSig> {
+    for h in handlers {
+        if h.name == name {
+            return .Some(h.clone())
+        }
+    }
+    .None
+}
+
+priv fn lower_kardio_limits(limits: LimitOverrides) -> str {
+    let raw: str = lower_limits_expr(limits)
+    raw.replace("GeneratedLimits", "kardio.RouteLimits")
+}
+
+priv fn lower_spec_entry(id: u64, e: LowerRouteEntry) -> str {
+    let out: str = "kardio.RouteSpec { id: "
+    out.push(lower_u64_text(id))
+    out.push("u64, method: \"")
+    out.push(lower_escape(e.http_method))
+    out.push("\", kind: kardio.RouteKind.")
+    out.push(e.kind_name)
+    out.push(", path: \"")
+    out.push(lower_escape(e.path))
+    out.push("\", pattern: \"")
+    out.push(lower_escape(e.pattern))
+    out.push("\", handler: \"")
+    out.push(lower_escape(e.handler))
+    out.push("\", middleware: [")
+    let first: bool = true
+    for m in e.middleware {
+        if !first {
+            out.push(", ")
+        }
+        first = false
+        out.push("\"")
+        out.push(lower_escape(m))
+        out.push("\"")
+    }
+    out.push("], limits: ")
+    out.push(lower_kardio_limits(e.limits))
+    out.push(" }")
+    out
+}
+
+priv fn lower_extract_stmt(pname: str, ann: str, call: str, mut out: str) {
+    out.push("                let ")
+    out.push(pname)
+    out.push(": ")
+    out.push(ann)
+    out.push(" = match try ")
+    out.push(call)
+    out.push(" {\n")
+    out.push("                    .Ok(v) => v,\n")
+    out.push("                    .Err(err) => return kardio.HttpOutcome.Reply(kardio.validation_problem(err)),\n")
+    out.push("                }\n")
+}
+
+priv fn lower_path_call(ptype: str, name: str) -> str {
+    if ptype == "str" {
+        let out: str = "kardio.extract_path_str(req, \""
+        out.push(name)
+        out.push("\")")
+        return out
+    }
+    if ptype == "u64" {
+        let out: str = "kardio.extract_path_u64(req, \""
+        out.push(name)
+        out.push("\")")
+        return out
+    }
+    if ptype == "i64" {
+        let out: str = "kardio.extract_path_i64(req, \""
+        out.push(name)
+        out.push("\")")
+        return out
+    }
+    if ptype == "f64" {
+        let out: str = "kardio.extract_path_f64(req, \""
+        out.push(name)
+        out.push("\")")
+        return out
+    }
+    if ptype == "bool" {
+        let out: str = "kardio.extract_path_bool(req, \""
+        out.push(name)
+        out.push("\")")
+        return out
+    }
+    let out: str = "kardio.extract_path_enum<"
+    out.push(ptype)
+    out.push(">(req, \"")
+    out.push(name)
+    out.push("\")")
+    out
+}
+
+priv fn lower_param_extract(param: HandlerParam, path_params: Vec<str>, idx: u64, mut out: str) {
+    let pname: str = lower_pname(idx)
+    let raw_type: str = param.type_name.trim().clone()
+    let param_name: str = param.name.trim().clone()
+    let kind: str = an_param_wrapper_kind(raw_type)
+    if path_params.contains(param_name.clone()) {
+        if an_is_raw_u8(raw_type) {
+            out.push("                let ")
+            out.push(pname)
+            out.push(": [u8] = kardio.extract_raw_path(req)\n")
+            return
+        }
+        let raw_str: bool = an_is_raw_str(raw_type)
+        let call_type: str = if raw_str { "str" } else { raw_type.clone() }
+        let ann: str = if raw_str { "str" } else { raw_type.clone() }
+        let call: str = lower_path_call(call_type, param_name)
+        lower_extract_stmt(pname, ann, call, mut out)
+        return
+    }
+    if kind == "json" {
+        let inner: str = match an_wrapper_inner(raw_type, "Json") {
+            .Some(v) => v,
+            .None => "",
+        }
+        let call: str = "kardio.extract_json<"
+        call.push(inner)
+        call.push(">(req)")
+        lower_extract_stmt(pname, raw_type, call, mut out)
+        return
+    }
+    if kind == "query" {
+        let inner: str = match an_wrapper_inner(raw_type, "Query") {
+            .Some(v) => v,
+            .None => "",
+        }
+        let call: str = "kardio.extract_query<"
+        call.push(inner)
+        call.push(">(req)")
+        lower_extract_stmt(pname, raw_type, call, mut out)
+        return
+    }
+    if kind == "headers" {
+        let inner: str = match an_wrapper_inner(raw_type, "Headers") {
+            .Some(v) => v,
+            .None => "",
+        }
+        let call: str = "kardio.extract_headers<"
+        call.push(inner)
+        call.push(">(req)")
+        lower_extract_stmt(pname, raw_type, call, mut out)
+        return
+    }
+    if kind == "cookies" {
+        let inner: str = match an_wrapper_inner(raw_type, "Cookies") {
+            .Some(v) => v,
+            .None => "",
+        }
+        let call: str = "kardio.extract_cookies<"
+        call.push(inner)
+        call.push(">(req)")
+        lower_extract_stmt(pname, raw_type, call, mut out)
+        return
+    }
+    if kind == "raw_u8" {
+        out.push("                let ")
+        out.push(pname)
+        out.push(": [u8] = kardio.extract_raw_body(req)\n")
+        return
+    }
+    if kind == "raw_str" {
+        lower_extract_stmt(pname, "str", "kardio.decode_json<str>(req.body_view())", mut out)
+        return
+    }
+    let call: str = "kardio.decode_json<"
+    call.push(raw_type)
+    call.push(">(req.body_view())")
+    lower_extract_stmt(pname, raw_type, call, mut out)
+}
+
+priv fn lower_mapping_expr(result_kind: str) -> str {
+    if result_kind == "unit" {
+        return "kardio.HttpOutcome.Reply(kardio.Response.no_content())"
+    }
+    if result_kind == "created" {
+        return "kardio.HttpOutcome.Reply(kardio.response_from_created(result))"
+    }
+    if result_kind == "html" {
+        return "kardio.HttpOutcome.Reply(kardio.response_from_html(result))"
+    }
+    if result_kind == "response" {
+        return "kardio.HttpOutcome.Reply(result)"
+    }
+    if result_kind == "outcome" {
+        return "result"
+    }
+    if result_kind == "sse" {
+        return "kardio.HttpOutcome.Reply(kardio.Response.problem(501u16, \"not_implemented\", \"Not Implemented\", \"sse response is planned\"))"
+    }
+    if result_kind == "str" {
+        return "kardio.HttpOutcome.Reply(kardio.Response.text(200u16, result))"
+    }
+    "kardio.HttpOutcome.Reply(kardio.Response.json(200u16, result))"
+}
+
+priv fn lower_arm_with_sig(e: LowerRouteEntry, sig: HandlerSig, mut out: str) {
+    let path_params: Vec<str> = route_pattern_params(e.path)
+    let params: Vec<HandlerParam> = sig.params.clone()
+    for i in 0..params.len() {
+        lower_param_extract(params[i], path_params, i, mut out)
+    }
+    let call: str = "app.actions."
+    call.push(e.handler)
+    call.push("(")
+    for i in 0..params.len() {
+        if i > 0u64 {
+            call.push(", ")
+        }
+        call.push(lower_pname(i))
+    }
+    call.push(")")
+    if !sig.fails.is_empty() {
+        call.push("?")
+    }
+    let result_kind: str = an_result_kind(sig.output_type)
+    let mapping: str = lower_mapping_expr(result_kind)
+    let binds_result: bool = result_kind != "unit" && result_kind != "sse"
+    let fail_handler: str = "kardio.HttpOutcome.Reply(kardio.Response.problem(500u16, \"internal_error\", \"Internal Server Error\", \"internal server error\"))"
+    if sig.fails.is_empty() {
+        out.push("                ")
+        if binds_result {
+            out.push("let result = ")
+        } else {
+            out.push("let _ = ")
+        }
+        out.push(call)
+        out.push("\n")
+        out.push("                ")
+        out.push(mapping)
+        out.push("\n")
+    } else {
+        out.push("                let outcome: kardio.HttpOutcome = try {\n")
+        out.push("                    ")
+        if binds_result {
+            out.push("let result = ")
+        } else {
+            out.push("let _ = ")
+        }
+        out.push(call)
+        out.push("\n")
+        out.push("                    ")
+        out.push(mapping)
+        out.push("\n")
+        out.push("                } catch {\n")
+        out.push("                    _ => ")
+        out.push(fail_handler)
+        out.push(",\n")
+        out.push("                }\n")
+        out.push("                outcome\n")
+    }
+}
+
+priv fn lower_arm(e: LowerRouteEntry, handlers: Vec<HandlerSig>, mut out: str) {
+    if e.kind_name == "Upgrade" {
+        out.push("                kardio.HttpOutcome.Reply(kardio.Response.problem(501u16, \"not_implemented\", \"Not Implemented\", \"channel dispatch is planned\"))\n")
+        return
+    }
+    match find_handler_sig(handlers, e.handler) {
+        .Some(sig) => lower_arm_with_sig(e, sig, mut out),
+        .None => {
+            out.push("                kardio.HttpOutcome.Reply(kardio.Response.problem(501u16, \"not_implemented\", \"Not Implemented\", \"handler contract not resolved\"))\n")
+        },
+    }
+}
+
 /// Lower route/channel/stream declarations into plain Blood 0.0.24 for
-/// `app/generated/routes.blood`: a `GeneratedRoute` table sorted by
-/// `(path, method, handler)`, with channels/streams as `CHANNEL`/`STREAM`
-/// entries. Middleware keeps its declaration order and each entry carries
-/// its resolved `GeneratedLimits`.
-pub fn lower_routes(routes: Vec<RouteDecl>, channels: Vec<ChannelDecl>, streams: Vec<StreamDecl>, blocks: Vec<LimitBlock>) -> str {
-    let entries: Vec<str> = []
-    let keys: Vec<str> = []
+/// `app/generated/routes.blood`: a deterministic `GeneratedRoute` summary
+/// plus the compile-time `kardio.Routes` layer (route specs and route-id
+/// dispatch with typed extractor calls). Handler parameters and return
+/// contracts come from `handlers` (resolved from handler files), never from
+/// `app/routes.blood`. Invalid patterns are omitted (already a check error).
+pub fn lower_routes(
+    routes: Vec<RouteDecl>,
+    channels: Vec<ChannelDecl>,
+    streams: Vec<StreamDecl>,
+    blocks: Vec<LimitBlock>,
+    handlers: Vec<HandlerSig>,
+) -> str {
+    let entries: Vec<LowerRouteEntry> = []
     for r in routes {
-        let limits = resolve_limits(blocks, r.line, r.method, r.path)
-        entries.push(lower_route_entry(r.method, r.path, r.handler, r.middleware, limits))
-        let key = r.path.clone()
-        key.push("\n")
-        key.push(r.method)
-        key.push("\n")
-        key.push(r.handler)
-        keys.push(key.clone())
+        match normalize_route_pattern(r.path) {
+            .Some(pattern) => {
+                let limits: LimitOverrides = resolve_limits(blocks, r.line, r.method, r.path)
+                entries.push(LowerRouteEntry {
+                    method: r.method.clone(),
+                    http_method: r.method.clone(),
+                    kind_name: "Reply",
+                    path: r.path.clone(),
+                    pattern,
+                    handler: r.handler.clone(),
+                    middleware: r.middleware.clone(),
+                    limits,
+                })
+            },
+            .None => {},
+        }
     }
     for c in channels {
-        let limits = resolve_limits(blocks, c.line, "CHANNEL", c.path)
-        entries.push(lower_route_entry("CHANNEL", c.path, c.handler, c.middleware, limits))
-        let key = c.path.clone()
-        key.push("\nCHANNEL\n")
-        key.push(c.handler)
-        keys.push(key.clone())
+        match normalize_route_pattern(c.path) {
+            .Some(pattern) => {
+                let limits: LimitOverrides = resolve_limits(blocks, c.line, "CHANNEL", c.path)
+                entries.push(LowerRouteEntry {
+                    method: "CHANNEL",
+                    http_method: "GET",
+                    kind_name: "Upgrade",
+                    path: c.path.clone(),
+                    pattern,
+                    handler: c.handler.clone(),
+                    middleware: c.middleware.clone(),
+                    limits,
+                })
+            },
+            .None => {},
+        }
     }
     for s in streams {
-        let limits = resolve_limits(blocks, s.line, "STREAM", s.path)
-        entries.push(lower_route_entry("STREAM", s.path, s.handler, s.middleware, limits))
-        let key = s.path.clone()
-        key.push("\nSTREAM\n")
-        key.push(s.handler)
-        keys.push(key.clone())
+        match normalize_route_pattern(s.path) {
+            .Some(pattern) => {
+                let limits: LimitOverrides = resolve_limits(blocks, s.line, "STREAM", s.path)
+                entries.push(LowerRouteEntry {
+                    method: "STREAM",
+                    http_method: "GET",
+                    kind_name: "Sse",
+                    path: s.path.clone(),
+                    pattern,
+                    handler: s.handler.clone(),
+                    middleware: s.middleware.clone(),
+                    limits,
+                })
+            },
+            .None => {},
+        }
     }
-    let idxs: Vec<u64> = []
-    let i: u64 = 0
-    while i < entries.len() {
-        idxs.push(i)
-        i += 1
-    }
-    idxs.sort_by { a, b =>
-        let ka = keys.get_cloned(a) ?? ""
-        let kb = keys.get_cloned(b) ?? ""
-        ka.cmp(kb)
-    }
-    let out = "namespace app\n\n// Generated by `kardio gen`. Do not edit; re-run `kardio gen` to refresh.\n\n@derive(Show, Eq)\npub struct GeneratedRoute {\n    pub method: str,\n    pub path: str,\n    pub handler: str,\n    pub middleware: Vec<str>,\n    pub limits: GeneratedLimits,\n}\n\n@derive(Show, Eq)\npub struct GeneratedLimits {\n    pub max_body: Option<u64>,\n    pub max_chunked_wire: Option<u64>,\n    pub body_buffer_bytes: Option<u64>,\n    pub body_spool_bytes: Option<u64>,\n    pub body_plan: Option<str>,\n    pub read_progress_ms: Option<u64>,\n    pub write_ms: Option<u64>,\n}\n\npub fn route_table() -> Vec<GeneratedRoute> {\n    [\n"
-    for idx in idxs {
+    entries.sort_by { a, b => lower_entry_key(a).cmp(lower_entry_key(b)) }
+    let out: str = "namespace app\n\n// Generated by `kardio gen`. Do not edit; re-run `kardio gen` to refresh.\n\n@derive(Show, Eq)\npub struct GeneratedRoute {\n    pub method: str,\n    pub path: str,\n    pub handler: str,\n    pub middleware: Vec<str>,\n    pub limits: GeneratedLimits,\n}\n\n@derive(Show, Eq)\npub struct GeneratedLimits {\n    pub max_body: Option<u64>,\n    pub max_chunked_wire: Option<u64>,\n    pub body_buffer_bytes: Option<u64>,\n    pub body_spool_bytes: Option<u64>,\n    pub body_plan: Option<str>,\n    pub read_progress_ms: Option<u64>,\n    pub write_ms: Option<u64>,\n}\n\npub fn route_table() -> Vec<GeneratedRoute> {\n    [\n"
+    for e in entries.clone() {
         out.push("        ")
-        out.push(entries.get_cloned(idx) ?? "")
+        out.push(lower_route_entry(e.method, e.path, e.handler, e.middleware, e.limits))
         out.push(",\n")
     }
     out.push("    ]\n}\n")
+    out.push("\npub layer Routes: kardio.Routes {\n    fn route_specs() -> Vec<kardio.RouteSpec> {\n        [\n")
+    let idx: u64 = 0
+    for e in entries.clone() {
+        idx += 1u64
+        out.push("            ")
+        out.push(lower_spec_entry(idx, e))
+        out.push(",\n")
+    }
+    out.push("        ]\n    }\n\n    fn dispatch(route_id: u64, req: kardio.Request, _body: kardio.BodyState) -> kardio.HttpOutcome {\n        match route_id {\n")
+    idx = 0
+    for e in entries.clone() {
+        idx += 1u64
+        out.push("            ")
+        out.push(lower_u64_text(idx))
+        out.push("u64 => {\n")
+        lower_arm(e, handlers, mut out)
+        out.push("            },\n")
+    }
+    out.push("            _ => kardio.HttpOutcome.Reply(kardio.Response.problem(404u16, \"not_found\", \"Not Found\", \"route not found\")),\n        }\n    }\n}\n")
     out
 }
 

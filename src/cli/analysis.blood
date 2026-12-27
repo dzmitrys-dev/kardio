@@ -929,3 +929,142 @@ pub fn supplement_compiler_data(root: str, move graph: ProjectGraph) -> ProjectG
         module_deps: merged_deps,
     }
 }
+
+/// Resolve handler signatures (including ordered parameter lists) for every
+/// declared route/channel/stream handler. Lowering consumes this metadata so
+/// dispatch code reads parameters and the return contract from the handler
+/// file once; signatures are never read from `app/routes.blood`.
+pub fn resolve_action_handlers(
+    root: str,
+    routes: Vec<RouteDecl>,
+    channels: Vec<ChannelDecl>,
+    streams: Vec<StreamDecl>,
+) -> Vec<HandlerSig> needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+    let names: Vec<str> = []
+    let files: Vec<str> = []
+    for r in routes {
+        if !names.contains(r.handler) {
+            names.push(r.handler.clone())
+            files.push(an_handler_rel(r.handler))
+        }
+    }
+    for s in streams {
+        if !names.contains(s.handler) {
+            names.push(s.handler.clone())
+            files.push(an_handler_rel(s.handler))
+        }
+    }
+    for c in channels {
+        if !names.contains(c.handler) {
+            names.push(c.handler.clone())
+            files.push(an_channel_rel(c.handler))
+        }
+    }
+    let out: Vec<HandlerSig> = []
+    for i in 0..names.len() {
+        let abs = std.path.join(root, files[i].clone())
+        let text: str = match an_read_if_exists(abs)? {
+            .Some(t) => t,
+            .None => "",
+        }
+        if text.len() == 0u64 {
+            continue
+        }
+        match parse_handler_signature(files[i].clone(), text, names[i].clone()) {
+            .Some(sig) => out.push(sig),
+            .None => {},
+        }
+    }
+    out.sort_by { a, b => a.name.cmp(b.name) }
+    out
+}
+
+/// Inner `T` of a `kardio.<Wrapper><T>` (or bare `<Wrapper><T>`) type
+/// spelling, or `None` when the type is not that wrapper.
+pub fn an_wrapper_inner(type_name: str, wrapper: str) -> Option<str> {
+    let text: str = type_name.trim()
+    let full_open: str = "kardio."
+    full_open.push(wrapper)
+    full_open.push("<")
+    if text.starts_with(full_open) && text.ends_with(">") && text.len() > full_open.len() {
+        let inner: str = text[full_open.len()..text.len() - 1u64].trim().clone()
+        if inner.len() > 0u64 {
+            return .Some(inner)
+        }
+        return .None
+    }
+    let short_open: str = wrapper.clone()
+    short_open.push("<")
+    if text.starts_with(short_open) && text.ends_with(">") && text.len() > short_open.len() {
+        let inner: str = text[short_open.len()..text.len() - 1u64].trim().clone()
+        if inner.len() > 0u64 {
+            return .Some(inner)
+        }
+        return .None
+    }
+    .None
+}
+
+/// Whether `type_name` is the raw borrowed `view [u8]` (or `[u8]`) opt-in.
+pub fn an_is_raw_u8(type_name: str) -> bool {
+    let text: str = type_name.trim()
+    text == "view [u8]" || text == "[u8]"
+}
+
+/// Whether `type_name` is the borrowed `view str` spelling.
+pub fn an_is_raw_str(type_name: str) -> bool {
+    let text: str = type_name.trim()
+    text == "view str"
+}
+
+/// Classifies a declared parameter type: `json`, `query`, `headers`,
+/// `cookies`, `raw_u8`, `raw_str` or `other` (path scalar/enum or body value).
+pub fn an_param_wrapper_kind(type_name: str) -> str {
+    if an_wrapper_inner(type_name, "Json").is_some() {
+        return "json"
+    }
+    if an_wrapper_inner(type_name, "Query").is_some() {
+        return "query"
+    }
+    if an_wrapper_inner(type_name, "Headers").is_some() {
+        return "headers"
+    }
+    if an_wrapper_inner(type_name, "Cookies").is_some() {
+        return "cookies"
+    }
+    if an_is_raw_u8(type_name) {
+        return "raw_u8"
+    }
+    if an_is_raw_str(type_name) {
+        return "raw_str"
+    }
+    "other"
+}
+
+/// Classifies a declared return type: `unit`, `created`, `html`, `response`,
+/// `outcome`, `sse`, `str` or `typed` (plain typed data -> JSON).
+pub fn an_result_kind(type_name: str) -> str {
+    let text: str = type_name.trim()
+    if text.len() == 0u64 || text == "()" {
+        return "unit"
+    }
+    if an_wrapper_inner(text, "Created").is_some() {
+        return "created"
+    }
+    if text == "kardio.Html" || text == "Html" {
+        return "html"
+    }
+    if text == "kardio.Response" || text == "Response" {
+        return "response"
+    }
+    if text == "kardio.HttpOutcome" || text == "HttpOutcome" {
+        return "outcome"
+    }
+    if an_wrapper_inner(text, "Sse").is_some() {
+        return "sse"
+    }
+    if text == "str" {
+        return "str"
+    }
+    "typed"
+}
