@@ -556,3 +556,104 @@ test "health state is isolated per provide and concurrent probes are determinist
         assert Health.check_count() == 1u64
     }
 }
+
+test "configured health details token from effective settings enables details only with matching header" {
+    let text: str = """
+[app]
+name = "shop"
+mode = "fullstack"
+profile = "dev"
+
+[server]
+health_details_token = "env:KARDIO_HEALTH_TOKEN"
+"""
+    let eff: kardio.cli.EffectiveConfig = kardio.cli.parse_effective_config(text, Option.None)?
+    let settings: ServerSettings = kardio.cli.effective_server_settings(eff)
+    assert settings.health_details_token == Option.Some("env:KARDIO_HEALTH_TOKEN")
+    let env_lookup: Map<str, str> = Map.new()
+    env_lookup.insert("KARDIO_HEALTH_TOKEN", "health-token-0123456789")
+    let file_lookup: Map<str, Vec<u8>> = Map.new()
+    let resolved: Option<str> = health_details_token_for(settings.health_details_token.clone(), Option.None, env_lookup, file_lookup)
+    assert resolved == Option.Some("health-token-0123456789")
+    let token_value: str = match resolved {
+        .Some(v) => v.clone(),
+        .None => "",
+    }
+    // Runtime composition built from the resolved settings token, mirroring
+    // the generated server selection (Health.Custom outside the exchange).
+    provide {
+        SessionStore.Memory,
+        HealthTestRoutes,
+        Crypto.Memory,
+        Security.Default,
+        Http.Memory,
+        Telemetry.None,
+        std.sys.Clock.Fixed,
+        Health.Custom(HealthSettings { details_token: Option.Some(token_value) }),
+    } {
+        assert Health.register_check("db", 100u64, 0u64, true)
+        let good_headers: Vec<(str, str)> = [("X-Health-Token", "health-token-0123456789")]
+        let first: TestResponse = Http.call("GET", "/health/ready", good_headers.clone(), b"")
+        assert first.status == 200u16
+        let first_body: str = TestResponse.body_text(first)?
+        assert first_body.contains("\"checks\"")
+        assert first_body.contains("\"name\":\"db\"")
+        assert first_body.contains("\"status\":\"pass\"")
+        assert !first_body.contains("health-token-0123456789")
+        // Repeated correct-token probes return the same detailed decision.
+        let second: TestResponse = Http.call("GET", "/health/ready", good_headers, b"")
+        assert second.status == 200u16
+        let second_body: str = TestResponse.body_text(second)?
+        assert second_body.contains("\"name\":\"db\"")
+        assert second_body.contains("\"status\":\"pass\"")
+        // Wrong and missing headers stay status-only, idempotently.
+        let wrong_headers: Vec<(str, str)> = [("X-Health-Token", "wrong-token-0123456789")]
+        let wrong: TestResponse = Http.call("GET", "/health/ready", wrong_headers, b"")
+        assert wrong.status == 200u16
+        assert TestResponse.body_text(wrong)? == "{\"status\":\"ok\"}"
+        let missing: TestResponse = Http.call("GET", "/health/ready", [], b"")
+        assert missing.status == 200u16
+        assert TestResponse.body_text(missing)? == "{\"status\":\"ok\"}"
+        let missing_again: TestResponse = Http.call("GET", "/health/ready", [], b"")
+        assert missing_again.status == 200u16
+        assert TestResponse.body_text(missing_again)? == "{\"status\":\"ok\"}"
+    }
+}
+
+test "no configured health details token keeps ready responses status-only" {
+    let text: str = """
+[app]
+name = "shop"
+mode = "fullstack"
+profile = "dev"
+
+[server]
+bind = "127.0.0.1:4000"
+"""
+    let eff: kardio.cli.EffectiveConfig = kardio.cli.parse_effective_config(text, Option.None)?
+    let settings: ServerSettings = kardio.cli.effective_server_settings(eff)
+    assert settings.health_details_token is Option.None
+    let resolved: Option<str> = health_details_token_for(settings.health_details_token.clone(), Option.None, Map.new<str, str>(), Map.new<str, Vec<u8>>())
+    assert resolved is Option.None
+    provide {
+        SessionStore.Memory,
+        HealthTestRoutes,
+        Crypto.Memory,
+        Security.Default,
+        Http.Memory,
+        Telemetry.None,
+        std.sys.Clock.Fixed,
+        Health.Memory,
+    } {
+        assert Health.register_check("db", 100u64, 0u64, true)
+        let headers: Vec<(str, str)> = [("X-Health-Token", "health-token-0123456789")]
+        let res: TestResponse = Http.call("GET", "/health/ready", headers, b"")
+        assert res.status == 200u16
+        let body: str = TestResponse.body_text(res)?
+        assert body == "{\"status\":\"ok\"}"
+        assert !body.contains("db")
+        let missing: TestResponse = Http.call("GET", "/health/ready", [], b"")
+        assert missing.status == 200u16
+        assert TestResponse.body_text(missing)? == "{\"status\":\"ok\"}"
+    }
+}
