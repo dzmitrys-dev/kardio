@@ -147,7 +147,7 @@ Scope behavior:
 
 Phase 2 scope boundary: the SQL-fragment, data-access-style, and schema-vs-`migrations/` checks
 above are planned with Phases 3/5; the current `check` covers types, route/layout validity,
-`needs`/`fails` contracts, mode artifacts, view/SEO scaffolds, Phase 2 route/middleware/channel/
+`needs`/`fails` contracts, mode artifacts, view/SEO scaffolds, route/middleware/channel/
 security/limits checks and TLS warnings. Diagnostics are
 normalized per `docs/IMPLEMENTATION-NOTES.md` (known cases get stable codes with
 contract/hint/patch; other Blood errors keep file/line/column/message under `kardio::blood::error`

@@ -11,16 +11,18 @@ Always pass `--json` when calling from an agent.
 
 Available now:
 
-- `kardio check --json` — types, routes, layout, `needs`/`fails` contracts.
+- `blood pkg fetch` — once in a new app or a new clone; downloads Kardio and Blood packages. Without it `check` and `test` fail with `kardio::env::packages_missing`.
+- `blood build -o ./server` then `./server` — build and start the HTTP server. The address is `[server] bind` in `kardio.toml`, `127.0.0.1:4000` by default. SIGTERM or Ctrl+C stops it after open requests finish. Tests do not need it: they use `kardio.Http.Memory`.
+- `kardio check --json` — types, routes, layout, `needs`/`fails` contracts, route/middleware/channel/security/limits checks.
+- `kardio check --deploy --json` — production security preflight: secrets, crypto layer, cookie/CSP/CSRF, CORS/Host/Origin/proxy CIDRs, and server/route limits.
 - `kardio map --json` — route -> input -> needs -> fails -> tables -> jobs graph.
-- `kardio routes --json` — compiled route table.
+- `kardio routes --json` — compiled route table (including built-in `/health/live` and `/health/ready` markers and DX-01 handler contracts).
 - `kardio gen <action|model|job|channel|resource> <Name> --dry-run --json` — preview codegen.
 - `kardio sync` — refresh the GENERATED blocks of this file.
 - `kardio test [--changed] --json` — run tests (targets forwarded to `blood test`; `--changed` runs only affected tests from the green baseline, plus invariant checks).
 
 Planned, not implemented yet. Do not call these:
 
-- `kardio check --deploy` — production security preflight.
 - `kardio db status --json` — migrations and schema drift; `db seed|validate|diff|squash` for seeding/integrity.
 - `kardio gen auth` — turns on login served by the library; `--eject <screen>` moves one screen into the app.
 - `kardio worker` / `kardio schedule` / `kardio jobs` — durable job runtime and ops.
@@ -30,9 +32,15 @@ Planned, not implemented yet. Do not call these:
 - `kardio ci` — local pipeline (`check`, `test --changed`, lint, drift, security audit, seed-smoke).
 - `kardio build --release` — single binary embedding migrations/assets/admin.
 
-The same applies to the Phase 2 runtime features (HTTP server, routing, middleware, channels,
-sessions/CSRF) and to the Auth, Mail, Storage, Cache, RateLimit, Hub and admin batteries mentioned
-below: they describe the target design and are not in the library yet.
+The runtime is in the `kardio` library: routing lowering to a compiled route table,
+`kardio.Http` / `kardio.Http.Memory`, middleware with `kardio.Next`, session/CSRF primitives,
+security headers/Host/Origin/CORS, HTTP limits, `problem+json` and content negotiation,
+`kardio.Crypto` with deterministic `Crypto.Memory`, health/telemetry services, minimal `kardio.Hub`,
+SSE and WebSocket channel modules, and upload/static primitives. The generated
+`app/generated/server.blood` entry starts `kardio.Http.run`. Still planned: the Auth, Mail, Storage,
+Cache, RateLimit, full production Hub, jobs and admin batteries mentioned below, plus `kardio dev`,
+`kardio build` and the database commands. `std.crypto` remains unaudited; TLS stays at the proxy,
+and direct-dev TLS WebSockets are unsupported in Blood 0.0.25.
 
 ## Layout
 
@@ -109,7 +117,8 @@ stream "/orders/:id/events" => order_events
   `mode = "realtime"`.
 - `[server.limits]` holds framework hardening defaults; optional `limits { ... }` blocks inside
   groups and targeted `limits <verb> "<path>" { ... }` blocks override them per route. For every
-  numeric cap/timeout, `0` means explicitly disabled/unbounded, never a hidden default.
+  numeric cap, `0` means explicitly disabled/unbounded (zero timeouts are rejected at config
+  load; spool always needs a positive cap), never a hidden default.
 - Runtime config: `[app] base_url`, `[server] runtime = "generated" | "custom"`,
   `allowed_hosts`/`allowed_origins`/`trusted_proxy_cidrs`, `[security] secret_refs` (`env:VAR` /
   `file:/path` references only; literal secrets are rejected; prod references
@@ -162,21 +171,37 @@ stream "/orders/:id/events" => order_events
 ## Generated project map
 
 <!-- BEGIN GENERATED: routes -->
-(updated by `kardio sync`)
+Mode: fullstack
+GET / -> index
+GET /api/profile -> profile
+GET /health -> health
+GET /health/live -> health_live (builtin)
+GET /health/ready -> health_ready (builtin)
+POST /users -> create_user
+CHANNEL /rooms/:room_id -> room (app/channels/room.blood, upgrade, topic: rooms_room_id_topic)
+STREAM /events -> events (sse, topic: events_topic)
 <!-- END GENERATED: routes -->
 
 <!-- BEGIN GENERATED: models -->
-(updated by `kardio sync`)
+Health -> health_reports (id: u64, status: str)
+User -> users (id: u64, email: str, name: str)
 <!-- END GENERATED: models -->
 
 <!-- BEGIN GENERATED: services -->
-(updated by `kardio sync`)
+kardio.Db
+kardio.Queue
+std.sys.Clock
 <!-- END GENERATED: services -->
 
 <!-- BEGIN GENERATED: migrations -->
-(updated by `kardio sync`)
+0001_init (migrations/0001_init.sql)
 <!-- END GENERATED: migrations -->
 
 <!-- BEGIN GENERATED: commands -->
-(updated by `kardio sync`)
+kardio check --json
+kardio test --changed --json
+kardio map --json
+kardio routes --json
+kardio gen <kind> <Name> --dry-run --json
+kardio sync --check --json
 <!-- END GENERATED: commands -->

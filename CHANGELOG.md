@@ -25,7 +25,8 @@ What changed for people who use Kardio. There is no release yet, and anything ca
 - `kardio map` and `kardio routes` print the app as text or JSON, including built-in health markers
   and handler-owned contracts.
 - `kardio test` runs all tests (including channel model specs), or only the affected ones with `--changed`.
-- `kardio sync` keeps `SKILLS.md` current.
+- `kardio sync` keeps `SKILLS.md` current. The guide in a new app tells agents how to fetch the packages and
+  start the server.
 
 ### Changed
 

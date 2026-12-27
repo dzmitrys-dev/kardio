@@ -11,7 +11,9 @@ Always pass `--json` when calling from an agent.
 
 Available now:
 
-- `kardio check --json` — types, routes, layout, `needs`/`fails` contracts, Phase 2 route/middleware/channel/security/limits checks.
+- `blood pkg fetch` — once in a new app or a new clone; downloads Kardio and Blood packages. Without it `check` and `test` fail with `kardio::env::packages_missing`.
+- `blood build -o ./server` then `./server` — build and start the HTTP server. The address is `[server] bind` in `kardio.toml`, `127.0.0.1:4000` by default. SIGTERM or Ctrl+C stops it after open requests finish. Tests do not need it: they use `kardio.Http.Memory`.
+- `kardio check --json` — types, routes, layout, `needs`/`fails` contracts, route/middleware/channel/security/limits checks.
 - `kardio check --deploy --json` — production security preflight: secrets, crypto layer, cookie/CSP/CSRF, CORS/Host/Origin/proxy CIDRs, and server/route limits.
 - `kardio map --json` — route -> input -> needs -> fails -> tables -> jobs graph.
 - `kardio routes --json` — compiled route table (including built-in `/health/live` and `/health/ready` markers and DX-01 handler contracts).
@@ -30,7 +32,7 @@ Planned, not implemented yet. Do not call these:
 - `kardio ci` — local pipeline (`check`, `test --changed`, lint, drift, security audit, seed-smoke).
 - `kardio build --release` — single binary embedding migrations/assets/admin.
 
-The Phase 2 runtime is in the `kardio` library: routing lowering to a compiled route table,
+The runtime is in the `kardio` library: routing lowering to a compiled route table,
 `kardio.Http` / `kardio.Http.Memory`, middleware with `kardio.Next`, session/CSRF primitives,
 security headers/Host/Origin/CORS, HTTP limits, `problem+json` and content negotiation,
 `kardio.Crypto` with deterministic `Crypto.Memory`, health/telemetry services, minimal `kardio.Hub`,
