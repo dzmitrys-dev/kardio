@@ -79,6 +79,37 @@ how the seed works around gaps. Kardio, its templates, CI and fixtures target Bl
   through `std.json.decode_value_bytes`. Direct construction of the
   refined wrappers traps on invalid input.
 
+## Phase 3 Wave 1: Db bridge prototype (Plan 03-03, Task 1)
+
+- **Bridge probe (2026-12-28, `blood 0.0.25`, `pkg.sig`):** `sql.sqlite.Memory`,
+  `sql.sqlite.Open`, `sql.pg.Pooled`, `sql.tx` / `sql.savepoint` / `sql.frag` /
+  `sql.Template` are all unbound in this package — `package.blood` has no
+  `sql` dependency, so `blood check` rejects them, `blood map --sig 'sql.*'`
+  finds no match and `blood show sql.Db` is not found (same root cause as the
+  `ToVal`/`FromVal` probe in Plan 03-01). The bridge in `src/db.blood` is
+  therefore a deterministic manual-savepoint state machine (`BridgeState`
+  behind one `Mutex` per layer), not a call into `sql.*`. The live
+  `sql.sqlite.*` / `sql.pg.*` wiring is deferred until the `sql` dependency
+  is added; `Db.Sqlite` / `Db.Postgres` layers share the bridge helpers and
+  differ only in dialect and timeout setup.
+- **Savepoint probe:** `sql.savepoint`'s body signature in the 0.0.25 sig is
+  `() -> T` with no `Tx` argument (`sql.Tx` is linear), so nested `sql.tx`
+  inside `sql.savepoint` is unproven and was not relied on. Nested
+  transactions map to a manual frame stack: `begin` pushes a snapshot,
+  inner rollback restores only the inner snapshot, and the outermost
+  commit is the only point where the transaction-local outbox is delivered.
+- **`sql.migrate` probe:** `sql.migrate(migrations) -> u64` is up-only
+  (`sql.Migration { version, name, up }` has no `down`); the `u64` return is
+  not relied on. The applied ledger and `down` SQL stay Kardio-owned
+  (Plan 03-04).
+- **`Dialect.caps` probe:** the sig declares `DialectCaps` fields
+  (`has_returning`, `has_any_array`, `has_on_conflict`, ...) but not
+  per-dialect values, so no DDL assumes them; the bridge uses only the
+  `DbDialect` enum.
+- **Outbox (D-18):** `src/db_outbox.blood` — records are transaction-local,
+  deduplicated by `dedupe_key` on enqueue, delivered only at the outermost
+  commit, discarded on rollback; no publish inside a transaction body.
+
 ## Supported today (used by the seed)
 
 - **Refinement types** — `type Email = str where <pure total bool>`; construction traps on violation.

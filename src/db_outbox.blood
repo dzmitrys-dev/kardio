@@ -1,0 +1,79 @@
+namespace kardio
+
+/// Lifecycle of an outbox record (D-18 / DB-03). Records are
+/// transaction-local: `Pending` while a transaction is open,
+/// `Delivered` only after the outermost commit, and `Discarded`
+/// when the transaction rolls back. Nothing is ever published
+/// inside a transaction body.
+@derive(Copy, Show, Eq)
+pub enum OutboxState {
+    Pending,
+    Delivered,
+    Discarded,
+}
+
+/// One side effect recorded inside a transaction. `dedupe_key`
+/// makes delivery at-least-once safe: enqueueing the same key
+/// twice in one transaction, or redelivering the same key, never
+/// produces a second delivered record.
+@derive(Show, Eq)
+pub struct OutboxRecord {
+    pub id: u64,
+    pub dedupe_key: str,
+    pub payload: str,
+    pub state: OutboxState = .Pending,
+}
+
+/// True when `records` already carries `key` (any state).
+pub fn outbox_has_key(records: [OutboxRecord], key: str) -> bool {
+    for r in records {
+        if r.dedupe_key == key {
+            return true
+        }
+    }
+    false
+}
+
+/// Append `record` to `pending` unless its dedupe key is already
+/// there. Enqueueing the same key twice in one transaction keeps
+/// exactly one record (the first), so a later commit delivers one.
+pub fn outbox_enqueue(mut pending: Vec<OutboxRecord>, record: OutboxRecord) -> Vec<OutboxRecord> {
+    if outbox_has_key(pending, record.dedupe_key) {
+        return pending.clone()
+    }
+    pending.push(record.clone())
+    pending.clone()
+}
+
+/// Mark every pending record `Delivered`, deduplicating by
+/// `dedupe_key` (first wins). Called only at the outermost commit.
+pub fn outbox_deliver(pending: Vec<OutboxRecord>) -> Vec<OutboxRecord> {
+    let out: Vec<OutboxRecord> = []
+    for r in pending {
+        if outbox_has_key(out, r.dedupe_key) {
+            continue
+        }
+        out.push(OutboxRecord {
+            id: r.id,
+            dedupe_key: r.dedupe_key.clone(),
+            payload: r.payload.clone(),
+            state: .Delivered,
+        })
+    }
+    out
+}
+
+/// Mark every pending record `Discarded`. Called on rollback; the
+/// records are dropped by the caller, never delivered.
+pub fn outbox_discard(pending: Vec<OutboxRecord>) -> Vec<OutboxRecord> {
+    let out: Vec<OutboxRecord> = []
+    for r in pending {
+        out.push(OutboxRecord {
+            id: r.id,
+            dedupe_key: r.dedupe_key.clone(),
+            payload: r.payload.clone(),
+            state: .Discarded,
+        })
+    }
+    out
+}
