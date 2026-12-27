@@ -870,6 +870,36 @@ test "cross-shard identical ids worker spool distinct paths" {
     }
 }
 
+test "worker spool cleanup isolation identical ids remove only own file" {
+    provide { Crypto.Memory, std.sys.MemFs } {
+        // Path-level isolation (pinned fallback level): two in-flight
+        // worker spools with identical reactor-local conn/request ids hold
+        // distinct token paths; cleaning the first leaves the second's
+        // file present with intact bytes until its own cleanup.
+        let tokens: std.sync.Mutex<SpoolTokenState> = new_spool_token_state()
+        let tok1: u64 = next_spool_token(tokens)
+        let tok2: u64 = next_spool_token(tokens)
+        let inner: SpoolTokenState = std.sync.Mutex.into_inner(move tokens)
+        assert inner.last == tok2
+        let conn_raw: u64 = 4294967303u64
+        let path1: str = spool_path_for("spool", tok1, conn_raw, 9u64)
+        let path2: str = spool_path_for("spool", tok2, conn_raw, 9u64)
+        assert path1 != path2
+        let store1: BodyStore = ut_spool_store(BodyPlan.Spool { max_bytes: 1024u64 }, std.bytes.of_str("first-body"), 1024u64, "spool", spool_file_name(tok1, conn_raw, 9u64))?
+        let store2: BodyStore = ut_spool_store(BodyPlan.Spool { max_bytes: 1024u64 }, std.bytes.of_str("second-body!"), 1024u64, "spool", spool_file_name(tok2, conn_raw, 9u64))?
+        assert ut_exists(path1)
+        assert ut_exists(path2)
+        cleanup_spool_for_request("spool", tok1, conn_raw, 9u64)
+        assert !ut_exists(path1)
+        assert ut_exists(path2)
+        let kept: Vec<u8> = ut_read_store(store2)?
+        assert std.bytes.to_str(kept)? == "second-body!"
+        cleanup_spool_for_request("spool", tok2, conn_raw, 9u64)
+        assert !ut_exists(path2)
+        BodyStore.cleanup(store1)
+    }
+}
+
 test "spool token counter seeded from crypto distinct and monotonic" {
     provide { Crypto.Memory } {
         let tokens: std.sync.Mutex<SpoolTokenState> = new_spool_token_state()
