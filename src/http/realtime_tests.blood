@@ -1252,3 +1252,65 @@ test "runtime drain hooks signal sse and realtime runtimes together" {
         assert RealtimeRuntime.active_count() == 0u64
     }
 }
+
+// --- Live flush partial-write / backpressure (CR-01, plan 02-22 Task 1) ----
+
+test "flush partial send keeps unsent suffix and WouldBlock waits writable" {
+    let bytes: Vec<u8> = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+    let wb: std.sys.IoError = std.sys.IoError { kind: std.sys.IoKind.WouldBlock, path: "" }
+    assert rt_io_error_is_would_block(wb)
+    let att_blocked: RtSendAttempt = rt_send_attempt_of(wb)
+    assert att_blocked is RtSendAttempt.Blocked
+    // Socket accepts 3 of 8 bytes, then reports backpressure.
+    let adv1: RtFlushAdvance = rt_flush_advance(0u64, bytes.len(), RtSendAttempt.Sent(3u64))
+    assert adv1.offset == 3u64
+    assert !adv1.failed
+    let adv2: RtFlushAdvance = rt_flush_advance(adv1.offset, bytes.len() - adv1.offset, att_blocked)
+    assert adv2.offset == 3u64
+    assert adv2.stop
+    assert !adv2.failed
+    // Exactly the 5 unsent bytes remain, in order (no drop, no duplication).
+    let suffix: Vec<u8> = rt_outbound_after_send(bytes.clone(), adv2.offset)
+    assert suffix.len() == 5u64
+    assert suffix[0] == 4u8 && suffix[4] == 8u8
+    // A zero-byte send stops the loop like backpressure, keeping the suffix.
+    let adv0: RtFlushAdvance = rt_flush_advance(3u64, 5u64, RtSendAttempt.Sent(0u64))
+    assert adv0.offset == 3u64 && adv0.stop && !adv0.failed
+    // Suffix clamps empty at/past the end of the queue.
+    assert rt_outbound_after_send(bytes.clone(), 8u64).len() == 0u64
+    assert rt_outbound_after_send(bytes.clone(), 99u64).len() == 0u64
+}
+
+test "flush chunks across retries deliver bytes exactly once in order" {
+    let bytes: Vec<u8> = [10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8, 17u8, 18u8]
+    let attempts: Vec<RtSendAttempt> = []
+    attempts.push(RtSendAttempt.Sent(2u64))
+    attempts.push(RtSendAttempt.Sent(3u64))
+    attempts.push(RtSendAttempt.Sent(4u64))
+    let accepted: Vec<u8> = []
+    let offset: u64 = 0u64
+    for att in attempts {
+        let adv: RtFlushAdvance = rt_flush_advance(offset, bytes.len() - offset, att)
+        for i in offset..adv.offset {
+            accepted.push(bytes[i])
+        }
+        offset = adv.offset
+        assert !adv.failed
+    }
+    assert offset == bytes.len()
+    assert accepted.len() == bytes.len()
+    for i in 0..bytes.len() {
+        assert accepted[i] == bytes[i]
+    }
+    assert rt_outbound_after_send(bytes.clone(), offset).len() == 0u64
+}
+
+test "flush genuine io error closes connection" {
+    let broken: std.sys.IoError = std.sys.IoError { kind: std.sys.IoKind.BrokenPipe, path: "" }
+    assert !rt_io_error_is_would_block(broken)
+    let att: RtSendAttempt = rt_send_attempt_of(broken)
+    assert att is RtSendAttempt.Failed
+    let adv: RtFlushAdvance = rt_flush_advance(2u64, 6u64, att)
+    assert adv.failed
+    assert adv.offset == 2u64 && adv.stop
+}
