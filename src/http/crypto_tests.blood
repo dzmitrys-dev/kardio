@@ -1,0 +1,139 @@
+namespace kardio
+
+priv fn ct_url_token_decodes(token: str) -> Vec<u8> fails { std.Malformed } {
+    std.enc.base64_decode_vec_with(std.bytes.of_str(token), .UrlNoPad, .Strict)?
+}
+
+test "crypto argon2id preset is bounded and never the 2 GiB default" {
+    assert CRYPTO_ARGON2_MEM_KIB == 19456
+    assert CRYPTO_ARGON2_MEM_KIB <= CRYPTO_ARGON2_MAX_MEM_KIB
+    assert CRYPTO_ARGON2_MAX_MEM_KIB <= 65536
+    assert CRYPTO_ARGON2_MEM_KIB < 2097152u32
+    assert CRYPTO_ARGON2_ITERATIONS == 2
+    assert CRYPTO_ARGON2_MAX_ITERATIONS <= 10
+    assert CRYPTO_ARGON2_PARALLELISM == 1
+    assert CRYPTO_ARGON2_SALT_LEN == 16
+    assert CRYPTO_ARGON2_TAG_LEN == 32
+}
+
+test "crypto password hash round trips with fresh salts and constant-time verify" {
+    provide { Crypto.Memory } {
+        let password = "correct horse battery staple"
+        let first = Crypto.hash_password(password)?
+        let second = Crypto.hash_password(password)?
+        assert first != second
+        assert first.starts_with("argon2id$$m=19456,t=2,p=1$$")
+        assert !first.contains(password)
+        assert Crypto.verify_password(password, first)
+        assert !Crypto.verify_password("wrong password", first)
+        assert !Crypto.verify_password(password, "not-a-hash")
+        assert !Crypto.verify_password(password, "argon2id$$m=999999999,t=2,p=1$$AAAA$$BBBB")
+        assert !Crypto.verify_password(password, "argon2id$$m=19456,t=2,p=1$$!!$$!!")
+        assert !Crypto.needs_rehash(first)
+        assert Crypto.needs_rehash("not-a-hash")
+        assert Crypto.needs_rehash("argon2id$$m=65536,t=2,p=1$$AAAA$$BBBB")
+    }
+}
+
+test "crypto memory is deterministic across fresh provide and advances on calls" {
+    let first = ""
+    provide { Crypto.Memory } {
+        first = Crypto.random_token(16)?
+    }
+    let second = ""
+    provide { Crypto.Memory } {
+        second = Crypto.random_token(16)?
+    }
+    assert first == second
+    assert first.len() == 22
+    let a = ""
+    let b = ""
+    provide { Crypto.Memory } {
+        a = Crypto.random_token(16)?
+        b = Crypto.random_token(16)?
+    }
+    assert a != b
+    assert a == first
+    assert !a.contains("+")
+    assert !a.contains("/")
+    assert !a.contains("=")
+    let decoded = ct_url_token_decodes(a)?
+    assert decoded.len() == 16
+}
+
+test "crypto random caps return typed CryptoError" {
+    provide { Crypto.Memory } {
+        let too_many = try Crypto.random_bytes(CRYPTO_MAX_RANDOM_BYTES + 1)
+        assert too_many.is_err()
+        let too_small = try Crypto.random_token(CRYPTO_MIN_TOKEN_BYTES - 1)
+        assert too_small.is_err()
+        let too_big_token = try Crypto.random_token(CRYPTO_MAX_RANDOM_BYTES + 1)
+        assert too_big_token.is_err()
+        let zero = Crypto.random_bytes(0)?
+        assert zero.is_empty()
+        let max = Crypto.random_bytes(CRYPTO_MAX_RANDOM_BYTES)?
+        assert max.len() == 4096
+    }
+}
+
+test "crypto password caps reject oversized input without leaking it" {
+    provide { Crypto.Memory } {
+        let long_password = ""
+        while long_password.len() <= CRYPTO_MAX_PASSWORD_LEN {
+            long_password.push("secretsegment")
+        }
+        let rejected = try Crypto.hash_password(long_password)
+        assert rejected.is_err()
+        match rejected {
+            .Err(e) => {
+                assert !e.message.contains("secretsegment")
+            },
+            .Ok(_) => {},
+        }
+        assert !Crypto.verify_password(long_password, "not-a-hash")
+    }
+}
+
+test "crypto memory seeded layer differs by seed and matches default seed repeated" {
+    let seeded = ""
+    provide { Crypto.Memory.Seeded(42u64) } {
+        seeded = Crypto.random_token(16)?
+    }
+    let other = ""
+    provide { Crypto.Memory.Seeded(43u64) } {
+        other = Crypto.random_token(16)?
+    }
+    let again = ""
+    provide { Crypto.Memory.Seeded(42u64) } {
+        again = Crypto.random_token(16)?
+    }
+    assert seeded == again
+    assert seeded != other
+}
+
+test "crypto live layer constructs from key material and uses host random" {
+    let material = CryptoKeyMaterial {
+        keys: [CryptoKey { key_id: "live", bytes: [7u8; 32] }],
+    }
+    provide { Crypto.Live(material), std.sys.Random.Fixed } {
+        let token = Crypto.random_token(16)?
+        assert token.len() == 22
+        let decoded = ct_url_token_decodes(token)?
+        assert decoded.len() == 16
+    }
+}
+
+priv fn ct_parallel_token() -> str needs { Crypto, std.tasks.Tasks } {
+    let pair = all {
+        Crypto.random_token(16) ?? "",
+        Crypto.random_token(16) ?? "",
+    }
+    pair.0
+}
+
+test "crypto memory service is shareable across concurrent tasks" {
+    provide { Crypto.Memory, std.tasks.Tasks.Deterministic } {
+        let token = ct_parallel_token()
+        assert token.len() == 22
+    }
+}

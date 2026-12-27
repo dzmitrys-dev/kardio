@@ -1,0 +1,438 @@
+namespace kardio
+
+/// Typed failure from `kardio.Crypto`. Messages never carry passwords,
+/// plaintext, key material or other secret values.
+@derive(Show, Eq)
+pub struct CryptoError {
+    pub message: str,
+}
+
+/// Argon2id password-hashing preset: OWASP minimum of 19 MiB, 2 iterations,
+/// 1 lane (`Argon2Params.rfc9106_first()` would allocate 2 GiB). Bounded
+/// below by the verifier so an encoded hash can never force huge allocations.
+pub const CRYPTO_ARGON2_MEM_KIB: u32 = 19456
+pub const CRYPTO_ARGON2_ITERATIONS: u32 = 2
+pub const CRYPTO_ARGON2_PARALLELISM: u32 = 1
+pub const CRYPTO_ARGON2_MIN_MEM_KIB: u32 = 19456
+pub const CRYPTO_ARGON2_MAX_MEM_KIB: u32 = 65536
+pub const CRYPTO_ARGON2_MIN_ITERATIONS: u32 = 2
+pub const CRYPTO_ARGON2_MAX_ITERATIONS: u32 = 10
+pub const CRYPTO_ARGON2_MIN_PARALLELISM: u32 = 1
+pub const CRYPTO_ARGON2_MAX_PARALLELISM: u32 = 4
+pub const CRYPTO_ARGON2_SALT_LEN: u64 = 16
+pub const CRYPTO_ARGON2_TAG_LEN: u64 = 32
+
+/// Input caps; oversized untrusted values fail with `CryptoError` before
+/// allocating.
+pub const CRYPTO_MAX_PASSWORD_LEN: u64 = 1024
+pub const CRYPTO_MAX_RANDOM_BYTES: u64 = 4096
+pub const CRYPTO_MIN_TOKEN_BYTES: u64 = 16
+
+/// One named 32-byte key inside a `Crypto` key ring. Key material is never
+/// formatted or exposed by any `Crypto` operation.
+pub struct CryptoKey {
+    pub key_id: str,
+    pub bytes: [u8; 32],
+}
+
+/// Ordered key ring supplied at startup to construct `Crypto.Live`.
+/// The first key is the active key; later entries stay addressable by id for
+/// future rotation (Phase 5) without changing the wire formats.
+pub struct CryptoKeyMaterial {
+    pub keys: Vec<CryptoKey>,
+}
+
+/// Vetted high-level cryptography over Blood 0.0.24 `std.crypto` (unaudited
+/// pre-alpha backend). No custom cryptographic algorithms: every operation
+/// delegates to `std.crypto`; key material lives in layer state only.
+/// Worker-reachable and `shareable`.
+pub shareable service Crypto {
+    /// Hash `password` with Argon2id using a fresh CSPRNG salt and the bounded
+    /// OWASP-safe preset. Returns `argon2id$m=...,t=...,p=...$<salt>$<tag>`.
+    fn hash_password(password: str) -> str fails { CryptoError }
+    /// Verify `password` against an encoded hash in constant time. Malformed
+    /// or out-of-range encodings return `false` without trapping.
+    fn verify_password(password: str, encoded: str) -> bool
+    /// Whether `encoded` was produced with parameters other than the current
+    /// preset (or is malformed) and should be rehashed on login.
+    fn needs_rehash(encoded: str) -> bool
+    /// URL-safe base64 CSPRNG token of `bytes` random bytes (`>= 16` = 128 bits,
+    /// capped at `CRYPTO_MAX_RANDOM_BYTES`).
+    fn random_token(bytes: u64) -> str fails { CryptoError }
+    /// `n` CSPRNG bytes (`n <= CRYPTO_MAX_RANDOM_BYTES`).
+    fn random_bytes(n: u64) -> Vec<u8> fails { CryptoError }
+}
+
+priv struct CryptoState {
+    keys: Vec<CryptoKey>,
+    seed: u64,
+    counter: u64,
+}
+
+priv fn ce_err(message: str) -> CryptoError {
+    CryptoError { message: message.clone() }
+}
+
+/// Constant test key for `Crypto.Memory` (distinct from live key ids).
+pub const CRYPTO_MEMORY_KEY_ID: str = "test"
+/// Previous test key for future rotation tests in `Crypto.Memory`.
+pub const CRYPTO_MEMORY_OLD_KEY_ID: str = "test-old"
+
+priv const CRYPTO_MEMORY_SEED: u64 = 0x4b415244494f3236u64
+
+priv fn cp_test_keys() -> Vec<CryptoKey> {
+    [
+        CryptoKey { key_id: CRYPTO_MEMORY_KEY_ID, bytes: [0x41u8; 32] },
+        CryptoKey { key_id: CRYPTO_MEMORY_OLD_KEY_ID, bytes: [0x42u8; 32] },
+    ]
+}
+
+priv fn cp_live_state(material: CryptoKeyMaterial) -> std.sync.Mutex<CryptoState> {
+    let keys: Vec<CryptoKey> = []
+    for k in material.keys.clone() {
+        keys.push(CryptoKey { key_id: k.key_id.clone(), bytes: k.bytes })
+    }
+    std.sync.Mutex.new(CryptoState { keys, seed: 0u64, counter: 0u64 })
+}
+
+priv fn cp_memory_state(seed: u64) -> std.sync.Mutex<CryptoState> {
+    std.sync.Mutex.new(CryptoState { keys: cp_test_keys(), seed, counter: 0u64 })
+}
+
+/// Deterministic test-layer stream: SplitMix64 blocks keyed by `seed + counter`,
+/// advancing layer state on every draw (fresh `provide` restarts at the seed).
+priv fn cp_memory_bytes(mut s: CryptoState, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    while out.len() < n {
+        let block_seed = s.seed + s.counter
+        s.counter += 1
+        let chunk = std.rand.stream_bytes(block_seed, 32)
+        for b in chunk {
+            if out.len() < n {
+                out.push(b)
+            }
+        }
+    }
+    out
+}
+
+priv fn cp_live_random(n: u64) -> Vec<u8> needs { std.sys.Random } fails { CryptoError } {
+    let result: (Vec<u8>, bool) = try {
+        (std.sys.Random.bytes(n)?, true)
+    } catch {
+        std.os.Errno { .. } => ([], false),
+    }
+    if !result.1 {
+        fail ce_err("operating system random source failed")
+    }
+    result.0
+}
+
+priv fn cp_parse_u32(text: str) -> Option<u32> {
+    let parsed = try {
+        (std.num.parse_u64(text.trim())?, true)
+    } catch {
+        std.Malformed { .. } => (0u64, false),
+        std.Overflow { .. } => (0u64, false),
+    }
+    if parsed.1 && parsed.0 <= 4294967295u64 {
+        .Some(parsed.0.to_u32())
+    } else {
+        .None
+    }
+}
+
+priv struct ParsedPasswordHash {
+    mem_kib: u32,
+    iterations: u32,
+    parallelism: u32,
+    salt: Vec<u8>,
+    tag: Vec<u8>,
+}
+
+priv fn cp_b64_decode(text: str) -> Option<Vec<u8>> {
+    let decoded: (Vec<u8>, bool) = try {
+        (std.enc.base64_decode_vec_with(std.bytes.of_str(text), .Standard, .Strict)?, true)
+    } catch {
+        std.Malformed { .. } => ([], false),
+    }
+    if decoded.1 {
+        .Some(decoded.0.clone())
+    } else {
+        .None
+    }
+}
+
+/// Parse `argon2id$m=...,t=...,p=...$<b64 salt>$<b64 tag>` with bounded
+/// parameters and fixed salt/tag lengths. Anything else returns `None`.
+priv fn cp_parse_encoded(encoded: str) -> Option<ParsedPasswordHash> {
+    let parts = encoded.split("$")
+    if parts.len() != 4 {
+        return .None
+    }
+    if (parts.get_cloned(0) ?? "") != "argon2id" {
+        return .None
+    }
+    let param_parts = (parts.get_cloned(1) ?? "").split(",")
+    if param_parts.len() != 3 {
+        return .None
+    }
+    let m_part = param_parts.get_cloned(0) ?? ""
+    let t_part = param_parts.get_cloned(1) ?? ""
+    let p_part = param_parts.get_cloned(2) ?? ""
+    if !m_part.starts_with("m=") || !t_part.starts_with("t=") || !p_part.starts_with("p=") {
+        return .None
+    }
+    let mem_kib = match cp_parse_u32(m_part[2..]) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let iterations = match cp_parse_u32(t_part[2..]) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let parallelism = match cp_parse_u32(p_part[2..]) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if mem_kib < CRYPTO_ARGON2_MIN_MEM_KIB || mem_kib > CRYPTO_ARGON2_MAX_MEM_KIB {
+        return .None
+    }
+    if iterations < CRYPTO_ARGON2_MIN_ITERATIONS || iterations > CRYPTO_ARGON2_MAX_ITERATIONS {
+        return .None
+    }
+    if parallelism < CRYPTO_ARGON2_MIN_PARALLELISM || parallelism > CRYPTO_ARGON2_MAX_PARALLELISM {
+        return .None
+    }
+    let salt = match cp_b64_decode(parts.get_cloned(2) ?? "") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if salt.len() != CRYPTO_ARGON2_SALT_LEN {
+        return .None
+    }
+    let tag = match cp_b64_decode(parts.get_cloned(3) ?? "") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if tag.len() != CRYPTO_ARGON2_TAG_LEN {
+        return .None
+    }
+    .Some(ParsedPasswordHash {
+        mem_kib,
+        iterations,
+        parallelism,
+        salt,
+        tag,
+    })
+}
+
+priv fn cp_argon2id(password: str, salt: [u8], mem_kib: u32, iterations: u32, parallelism: u32) -> Vec<u8> fails { CryptoError } {
+    let result: (Vec<u8>, bool) = try {
+        (std.crypto.argon2id(std.bytes.of_str(password), salt, mem_kib, iterations, parallelism, CRYPTO_ARGON2_TAG_LEN)?, true)
+    } catch {
+        std.crypto.Argon2Error.InvalidParallelism
+        | std.crypto.Argon2Error.InvalidIterations
+        | std.crypto.Argon2Error.MemoryTooSmall
+        | std.crypto.Argon2Error.PasswordTooLong
+        | std.crypto.Argon2Error.SaltTooShort
+        | std.crypto.Argon2Error.SaltTooLong
+        | std.crypto.Argon2Error.SecretTooLong
+        | std.crypto.Argon2Error.AssociatedDataTooLong
+        | std.crypto.Argon2Error.TagTooShort
+        | std.crypto.Argon2Error.TagTooLong => ([], false),
+    }
+    if !result.1 || result.0.len() != CRYPTO_ARGON2_TAG_LEN {
+        fail ce_err("password hash computation failed")
+    }
+    result.0
+}
+
+priv fn cp_format_hash(salt: Vec<u8>, tag: Vec<u8>) -> str {
+    let out = "argon2id$$m="
+    std.text.push_u64(mut out, CRYPTO_ARGON2_MEM_KIB.to_u64())
+    out.push(",t=")
+    std.text.push_u64(mut out, CRYPTO_ARGON2_ITERATIONS.to_u64())
+    out.push(",p=")
+    std.text.push_u64(mut out, CRYPTO_ARGON2_PARALLELISM.to_u64())
+    out.push("$$")
+    out.push(std.enc.base64_str(salt, .Standard))
+    out.push("$$")
+    out.push(std.enc.base64_str(tag, .Standard))
+    out
+}
+
+priv fn cp_hash_password_with_salt(password: str, salt: Vec<u8>) -> str fails { CryptoError } {
+    let tag = cp_argon2id(
+        password,
+        salt,
+        CRYPTO_ARGON2_MEM_KIB,
+        CRYPTO_ARGON2_ITERATIONS,
+        CRYPTO_ARGON2_PARALLELISM,
+    )?
+    cp_format_hash(salt, tag)
+}
+
+priv fn cp_verify_password(password: str, encoded: str) -> bool {
+    if password.len() > CRYPTO_MAX_PASSWORD_LEN {
+        return false
+    }
+    let parsed = match cp_parse_encoded(encoded) {
+        .Some(p) => p,
+        .None => return false,
+    }
+    let computed: (Vec<u8>, bool) = try {
+        (
+            std.crypto.argon2id(
+                std.bytes.of_str(password),
+                parsed.salt,
+                parsed.mem_kib,
+                parsed.iterations,
+                parsed.parallelism,
+                CRYPTO_ARGON2_TAG_LEN,
+            )?,
+            true,
+        )
+    } catch {
+        std.crypto.Argon2Error.InvalidParallelism
+        | std.crypto.Argon2Error.InvalidIterations
+        | std.crypto.Argon2Error.MemoryTooSmall
+        | std.crypto.Argon2Error.PasswordTooLong
+        | std.crypto.Argon2Error.SaltTooShort
+        | std.crypto.Argon2Error.SaltTooLong
+        | std.crypto.Argon2Error.SecretTooLong
+        | std.crypto.Argon2Error.AssociatedDataTooLong
+        | std.crypto.Argon2Error.TagTooShort
+        | std.crypto.Argon2Error.TagTooLong => ([], false),
+    }
+    if !computed.1 {
+        return false
+    }
+    if computed.0.len() != parsed.tag.len() {
+        return false
+    }
+    std.crypto.ct_eq(computed.0, parsed.tag)
+}
+
+priv fn cp_needs_rehash(encoded: str) -> bool {
+    match cp_parse_encoded(encoded) {
+        .Some(p) => p.mem_kib != CRYPTO_ARGON2_MEM_KIB
+            || p.iterations != CRYPTO_ARGON2_ITERATIONS
+            || p.parallelism != CRYPTO_ARGON2_PARALLELISM,
+        .None => true,
+    }
+}
+
+/// Production/dev `Crypto` layer over `std.crypto` and `std.sys.Random`.
+/// Key material comes from startup bootstrap (`CryptoKeyMaterial`); this
+/// layer never reads the environment or filesystem.
+pub layer Crypto.Live(material: CryptoKeyMaterial): Crypto needs { std.sys.Random } {
+    let state: std.sync.Mutex<CryptoState> = cp_live_state(material)
+
+    fn hash_password(password: str) -> str fails { CryptoError } {
+        if password.len() > CRYPTO_MAX_PASSWORD_LEN {
+            fail ce_err("password exceeds maximum length")
+        }
+        let salt = cp_live_random(CRYPTO_ARGON2_SALT_LEN)?
+        cp_hash_password_with_salt(password, salt)?
+    }
+
+    fn verify_password(password: str, encoded: str) -> bool {
+        cp_verify_password(password, encoded)
+    }
+
+    fn needs_rehash(encoded: str) -> bool {
+        cp_needs_rehash(encoded)
+    }
+
+    fn random_token(bytes: u64) -> str fails { CryptoError } {
+        if bytes < CRYPTO_MIN_TOKEN_BYTES || bytes > CRYPTO_MAX_RANDOM_BYTES {
+            fail ce_err("token size out of range")
+        }
+        let raw = cp_live_random(bytes)?
+        std.enc.base64_str(raw, .UrlNoPad)
+    }
+
+    fn random_bytes(n: u64) -> Vec<u8> fails { CryptoError } {
+        if n > CRYPTO_MAX_RANDOM_BYTES {
+            fail ce_err("random byte request exceeds cap")
+        }
+        cp_live_random(n)?
+    }
+}
+
+/// Test-only deterministic `Crypto` layer with fixed test keys (`test`,
+/// `test-old`) and a seeded CSPRNG sequence. Never selected by a production
+/// profile: Plan 02-18's deploy check rejects prod `[security] crypto =
+/// "memory"` and Plan 02-19's bootstrap constructs only `Crypto.Live`.
+pub layer Crypto.Memory: Crypto {
+    let state: std.sync.Mutex<CryptoState> = cp_memory_state(CRYPTO_MEMORY_SEED)
+
+    fn hash_password(password: str) -> str fails { CryptoError } {
+        if password.len() > CRYPTO_MAX_PASSWORD_LEN {
+            fail ce_err("password exceeds maximum length")
+        }
+        let salt = state.with { mut s => cp_memory_bytes(mut s, CRYPTO_ARGON2_SALT_LEN) }
+        cp_hash_password_with_salt(password, salt)?
+    }
+
+    fn verify_password(password: str, encoded: str) -> bool {
+        cp_verify_password(password, encoded)
+    }
+
+    fn needs_rehash(encoded: str) -> bool {
+        cp_needs_rehash(encoded)
+    }
+
+    fn random_token(bytes: u64) -> str fails { CryptoError } {
+        if bytes < CRYPTO_MIN_TOKEN_BYTES || bytes > CRYPTO_MAX_RANDOM_BYTES {
+            fail ce_err("token size out of range")
+        }
+        let raw = state.with { mut s => cp_memory_bytes(mut s, bytes) }
+        std.enc.base64_str(raw, .UrlNoPad)
+    }
+
+    fn random_bytes(n: u64) -> Vec<u8> fails { CryptoError } {
+        if n > CRYPTO_MAX_RANDOM_BYTES {
+            fail ce_err("random byte request exceeds cap")
+        }
+        state.with { mut s => cp_memory_bytes(mut s, n) }
+    }
+}
+
+/// Test-only deterministic `Crypto` layer seeded with an explicit `seed`,
+/// for tests that need distinct reproducible streams.
+pub layer Crypto.Memory.Seeded(seed: u64): Crypto {
+    let state: std.sync.Mutex<CryptoState> = cp_memory_state(seed)
+
+    fn hash_password(password: str) -> str fails { CryptoError } {
+        if password.len() > CRYPTO_MAX_PASSWORD_LEN {
+            fail ce_err("password exceeds maximum length")
+        }
+        let salt = state.with { mut s => cp_memory_bytes(mut s, CRYPTO_ARGON2_SALT_LEN) }
+        cp_hash_password_with_salt(password, salt)?
+    }
+
+    fn verify_password(password: str, encoded: str) -> bool {
+        cp_verify_password(password, encoded)
+    }
+
+    fn needs_rehash(encoded: str) -> bool {
+        cp_needs_rehash(encoded)
+    }
+
+    fn random_token(bytes: u64) -> str fails { CryptoError } {
+        if bytes < CRYPTO_MIN_TOKEN_BYTES || bytes > CRYPTO_MAX_RANDOM_BYTES {
+            fail ce_err("token size out of range")
+        }
+        let raw = state.with { mut s => cp_memory_bytes(mut s, bytes) }
+        std.enc.base64_str(raw, .UrlNoPad)
+    }
+
+    fn random_bytes(n: u64) -> Vec<u8> fails { CryptoError } {
+        if n > CRYPTO_MAX_RANDOM_BYTES {
+            fail ce_err("random byte request exceeds cap")
+        }
+        state.with { mut s => cp_memory_bytes(mut s, n) }
+    }
+}
