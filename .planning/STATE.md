@@ -4,16 +4,16 @@ milestone: v0.4.1
 current_phase: 02
 current_phase_name: HTTP, Routing, and Channels
 status: executing
-stopped_at: Completed 02-13-PLAN.md
-last_updated: "2026-12-27T10:53:42.052Z"
+stopped_at: Completed 02-15-PLAN.md
+last_updated: "2026-12-27T11:22:31.460Z"
 last_activity: 2026-12-27
 last_activity_desc: Phase 02 execution started
-state_head: 296abdb9caced2bbee7df9ce372918022006ea4c
+state_head: 848366e90d7afcafdc4378d0aebbf36c3e2b7aae
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 27
-  completed_plans: 20
+  completed_plans: 21
 ---
 
 # Project State
@@ -28,7 +28,7 @@ See: .planning/PROJECT.md (updated 2026-12-26)
 ## Current Position
 
 Phase: 02 (HTTP, Routing, and Channels) — EXECUTING
-Plan: 14 of 20
+Plan: 15 of 20
 Status: Ready to execute
 Last activity: 2026-12-27 — Phase 02 execution started
 
@@ -70,6 +70,7 @@ Progress: [█░░░░░░░░░] 6%
 | Phase 02 P12 | 14 min | 2 tasks | 15 files |
 | Phase 02 P11 | 14min | 3 tasks | 24 files |
 | Phase 02 P13 | 20min | 3 tasks | 18 files |
+| Phase 02 P15 | 25min | 3 tasks | 28 files |
 
 ## Accumulated Context
 
@@ -127,6 +128,10 @@ Recent decisions affecting current work:
 - [Phase 02]: Effective config resolver in project.blood merges base + selected profile (nested/flat) with zero_flags and crypto live|memory validation; limits.blood exclusively maps server limits to pkg/http configs with bounded compression and route body-plan thresholds
 - [Phase 02]: BodyPlan/BodyStore enforces caps and deterministic spool cleanup with base Fs-free exchange/memory layers and explicit spooling/asset layers; multipart parser enforces boundary/count/size/header/MIME/magic/filename/duplicate rules with 413/422 problem mapping
 - [Phase 02]: Manifest-driven static assets use strong content-hash ETag, immutable cache, 304, Range 206/416, HEAD SizedEmpty length, full-GET-only br>zstd>gzip precompressed selection with Vary/variant ETag, SRI helper/header, SymlinkPolicy.Forbid and manifest-only lookup
+- [Phase 02]: Channel contract public types live in src/types.blood with close/fatal helpers in src/http/channel.blood; auth/policy->1008, validation->4400, protocol->1002, internal->1011; connect/disconnect close, handle_event closes only when fatal
+- [Phase 02]: Channel modules require app.channels.<handler> namespace, State and std.Json ClientEvent/ServerEvent enums, connect/handle_event/disconnect signatures with explicit needs/fails; checks emit .Hub contract diagnostics with stable channel codes
+- [Phase 02]: Realtime [channels] mode requires tests/channels/<name>_model_tests.blood bound via pkg/verify Model/spec to channel State/ClientEvent/ServerEvent; absent mode defaults basic, generated template explicit realtime; gen channel writes manifest-tracked module+spec and arrow marker
+- [Phase 02]: kardio test --changed widens for app/channels, app/middleware and app/startup.blood edits; tests/channels model specs are first-class discovered tests
 
 ### Roadmap Evolution
 
@@ -158,8 +163,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-27T10:53:41.964Z
-Stopped at: Completed 02-13-PLAN.md
+Last session: 2026-12-27T11:22:31.366Z
+Stopped at: Completed 02-15-PLAN.md
 Resume file: None
 
 ## Rebuild Log
