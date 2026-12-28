@@ -207,7 +207,14 @@ test "lower_db_ops emits five Db methods for a refined model" {
     assert lowered.contains("pub fn Db.delete_user(id: u64) -> () needs { kardio.Db } fails { kardio.DbError }")
     assert lowered.contains("pub fn Db.query_user(fragment: QueryUser, params: kardio.PageParams) -> kardio.Page<app.User> needs { kardio.Db } fails { kardio.ValidationErrors, kardio.DbError }")
     assert lowered.contains("pub struct QueryUser")
-    assert lowered.contains("// parse boundary: email refined=email")
+    // Real delegation, not stubs: User goes through the typed
+    // kardio.Db service; no body.clone() passthrough anywhere.
+    assert lowered.contains("kardio.Db.insert_user(new_user)?")
+    assert lowered.contains("kardio.Db.get_user(id)?")
+    assert lowered.contains("kardio.Db.delete_user(id)?")
+    assert lowered.contains("kardio.DbPaged.query_user_page(q, params)?")
+    assert !lowered.contains("body.clone()")
+    assert !lowered.contains("items: []")
     assert !lowered.contains("@kardio.")
     assert !lowered.contains("kardio.Table")
     // models.blood stays plain: no attributes in lower_models either,
@@ -253,13 +260,35 @@ test "lower_db_ops keys composite primary keys by the full tuple" {
 
 
 
+test "lower_db_ops delegates non-User models to DbModel with encode/decode" {
+    let text = "@derive(std.Json, kardio.Table(name: \"invoices\"))\nstruct Invoice {\n    pub id: u64,\n    pub title: str,\n    pub total: Decimal refined=decimal,\n}\n"
+    let parsed = parse_model_declarations("app/models/invoice.blood", text)?
+    let lowered = lower_db_ops(parsed)
+    assert lowered.contains("priv fn invoice_table() -> kardio.ModelTable")
+    assert lowered.contains("kardio.ModelTable { table_name: \"invoices\", pk_column: \"id\", columns: [\"title\", \"total\"] }")
+    assert lowered.contains("priv fn invoice_encode(body: app.Invoice) -> Vec<sql.Val>")
+    assert lowered.contains("priv fn invoice_decode(id: u64, values: Vec<sql.Val>) -> app.Invoice")
+    assert lowered.contains("kardio.DbModel.insert_model(\"invoices\", [\"title\", \"total\"], values)?")
+    assert lowered.contains("kardio.DbModel.get_model(\"invoices\", [\"title\", \"total\"], id)?")
+    assert lowered.contains("kardio.DbModel.update_model(\"invoices\", [\"title\", \"total\"], id, values)?")
+    assert lowered.contains("kardio.DbModel.delete_model(\"invoices\", id)?")
+    assert lowered.contains("kardio.DbModel.query_model_page(\"invoices\", [\"title\", \"total\"], frag, params, kardio.pagination_signing_key())?")
+    assert lowered.contains("kardio.validate_page_params_errors(kardio.pagination_signing_key(), params)?")
+    assert lowered.contains("kardio.parse_decimal(")
+    assert !lowered.contains("body.clone()")
+    assert !lowered.contains("items: []")
+    assert !lowered.contains("kardio.Db.insert_user")
+}
+
 test "lower_db_ops query returns Page<Model> with PageParams and validates before side effects" {
     let text = "@derive(std.Json, kardio.Table(name: \"users\"))\nstruct User {\n    pub id: u64,\n    pub email: Email refined=email unique,\n    pub name: str,\n}\n"
     let parsed = parse_model_declarations("app/models/user.blood", text)?
     let lowered = lower_db_ops(parsed)
     assert lowered.contains("pub fn Db.query_user(fragment: QueryUser, params: kardio.PageParams) -> kardio.Page<app.User>")
     assert lowered.contains("// validate PageParams (including max limit) before any side effect; deterministic (sort_key, id) ordering")
-    assert lowered.contains("kardio.Page { items: [], next_cursor: .None, has_more: false, limit: params.limit, effective_limit: params.limit }")
+    assert lowered.contains("kardio.validate_page_params_errors(kardio.pagination_signing_key(), params)?")
+    assert lowered.contains("kardio.DbPaged.query_user_page(q, params)?")
+    assert !lowered.contains("items: []")
     let post_text = "@derive(std.Json, kardio.Table(name: \"posts\"))\nstruct Post {\n    pub id: u64,\n    pub title: str,\n}\n"
     let post_parsed = parse_model_declarations("app/models/post.blood", post_text)?
     assert lower_db_ops(post_parsed).contains("pub fn Db.query_post(fragment: PostQueryFragment, params: kardio.PageParams) -> kardio.Page<app.Post>")
