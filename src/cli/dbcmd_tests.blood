@@ -918,3 +918,50 @@ test "db rollback --to rolls back multiple migrations in reverse order through t
         // temp dir cleaned by the deferred close above
     }
 }
+
+test "db pending sql migrations sort numerically and dedup 0001 vs 1" {
+    let ten = MigrationFileInfo { version: "10", name: "ten", file: "migrations/10_ten.sql", down_file: "migrations/10_ten.down.sql", up_content: "CREATE TABLE ten (id INTEGER PRIMARY KEY);\n", down_content: "DROP TABLE IF EXISTS ten;\n", has_down: true }
+    let two = MigrationFileInfo { version: "2", name: "two", file: "migrations/2_two.sql", down_file: "migrations/2_two.down.sql", up_content: "CREATE TABLE two (id INTEGER PRIMARY KEY);\n", down_content: "DROP TABLE IF EXISTS two;\n", has_down: true }
+    let one = MigrationFileInfo { version: "1", name: "one", file: "migrations/1_one.sql", down_file: "migrations/1_one.down.sql", up_content: "CREATE TABLE one (id INTEGER PRIMARY KEY);\n", down_content: "DROP TABLE IF EXISTS one;\n", has_down: true }
+    // Unsorted input (lexicographic would put 10 before 2): pending must be 1, 2, 10.
+    let pending = db_pending_sql_migrations([ten.clone(), two.clone(), one.clone()], new_db_ledger_state())
+    assert pending.len() == 3
+    assert pending[0].version == 1i64
+    assert pending[1].version == 2i64
+    assert pending[2].version == 10i64
+    // Applied "0001" dedups file "1": not re-applied / not pending.
+    let applied_state = DbLedgerState {
+        applied: [AppliedMigration { version: "0001", name: "one", file: "migrations/0001_one.sql", down_file: "migrations/0001_one.down.sql", up_checksum: "", down_checksum: "" }],
+        live_tables: [],
+    }
+    let deduped = db_pending_sql_migrations([ten, two, one], applied_state)
+    assert deduped.len() == 2
+    assert deduped[0].version == 2i64
+    assert deduped[1].version == 10i64
+    assert db_pending_versions([MigrationFileInfo { version: "10", name: "ten", file: "migrations/10_ten.sql", down_file: "", up_content: "", down_content: "", has_down: false }, MigrationFileInfo { version: "2", name: "two", file: "migrations/2_two.sql", down_file: "", up_content: "", down_content: "", has_down: false }, MigrationFileInfo { version: "0001", name: "one", file: "migrations/0001_one.sql", down_file: "", up_content: "", down_content: "", has_down: false }], applied_state) == ["2", "10"]
+}
+
+test "db load migration files sorts by numeric version, 0002 before 0010" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-dbcmd")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = dbt_make_project(t.path())?
+        dbt_write(root, "migrations/0010_ten.sql", "CREATE TABLE ten (id INTEGER PRIMARY KEY);\n")?
+        dbt_write(root, "migrations/0002_two.sql", "CREATE TABLE two (id INTEGER PRIMARY KEY);\n")?
+        dbt_write(root, "migrations/0001_one.sql", "CREATE TABLE one (id INTEGER PRIMARY KEY);\n")?
+        let files = db_load_migration_files(root)?
+        assert files.len() == 3
+        assert files[0].version == "0001"
+        assert files[1].version == "0002"
+        assert files[2].version == "0010"
+        // db_migrate applies in the same numeric order.
+        let state = new_db_ledger_state()
+        let result = db_migrate(root, "sqlite", mut state)?
+        assert result.applied_now == ["0001", "0002", "0010"]
+        assert state.applied.len() == 3
+        assert state.applied[0].version == "0001"
+        assert state.applied[1].version == "0002"
+        assert state.applied[2].version == "0010"
+        // temp dir cleaned by the deferred close above
+    }
+}
