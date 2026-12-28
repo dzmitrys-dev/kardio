@@ -61,6 +61,97 @@ test "pg conformance live lane runs the documented subset against Db.Postgres" {
     }
 }
 
+test "pg live two-connection FOR UPDATE lock blocks second connection then succeeds after commit" {
+    provide { std.sys.Host } {
+        // Unconditional shape checks: the live lane is well-formed
+        // even when no URL is configured (the two-connection run
+        // itself requires KARDIO_PG_URL, as in Task 2's verify).
+        assert postgres_users_migrations().len() == 1
+        assert postgres_users_migrations()[0].name == "create_users"
+        assert postgres_session_sql(DbConfig {}).contains("statement_timeout")
+        assert postgres_lock_sql("users", "id").contains("FOR UPDATE")
+        let url: Option<str> = std.sys.Env.var("KARDIO_PG_URL")
+        match url {
+            .None => {},
+            .Some(pg_url) => {
+                let pg_cfg: pg.Config = try { pg.Config.from_url(pg_url)? } catch { _ => fail sql.Error.Usage }
+                let pool: sql.pg.Pool = sql.pg.Pool.open(sql.pg.PoolConfig { pg: pg_cfg, max_size: 2 })?
+                defer sql.pg.Pool.close(move pool)
+                let user: User = provide { sql.pg.Pooled(pool) } {
+                    let _applied: u64 = sql.migrate(postgres_users_migrations())?
+                    let _deleted: i64 = sql.exec("DELETE FROM users WHERE email = ?", [sql.text("two-conn@example.com")])?
+                    postgres_live_insert_user(DbConfig {}, NewUser { email: "two-conn@example.com", name: .Some("Two Conn") })?
+                }
+                // Connection A: begin a transaction and lock the row
+                // with SELECT ... FOR UPDATE, then leave the
+                // transaction open (no commit) while B attempts.
+                let tx_a: u64 = provide { sql.pg.Pooled(pool) } { sql.Db.begin(sql.TxMode.Immediate)? }
+                provide { sql.pg.Pooled(pool) } {
+                    provide { sql.InTx(tx_a) } {
+                        let locked: sql.Query = postgres_select_for_update_template(sql.int(user.id.to_i64()))
+                        let existing: Option<UserRow> = locked.query_opt<UserRow>()?
+                        assert existing is .Some(_)
+                    }
+                }
+                // Connection B: with a short lock_timeout, the same
+                // SELECT ... FOR UPDATE must fail while A holds the
+                // row lock; B never writes on the failed attempt.
+                let blocked: str = provide { sql.pg.Pooled(pool) } {
+                    sql.exec_script("SET lock_timeout = '500'; SET statement_timeout = '2000'")?
+                    try {
+                        let tx_b: u64 = sql.Db.begin(sql.TxMode.Immediate)?
+                        provide { sql.InTx(tx_b) } {
+                            let locked: sql.Query = postgres_select_for_update_template(sql.int(user.id.to_i64()))
+                            let _existing: Option<UserRow> = locked.query_opt<UserRow>()?
+                        }
+                        sql.Db.rollback(tx_b)?
+                        "not-blocked"
+                    } catch {
+                        // PG lock_not_available (55P03) after lock_timeout
+                        // surfaces as sql.Error.Busy; a statement/lock
+                        // timeout surfaces as sql.Error.Timeout. Either
+                        // proves B was blocked by A's row lock.
+                        sql.Error.Busy => "blocked",
+                        sql.Error.Timeout => "blocked",
+                        _ => ?,
+                    }
+                }
+                assert blocked == "blocked"
+                // Commit A; the row lock is released.
+                provide { sql.pg.Pooled(pool) } { sql.Db.commit(tx_a)? }
+                // Retry B: SELECT ... FOR UPDATE succeeds, update
+                // and re-select inside the same transaction, then
+                // commit. The write is B's, not A's.
+                provide { sql.pg.Pooled(pool) } {
+                    let tx_b: u64 = sql.Db.begin(sql.TxMode.Immediate)?
+                    provide { sql.InTx(tx_b) } {
+                        let locked: sql.Query = postgres_select_for_update_template(sql.int(user.id.to_i64()))
+                        let existing: Option<UserRow> = locked.query_opt<UserRow>()?
+                        assert existing is .Some(_)
+                        let q: sql.Query = model_update_template("users", ["email", "name"], [sql.text("two-conn2@example.com"), sql.null()], sql.int(user.id.to_i64()))
+                        let affected: i64 = q.exec()?
+                        assert affected == 1
+                        let sel: sql.Query = model_select_template("users", ["id", "email", "name"], sql.int(user.id.to_i64()))
+                        let updated: Option<UserRow> = sel.query_opt<UserRow>()?
+                        match updated {
+                            .Some(row) => assert row.email == "two-conn2@example.com",
+                            .None => assert false,
+                        }
+                    }
+                    sql.Db.commit(tx_b)?
+                }
+                let final_user: Option<UserRow> = provide { sql.pg.Pooled(pool) } { postgres_live_get_user(DbConfig {}, user.id)? }
+                match final_user {
+                    .Some(row) => assert row.email == "two-conn2@example.com",
+                    .None => assert false,
+                }
+                let deleted: bool = provide { sql.pg.Pooled(pool) } { postgres_live_delete_user(DbConfig {}, user.id)? }
+                assert deleted
+            },
+        }
+    }
+}
+
 test "pg bridge lane deterministic CRUD and outbox parity" {
     provide { std.sys.Host, Db.Postgres(DbConfig {}) } {
         assert DbBridge.dialect() == "postgres"
