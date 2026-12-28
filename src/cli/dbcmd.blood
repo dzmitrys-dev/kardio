@@ -1401,13 +1401,33 @@ pub fn db_rollback_guidance(down_sql: str) -> str {
     out
 }
 
+/// Join SQL file contents in the given order, ensuring each
+/// non-empty part ends with `\n` (WR-09): a file missing its
+/// trailing newline must not merge its last line with the next
+/// file's first line. Empty parts contribute nothing.
+priv fn db_join_sql_contents(contents: Vec<str>) -> str {
+    let out = ""
+    for c in contents {
+        if c.is_empty() {
+            continue
+        }
+        out.push(c)
+        if !c.ends_with("\n") {
+            out.push("\n")
+        }
+    }
+    out
+}
+
 /// `db squash`: collapse applied migrations into a single
 /// `0001_baseline.sql` only when every migration is applied; refuse
 /// with pending migrations. A baseline that would drop a column or
 /// table present in applied migrations but absent from the models
 /// requires `--force`; without it the failure carries rollback
 /// guidance (the down SQL that would restore the dropped data).
-pub fn db_squash(root: str, models: Vec<ModelDecl>, force: bool, mut state: DbLedgerState) -> DbSquashResult needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+/// The configured `dialect` is passed to the diff check instead of
+/// hardcoding `sqlite` (WR-06).
+pub fn db_squash(root: str, models: Vec<ModelDecl>, dialect: str, force: bool, mut state: DbLedgerState) -> DbSquashResult needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
     let files = db_load_migration_files(root)?
     let pending = db_pending_versions(files, state)
     if !pending.is_empty() {
@@ -1419,44 +1439,40 @@ pub fn db_squash(root: str, models: Vec<ModelDecl>, force: bool, mut state: DbLe
         fail db_error(.Findings, CODE_DB_PENDING.clone(), "no applied migrations to squash", "Run kardio db migrate first.")
     }
     let union_sets = db_migration_column_sets(root)?
-    let report = db_diff_with_files(models, union_sets, db_live_column_sets(state), files, "sqlite")
+    let report = db_diff_with_files(models, union_sets, db_live_column_sets(state), files, dialect)
     let destructive = report.destructive
     if destructive && !force {
-        let down_sql = ""
+        let down_parts: Vec<str> = []
         let idx: u64 = files.len()
         while idx > 0 {
             idx -= 1
             let f = files.get_cloned(idx) ?? MigrationFileInfo { version: "", name: "", file: "", down_file: "", up_content: "", down_content: "", has_down: false }
-            down_sql.push(f.down_content)
+            down_parts.push(f.down_content.clone())
         }
+        let down_sql = db_join_sql_contents(down_parts)
         let m = "squash would drop: "
         m.push(std.text.join(report.destructive_changes, ", "))
         fail db_error(.Findings, CODE_DB_DESTRUCTIVE.clone(), m, db_rollback_guidance(down_sql))
     }
-    let up_content = ""
+    let up_parts: Vec<str> = []
     for f in files {
-        up_content.push(f.up_content)
+        up_parts.push(f.up_content.clone())
     }
-    let down_content = ""
+    let up_content = db_join_sql_contents(up_parts)
+    let down_parts: Vec<str> = []
     let idx: u64 = files.len()
     while idx > 0 {
         idx -= 1
         let f = files.get_cloned(idx) ?? MigrationFileInfo { version: "", name: "", file: "", down_file: "", up_content: "", down_content: "", has_down: false }
-        down_content.push(f.down_content)
+        down_parts.push(f.down_content.clone())
     }
+    let down_content = db_join_sql_contents(down_parts)
     std.sys.Fs.make_dir_all(std.path.join(root, "migrations"))?
     write_atomic_text(std.path.join(root, "migrations/0001_baseline.sql"), up_content)?
     write_atomic_text(std.path.join(root, "migrations/0001_baseline.down.sql"), down_content)?
-    // Collapse means the old files are superseded: remove them so a
-    // second squash sees only the baseline and is idempotent.
-    for f in files.clone() {
-        if f.file != "migrations/0001_baseline.sql" && std.sys.Fs.exists(std.path.join(root, f.file))? {
-            std.sys.Fs.remove(std.path.join(root, f.file))?
-        }
-        if !f.down_file.is_empty() && f.down_file != "migrations/0001_baseline.down.sql" && std.sys.Fs.exists(std.path.join(root, f.down_file))? {
-            std.sys.Fs.remove(std.path.join(root, f.down_file))?
-        }
-    }
+    // Persist the new ledger before deleting the superseded files
+    // (WR-09): a crash between save and delete leaves a ledger
+    // pointing at existing files, not deleted ones.
     state.applied = [AppliedMigration {
         version: "0001",
         name: "baseline",
@@ -1466,6 +1482,17 @@ pub fn db_squash(root: str, models: Vec<ModelDecl>, force: bool, mut state: DbLe
         down_checksum: sha256_hex(down_content),
     }]
     db_save_ledger(root, state)?
+    // Collapse means the old files are superseded: remove them only
+    // after the ledger save succeeded, so a second squash sees only
+    // the baseline and is idempotent.
+    for f in files.clone() {
+        if f.file != "migrations/0001_baseline.sql" && std.sys.Fs.exists(std.path.join(root, f.file))? {
+            std.sys.Fs.remove(std.path.join(root, f.file))?
+        }
+        if !f.down_file.is_empty() && f.down_file != "migrations/0001_baseline.down.sql" && std.sys.Fs.exists(std.path.join(root, f.down_file))? {
+            std.sys.Fs.remove(std.path.join(root, f.down_file))?
+        }
+    }
     DbSquashResult {
         ok: true,
         baseline_file: "migrations/0001_baseline.sql",

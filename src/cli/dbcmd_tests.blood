@@ -320,7 +320,7 @@ test "db squash refuses with pending migrations, warns without --force, succeeds
         let root = dbt_make_project(t.path())?
         dbt_write_user_migration(root)?
         let empty_state = new_db_ledger_state()
-        let pending = try { db_squash(root, db_load_models(root)?, false, mut empty_state)?; "ok" } catch { CliError { code, .. } => code.clone(), _ => ? }
+        let pending = try { db_squash(root, db_load_models(root)?, "sqlite", false, mut empty_state)?; "ok" } catch { CliError { code, .. } => code.clone(), _ => ? }
         assert pending == CODE_DB_PENDING
         // temp dir cleaned by the deferred close above
     }
@@ -341,11 +341,11 @@ test "db squash refuses with pending migrations, warns without --force, succeeds
             line: decl.line,
         }
         let persisted = db_load_ledger(root)?
-        let refused = try { db_squash(root, [narrowed.clone()], false, mut persisted)?; "ok" } catch { CliError { code, hint, .. } => dbt_join_code_hint(code, hint), _ => ? }
+        let refused = try { db_squash(root, [narrowed.clone()], "sqlite", false, mut persisted)?; "ok" } catch { CliError { code, hint, .. } => dbt_join_code_hint(code, hint), _ => ? }
         assert refused.contains(CODE_DB_DESTRUCTIVE)
         assert refused.contains("Rollback guidance:")
         let persisted2 = db_load_ledger(root)?
-        let squashed = db_squash(root, [narrowed], true, mut persisted2)?
+        let squashed = db_squash(root, [narrowed], "sqlite", true, mut persisted2)?
         assert squashed.ok
         assert squashed.baseline_file == "migrations/0001_baseline.sql"
         assert squashed.warning.is_some()
@@ -365,12 +365,12 @@ test "db squash succeeds on a matching baseline and is idempotent" {
         let state = new_db_ledger_state()
         let _ = db_migrate(root, "sqlite", mut state)?
         let persisted = db_load_ledger(root)?
-        let first = db_squash(root, db_load_models(root)?, false, mut persisted)?
+        let first = db_squash(root, db_load_models(root)?, "sqlite", false, mut persisted)?
         assert first.ok
         assert first.warning.is_none()
         let first_checksum = db_load_ledger(root)?.applied[0].up_checksum
         let again = db_load_ledger(root)?
-        let second = db_squash(root, db_load_models(root)?, false, mut again)?
+        let second = db_squash(root, db_load_models(root)?, "sqlite", false, mut again)?
         assert second.ok
         assert db_load_ledger(root)?.applied[0].up_checksum == first_checksum
         // temp dir cleaned by the deferred close above
@@ -962,6 +962,96 @@ test "db load migration files sorts by numeric version, 0002 before 0010" {
         assert state.applied[0].version == "0001"
         assert state.applied[1].version == "0002"
         assert state.applied[2].version == "0010"
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "db diff with loaded files reports changed via the binary arm path and honours dialect" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-dbcmd")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = dbt_make_project(t.path())?
+        dbt_write(root, "migrations/0001_create_widgets.sql", "CREATE TABLE widgets (id INTEGER PRIMARY KEY, ratio INTEGER NOT NULL);\n")?
+        let decl = ModelDecl {
+            name: "Widget",
+            table: "widgets",
+            fields: parse_fields("ratio:f64")?,
+            file: "app/models/widget.blood",
+            line: 1,
+        }
+        // Binary arm: db_diff_with_files with db_load_migration_files.
+        let report = db_diff_with_files([decl.clone()], db_migration_column_sets(root)?, [], db_load_migration_files(root)?, "sqlite")
+        assert report.changed == ["widgets.ratio"]
+        // Dialect: INTEGER matches i64 under sqlite but not postgres (BIGINT).
+        let i64_decl = ModelDecl {
+            name: "Widget",
+            table: "widgets",
+            fields: parse_fields("ratio:i64")?,
+            file: "app/models/widget.blood",
+            line: 1,
+        }
+        assert db_diff_with_files([i64_decl.clone()], db_migration_column_sets(root)?, [], db_load_migration_files(root)?, "sqlite").changed.is_empty()
+        // parse_fields adds id:u64; postgres expects BIGINT for both
+        // id and ratio, while the file uses INTEGER for both.
+        assert db_diff_with_files([i64_decl], db_migration_column_sets(root)?, [], db_load_migration_files(root)?, "postgres").changed == ["widgets.id", "widgets.ratio"]
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "db squash separates files with newlines and saves the ledger before deleting old files" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-dbcmd")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = dbt_make_project(t.path())?
+        // No trailing newlines: without WR-09 joining, the two
+        // statements would merge into one line.
+        dbt_write(root, "migrations/0001_one.sql", "CREATE TABLE one (id INTEGER PRIMARY KEY);")?
+        dbt_write(root, "migrations/0001_one.down.sql", "DROP TABLE IF EXISTS one;")?
+        dbt_write(root, "migrations/0002_two.sql", "CREATE TABLE two (id INTEGER PRIMARY KEY);")?
+        dbt_write(root, "migrations/0002_two.down.sql", "DROP TABLE IF EXISTS two;")?
+        let state = new_db_ledger_state()
+        let result = db_migrate(root, "sqlite", mut state)?
+        assert result.applied_now == ["0001", "0002"]
+        let persisted = db_load_ledger(root)?
+        let squashed = db_squash(root, [], "sqlite", true, mut persisted)?
+        assert squashed.ok
+        let up = dbt_read(root, "migrations/0001_baseline.sql")?
+        assert up.contains("CREATE TABLE one (id INTEGER PRIMARY KEY);\nCREATE TABLE two")
+        assert up.ends_with("\n")
+        let down = dbt_read(root, "migrations/0001_baseline.down.sql")?
+        assert down.contains("DROP TABLE IF EXISTS two;\nDROP TABLE IF EXISTS one;")
+        assert down.ends_with("\n")
+        // Ledger saved before old files were removed: it points at
+        // the existing baseline and its checksums match the files.
+        let ledger = db_load_ledger(root)?
+        assert ledger.applied.len() == 1
+        assert ledger.applied[0].file == "migrations/0001_baseline.sql"
+        assert ledger.applied[0].up_checksum == sha256_hex(up)
+        assert ledger.applied[0].down_checksum == sha256_hex(down)
+        assert !dbt_exists(root, "migrations/0001_one.sql")?
+        assert !dbt_exists(root, "migrations/0002_two.sql")?
+        assert !dbt_exists(root, "migrations/0001_one.down.sql")?
+        assert !dbt_exists(root, "migrations/0002_two.down.sql")?
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "db squash accepts the configured postgres dialect" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-dbcmd")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = dbt_make_project(t.path())?
+        let decl = dbt_user_decl()?
+        dbt_write(root, "app/models/user.blood", model_declaration_text(decl))?
+        dbt_write(root, "migrations/0001_create_users.sql", gen_migration_content_for(decl, "postgres"))?
+        dbt_write(root, "migrations/0001_create_users.down.sql", gen_down_migration_content_for(decl, "postgres"))?
+        let state = new_db_ledger_state()
+        let _ = db_migrate(root, "postgres", mut state)?
+        let persisted = db_load_ledger(root)?
+        let squashed = db_squash(root, db_load_models(root)?, "postgres", false, mut persisted)?
+        assert squashed.ok
+        assert squashed.baseline_file == "migrations/0001_baseline.sql"
+        assert dbt_exists(root, "migrations/0001_baseline.sql")?
         // temp dir cleaned by the deferred close above
     }
 }
