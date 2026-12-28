@@ -529,3 +529,194 @@ test "db load ledger fails on corrupt JSON and non-UTF-8, absent is empty" {
         // temp dir cleaned by the deferred close above
     }
 }
+
+priv fn dbt_manual_9_10_state() -> DbLedgerState {
+    DbLedgerState {
+        applied: [
+            AppliedMigration {
+                version: "9",
+                name: "nines",
+                file: "migrations/0009_nines.sql",
+                down_file: "migrations/0009_nines.down.sql",
+                up_checksum: "",
+                down_checksum: sha256_hex("DROP TABLE IF EXISTS nines;\n"),
+            },
+            AppliedMigration {
+                version: "10",
+                name: "tens",
+                file: "migrations/0010_tens.sql",
+                down_file: "migrations/0010_tens.down.sql",
+                up_checksum: "",
+                down_checksum: sha256_hex("DROP TABLE IF EXISTS tens;\n"),
+            },
+        ],
+        live_tables: [
+            LiveTable { table: "nines", columns: ["id"] },
+            LiveTable { table: "tens", columns: ["id"] },
+        ],
+    }
+}
+
+priv fn dbt_manual_1_2_3_state() -> DbLedgerState {
+    DbLedgerState {
+        applied: [
+            AppliedMigration {
+                version: "1",
+                name: "one",
+                file: "migrations/0001_one.sql",
+                down_file: "migrations/0001_one.down.sql",
+                up_checksum: "",
+                down_checksum: sha256_hex("DROP TABLE IF EXISTS one;\n"),
+            },
+            AppliedMigration {
+                version: "2",
+                name: "two",
+                file: "migrations/0002_two.sql",
+                down_file: "migrations/0002_two.down.sql",
+                up_checksum: "",
+                down_checksum: sha256_hex("DROP TABLE IF EXISTS two;\n"),
+            },
+            AppliedMigration {
+                version: "3",
+                name: "three",
+                file: "migrations/0003_three.sql",
+                down_file: "migrations/0003_three.down.sql",
+                up_checksum: "",
+                down_checksum: sha256_hex("DROP TABLE IF EXISTS three;\n"),
+            },
+        ],
+        live_tables: [
+            LiveTable { table: "one", columns: ["id"] },
+            LiveTable { table: "two", columns: ["id"] },
+            LiveTable { table: "three", columns: ["id"] },
+        ],
+    }
+}
+
+test "db rollback --to compares versions numerically, 9 vs 10" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-dbcmd")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = dbt_make_project(t.path())?
+        dbt_write(root, "migrations/0009_nines.down.sql", "DROP TABLE IF EXISTS nines;\n")?
+        dbt_write(root, "migrations/0010_tens.down.sql", "DROP TABLE IF EXISTS tens;\n")?
+        let state = dbt_manual_9_10_state()
+        let rolled = db_rollback(root, .Some("9"), mut state)?
+        assert rolled.rolled_back == ["10"]
+        assert state.applied.len() == 1
+        assert state.applied[0].version == "9"
+        assert state.live_tables.len() == 1
+        assert state.live_tables[0].table == "nines"
+        // temp dir cleaned by the deferred close above
+    }
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-dbcmd")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = dbt_make_project(t.path())?
+        dbt_write(root, "migrations/0009_nines.down.sql", "DROP TABLE IF EXISTS nines;\n")?
+        dbt_write(root, "migrations/0010_tens.down.sql", "DROP TABLE IF EXISTS tens;\n")?
+        let state = dbt_manual_9_10_state()
+        // "10" names an applied migration, but nothing is above it.
+        let rolled = db_rollback(root, .Some("10"), mut state)?
+        assert rolled.rolled_back.is_empty()
+        assert state.applied.len() == 2
+        // Unknown target => typed error, not a silent no-op.
+        let unknown = try { db_rollback(root, .Some("999"), mut state)?; "ok" } catch { CliError { code, .. } => code.clone(), _ => ? }
+        assert unknown == CODE_DB_UNKNOWN_TARGET
+        assert state.applied.len() == 2
+        // Non-numeric target => invalid_version.
+        let invalid = try { db_rollback(root, .Some("abc"), mut state)?; "ok" } catch { CliError { code, .. } => code.clone(), _ => ? }
+        assert invalid == CODE_DB_INVALID_VERSION
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "db rollback verifies all down files before mutating state" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-dbcmd")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = dbt_make_project(t.path())?
+        dbt_write(root, "migrations/0001_one.down.sql", "DROP TABLE IF EXISTS one;\n")?
+        dbt_write(root, "migrations/0002_two.down.sql", "DROP TABLE IF EXISTS two;\n")?
+        dbt_write(root, "migrations/0003_three.down.sql", "DROP TABLE IF EXISTS three;\n")?
+        let state = dbt_manual_1_2_3_state()
+        // Tamper the down file for version 2, the second target in
+        // reverse order: the original code would roll back 3 first.
+        dbt_write(root, "migrations/0002_two.down.sql", "DROP TABLE IF EXISTS two;\n-- hand edited\n")?
+        let failed = try { db_rollback(root, .Some("1"), mut state)?; "ok" } catch { CliError { code, .. } => code.clone(), _ => ? }
+        assert failed == CODE_DB_CHECKSUM_MISMATCH
+        assert state.applied.len() == 3
+        assert state.applied[2].version == "3"
+        assert state.live_tables.len() == 3
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "db migrate checksum failure mid-run leaves state unmutated" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-dbcmd")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = dbt_make_project(t.path())?
+        let post = ModelDecl {
+            name: "Post",
+            table: "posts",
+            fields: parse_fields("title:str")?,
+            file: "app/models/post.blood",
+            line: 1,
+        }
+        dbt_write(root, "migrations/0002_create_posts.sql", gen_migration_content_for(post, "sqlite"))?
+        dbt_write(root, "migrations/0002_create_posts.down.sql", gen_down_migration_content_for(post, "sqlite"))?
+        let state = new_db_ledger_state()
+        let first = db_migrate(root, "sqlite", mut state)?
+        assert first.applied_now == ["0002"]
+        // Add a pending 0001 file, then tamper the applied 0002 file.
+        // Verifying all first must refuse before applying 0001.
+        let decl = dbt_user_decl()?
+        dbt_write(root, "migrations/0001_create_users.sql", gen_migration_content_for(decl, "sqlite"))?
+        dbt_write(root, "migrations/0001_create_users.down.sql", gen_down_migration_content_for(decl, "sqlite"))?
+        dbt_write(root, "migrations/0002_create_posts.sql", "CREATE TABLE posts (id INTEGER PRIMARY KEY);\n")?
+        let failed = try { db_migrate(root, "sqlite", mut state)?; "ok" } catch { CliError { code, .. } => code.clone(), _ => ? }
+        assert failed == CODE_DB_CHECKSUM_MISMATCH
+        assert state.applied.len() == 1
+        assert state.applied[0].version == "0002"
+        assert state.live_tables.len() == 1
+        assert state.live_tables[0].table == "posts"
+        assert db_load_ledger(root)?.applied.len() == 1
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "db diff dedupes on qualified entries and reports changed type once" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-dbcmd")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let _root = dbt_make_project(t.path())?
+        let decl = dbt_user_decl()?
+        let sets: Vec<ColumnSet> = [ColumnSet { table: "users", columns: ["email", "name", "legacy"] }]
+        let report = db_diff([decl], sets, sets, "sqlite")
+        assert report.removed == ["users.legacy"]
+        assert report.destructive_changes == ["users.legacy"]
+        assert report.destructive
+        // temp dir cleaned by the deferred close above
+    }
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-dbcmd")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = dbt_make_project(t.path())?
+        dbt_write(root, "migrations/0001_create_widgets.sql", "CREATE TABLE widgets (id INTEGER PRIMARY KEY, ratio INTEGER NOT NULL);\n")?
+        let decl = ModelDecl {
+            name: "Widget",
+            table: "widgets",
+            fields: parse_fields("ratio:f64")?,
+            file: "app/models/widget.blood",
+            line: 1,
+        }
+        let files = db_load_migration_files(root)?
+        // Duplicate the same file: changed must still appear once.
+        let doubled: Vec<MigrationFileInfo> = [files[0].clone(), files[0].clone()]
+        let report = db_diff_with_files([decl], db_migration_column_sets(root)?, [], doubled, "sqlite")
+        assert report.changed == ["widgets.ratio"]
+        assert db_diff_report_text(report).contains("~ widgets.ratio")
+        // temp dir cleaned by the deferred close above
+    }
+}

@@ -25,6 +25,8 @@ pub const CODE_DB_DRIFT: str = "kardio::db::drift"
 pub const CODE_DB_DYNAMIC_SQL: str = "kardio::db::dynamic_sql"
 pub const CODE_DB_CORRUPT_FILE: str = "kardio::db::corrupt_file"
 pub const CODE_DB_CORRUPT_LEDGER: str = "kardio::db::corrupt_ledger"
+pub const CODE_DB_INVALID_VERSION: str = "kardio::db::invalid_version"
+pub const CODE_DB_UNKNOWN_TARGET: str = "kardio::db::unknown_target"
 
 /// A live-schema table: its name and column names, in declaration order.
 @derive(Show, Eq, std.Json)
@@ -143,6 +145,31 @@ pub struct DbSquashResult {
 
 priv fn db_error(kind: ErrorKind, code: str, message: str, hint: str) -> CliError {
     CliError { kind, code: code.clone(), message: message.clone(), hint: hint.clone() }
+}
+
+/// Parse a migration version numerically. Both zero-padded (`0001`)
+/// and unpadded (`1`, `9`, `10`) digit strings parse; non-numeric,
+/// empty or signed forms fail with `kardio::db::invalid_version`.
+/// Comparison is numeric, so `10` sorts after `9`.
+priv fn db_parse_version_u64(value: str) -> u64 fails { CliError } {
+    if value.is_empty() {
+        let m = "invalid migration version: "
+        m.push(value)
+        fail db_error(.Findings, CODE_DB_INVALID_VERSION.clone(), m, "Use a numeric migration version, for example 0001.")
+    }
+    let out: u64 = 0
+    let i: u64 = 0
+    while i < value.len() {
+        let ch = value.byte(i)
+        if ch < 48 || ch > 57 {
+            let m = "invalid migration version: "
+            m.push(value)
+            fail db_error(.Findings, CODE_DB_INVALID_VERSION.clone(), m, "Use a numeric migration version, for example 0001.")
+        }
+        out = out * 10 + (ch - 48u8).to_u64()
+        i += 1
+    }
+    out
 }
 
 priv fn db_contains(items: Vec<str>, value: str) -> bool {
@@ -635,7 +662,10 @@ priv fn db_remove_live_table(mut state: DbLedgerState, table: str) {
 pub fn db_migrate(root: str, dialect: str, mut state: DbLedgerState) -> DbMigrateResult needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
     let _ = dialect
     let files = db_load_migration_files(root)?
-    let applied_now: Vec<str> = []
+    // Verify-all-first (WR-06): check every already-applied file's
+    // checksum and collect every pending file's checksum and parse
+    // result before mutating `state`, so a failure leaves the
+    // caller's in-memory state unmutated.
     for f in files {
         if db_is_applied(state, f.version) {
             match db_applied_entry(state, f.version) {
@@ -649,30 +679,46 @@ pub fn db_migrate(root: str, dialect: str, mut state: DbLedgerState) -> DbMigrat
                 },
                 .None => {},
             }
+        }
+    }
+    let pending_plan: Vec<(MigrationFileInfo, Option<(str, Vec<str>)>)> = []
+    for f in files {
+        if db_is_applied(state, f.version) {
             continue
         }
-        let up_checksum = sha256_hex(f.up_content)
-        let down_checksum = if f.has_down { sha256_hex(f.down_content) } else { "" }
-        match db_parse_create_table(f.up_content) {
+        let parsed_cols: Option<(str, Vec<str>)> = match db_parse_create_table(f.up_content) {
             .Some(parsed) => {
                 let cols: Vec<str> = []
                 for c in parsed.1 {
                     cols.push(c.name.clone())
                 }
-                db_set_live_table(mut state, parsed.0, cols)
+                .Some((parsed.0.clone(), cols))
             },
+            .None => .None,
+        }
+        pending_plan.push((f.clone(), parsed_cols))
+    }
+    // All verification passed: apply the collected plan to a fresh
+    // state copy, then assign and persist once.
+    let new_state = state.clone()
+    let applied_now: Vec<str> = []
+    for planned in pending_plan {
+        let f = planned.0
+        match planned.1 {
+            .Some(pc) => db_set_live_table(mut new_state, pc.0, pc.1),
             .None => {},
         }
-        state.applied.push(AppliedMigration {
+        new_state.applied.push(AppliedMigration {
             version: f.version.clone(),
             name: f.name.clone(),
             file: f.file.clone(),
             down_file: if f.has_down { f.down_file.clone() } else { "" },
-            up_checksum,
-            down_checksum,
+            up_checksum: sha256_hex(f.up_content),
+            down_checksum: if f.has_down { sha256_hex(f.down_content) } else { "" },
         })
         applied_now.push(f.version.clone())
     }
+    state = new_state
     db_save_ledger(root, state)?
     DbMigrateResult { applied_now, pending: db_pending_versions(files, state) }
 }
@@ -683,26 +729,74 @@ pub fn db_migrate(root: str, dialect: str, mut state: DbLedgerState) -> DbMigrat
 /// against its ledger checksum. Missing or mismatched down files
 /// refuse before any rollback. Persists the ledger.
 pub fn db_rollback(root: str, to: Option<str>, mut state: DbLedgerState) -> DbRollbackResult needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
-    let has_to = to.is_some()
-    let to_value = match to {
+    // Numeric version comparison (WR-13): parse `--to` and every
+    // applied version as u64; reject non-numeric forms and fail on
+    // an unknown `--to` target instead of silently no-oping.
+    let to_text = match to {
         .Some(v) => v.clone(),
         .None => "",
     }
-    let targets: Vec<AppliedMigration> = []
-    let idx: u64 = state.applied.len()
-    while idx > 0 {
-        idx -= 1
-        let entry = state.applied.get_cloned(idx) ?? AppliedMigration { version: "", name: "", file: "", down_file: "", up_checksum: "", down_checksum: "" }
-        let include = if has_to { entry.version > to_value } else { targets.is_empty() }
-        if include {
-            targets.push(entry.clone())
-        }
+    let target_value: Option<u64> = match to {
+        .Some(v) => .Some(db_parse_version_u64(v)?),
+        .None => .None,
     }
-    if targets.is_empty() {
+    let parsed_versions: Vec<u64> = []
+    for entry in state.applied {
+        parsed_versions.push(db_parse_version_u64(entry.version)?)
+    }
+    let target_indices: Vec<u64> = []
+    match target_value {
+        .Some(tv) => {
+            let known = false
+            for pv in parsed_versions {
+                if pv == tv {
+                    known = true
+                }
+            }
+            if !known {
+                let m = "unknown rollback target: "
+                m.push(to_text)
+                fail db_error(.Findings, CODE_DB_UNKNOWN_TARGET.clone(), m, "The --to version must name an applied migration.")
+            }
+            // Roll back versions numerically above the target, in
+            // reverse applied order.
+            let idx: u64 = state.applied.len()
+            while idx > 0 {
+                idx -= 1
+                if (parsed_versions.get_cloned(idx) ?? 0) > tv {
+                    target_indices.push(idx)
+                }
+            }
+        },
+        .None => {
+            // Latest only: the entry with the greatest numeric
+            // version (last occurrence on a tie).
+            let max_value: u64 = 0
+            let best: u64 = 0
+            let found = false
+            let i: u64 = 0
+            while i < parsed_versions.len() {
+                let pv = parsed_versions.get_cloned(i) ?? 0
+                if !found || pv >= max_value {
+                    max_value = pv
+                    best = i
+                    found = true
+                }
+                i += 1
+            }
+            if found {
+                target_indices.push(best)
+            }
+        },
+    }
+    if target_indices.is_empty() {
         return DbRollbackResult { rolled_back: [] }
     }
-    let rolled_back: Vec<str> = []
-    for entry in targets {
+    // Verify-all-first (WR-06): load and checksum every down file
+    // and collect the dropped tables before mutating `state`.
+    let verified: Vec<(AppliedMigration, Option<str>)> = []
+    for ti in target_indices {
+        let entry = state.applied.get_cloned(ti) ?? AppliedMigration { version: "", name: "", file: "", down_file: "", up_checksum: "", down_checksum: "" }
         let down_file = if !entry.down_file.is_empty() {
             entry.down_file.clone()
         } else {
@@ -728,19 +822,35 @@ pub fn db_rollback(root: str, to: Option<str>, mut state: DbLedgerState) -> DbRo
             m.push(entry.version)
             fail db_error(.Findings, CODE_DB_CHECKSUM_MISMATCH.clone(), m, "Restore the .down.sql file or regenerate it from the model.")
         }
-        match db_parse_drop_table(down_content) {
-            .Some(table) => db_remove_live_table(mut state, table),
-            .None => {},
-        }
-        let kept: Vec<AppliedMigration> = []
-        for a in state.applied {
-            if a.version != entry.version {
-                kept.push(a.clone())
+        verified.push((entry.clone(), db_parse_drop_table(down_content)))
+    }
+    // All down files verified: build the new state and persist once.
+    let kept: Vec<AppliedMigration> = []
+    let ki: u64 = 0
+    while ki < state.applied.len() {
+        let a = state.applied.get_cloned(ki) ?? AppliedMigration { version: "", name: "", file: "", down_file: "", up_checksum: "", down_checksum: "" }
+        let rollback_this = false
+        for ti in target_indices {
+            if ti == ki {
+                rollback_this = true
             }
         }
-        state.applied = kept
-        rolled_back.push(entry.version.clone())
+        if !rollback_this {
+            kept.push(a)
+        }
+        ki += 1
     }
+    let new_state = state.clone()
+    new_state.applied = kept
+    let rolled_back: Vec<str> = []
+    for v in verified {
+        match v.1 {
+            .Some(table) => db_remove_live_table(mut new_state, table),
+            .None => {},
+        }
+        rolled_back.push(v.0.version.clone())
+    }
+    state = new_state
     db_save_ledger(root, state)?
     DbRollbackResult { rolled_back }
 }
@@ -818,12 +928,14 @@ pub fn db_validate(root: str, state: DbLedgerState) -> DbValidateResult needs { 
 }
 
 /// `db diff` from model declarations against migration and live
-/// column sets: added (in model, not in a present source), removed
-/// (in a present source, not in the model), destructive when any
-/// removal (column or table) would drop data. Column names only,
-/// never data values.
-pub fn db_diff(models: Vec<ModelDecl>, migration_sets: Vec<ColumnSet>, live_sets: Vec<ColumnSet>, dialect: str) -> DbDiffReport {
-    let _ = dialect
+/// column sets, plus typed changed entries merged from
+/// `db_diff_typed` over `files`: added (in model, not in a present
+/// source), removed (in a present source, not in the model),
+/// changed (type differs), destructive when any removal would drop
+/// data. Column names only, never data values. Dedupe is on the
+/// qualified `table.column` entry string, so a column present in
+/// both a migration and a live set is reported once.
+pub fn db_diff_with_files(models: Vec<ModelDecl>, migration_sets: Vec<ColumnSet>, live_sets: Vec<ColumnSet>, files: Vec<MigrationFileInfo>, dialect: str) -> DbDiffReport {
     let added: Vec<str> = []
     let removed: Vec<str> = []
     let destructive_changes: Vec<str> = []
@@ -849,19 +961,19 @@ pub fn db_diff(models: Vec<ModelDecl>, migration_sets: Vec<ColumnSet>, live_sets
                         present = true
                     }
                 }
-                if !present && !db_contains(added, col) {
-                    let entry = decl.table.clone()
-                    entry.push(".")
-                    entry.push(col)
+                let entry = decl.table.clone()
+                entry.push(".")
+                entry.push(col)
+                if !present && !db_contains(added, entry) {
                     added.push(entry)
                 }
             }
             for set in sources {
                 for col in set.columns.clone() {
-                    if !db_contains(expected, col) && !db_contains(removed, col) {
-                        let entry = decl.table.clone()
-                        entry.push(".")
-                        entry.push(col)
+                    let entry = decl.table.clone()
+                    entry.push(".")
+                    entry.push(col)
+                    if !db_contains(expected, col) && !db_contains(removed, entry) && !db_contains(destructive_changes, entry) {
                         removed.push(entry.clone())
                         destructive_changes.push(entry.clone())
                     }
@@ -885,13 +997,26 @@ pub fn db_diff(models: Vec<ModelDecl>, migration_sets: Vec<ColumnSet>, live_sets
             }
         }
     }
+    let changed: Vec<str> = []
+    for entry in db_diff_typed(models, files, dialect) {
+        if !db_contains(changed, entry) {
+            changed.push(entry.clone())
+        }
+    }
     DbDiffReport {
         added,
         removed,
-        changed: [],
+        changed,
         destructive: !destructive_changes.is_empty(),
         destructive_changes,
     }
+}
+
+/// `db diff` without migration files: typed changed entries are
+/// unavailable, so `changed` is empty (as before). Callers with
+/// loaded files should use `db_diff_with_files`.
+pub fn db_diff(models: Vec<ModelDecl>, migration_sets: Vec<ColumnSet>, live_sets: Vec<ColumnSet>, dialect: str) -> DbDiffReport {
+    db_diff_with_files(models, migration_sets, live_sets, [], dialect)
 }
 
 /// Unified-diff-style text for a `db diff` report.
@@ -980,7 +1105,7 @@ pub fn db_squash(root: str, models: Vec<ModelDecl>, force: bool, mut state: DbLe
         fail db_error(.Findings, CODE_DB_PENDING.clone(), "no applied migrations to squash", "Run kardio db migrate first.")
     }
     let union_sets = db_migration_column_sets(root)?
-    let report = db_diff(models, union_sets, db_live_column_sets(state), "sqlite")
+    let report = db_diff_with_files(models, union_sets, db_live_column_sets(state), files, "sqlite")
     let destructive = report.destructive
     if destructive && !force {
         let down_sql = ""
