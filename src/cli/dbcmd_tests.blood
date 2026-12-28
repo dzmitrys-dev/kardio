@@ -721,6 +721,46 @@ test "db diff dedupes on qualified entries and reports changed type once" {
     }
 }
 
+test "db status, validate and diff exit codes match the JSON ok/findings" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-dbcmd")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = dbt_make_project(t.path())?
+        dbt_write_user_migration(root)?
+        let state = new_db_ledger_state()
+        let _ = db_migrate(root, "sqlite", mut state)?
+        let loaded = db_load_ledger(root)?
+        // status: clean => ok:true + exit 0; drifted => ok:false + exit 1.
+        let clean = db_status(root, db_load_models(root)?, "sqlite", loaded)?
+        assert clean.ok
+        assert db_status_exit_code(clean) == 0
+        let drifted = loaded.clone()
+        drifted.live_tables[0].columns.push("legacy_flag")
+        let drifted_status = db_status(root, db_load_models(root)?, "sqlite", drifted)?
+        assert !drifted_status.ok
+        assert !drifted_status.drift.is_empty()
+        assert db_status_exit_code(drifted_status) == 1
+        // diff: no findings => exit 0; added/removed => exit 1.
+        // (checked before tampering the migration file below.)
+        let decl = dbt_user_decl()?
+        let empty_report = DbDiffReport { added: [], removed: [], changed: [], destructive: false, destructive_changes: [] }
+        assert db_diff_exit_code(empty_report) == 0
+        let added_report = DbDiffReport { added: ["users.nickname"], removed: [], changed: [], destructive: false, destructive_changes: [] }
+        assert db_diff_exit_code(added_report) == 1
+        let removed_report = db_diff([ModelDecl { name: decl.name.clone(), table: decl.table.clone(), fields: [decl.fields[0].clone()], file: decl.file.clone(), line: decl.line }], db_migration_column_sets(root)?, [], "sqlite")
+        assert db_diff_exit_code(removed_report) == 1
+        // validate: clean => exit 0; tampered file => exit 1.
+        let ok_validate = db_validate(root, db_load_ledger(root)?)?
+        assert ok_validate.ok
+        assert db_validate_exit_code(ok_validate) == 0
+        dbt_write(root, "migrations/0001_create_users.sql", "CREATE TABLE users (id INTEGER PRIMARY KEY);\n")?
+        let bad_validate = db_validate(root, db_load_ledger(root)?)?
+        assert !bad_validate.ok
+        assert db_validate_exit_code(bad_validate) == 1
+        // temp dir cleaned by the deferred close above
+    }
+}
+
 test "db pending sql migrations map fixture files and apply through sql.migrate" {
     let files: Vec<MigrationFileInfo> = [MigrationFileInfo {
         version: "0001",
