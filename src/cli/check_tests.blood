@@ -1855,6 +1855,31 @@ test "check drift produces no diagnostic for a matching model and migration" {
     }
 }
 
+test "check rejects dynamic SQL string building and sql.Db usage" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-check")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = ct_new_app(t.path(), .Fullstack)?
+        let cfg = load_config(root)?
+        // Single-line dynamic build.
+        ct_write(root, "app/actions/dynamic.blood", "namespace app.actions\n\npub fn dynamic(id: u64) -> str {\n    let q = \"SELECT * FROM users WHERE id = \"\n    q.push(id)\n    q\n}\n")?
+        let diags = own_checks(root, cfg)?
+        assert ct_count(diags, CODE_DB_DYNAMIC_SQL) == 1
+        let diag = ct_find(diags, CODE_DB_DYNAMIC_SQL)
+        assert diag.file == "app/actions/dynamic.blood"
+        assert diag.line == 4
+        // sql.* usage is also rejected.
+        ct_write(root, "app/actions/dynamic.blood", "namespace app.actions\n\npub fn dynamic() -> str {\n    sql.query(\"SELECT 1\")\n}\n")?
+        let diags2 = own_checks(root, cfg)?
+        assert ct_count(diags2, CODE_DB_DYNAMIC_SQL) == 1
+        // Typed Db operations and plain strings are fine.
+        ct_write(root, "app/actions/dynamic.blood", "namespace app.actions\n\npub fn dynamic() -> str {\n    \"SELECT a static label\"\n}\n")?
+        let diags3 = own_checks(root, cfg)?
+        assert ct_count(diags3, CODE_DB_DYNAMIC_SQL) == 0
+        // temp dir cleaned by the deferred close above
+    }
+}
+
 test "check drift diagnostic fits the check schema shape" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("kardio-check")?
