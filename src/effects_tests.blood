@@ -226,6 +226,47 @@ test "db duplicate unique email fails with the same code on memory and sqlite" {
     }
 }
 
+test "db memory duplicate insert and update to duplicate fail unique_violation and leave count unchanged" {
+    provide { Db.Memory } {
+        let first = Db.insert_user(NewUser { email: "ada@example.com", name: .Some("Ada") })?
+        let dup_insert = try {
+            Db.insert_user(NewUser { email: "ada@example.com", name: .Some("Other") })?
+            "ok"
+        } catch {
+            ValidationErrors { errors } => {
+                assert errors.len() == 1
+                assert errors[0].field == "email"
+                assert errors[0].code == "kardio::db::unique_violation"
+                "errors"
+            },
+            DbError { .. } => "db",
+        }
+        assert dup_insert == "errors"
+        assert Db.user_count() == 1
+        let second = Db.insert_user(NewUser { email: "bob@example.com", name: .Some("Bob") })?
+        let dup_update = try {
+            Db.update_user(first.id, NewUser { email: "bob@example.com", name: .Some("Ada") })?
+            "ok"
+        } catch {
+            ValidationErrors { errors } => {
+                assert errors.len() == 1
+                assert errors[0].field == "email"
+                assert errors[0].code == "kardio::db::unique_violation"
+                "errors"
+            },
+            DbError { .. } => "db",
+        }
+        assert dup_update == "errors"
+        assert Db.user_count() == 2
+        assert Db.get_user(first.id)?.email == "ada@example.com"
+        assert Db.get_user(second.id)?.email == "bob@example.com"
+        let own = Db.update_user(first.id, NewUser { email: "ada@example.com", name: .Some("Ada Lovelace") })?
+        assert own.email == "ada@example.com"
+        assert own.name == .Some("Ada Lovelace")
+        assert Db.user_count() == 2
+    }
+}
+
 test "db memory empty query_user_page returns an empty page" {
     provide { Db.Memory } {
         let page: Page<User> = DbPaged.query_user_page(QueryUser { email: .None, name: .None, order_by: "id" }, PageParams { limit: 2, offset: 0, cursor: .None, sort_key: "id", max_limit: 100, filter: "" })?

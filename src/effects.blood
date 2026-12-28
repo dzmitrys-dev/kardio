@@ -102,16 +102,22 @@ pub layer Db.Memory: Db, DbPaged {
 
     fn insert_user(body: NewUser) -> User fails { ValidationErrors, DbError } {
         validate_new_user(body)?
-        let taken: bool = state.with { mut s => email_taken(s.users, body.email, .None) }
-        if taken {
-            fail ValidationErrors { errors: [ValidationError { field: "email", code: "kardio::db::unique_violation", message: "must be unique" }] }
-        }
-        state.with { mut s =>
+        // Check and write in one lock acquisition: no separate
+        // read-then-write, so concurrent inserts cannot both pass
+        // the unique check.
+        let result: Result<User, ValidationErrors> = state.with { mut s =>
+            if email_taken(s.users, body.email, .None) {
+                return .Err(ValidationErrors { errors: [ValidationError { field: "email", code: "kardio::db::unique_violation", message: "must be unique" }] })
+            }
             let id = s.next_id
             s.next_id += 1
             let user = User { id, email: Email(body.email.clone()), name: body.name.clone() }
             s.users.push(user.clone())
-            user
+            .Ok(user)
+        }
+        match result {
+            .Ok(user) => user,
+            .Err(err) => fail err,
         }
     }
 
@@ -126,40 +132,39 @@ pub layer Db.Memory: Db, DbPaged {
 
     fn update_user(id: u64, body: NewUser) -> User fails { ValidationErrors, DbError } {
         validate_new_user(body)?
-        let taken: bool = state.with { mut s => email_taken(s.users, body.email, .Some(id)) }
-        if taken {
-            fail ValidationErrors { errors: [ValidationError { field: "email", code: "kardio::db::unique_violation", message: "must be unique" }] }
-        }
-        let updated = User { id, email: Email(body.email.clone()), name: body.name.clone() }
-        let index = state.with { mut s =>
+        // Unique check, index lookup and write in one lock
+        // acquisition: no stale-index second lock, so a concurrent
+        // delete cannot shift the row under the update.
+        let result: Result<Option<User>, ValidationErrors> = state.with { mut s =>
+            if email_taken(s.users, body.email, .Some(id)) {
+                return .Err(ValidationErrors { errors: [ValidationError { field: "email", code: "kardio::db::unique_violation", message: "must be unique" }] })
+            }
             for i in 0..s.users.len() {
                 if s.users[i].id == id {
-                    return Option.Some(i)
+                    let user = User { id, email: Email(body.email.clone()), name: body.name.clone() }
+                    s.users[i] = user.clone()
+                    return .Ok(.Some(user))
                 }
             }
-            Option.None
+            .Ok(.None)
         }
-        match index {
-            .Some(i) => {
-                state.with { mut s => s.users[i] = updated.clone() }
-                updated
-            },
+        let updated: Option<User> = match result {
+            .Ok(v) => v,
+            .Err(err) => fail err,
+        }
+        match updated {
+            .Some(user) => user,
             .None => fail DbError { message: "user $id not found", kind: "not_found" },
         }
     }
 
     fn delete_user(id: u64) -> () fails { DbError } {
-        let index = state.with { mut s =>
+        // Index lookup and removal in one lock acquisition: no
+        // stale-index second lock, so a concurrent insert/delete
+        // cannot shift the row under the removal.
+        let deleted: bool = state.with { mut s =>
             for i in 0..s.users.len() {
                 if s.users[i].id == id {
-                    return Option.Some(i)
-                }
-            }
-            Option.None
-        }
-        match index {
-            .Some(i) => {
-                state.with { mut s =>
                     let kept: Vec<User> = []
                     for j in 0..s.users.len() {
                         if j != i {
@@ -167,11 +172,15 @@ pub layer Db.Memory: Db, DbPaged {
                         }
                     }
                     s.users = kept
+                    return true
                 }
-                ()
-            },
-            .None => fail DbError { message: "user $id not found", kind: "not_found" },
+            }
+            false
         }
+        if !deleted {
+            fail DbError { message: "user $id not found", kind: "not_found" }
+        }
+        ()
     }
 
     fn query_user(q: QueryUser) -> Vec<User> {
