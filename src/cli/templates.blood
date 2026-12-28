@@ -1061,7 +1061,7 @@ priv fn startup_main() -> u8
     let signing_key_result: (Option<[u8; 32]>, Option<str>) = try {
         match std.sys.Env.var("KARDIO_SECRET_KEY") {
             .Some(secret) => (.Some(kardio.derive_signing_key(secret)?), Option.None),
-            .None => if eff.profile == "test" { (.None, Option.None) } else { (.None, .Some("KARDIO_SECRET_KEY is required for the $eff.profile profile")) },
+            .None => if eff.profile == "test" { (.None, Option.None) } else { (.None, .Some("KARDIO_SECRET_KEY is required for the ${eff.profile} profile")) },
         }
     } catch {
         kardio.PaginationKeyError { message } => (.None, .Some(message.clone())),
@@ -1080,33 +1080,50 @@ priv fn startup_main() -> u8
     let db_kind: kardio.DbLayerKind = kardio.select_db_layer(mut_db_config)
     match db_kind {
         .Sqlite => {
-            provide {
-                app.Routes,
-                kardio.Crypto.Live(crypto_boot.material),
-                kardio.Security.Custom(security_settings),
-                kardio.Telemetry.Pretty,
-                kardio.Health.Custom(kardio.HealthSettings { details_token: health_details_token }),
-                kardio.SessionStore.Memory,
-                kardio.Hub.Memory,
-                kardio.Db.Sqlite(mut_db_config.clone()),
-                kardio.Queue.Inline,
-            } {
-                kardio.Http.run(configured.settings)
+            // Db.Sqlite fails { PaginationKeyError } at construction
+            // (03-20 fail-closed signing key); handle it like the
+            // other startup failures above: exit 2, never trap.
+            try {
+                provide {
+                    app.Routes,
+                    kardio.Crypto.Live(crypto_boot.material),
+                    kardio.Security.Custom(security_settings),
+                    kardio.Telemetry.Pretty,
+                    kardio.Health.Custom(kardio.HealthSettings { details_token: health_details_token }),
+                    kardio.SessionStore.Memory,
+                    kardio.Hub.Memory,
+                    kardio.Db.Sqlite(mut_db_config.clone()),
+                    kardio.Queue.Inline,
+                } {
+                    kardio.Http.run(configured.settings)
+                }
+            } catch {
+                kardio.PaginationKeyError { message } => {
+                    std.sys.Stdio.eprintln(message)
+                    return 2u8
+                },
             }
         },
         .Postgres => {
-            provide {
-                app.Routes,
-                kardio.Crypto.Live(crypto_boot.material),
-                kardio.Security.Custom(security_settings),
-                kardio.Telemetry.Pretty,
-                kardio.Health.Custom(kardio.HealthSettings { details_token: health_details_token }),
-                kardio.SessionStore.Memory,
-                kardio.Hub.Memory,
-                kardio.Db.Postgres(mut_db_config.clone()),
-                kardio.Queue.Inline,
-            } {
-                kardio.Http.run(configured.settings)
+            try {
+                provide {
+                    app.Routes,
+                    kardio.Crypto.Live(crypto_boot.material),
+                    kardio.Security.Custom(security_settings),
+                    kardio.Telemetry.Pretty,
+                    kardio.Health.Custom(kardio.HealthSettings { details_token: health_details_token }),
+                    kardio.SessionStore.Memory,
+                    kardio.Hub.Memory,
+                    kardio.Db.Postgres(mut_db_config.clone()),
+                    kardio.Queue.Inline,
+                } {
+                    kardio.Http.run(configured.settings)
+                }
+            } catch {
+                kardio.PaginationKeyError { message } => {
+                    std.sys.Stdio.eprintln(message)
+                    return 2u8
+                },
             }
         },
         .Memory => {
