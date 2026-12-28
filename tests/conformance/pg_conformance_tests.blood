@@ -25,7 +25,7 @@ test "pg conformance live lane runs the documented subset against Db.Postgres" {
         .Some(pg_url) => {
             provide { Db.Postgres(DbConfig { url: .Some(pg_url.clone()) }) } {
                 // Clean up a previous run's row so the test is repeatable.
-                let prior: Vec<User> = Db.query_user(QueryUser { email: .Some("pg-live@example.com"), name: .None, order_by: "id" })
+                let prior: Vec<User> = Db.query_user(QueryUser { email: .Some("pg-live@example.com"), name: .None, order_by: "id" })?
                 for old_user in prior {
                     Db.delete_user(old_user.id)?
                 }
@@ -35,7 +35,7 @@ test "pg conformance live lane runs the documented subset against Db.Postgres" {
                 let updated = Db.update_user(user.id, NewUser { email: "pg-live2@example.com", name: .Some("Pg Live Two") })?
                 assert updated.email == "pg-live2@example.com"
                 assert Db.get_user(user.id)? == updated
-                let found: Vec<User> = Db.query_user(QueryUser { email: .Some("pg-live2@example.com"), name: .None, order_by: "id" })
+                let found: Vec<User> = Db.query_user(QueryUser { email: .Some("pg-live2@example.com"), name: .None, order_by: "id" })?
                 assert found.len() == 1
                 assert found[0] == updated
                 // Duplicate email fails unique_violation on the live lane.
@@ -54,7 +54,7 @@ test "pg conformance live lane runs the documented subset against Db.Postgres" {
                 Db.delete_user(user.id)?
                 let missing: Result<User, DbError> = try Db.get_user(user.id)
                 assert missing.is_err()
-                assert Db.query_user(QueryUser { email: .Some("pg-live2@example.com"), name: .None, order_by: "id" }).is_empty()
+                assert Db.query_user(QueryUser { email: .Some("pg-live2@example.com"), name: .None, order_by: "id" })? .is_empty()
             }
         },
     }
@@ -159,16 +159,16 @@ test "pg bridge lane deterministic CRUD and outbox parity" {
         assert Db.get_user(user.id)? == user
         let updated = Db.update_user(user.id, NewUser { email: "ada2@example.com", name: .Some("Ada Lovelace") })?
         assert updated.email == "ada2@example.com"
-        let found = Db.query_user(QueryUser { email: .Some("ada2@example.com"), name: .None, order_by: "id" })
+        let found = Db.query_user(QueryUser { email: .Some("ada2@example.com"), name: .None, order_by: "id" })?
         assert found.len() == 1
         Db.delete_user(user.id)?
-        assert Db.user_count() == 0
+        assert Db.user_count()? == 0
         DbBridge.begin_transaction()?
         Db.insert_user(NewUser { email: "ada@example.com", name: .Some("Ada") })?
         DbBridge.enqueue_outbox(OutboxRecord { id: 0, dedupe_key: "welcome-1", payload: "welcome", state: .Pending })?
         let delivered = DbBridge.commit_transaction()?
         assert delivered.len() == 1
-        assert Db.user_count() == 1
+        assert Db.user_count()? == 1
     }
 }
 
@@ -185,7 +185,7 @@ test "pg live Db layer lock_update_user uses FOR UPDATE and lock_ms" {
             .None => {},
             .Some(pg_url) => {
                 provide { Db.Postgres(DbConfig { url: .Some(pg_url.clone()), lock_ms: 500 }) } {
-                    for old_user in Db.query_user(QueryUser { email: .Some("pg-lock@example.com"), name: .None, order_by: "id" }) {
+                    for old_user in Db.query_user(QueryUser { email: .Some("pg-lock@example.com"), name: .None, order_by: "id" })? {
                         Db.delete_user(old_user.id)?
                     }
                     let user = Db.insert_user(NewUser { email: "pg-lock@example.com", name: .Some("Pg Lock") })?
@@ -209,7 +209,7 @@ test "pg live Db layer lock_update blocks on held FOR UPDATE then succeeds after
             .Some(pg_url) => {
                 // Insert the row through the Db layer first.
                 let user: User = provide { Db.Postgres(DbConfig { url: .Some(pg_url.clone()) }) } {
-                    for old_user in Db.query_user(QueryUser { email: .Some("pg-lock-held@example.com"), name: .None, order_by: "id" }) {
+                    for old_user in Db.query_user(QueryUser { email: .Some("pg-lock-held@example.com"), name: .None, order_by: "id" })? {
                         Db.delete_user(old_user.id)?
                     }
                     Db.insert_user(NewUser { email: "pg-lock-held@example.com", name: .Some("Pg Lock Held") })?
@@ -246,6 +246,20 @@ test "pg live Db layer lock_update blocks on held FOR UPDATE then succeeds after
                     Db.delete_user(user.id)?
                 }
             },
+        }
+    }
+}
+
+test "pg live query_user propagates sql.Error as DbError on bad url (WR-01)" {
+    provide { std.sys.Host } {
+        provide { Db.Postgres(DbConfig { url: .Some("postgres://invalid-host-kardio:5432/nope") }) } {
+            let q_err: str = try {
+                let _found: Vec<User> = Db.query_user(QueryUser { email: .None, name: .None, order_by: "id" })?
+                "ok"
+            } catch {
+                DbError { .. } => "db",
+            }
+            assert q_err == "db"
         }
     }
 }

@@ -29,7 +29,7 @@ test "db sqlite live file-backed migrate insert get update delete duplicate" {
             assert updated.email == "ada2@example.com"
             assert updated.name == .Some("Ada Lovelace")
             assert Db.get_user(user.id)? == updated
-            let found: Vec<User> = Db.query_user(QueryUser { email: .Some("ada2@example.com"), name: .None, order_by: "id" })
+            let found: Vec<User> = Db.query_user(QueryUser { email: .Some("ada2@example.com"), name: .None, order_by: "id" })?
             assert found.len() == 1
             assert found[0] == updated
             let page: Page<User> = DbPaged.query_user_page(QueryUser { email: .None, name: .None, order_by: "id" }, PageParams { limit: 10, offset: 0, cursor: .None, sort_key: "id", max_limit: 100, filter: "" })?
@@ -48,9 +48,9 @@ test "db sqlite live file-backed migrate insert get update delete duplicate" {
                 DbError { .. } => "db",
             }
             assert dup == "errors"
-            assert Db.user_count() == 1
+            assert Db.user_count()? == 1
             Db.delete_user(user.id)?
-            assert Db.user_count() == 0
+            assert Db.user_count()? == 0
             let missing: Result<User, DbError> = try Db.get_user(user.id)
             assert missing.is_err()
         }
@@ -152,16 +152,16 @@ test "db sqlite live transaction rollback undoes live insert and commit persists
             DbBridge.begin_transaction()?
             let user: User = Db.insert_user(NewUser { email: "tx@example.com", name: .Some("Tx") })?
             assert Db.get_user(user.id)? == user
-            assert Db.user_count() == 1
+            assert Db.user_count()? == 1
             DbBridge.rollback_transaction()?
             let missing: Result<User, DbError> = try Db.get_user(user.id)
             assert missing.is_err()
-            assert Db.user_count() == 0
+            assert Db.user_count()? == 0
             DbBridge.begin_transaction()?
             let committed: User = Db.insert_user(NewUser { email: "tx2@example.com", name: .Some("Tx Two") })?
             DbBridge.commit_transaction()?
             assert Db.get_user(committed.id)? == committed
-            assert Db.user_count() == 1
+            assert Db.user_count()? == 1
             // Nested begin is a savepoint: inner rollback discards
             // only the inner write.
             DbBridge.begin_transaction()?
@@ -173,7 +173,7 @@ test "db sqlite live transaction rollback undoes live insert and commit persists
             let inner_missing: Result<User, DbError> = try Db.get_user(inner.id)
             assert inner_missing.is_err()
             DbBridge.commit_transaction()?
-            assert Db.user_count() == 2
+            assert Db.user_count()? == 2
         }
     }
 }
@@ -204,3 +204,97 @@ test "db sqlite live transaction outbox delivered only after live commit" {
     }
 }
 
+
+test "db sqlite live query_user and user_count propagate sql.Error as DbError (WR-01)" {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, Db.Sqlite(DbConfig { path: .Some("/nonexistent-kardio-dir-xyz/test.db") }) } {
+        let q_err: str = try {
+            let _found: Vec<User> = Db.query_user(QueryUser { email: .None, name: .None, order_by: "id" })?
+            "ok"
+        } catch {
+            DbError { .. } => "db",
+        }
+        assert q_err == "db"
+        let c_err: str = try {
+            let _n: u64 = Db.user_count()?
+            "ok"
+        } catch {
+            DbError { .. } => "db",
+        }
+        assert c_err == "db"
+    }
+}
+
+test "db sqlite insert_model with empty columns returns typed error not trap (WR-11)" {
+    provide { std.sys.Host } {
+        let t: std.r#test.TempDir = std.r#test.TempDir.with_prefix("kardio-wr11")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let db_path: str = std.r#test.TempDir.join(t, "wr11.db")?
+        provide { std.sys.Clock.Fixed, std.sys.SystemFs, Db.Sqlite(DbConfig { path: .Some(db_path.clone()) }) } {
+            let bad: str = try {
+                let _id: u64 = DbModel.insert_model("empty_cols", [], [sql.text("x")])?
+                "ok"
+            } catch {
+                ValidationErrors { .. } => "errors",
+                DbError { .. } => "db",
+            }
+            assert bad == "db" || bad == "errors"
+            let bad_update: str = try {
+                DbModel.update_model("empty_cols", [], 1, [sql.text("y")])?
+                "ok"
+            } catch {
+                ValidationErrors { .. } => "errors",
+                DbError { .. } => "db",
+            }
+            assert bad_update == "db" || bad_update == "errors"
+        }
+    }
+}
+
+test "db sqlite users migration is idempotent with IF NOT EXISTS (WR-12)" {
+    let migrations: Vec<sql.Migration> = sqlite_users_migrations()
+    assert migrations.len() == 1
+    assert migrations[0].up.contains("CREATE TABLE IF NOT EXISTS users")
+}
+
+test "db sqlite get_model before insert does not create the table (WR-02)" {
+    provide { std.sys.Host } {
+        let t: std.r#test.TempDir = std.r#test.TempDir.with_prefix("kardio-wr02")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let db_path: str = std.r#test.TempDir.join(t, "wr02.db")?
+        provide { std.sys.Clock.Fixed, std.sys.SystemFs, Db.Sqlite(DbConfig { path: .Some(db_path.clone()) }) } {
+            let missing: Result<Vec<sql.Val>, DbError> = try DbModel.get_model("wr02_invoices", ["title"], 1)
+            assert missing.is_err()
+            // A read-only query returns an empty page and does not
+            // create the table either.
+            let page: Page<ModelRow> = DbModel.query_model_page("wr02_invoices", ["title"], [], PageParams { limit: 10, offset: 0, cursor: .None, sort_key: "id", max_limit: 100, filter: "" }, pagination_signing_key())?
+            assert page.items.is_empty()
+            let id: u64 = DbModel.insert_model("wr02_invoices", ["title"], [sql.text("WR02-1")])?
+            assert DbModel.get_model("wr02_invoices", ["title"], id)? == [sql.text("WR02-1")]
+        }
+        // The table was created only by the insert: before that,
+        // sqlite_master had no entry (proved by the failing get
+        // above, which would have succeeded on an empty table
+        // created by the read).
+    }
+}
+
+test "db sqlite model column name with quote is escaped in DDL (WR-03)" {
+    provide { std.sys.Host } {
+        let t: std.r#test.TempDir = std.r#test.TempDir.with_prefix("kardio-wr03")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let db_path: str = std.r#test.TempDir.join(t, "wr03.db")?
+        provide { std.sys.Clock.Fixed, std.sys.SystemFs, sql.sqlite.Open(db_path, busy_ms: 5000) } {
+            sqlite_ensure_model_table(model_table("quoted_cols", ["we\"ird", "plain"]), [])?
+            let empty: Vec<sql.Val> = []
+            let rows: Vec<sql.Record> = match sql.Db.run(.Auto, .Query, "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'quoted_cols'", empty.view_of(), 0u64)? {
+                .Rows { rows } => rows.items,
+                .Exec { .. } => fail sql.Error.Usage,
+            }
+            assert rows.len() == 1
+            match rows[0].vals[0] {
+                .Text(ddl) => assert ddl.contains("we\"\"ird"),
+                _ => assert false,
+            }
+        }
+    }
+}

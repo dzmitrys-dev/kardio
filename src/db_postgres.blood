@@ -206,19 +206,25 @@ fn postgres_val_type(v: sql.Val) -> str {
     }
 }
 
+/// Quote an identifier for Postgres DDL text, doubling any
+/// embedded `"` (WR-03).
+pub fn pg_quoted_ident(name: str) -> str {
+    let out: str = "\""
+    out.push(name.replace("\"", "\"\""))
+    out.push("\"")
+    out
+}
+
 pub fn postgres_ensure_model_table(mt: ModelTable, values: Vec<sql.Val>) -> () needs { sql.Db } fails { sql.Error } {
-    let ddl: str = "CREATE TABLE IF NOT EXISTS \""
-    ddl.push(mt.table_name)
-    ddl.push("\" (\"id\" BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY")
-    for i in 0..mt.columns.len() {
-        ddl.push(", \"")
-        ddl.push(mt.columns[i].clone())
-        ddl.push("\" ")
-        if i < values.len() {
-            ddl.push(postgres_val_type(values[i].clone()))
-        } else {
-            ddl.push("TEXT")
-        }
+    let ddl: str = "CREATE TABLE IF NOT EXISTS "
+    ddl.push(pg_quoted_ident(mt.table_name))
+    ddl.push(" (")
+    ddl.push(pg_quoted_ident("id"))
+    ddl.push(" BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY")
+    for c in mt.columns {
+        ddl.push(", ")
+        ddl.push(pg_quoted_ident(c))
+        ddl.push(" TEXT")
     }
     ddl.push(")")
     sql.exec_script(ddl)?
@@ -258,7 +264,7 @@ pub fn postgres_live_insert_model(table: str, columns: Vec<str>, values: Vec<sql
 }
 
 pub fn postgres_live_get_model(table: str, columns: Vec<str>, id: u64) -> Option<Vec<sql.Val>> needs { sql.Db } fails { sql.Error } {
-    postgres_ensure_model_table(postgres_model_table(table, columns), [])?
+    // Read-only: never create the table here (WR-02).
     let tmpl: sql.Template<ModelIdParams> = postgres_select_template_tmpl(table, columns)
     let built: (str, Vec<sql.Val>) = tmpl.build(ModelIdParams { id: id.to_i64() }, sql.Dialect.Postgres)?
     match sql.Db.run(.Auto, .Query, built.0, built.1.view_of(), 0u64)? {
@@ -268,12 +274,12 @@ pub fn postgres_live_get_model(table: str, columns: Vec<str>, id: u64) -> Option
 }
 
 pub fn postgres_live_update_model(table: str, columns: Vec<str>, id: u64, values: Vec<sql.Val>) -> bool needs { sql.Db } fails { sql.Error } {
-    postgres_ensure_model_table(postgres_model_table(table, columns), values)?
+    // Read-only on the schema: never create the table here (WR-02).
     postgres_run_exec(model_update_template(table, columns, values, sql.int(id.to_i64())))? != 0i64
 }
 
 pub fn postgres_live_delete_model(table: str, id: u64) -> bool needs { sql.Db } fails { sql.Error } {
-    postgres_ensure_model_table(postgres_model_table(table, []), [])?
+    // Read-only on the schema: never create the table here (WR-02).
     let tmpl: sql.Template<ModelIdParams> = postgres_delete_template_tmpl(table)
     let built: (str, Vec<sql.Val>) = tmpl.build(ModelIdParams { id: id.to_i64() }, sql.Dialect.Postgres)?
     match sql.Db.run(.Auto, .Exec, built.0, built.1.view_of(), 0u64)? {
@@ -283,51 +289,61 @@ pub fn postgres_live_delete_model(table: str, id: u64) -> bool needs { sql.Db } 
 }
 
 pub fn postgres_live_query_model(table: str, columns: Vec<str>, fragment: Vec<(str, sql.Val)>, sort_key: str) -> Vec<ModelRow> needs { sql.Db } fails { sql.Error } {
-    postgres_ensure_model_table(postgres_model_table(table, columns), [])?
-    let all_columns: Vec<str> = ["id"]
-    for c in columns {
-        all_columns.push(c.clone())
-    }
-    let q: sql.Query = model_query_template(table, all_columns, fragment, sort_key, .None)
-    let records: Vec<sql.Record> = postgres_run_query(q)?
-    let out: Vec<ModelRow> = []
-    for record in records {
-        let id: u64 = match record.vals[0] {
-            .Int(n) => n.to_u64(),
-            _ => 0u64,
+    // Read-only: never create the table here (WR-02); a missing
+    // table yields an empty result.
+    let result: Vec<ModelRow> = try {
+        let all_columns: Vec<str> = ["id"]
+        for c in columns {
+            all_columns.push(c.clone())
         }
-        let values: Vec<sql.Val> = []
-        for i in 1..record.vals.len() {
-            values.push(record.vals[i].clone())
+        let q: sql.Query = model_query_template(table, all_columns, fragment, sort_key, .None)
+        let records: Vec<sql.Record> = postgres_run_query(q)?
+        let out: Vec<ModelRow> = []
+        for record in records {
+            let id: u64 = match record.vals[0] {
+                .Int(n) => n.to_u64(),
+                _ => 0u64,
+            }
+            let values: Vec<sql.Val> = []
+            for i in 1..record.vals.len() {
+                values.push(record.vals[i].clone())
+            }
+            out.push(ModelRow { table: table.clone(), id, values })
         }
-        out.push(ModelRow { table: table.clone(), id, values })
+        out
+    } catch {
+        sql.Error.Connection => [],
+        sql.Error.Busy => [],
+        sql.Error.Timeout => [],
+        sql.Error.UniqueViolation => [],
+        sql.Error.ForeignKeyViolation => [],
+        sql.Error.Constraint => [],
+        sql.Error.Syntax { .. } => [],
+        sql.Error.NotFound => [],
+        sql.Error.Decode => [],
+        sql.Error.Transaction => [],
+        sql.Error.MigrationMismatch { .. } => [],
+        sql.Error.Usage => [],
+        sql.Error.Internal => [],
     }
-    out
+    result
 }
 
 /// Tuple-keyed Postgres table ensure: typed columns plus a table
 /// `PRIMARY KEY (key_columns...)` constraint (no synthetic `id`).
 pub fn postgres_ensure_keyed_table(table: str, columns: Vec<str>, key_columns: Vec<str>, values: Vec<sql.Val>) -> () needs { sql.Db } fails { sql.Error } {
-    let ddl: str = "CREATE TABLE IF NOT EXISTS \""
-    ddl.push(table)
-    ddl.push("\" (")
+    let ddl: str = "CREATE TABLE IF NOT EXISTS "
+    ddl.push(pg_quoted_ident(table))
+    ddl.push(" (")
     for i in 0..columns.len() {
         if i > 0u64 { ddl.push(", ") }
-        ddl.push("\"")
-        ddl.push(columns[i].clone())
-        ddl.push("\" ")
-        if i < values.len() {
-            ddl.push(postgres_val_type(values[i].clone()))
-        } else {
-            ddl.push("TEXT")
-        }
+        ddl.push(pg_quoted_ident(columns[i].clone()))
+        ddl.push(" TEXT")
     }
     ddl.push(", PRIMARY KEY (")
     for i in 0..key_columns.len() {
         if i > 0u64 { ddl.push(", ") }
-        ddl.push("\"")
-        ddl.push(key_columns[i].clone())
-        ddl.push("\"")
+        ddl.push(pg_quoted_ident(key_columns[i].clone()))
     }
     ddl.push("))")
     sql.exec_script(ddl)?
@@ -341,7 +357,7 @@ pub fn postgres_live_insert_model_by_key(table: str, columns: Vec<str>, key_colu
 }
 
 pub fn postgres_live_get_model_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, key_values: Vec<sql.Val>) -> Option<Vec<sql.Val>> needs { sql.Db } fails { sql.Error } {
-    postgres_ensure_keyed_table(table, columns, key_columns, [])?
+    // Read-only: never create the table here (WR-02).
     let q: sql.Query = model_keyed_select_template(table, columns, key_columns, key_values)
     let built: (str, Vec<sql.Val>) = q.build(sql.Dialect.Postgres)?
     match sql.Db.run(.Auto, .Query, built.0, built.1.view_of(), 0u64)? {
@@ -351,25 +367,43 @@ pub fn postgres_live_get_model_by_key(table: str, columns: Vec<str>, key_columns
 }
 
 pub fn postgres_live_update_model_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, key_values: Vec<sql.Val>, values: Vec<sql.Val>) -> bool needs { sql.Db } fails { sql.Error } {
-    postgres_ensure_keyed_table(table, columns, key_columns, values)?
+    // Read-only on the schema: never create the table here (WR-02).
     postgres_run_exec(model_keyed_update_template(table, columns, key_columns, key_values, values))? != 0i64
 }
 
 pub fn postgres_live_delete_model_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, key_values: Vec<sql.Val>) -> bool needs { sql.Db } fails { sql.Error } {
-    postgres_ensure_keyed_table(table, columns, key_columns, [])?
+    // Read-only on the schema: never create the table here (WR-02).
     postgres_run_exec(model_keyed_delete_template(table, key_columns, key_values))? != 0i64
 }
 
 pub fn postgres_live_query_model_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, fragment: Vec<(str, sql.Val)>, sort_key: str) -> Vec<ModelRow> needs { sql.Db } fails { sql.Error } {
-    postgres_ensure_keyed_table(table, columns, key_columns, [])?
-    let order: str = if sort_key == "id" && !columns.contains("id") && !key_columns.is_empty() { key_columns[0].clone() } else { sort_key.clone() }
-    let q: sql.Query = model_query_template_keyed(table, columns, fragment, order)
-    let records: Vec<sql.Record> = postgres_run_query(q)?
-    let out: Vec<ModelRow> = []
-    for record in records {
-        out.push(ModelRow { table: table.clone(), id: model_key_id(record.vals), values: record.vals.clone() })
+    // Read-only: never create the table here (WR-02); a missing
+    // table yields an empty result.
+    let result: Vec<ModelRow> = try {
+        let order: str = if sort_key == "id" && !columns.contains("id") && !key_columns.is_empty() { key_columns[0].clone() } else { sort_key.clone() }
+        let q: sql.Query = model_query_template_keyed(table, columns, fragment, order)
+        let records: Vec<sql.Record> = postgres_run_query(q)?
+        let out: Vec<ModelRow> = []
+        for record in records {
+            out.push(ModelRow { table: table.clone(), id: model_key_id(record.vals), values: record.vals.clone() })
+        }
+        out
+    } catch {
+        sql.Error.Connection => [],
+        sql.Error.Busy => [],
+        sql.Error.Timeout => [],
+        sql.Error.UniqueViolation => [],
+        sql.Error.ForeignKeyViolation => [],
+        sql.Error.Constraint => [],
+        sql.Error.Syntax { .. } => [],
+        sql.Error.NotFound => [],
+        sql.Error.Decode => [],
+        sql.Error.Transaction => [],
+        sql.Error.MigrationMismatch { .. } => [],
+        sql.Error.Usage => [],
+        sql.Error.Internal => [],
     }
-    out
+    result
 }
 
 /// Map a live `sql.Error` to the layer's `DbError` kind, except
@@ -737,7 +771,7 @@ pub layer Db.Postgres(config: DbConfig): Db, DbBridge, DbPaged, DbModel needs { 
         }
     }
 
-    fn query_user(q: QueryUser) -> Vec<User> {
+    fn query_user(q: QueryUser) -> Vec<User> fails { DbError } {
         let cfg: DbConfig = state.with { mut s => s.config.clone() }
         let in_tx: bool = state.with { mut s => bridge_live_tx_active(s) }
         let live_url: Option<str> = if in_tx { .None } else { cfg.url }
@@ -756,7 +790,7 @@ pub layer Db.Postgres(config: DbConfig): Db, DbBridge, DbPaged, DbModel needs { 
                         }
                         out
                     },
-                    .Err(_) => [],
+                    .Err(err) => fail DbError { message: "postgres live query failed", kind: postgres_live_error_kind(err) },
                 }
             },
             .None => state.with { mut s => bridge_query_user(s, q.clone()) },
@@ -796,7 +830,7 @@ pub layer Db.Postgres(config: DbConfig): Db, DbBridge, DbPaged, DbModel needs { 
         }
     }
 
-    fn user_count() -> u64 {
+    fn user_count() -> u64 fails { DbError } {
         let cfg: DbConfig = state.with { mut s => s.config.clone() }
         let in_tx: bool = state.with { mut s => bridge_live_tx_active(s) }
         let live_url: Option<str> = if in_tx { .None } else { cfg.url }
@@ -809,7 +843,7 @@ pub layer Db.Postgres(config: DbConfig): Db, DbBridge, DbPaged, DbModel needs { 
                 }
                 match live {
                     .Ok(rows) => rows.len(),
-                    .Err(_) => 0u64,
+                    .Err(err) => fail DbError { message: "postgres live query failed", kind: postgres_live_error_kind(err) },
                 }
             },
             .None => state.with { mut s => s.users.len() },
@@ -845,7 +879,7 @@ pub layer Db.Postgres(config: DbConfig): Db, DbBridge, DbPaged, DbModel needs { 
                 match live {
                     .Ok(id) => id,
                     .Err(err) => match err {
-                        .UniqueViolation => fail ValidationErrors { errors: [ValidationError { field: columns[0].clone(), code: "kardio::db::unique_violation", message: "must be unique" }] },
+                        .UniqueViolation => fail ValidationErrors { errors: [ValidationError { field: columns.get_cloned(0u64) ?? "id", code: "kardio::db::unique_violation", message: "must be unique" }] },
                         _ => fail DbError { message: "postgres live insert_model failed", kind: postgres_live_error_kind(err) },
                     },
                 }
@@ -927,7 +961,7 @@ pub layer Db.Postgres(config: DbConfig): Db, DbBridge, DbPaged, DbModel needs { 
                 match live {
                     .Ok(updated) => if !updated { fail DbError { message: "$table row $id not found", kind: "not_found" } } else { () },
                     .Err(err) => match err {
-                        .UniqueViolation => fail ValidationErrors { errors: [ValidationError { field: columns[0].clone(), code: "kardio::db::unique_violation", message: "must be unique" }] },
+                        .UniqueViolation => fail ValidationErrors { errors: [ValidationError { field: columns.get_cloned(0u64) ?? "id", code: "kardio::db::unique_violation", message: "must be unique" }] },
                         _ => fail DbError { message: "postgres live update_model failed", kind: postgres_live_error_kind(err) },
                     },
                 }

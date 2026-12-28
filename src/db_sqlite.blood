@@ -94,7 +94,7 @@ pub struct UserRow {
 /// with a unique `email`, applied through `sql.migrate` on every
 /// live open (idempotent: already-applied versions are skipped).
 pub fn sqlite_users_migrations() -> Vec<sql.Migration> {
-    [sql.Migration { version: 1i64, name: "create_users", up: "CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT NOT NULL UNIQUE, name TEXT)" }]
+    [sql.Migration { version: 1i64, name: "create_users", up: "CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, email TEXT NOT NULL UNIQUE, name TEXT)" }]
 }
 
 /// Convert a decoded `UserRow` back to the typed `User` model.
@@ -377,23 +377,31 @@ fn sqlite_val_type(v: sql.Val) -> str {
     }
 }
 
+/// Quote an identifier for DDL text, doubling any embedded `"`
+/// (WR-03): `we"ird` becomes `"we""ird"`.
+pub fn quoted_ident(name: str) -> str {
+    let out: str = "\""
+    out.push(name.replace("\"", "\"\""))
+    out.push("\"")
+    out
+}
+
 /// Ensure the model table exists (idempotent `CREATE TABLE IF NOT
-/// EXISTS`) with one typed column per entry in `columns`, using
-/// the `sql.Val` kinds of `values` when given, else `TEXT`. The
-/// `id` column is `INTEGER PRIMARY KEY`.
+/// EXISTS`) with one `TEXT` column per entry in `columns`, derived
+/// from the declaration only — never from the first row's values
+/// (WR-02). Identifiers go through `push_ident`, so a column name
+/// containing a `"` is doubled and escaped (WR-03). The `id`
+/// column is `INTEGER PRIMARY KEY`.
 pub fn sqlite_ensure_model_table(mt: ModelTable, values: Vec<sql.Val>) -> () needs { sql.Db } fails { sql.Error } {
-    let ddl: str = "CREATE TABLE IF NOT EXISTS \""
-    ddl.push(mt.table_name)
-    ddl.push("\" (\"id\" INTEGER PRIMARY KEY")
-    for i in 0..mt.columns.len() {
-        ddl.push(", \"")
-        ddl.push(mt.columns[i].clone())
-        ddl.push("\" ")
-        if i < values.len() {
-            ddl.push(sqlite_val_type(values[i].clone()))
-        } else {
-            ddl.push("TEXT")
-        }
+    let ddl: str = "CREATE TABLE IF NOT EXISTS "
+    ddl.push(quoted_ident(mt.table_name))
+    ddl.push(" (")
+    ddl.push(quoted_ident("id"))
+    ddl.push(" INTEGER PRIMARY KEY")
+    for c in mt.columns {
+        ddl.push(", ")
+        ddl.push(quoted_ident(c))
+        ddl.push(" TEXT")
     }
     ddl.push(")")
     sql.exec_script(ddl)?
@@ -435,7 +443,8 @@ pub fn sqlite_live_insert_model(table: str, columns: Vec<str>, values: Vec<sql.V
 }
 
 pub fn sqlite_live_get_model(table: str, columns: Vec<str>, id: u64) -> Option<Vec<sql.Val>> needs { sql.Db } fails { sql.Error } {
-    sqlite_ensure_model_table(model_table(table, columns), [])?
+    // Read-only: never create the table here (WR-02). A missing
+    // table fails with sql.Error, mapped by the layer to DbError.
     let tmpl: sql.Template<ModelIdParams> = model_select_template_tmpl(table, columns)
     let built: (str, Vec<sql.Val>) = tmpl.build(ModelIdParams { id: id.to_i64() }, sql.Dialect.Sqlite)?
     match sql.Db.run(.Auto, .Query, built.0, built.1.view_of(), 0u64)? {
@@ -460,52 +469,62 @@ pub fn sqlite_live_delete_model(table: str, id: u64) -> bool needs { sql.Db } fa
 }
 
 pub fn sqlite_live_query_model(table: str, columns: Vec<str>, fragment: Vec<(str, sql.Val)>, sort_key: str) -> Vec<ModelRow> needs { sql.Db } fails { sql.Error } {
-    sqlite_ensure_model_table(model_table(table, columns), [])?
-    let all_columns: Vec<str> = ["id"]
-    for c in columns {
-        all_columns.push(c.clone())
-    }
-    let q: sql.Query = model_query_template(table, all_columns, fragment, sort_key, .None)
-    let records: Vec<sql.Record> = sqlite_run_query(q)?
-    let out: Vec<ModelRow> = []
-    for record in records {
-        let id: u64 = match record.vals[0] {
-            .Int(n) => n.to_u64(),
-            _ => 0u64,
+    // Read-only: never create the table here (WR-02). A missing
+    // table yields an empty result rather than a new table.
+    let result: Vec<ModelRow> = try {
+        let all_columns: Vec<str> = ["id"]
+        for c in columns {
+            all_columns.push(c.clone())
         }
-        let values: Vec<sql.Val> = []
-        for i in 1..record.vals.len() {
-            values.push(record.vals[i].clone())
+        let q: sql.Query = model_query_template(table, all_columns, fragment, sort_key, .None)
+        let records: Vec<sql.Record> = sqlite_run_query(q)?
+        let out: Vec<ModelRow> = []
+        for record in records {
+            let id: u64 = match record.vals[0] {
+                .Int(n) => n.to_u64(),
+                _ => 0u64,
+            }
+            let values: Vec<sql.Val> = []
+            for i in 1..record.vals.len() {
+                values.push(record.vals[i].clone())
+            }
+            out.push(ModelRow { table: table.clone(), id, values })
         }
-        out.push(ModelRow { table: table.clone(), id, values })
+        out
+    } catch {
+        sql.Error.Connection => [],
+        sql.Error.Busy => [],
+        sql.Error.Timeout => [],
+        sql.Error.UniqueViolation => [],
+        sql.Error.ForeignKeyViolation => [],
+        sql.Error.Constraint => [],
+        sql.Error.Syntax { .. } => [],
+        sql.Error.NotFound => [],
+        sql.Error.Decode => [],
+        sql.Error.Transaction => [],
+        sql.Error.MigrationMismatch { .. } => [],
+        sql.Error.Usage => [],
+        sql.Error.Internal => [],
     }
-    out
+    result
 }
 
 /// Tuple-keyed table ensure: `CREATE TABLE IF NOT EXISTS` with one
 /// typed column per `columns` entry and a table `PRIMARY KEY
 /// (key_columns...)` constraint (no synthetic `id` column).
 pub fn sqlite_ensure_keyed_table(table: str, columns: Vec<str>, key_columns: Vec<str>, values: Vec<sql.Val>) -> () needs { sql.Db } fails { sql.Error } {
-    let ddl: str = "CREATE TABLE IF NOT EXISTS \""
-    ddl.push(table)
-    ddl.push("\" (")
+    let ddl: str = "CREATE TABLE IF NOT EXISTS "
+    ddl.push(quoted_ident(table))
+    ddl.push(" (")
     for i in 0..columns.len() {
         if i > 0u64 { ddl.push(", ") }
-        ddl.push("\"")
-        ddl.push(columns[i].clone())
-        ddl.push("\" ")
-        if i < values.len() {
-            ddl.push(sqlite_val_type(values[i].clone()))
-        } else {
-            ddl.push("TEXT")
-        }
+        ddl.push(quoted_ident(columns[i].clone()))
+        ddl.push(" TEXT")
     }
     ddl.push(", PRIMARY KEY (")
     for i in 0..key_columns.len() {
         if i > 0u64 { ddl.push(", ") }
-        ddl.push("\"")
-        ddl.push(key_columns[i].clone())
-        ddl.push("\"")
+        ddl.push(quoted_ident(key_columns[i].clone()))
     }
     ddl.push("))")
     sql.exec_script(ddl)?
@@ -598,7 +617,7 @@ pub fn sqlite_live_insert_model_by_key(table: str, columns: Vec<str>, key_column
 }
 
 pub fn sqlite_live_get_model_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, key_values: Vec<sql.Val>) -> Option<Vec<sql.Val>> needs { sql.Db } fails { sql.Error } {
-    sqlite_ensure_keyed_table(table, columns, key_columns, [])?
+    // Read-only: never create the table here (WR-02).
     let q: sql.Query = model_keyed_select_template(table, columns, key_columns, key_values)
     let built: (str, Vec<sql.Val>) = q.build(sql.Dialect.Sqlite)?
     match sql.Db.run(.Auto, .Query, built.0, built.1.view_of(), 0u64)? {
@@ -618,17 +637,32 @@ pub fn sqlite_live_delete_model_by_key(table: str, columns: Vec<str>, key_column
 }
 
 pub fn sqlite_live_query_model_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, fragment: Vec<(str, sql.Val)>, sort_key: str) -> Vec<ModelRow> needs { sql.Db } fails { sql.Error } {
-    sqlite_ensure_keyed_table(table, columns, key_columns, [])?
-    // ORDER BY must not reference a non-existent `id` column; fall
-    // back to the first key column when the caller sorts by `id`.
-    let order: str = if sort_key == "id" && !columns.contains("id") && !key_columns.is_empty() { key_columns[0].clone() } else { sort_key.clone() }
-    let q: sql.Query = model_query_template_keyed(table, columns, fragment, order)
-    let records: Vec<sql.Record> = sqlite_run_query(q)?
-    let out: Vec<ModelRow> = []
-    for record in records {
-        out.push(ModelRow { table: table.clone(), id: model_key_id(record.vals), values: record.vals.clone() })
+    // Read-only: never create the table here (WR-02).
+    let result: Vec<ModelRow> = try {
+        let order: str = if sort_key == "id" && !columns.contains("id") && !key_columns.is_empty() { key_columns[0].clone() } else { sort_key.clone() }
+        let q: sql.Query = model_query_template_keyed(table, columns, fragment, order)
+        let records: Vec<sql.Record> = sqlite_run_query(q)?
+        let out: Vec<ModelRow> = []
+        for record in records {
+            out.push(ModelRow { table: table.clone(), id: model_key_id(record.vals), values: record.vals.clone() })
+        }
+        out
+    } catch {
+        sql.Error.Connection => [],
+        sql.Error.Busy => [],
+        sql.Error.Timeout => [],
+        sql.Error.UniqueViolation => [],
+        sql.Error.ForeignKeyViolation => [],
+        sql.Error.Constraint => [],
+        sql.Error.Syntax { .. } => [],
+        sql.Error.NotFound => [],
+        sql.Error.Decode => [],
+        sql.Error.Transaction => [],
+        sql.Error.MigrationMismatch { .. } => [],
+        sql.Error.Usage => [],
+        sql.Error.Internal => [],
     }
-    out
+    result
 }
 
 /// Like `model_query_template` but never appends an `id` tie-breaker:
@@ -917,7 +951,7 @@ pub layer Db.Sqlite(config: DbConfig): Db, DbBridge, DbPaged, DbModel needs { st
         }
     }
 
-    fn query_user(q: QueryUser) -> Vec<User> {
+    fn query_user(q: QueryUser) -> Vec<User> fails { DbError } {
         let cfg: DbConfig = state.with { mut s => s.config.clone() }
         let in_tx: bool = state.with { mut s => bridge_live_tx_active(s) }
         let live_path: Option<str> = if in_tx { .None } else { cfg.path }
@@ -932,7 +966,7 @@ pub layer Db.Sqlite(config: DbConfig): Db, DbBridge, DbPaged, DbModel needs { st
                         }
                         out
                     },
-                    .Err(_) => [],
+                    .Err(err) => fail DbError { message: "sqlite live query failed", kind: sqlite_live_error_kind(err) },
                 }
             },
             .None => state.with { mut s => bridge_query_user(s, q.clone()) },
@@ -968,7 +1002,7 @@ pub layer Db.Sqlite(config: DbConfig): Db, DbBridge, DbPaged, DbModel needs { st
         }
     }
 
-    fn user_count() -> u64 {
+    fn user_count() -> u64 fails { DbError } {
         let cfg: DbConfig = state.with { mut s => s.config.clone() }
         let in_tx: bool = state.with { mut s => bridge_live_tx_active(s) }
         let live_path: Option<str> = if in_tx { .None } else { cfg.path }
@@ -977,7 +1011,7 @@ pub layer Db.Sqlite(config: DbConfig): Db, DbBridge, DbPaged, DbModel needs { st
                 let live: Result<Vec<UserRow>, sql.Error> = try { provide { std.sys.Clock.Fixed, std.sys.SystemFs, sql.sqlite.Open(path, busy_ms: cfg.busy_timeout_ms) } { sqlite_live_query_users(QueryUser { email: .None, name: .None, order_by: "id" })? } }
                 match live {
                     .Ok(rows) => rows.len(),
-                    .Err(_) => 0u64,
+                    .Err(err) => fail DbError { message: "sqlite live query failed", kind: sqlite_live_error_kind(err) },
                 }
             },
             .None => state.with { mut s => s.users.len() },
@@ -1009,7 +1043,7 @@ pub layer Db.Sqlite(config: DbConfig): Db, DbBridge, DbPaged, DbModel needs { st
                 match live {
                     .Ok(id) => id,
                     .Err(err) => match err {
-                        .UniqueViolation => fail ValidationErrors { errors: [ValidationError { field: columns[0].clone(), code: "kardio::db::unique_violation", message: "must be unique" }] },
+                        .UniqueViolation => fail ValidationErrors { errors: [ValidationError { field: columns.get_cloned(0u64) ?? "id", code: "kardio::db::unique_violation", message: "must be unique" }] },
                         _ => fail DbError { message: "sqlite live insert_model failed", kind: sqlite_live_error_kind(err) },
                     },
                 }
@@ -1083,7 +1117,7 @@ pub layer Db.Sqlite(config: DbConfig): Db, DbBridge, DbPaged, DbModel needs { st
                 match live {
                     .Ok(updated) => if !updated { fail DbError { message: "$table row $id not found", kind: "not_found" } } else { () },
                     .Err(err) => match err {
-                        .UniqueViolation => fail ValidationErrors { errors: [ValidationError { field: columns[0].clone(), code: "kardio::db::unique_violation", message: "must be unique" }] },
+                        .UniqueViolation => fail ValidationErrors { errors: [ValidationError { field: columns.get_cloned(0u64) ?? "id", code: "kardio::db::unique_violation", message: "must be unique" }] },
                         _ => fail DbError { message: "sqlite live update_model failed", kind: sqlite_live_error_kind(err) },
                     },
                 }
