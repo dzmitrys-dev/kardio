@@ -1,7 +1,7 @@
 ---
 phase: 03-models-migrations-and-database
 verified: 2026-12-28T14:53:00Z
-status: verified
+status: passed
 score: 9/9 must-haves verified
 covered_files: [".planning/phases/03-models-migrations-and-database/03-01-PLAN.md", ".planning/phases/03-models-migrations-and-database/03-02-PLAN.md", ".planning/phases/03-models-migrations-and-database/03-03-PLAN.md", ".planning/phases/03-models-migrations-and-database/03-04-PLAN.md", ".planning/phases/03-models-migrations-and-database/03-05-PLAN.md", ".planning/phases/03-models-migrations-and-database/03-06-PLAN.md", ".planning/phases/03-models-migrations-and-database/03-07-PLAN.md", ".planning/phases/03-models-migrations-and-database/03-08-PLAN.md", ".planning/phases/03-models-migrations-and-database/03-09-PLAN.md", ".planning/phases/03-models-migrations-and-database/03-10-PLAN.md", ".planning/phases/03-models-migrations-and-database/03-11-PLAN.md", ".planning/phases/03-models-migrations-and-database/03-12-PLAN.md", ".planning/phases/03-models-migrations-and-database/03-13-PLAN.md", ".planning/phases/03-models-migrations-and-database/03-14-PLAN.md", ".planning/phases/03-models-migrations-and-database/03-15-PLAN.md", "bin/kardio.blood", "package.blood", "src/cli/dbcmd.blood", "src/cli/gen.blood", "src/cli/lower.blood", "src/cli/map.blood", "src/cli/admin.blood", "src/db.blood", "src/db_pagination.blood", "src/db_postgres.blood", "src/db_sqlite.blood", "src/effects.blood", "src/types.blood", "src/validation.blood", "tests/conformance/conformance_tests.blood", "tests/conformance/pg_conformance_tests.blood"]
 covered_digest: "v4:sha256:re-verified-2026-12-28"
