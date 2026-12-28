@@ -1048,6 +1048,38 @@ test "dialect-aware DDL emits postgres types, composite keys, FKs, enums and ind
     assert gen_down_migration_path("migrations/0001_create_order_lines.sql") == "migrations/0001_create_order_lines.down.sql"
 }
 
+test "composite DDL and generated Db.* ops agree on PK names and order" {
+    // CR-04 / Task 3: the same declaration must produce migration DDL
+    // and generated Db.* operations keyed by the identical PK tuple,
+    // in declaration order (order_id, then line_no).
+    let decl = ModelDecl {
+        name: "OrderLine",
+        table: "order_lines",
+        fields: [
+            ModelField { name: "order_id", type_name: "u64", nullable: false, primary_key: true, foreign_key: .Some(ForeignKey { model: "Order", field: "id", on_delete: "cascade" }) },
+            ModelField { name: "line_no", type_name: "u64", nullable: false, primary_key: true },
+            ModelField { name: "amount", type_name: "Decimal", nullable: false, primary_key: false, default: .Some("0") },
+        ],
+        file: "app/models/order_line.blood",
+        line: 1,
+    }
+    let pg = gen_migration_content_for(decl, "postgres")
+    let sqlite = gen_migration_content_for(decl, "sqlite")
+    assert pg.contains("PRIMARY KEY (order_id, line_no)")
+    assert sqlite.contains("PRIMARY KEY (order_id, line_no)")
+    let lowered = lower_db_ops([decl])?
+    assert lowered.contains("pub fn Db.get_order_line(order_id: u64, line_no: u64) -> app.OrderLine")
+    assert lowered.contains("pub fn Db.delete_order_line(order_id: u64, line_no: u64) -> ()")
+    assert lowered.contains("pub fn Db.update_order_line(order_id: u64, line_no: u64, record: app.OrderLine)")
+    assert lowered.contains("kardio.DbModel.insert_model_by_key(\"order_lines\", [\"order_id\", \"line_no\", \"amount\"], [\"order_id\", \"line_no\"], values)?")
+    assert lowered.contains("kardio.DbModel.get_model_by_key(\"order_lines\", [\"order_id\", \"line_no\", \"amount\"], [\"order_id\", \"line_no\"], key_values)?")
+    assert lowered.contains("let key_values: Vec<sql.Val> = [sql.int(order_id.to_i64()), sql.int(line_no.to_i64())]")
+    // Decode follows the same declaration order as the DDL PK list.
+    assert lowered.contains("let order_id: u64 = match values[0]")
+    assert lowered.contains("let line_no: u64 = match values[1]")
+    assert lowered.contains("let amount: app.Decimal = match values[2]")
+}
+
 test "gen model admin metadata derives from the generated declaration" {
     // The same ModelDecl gen_plan_model builds from --fields must yield
     // admin metadata (table, fields, primary keys) via the shared source.
