@@ -178,6 +178,133 @@ pub fn postgres_live_query_users(config: DbConfig, q: QueryUser) -> Vec<UserRow>
     query.query_as<UserRow>()?
 }
 
+/// `sql.Table` mapping for a generic model on the Postgres lane:
+/// `table_name`, `pk_column` (`id`) and the non-id `columns`.
+/// Every live `sql.Template` / `sql.Query` operation below is
+/// built from this mapping; no JSON text column is ever added.
+pub fn postgres_model_table(table: str, columns: Vec<str>) -> ModelTable {
+    model_table(table, columns)
+}
+
+/// `sql.Template<ModelIdParams>` select on the Postgres dialect:
+/// `SELECT <cols> FROM <table> WHERE id = $1` via `sql.tmpl`.
+pub fn postgres_select_template_tmpl(table: str, columns: Vec<str>) -> sql.Template<ModelIdParams> {
+    model_select_template_tmpl(table, columns)
+}
+
+/// `sql.Template<ModelIdParams>` delete on the Postgres dialect.
+pub fn postgres_delete_template_tmpl(table: str) -> sql.Template<ModelIdParams> {
+    model_delete_template_tmpl(table)
+}
+
+fn postgres_val_type(v: sql.Val) -> str {
+    match v {
+        .Int(_) => "BIGINT",
+        .Real(_) => "DOUBLE PRECISION",
+        .Bool(_) => "BOOLEAN",
+        _ => "TEXT",
+    }
+}
+
+pub fn postgres_ensure_model_table(mt: ModelTable, values: Vec<sql.Val>) -> () needs { sql.Db } fails { sql.Error } {
+    let ddl: str = "CREATE TABLE IF NOT EXISTS \""
+    ddl.push(mt.table_name)
+    ddl.push("\" (\"id\" BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY")
+    for i in 0..mt.columns.len() {
+        ddl.push(", \"")
+        ddl.push(mt.columns[i].clone())
+        ddl.push("\" ")
+        if i < values.len() {
+            ddl.push(postgres_val_type(values[i].clone()))
+        } else {
+            ddl.push("TEXT")
+        }
+    }
+    ddl.push(")")
+    sql.exec_script(ddl)?
+    ()
+}
+
+pub fn postgres_run_query(q: sql.Query) -> Vec<sql.Record> needs { sql.Db } fails { sql.Error } {
+    let built: (str, Vec<sql.Val>) = q.build(sql.Dialect.Postgres)?
+    match sql.Db.run(.Auto, .Query, built.0, built.1.view_of(), 0u64)? {
+        .Rows { rows } => rows.items,
+        .Exec { .. } => fail sql.Error.Usage,
+    }
+}
+
+pub fn postgres_run_exec(q: sql.Query) -> i64 needs { sql.Db } fails { sql.Error } {
+    let built: (str, Vec<sql.Val>) = q.build(sql.Dialect.Postgres)?
+    match sql.Db.run(.Auto, .Exec, built.0, built.1.view_of(), 0u64)? {
+        .Exec { changes } => changes,
+        .Rows { .. } => fail sql.Error.Usage,
+    }
+}
+
+pub fn postgres_live_insert_model(table: str, columns: Vec<str>, values: Vec<sql.Val>) -> u64 needs { sql.Db } fails { sql.Error } {
+    postgres_ensure_model_table(postgres_model_table(table, columns), values)?
+    let q: sql.Query = model_insert_template(table, columns, values)
+    let built: (str, Vec<sql.Val>) = q.build(sql.Dialect.Postgres)?
+    match sql.Db.run(.Auto, .Returning, built.0, built.1.view_of(), 0u64)? {
+        .Rows { rows } => {
+            if rows.items.is_empty() || rows.items[0].vals.is_empty() { fail sql.Error.NotFound }
+            match rows.items[0].vals[0] {
+                .Int(n) => n.to_u64(),
+                _ => fail sql.Error.Decode,
+            }
+        },
+        .Exec { .. } => fail sql.Error.Usage,
+    }
+}
+
+pub fn postgres_live_get_model(table: str, columns: Vec<str>, id: u64) -> Option<Vec<sql.Val>> needs { sql.Db } fails { sql.Error } {
+    postgres_ensure_model_table(postgres_model_table(table, columns), [])?
+    let tmpl: sql.Template<ModelIdParams> = postgres_select_template_tmpl(table, columns)
+    let built: (str, Vec<sql.Val>) = tmpl.build(ModelIdParams { id: id.to_i64() }, sql.Dialect.Postgres)?
+    match sql.Db.run(.Auto, .Query, built.0, built.1.view_of(), 0u64)? {
+        .Rows { rows } => if rows.items.is_empty() { .None } else { .Some(rows.items[0].vals.clone()) },
+        .Exec { .. } => fail sql.Error.Usage,
+    }
+}
+
+pub fn postgres_live_update_model(table: str, columns: Vec<str>, id: u64, values: Vec<sql.Val>) -> bool needs { sql.Db } fails { sql.Error } {
+    postgres_ensure_model_table(postgres_model_table(table, columns), values)?
+    postgres_run_exec(model_update_template(table, columns, values, sql.int(id.to_i64())))? != 0i64
+}
+
+pub fn postgres_live_delete_model(table: str, id: u64) -> bool needs { sql.Db } fails { sql.Error } {
+    postgres_ensure_model_table(postgres_model_table(table, []), [])?
+    let tmpl: sql.Template<ModelIdParams> = postgres_delete_template_tmpl(table)
+    let built: (str, Vec<sql.Val>) = tmpl.build(ModelIdParams { id: id.to_i64() }, sql.Dialect.Postgres)?
+    match sql.Db.run(.Auto, .Exec, built.0, built.1.view_of(), 0u64)? {
+        .Exec { changes } => changes != 0i64,
+        .Rows { .. } => fail sql.Error.Usage,
+    }
+}
+
+pub fn postgres_live_query_model(table: str, columns: Vec<str>, fragment: Vec<(str, sql.Val)>, sort_key: str) -> Vec<ModelRow> needs { sql.Db } fails { sql.Error } {
+    postgres_ensure_model_table(postgres_model_table(table, columns), [])?
+    let all_columns: Vec<str> = ["id"]
+    for c in columns {
+        all_columns.push(c.clone())
+    }
+    let q: sql.Query = model_query_template(table, all_columns, fragment, sort_key, .None)
+    let records: Vec<sql.Record> = postgres_run_query(q)?
+    let out: Vec<ModelRow> = []
+    for record in records {
+        let id: u64 = match record.vals[0] {
+            .Int(n) => n.to_u64(),
+            _ => 0u64,
+        }
+        let values: Vec<sql.Val> = []
+        for i in 1..record.vals.len() {
+            values.push(record.vals[i].clone())
+        }
+        out.push(ModelRow { table: table.clone(), id, values })
+    }
+    out
+}
+
 /// Map a live `sql.Error` to the layer's `DbError` kind, except
 /// `UniqueViolation`, which callers turn into a
 /// `kardio::db::unique_violation` `ValidationErrors` aggregate.
@@ -202,6 +329,8 @@ priv fn new_pg_bridge_state(config: DbConfig) -> std.sync.Mutex<BridgeState> {
         config: config.clone(),
         users: [],
         next_id: 1,
+        models: [],
+        next_model_id: 1,
         frames: [],
         pending_outbox: [],
         delivered: [],
@@ -214,7 +343,7 @@ priv fn new_pg_bridge_state(config: DbConfig) -> std.sync.Mutex<BridgeState> {
 
 /// Db.Postgres: typed per-model CRUD + bridge transactions,
 /// outbox and lock-update over the shared bridge helpers.
-pub layer Db.Postgres(config: DbConfig): Db, DbBridge needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+pub layer Db.Postgres(config: DbConfig): Db, DbBridge, DbModel needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     let state: std.sync.Mutex<BridgeState> = new_pg_bridge_state(config)
 
     fn insert_user(body: NewUser) -> User fails { ValidationErrors, DbError } {
@@ -375,6 +504,129 @@ pub layer Db.Postgres(config: DbConfig): Db, DbBridge needs { std.sys.Net, std.s
                 }
             },
             .None => state.with { mut s => s.users.len() },
+        }
+    }
+
+    fn insert_model(table: str, columns: Vec<str>, values: Vec<sql.Val>) -> u64 fails { ValidationErrors, DbError } {
+        let cfg: DbConfig = state.with { mut s => s.config.clone() }
+        match cfg.url {
+            .Some(url) => {
+                let live: Result<u64, sql.Error> = try {
+                    let pool: sql.pg.Pool = postgres_open_pool(url)?
+                    defer sql.pg.Pool.close(move pool)
+                    provide { sql.pg.Pooled(pool) } { postgres_live_insert_model(table, columns, values)? }
+                }
+                match live {
+                    .Ok(id) => id,
+                    .Err(err) => match err {
+                        .UniqueViolation => fail ValidationErrors { errors: [ValidationError { field: columns[0].clone(), code: "kardio::db::unique_violation", message: "must be unique" }] },
+                        _ => fail DbError { message: "postgres live insert_model failed", kind: postgres_live_error_kind(err) },
+                    },
+                }
+            },
+            .None => state.with { mut s => bridge_model_insert(mut s, table, values) },
+        }
+    }
+
+    fn get_model(table: str, columns: Vec<str>, id: u64) -> Vec<sql.Val> fails { DbError } {
+        let cfg: DbConfig = state.with { mut s => s.config.clone() }
+        match cfg.url {
+            .Some(url) => {
+                let live: Result<Option<Vec<sql.Val>>, sql.Error> = try {
+                    let pool: sql.pg.Pool = postgres_open_pool(url)?
+                    defer sql.pg.Pool.close(move pool)
+                    provide { sql.pg.Pooled(pool) } { postgres_live_get_model(table, columns, id)? }
+                }
+                match live {
+                    .Ok(found) => match found {
+                        .Some(values) => values,
+                        .None => fail DbError { message: "$table row $id not found", kind: "not_found" },
+                    },
+                    .Err(err) => fail DbError { message: "postgres live get_model failed", kind: postgres_live_error_kind(err) },
+                }
+            },
+            .None => {
+                let found: Option<Vec<sql.Val>> = state.with { mut s => bridge_model_get(s, table, id) }
+                match found {
+                    .Some(values) => values,
+                    .None => fail DbError { message: "$table row $id not found", kind: "not_found" },
+                }
+            },
+        }
+    }
+
+    fn update_model(table: str, columns: Vec<str>, id: u64, values: Vec<sql.Val>) -> () fails { ValidationErrors, DbError } {
+        let cfg: DbConfig = state.with { mut s => s.config.clone() }
+        match cfg.url {
+            .Some(url) => {
+                let live: Result<bool, sql.Error> = try {
+                    let pool: sql.pg.Pool = postgres_open_pool(url)?
+                    defer sql.pg.Pool.close(move pool)
+                    provide { sql.pg.Pooled(pool) } { postgres_live_update_model(table, columns, id, values)? }
+                }
+                match live {
+                    .Ok(updated) => if !updated { fail DbError { message: "$table row $id not found", kind: "not_found" } } else { () },
+                    .Err(err) => match err {
+                        .UniqueViolation => fail ValidationErrors { errors: [ValidationError { field: columns[0].clone(), code: "kardio::db::unique_violation", message: "must be unique" }] },
+                        _ => fail DbError { message: "postgres live update_model failed", kind: postgres_live_error_kind(err) },
+                    },
+                }
+            },
+            .None => {
+                let updated: bool = state.with { mut s => bridge_model_update(mut s, table, id, values) }
+                if !updated {
+                    fail DbError { message: "$table row $id not found", kind: "not_found" }
+                }
+                ()
+            },
+        }
+    }
+
+    fn delete_model(table: str, id: u64) -> () fails { DbError } {
+        let cfg: DbConfig = state.with { mut s => s.config.clone() }
+        match cfg.url {
+            .Some(url) => {
+                let live: Result<bool, sql.Error> = try {
+                    let pool: sql.pg.Pool = postgres_open_pool(url)?
+                    defer sql.pg.Pool.close(move pool)
+                    provide { sql.pg.Pooled(pool) } { postgres_live_delete_model(table, id)? }
+                }
+                match live {
+                    .Ok(deleted) => if !deleted { fail DbError { message: "$table row $id not found", kind: "not_found" } } else { () },
+                    .Err(err) => fail DbError { message: "postgres live delete_model failed", kind: postgres_live_error_kind(err) },
+                }
+            },
+            .None => {
+                let deleted: bool = state.with { mut s => bridge_model_delete(mut s, table, id) }
+                if !deleted {
+                    fail DbError { message: "$table row $id not found", kind: "not_found" }
+                }
+                ()
+            },
+        }
+    }
+
+    fn query_model_page(table: str, columns: Vec<str>, fragment: Vec<(str, sql.Val)>, params: PageParams, signing_key: [u8]) -> Page<ModelRow> fails { ValidationErrors, DbError } {
+        validate_page_params_errors(signing_key, params)?
+        let cfg: DbConfig = state.with { mut s => s.config.clone() }
+        let rows: Vec<ModelRow> = match cfg.url {
+            .Some(url) => {
+                let live: Result<Vec<ModelRow>, sql.Error> = try {
+                    let pool: sql.pg.Pool = postgres_open_pool(url)?
+                    defer sql.pg.Pool.close(move pool)
+                    provide { sql.pg.Pooled(pool) } { postgres_live_query_model(table, columns, fragment, params.sort_key)? }
+                }
+                match live {
+                    .Ok(rows) => rows,
+                    .Err(err) => fail DbError { message: "postgres live query_model failed", kind: postgres_live_error_kind(err) },
+                }
+            },
+            .None => bridge_model_filter(state.with { mut s => bridge_model_rows(s, table) }, columns, fragment),
+        }
+        let result: Result<Page<ModelRow>, ValidationError> = try paginate_model_rows(signing_key, rows, columns, params)
+        match result {
+            .Ok(page) => page,
+            .Err(err) => fail ValidationErrors { errors: [err] },
         }
     }
 

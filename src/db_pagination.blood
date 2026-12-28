@@ -370,3 +370,144 @@ pub fn paginate_items(signing_key: [u8], items: Vec<PageItem>, params: PageParam
 pub fn page_envelope_fields() -> Vec<str> {
     ["items", "next_cursor", "has_more", "limit", "effective_limit"]
 }
+
+/// Compare two `sql.Val`s for the deterministic (sort_key, id) order:
+/// numeric for `Int`/`Real`, lexical for `Text`, `Bool` false<true,
+/// `Null` smallest, other kinds compared by their string form.
+pub fn compare_model_vals(a: sql.Val, b: sql.Val) -> Ordering {
+    match (a, b) {
+        (.Int(x), .Int(y)) => x.cmp(y),
+        (.Real(x), .Real(y)) => if x < y { .Less } else if x > y { .Greater } else { .Equal },
+        (.Text(x), .Text(y)) => x.cmp(y),
+        (.Bool(x), .Bool(y)) => if x == y { .Equal } else if !x { .Less } else { .Greater },
+        (.Null, .Null) => .Equal,
+        (.Null, _) => .Less,
+        (_, .Null) => .Greater,
+        _ => model_val_string(a).cmp(model_val_string(b)),
+    }
+}
+
+pub fn model_val_string(v: sql.Val) -> str {
+    match v {
+        .Int(n) => std.text.show(n),
+        .Real(n) => std.text.show(n),
+        .Text(s) => s.clone(),
+        .Bool(b) => if b { "true" } else { "false" },
+        .Null => "",
+        .Bytes(bytes) => std.text.show(bytes.len()),
+        .Ext { .. } => "",
+    }
+}
+
+/// String form of a row's sort value under `sort_key` (column name
+/// in `columns`, or `id` for the numeric primary key).
+pub fn model_row_sort_string(row: ModelRow, columns: Vec<str>, sort_key: str) -> str {
+    if sort_key == "id" {
+        return std.text.show(row.id)
+    }
+    for i in 0..columns.len() {
+        if columns[i] == sort_key && i < row.values.len() {
+            return model_val_string(row.values[i])
+        }
+    }
+    std.text.show(row.id)
+}
+
+/// Sort a copy of `rows` by (sort_key, id): numeric id tie-breaker,
+/// numeric comparison for `Int`/`Real` sort values (2 before 10).
+pub fn sort_model_rows(rows: Vec<ModelRow>, columns: Vec<str>, sort_key: str) -> Vec<ModelRow> {
+    let sorted: Vec<ModelRow> = rows.clone()
+    sorted.sort_by { a, b =>
+        if sort_key == "id" {
+            a.id.cmp(b.id)
+        } else {
+            let av: Option<sql.Val> = .None
+            let bv: Option<sql.Val> = .None
+            for i in 0..columns.len() {
+                if columns[i] == sort_key {
+                    if i < a.values.len() { av = .Some(a.values[i].clone()) }
+                    if i < b.values.len() { bv = .Some(b.values[i].clone()) }
+                    break
+                }
+            }
+            match (av, bv) {
+                (.Some(x), .Some(y)) => match compare_model_vals(x, y) {
+                    .Equal => a.id.cmp(b.id),
+                    other => other,
+                },
+                _ => a.id.cmp(b.id),
+            }
+        }
+    }
+    sorted
+}
+
+/// Paginate generic model rows: validate `params` (with `signing_key`)
+/// first, sort by (sort_key, id), apply cursor or offset, fetch
+/// limit+1 and compute `has_more` / `next_cursor`.
+pub fn paginate_model_rows(signing_key: [u8], rows: Vec<ModelRow>, columns: Vec<str>, params: PageParams) -> Page<ModelRow> fails { ValidationError } {
+    validate_page_params(signing_key, params)?
+    let sorted: Vec<ModelRow> = sort_model_rows(rows, columns, params.sort_key)
+    let start: u64 = match params.cursor {
+        .Some(token) => {
+            let payload: CursorPayload = decode_cursor(signing_key, token, params.sort_key, params.filter)?
+            let idx: u64 = 0
+            while idx < sorted.len() {
+                let candidate: ModelRow = sorted[idx]
+                let after: bool = if params.sort_key == "id" {
+                    candidate.id > payload.id
+                } else {
+                    let cand_val: Option<sql.Val> = .None
+                    for i in 0..columns.len() {
+                        if columns[i] == params.sort_key && i < candidate.values.len() {
+                            cand_val = .Some(candidate.values[i].clone())
+                            break
+                        }
+                    }
+                    match cand_val {
+                        .Some(.Int(n)) => {
+                            // Numeric decimal comparison without parse:
+                            // shorter (non-negative) decimal string is
+                            // smaller; equal length compares lexically.
+                            let ns: str = std.text.show(n)
+                            let greater: bool = ns.len() > payload.sort_value.len() || (ns.len() == payload.sort_value.len() && ns > payload.sort_value)
+                            let equal: bool = ns == payload.sort_value
+                            greater || (equal && candidate.id > payload.id)
+                        },
+                        .Some(v) => {
+                            let s: str = model_val_string(v)
+                            s > payload.sort_value || (s == payload.sort_value && candidate.id > payload.id)
+                        },
+                        .None => candidate.id > payload.id,
+                    }
+                }
+                if after {
+                    break
+                }
+                idx += 1
+            }
+            idx
+        },
+        .None => params.offset,
+    }
+    if start >= sorted.len() {
+        return Page { items: [], next_cursor: .None, has_more: false, limit: params.limit, effective_limit: params.limit }
+    }
+    let window_end: u64 = std.num.min(sorted.len(), start + params.limit + 1)
+    let window: Vec<ModelRow> = []
+    for i in start..window_end {
+        window.push(sorted[i].clone())
+    }
+    let has_more: bool = window.len() > params.limit
+    let page_items: Vec<ModelRow> = []
+    for i in 0..std.num.min(window.len(), params.limit) {
+        page_items.push(window[i].clone())
+    }
+    let next_cursor: Option<str> = if has_more {
+        let last: ModelRow = page_items[page_items.len() - 1]
+        .Some(encode_cursor(signing_key, params.sort_key, last.id, model_row_sort_string(last, columns, params.sort_key), params.filter))
+    } else {
+        .None
+    }
+    Page { items: page_items, next_cursor, has_more, limit: params.limit, effective_limit: params.limit }
+}

@@ -174,6 +174,8 @@ pub fn validate_db_config_prod(config: DbConfig, profile: str) -> () fails { DbC
 priv struct TxFrame {
     users: Vec<User>,
     next_id: u64,
+    models: Vec<ModelRow>,
+    next_model_id: u64,
     pending_outbox: Vec<OutboxRecord>,
 }
 
@@ -185,6 +187,8 @@ priv struct BridgeState {
     config: DbConfig,
     users: Vec<User>,
     next_id: u64,
+    models: Vec<ModelRow>,
+    next_model_id: u64,
     frames: Vec<TxFrame>,
     pending_outbox: Vec<OutboxRecord>,
     delivered: Vec<OutboxRecord>,
@@ -192,6 +196,93 @@ priv struct BridgeState {
     next_outbox_id: u64,
     forced_deadline_ms: Option<u64>,
     write_lock_held: bool,
+}
+
+/// Insert a generic model row into the bridge row store (hermetic
+/// lane only). Assigns and returns the next model id.
+pub fn bridge_model_insert(mut s: BridgeState, table: str, values: Vec<sql.Val>) -> u64 {
+    let id: u64 = s.next_model_id
+    s.next_model_id += 1
+    s.models.push(ModelRow { table: table.clone(), id, values: values.clone() })
+    id
+}
+
+pub fn bridge_model_get(s: BridgeState, table: str, id: u64) -> Option<Vec<sql.Val>> {
+    for row in s.models {
+        if row.table == table && row.id == id {
+            return .Some(row.values.clone())
+        }
+    }
+    .None
+}
+
+pub fn bridge_model_update(mut s: BridgeState, table: str, id: u64, values: Vec<sql.Val>) -> bool {
+    for i in 0..s.models.len() {
+        if s.models[i].table == table && s.models[i].id == id {
+            s.models[i].values = values.clone()
+            return true
+        }
+    }
+    false
+}
+
+pub fn bridge_model_delete(mut s: BridgeState, table: str, id: u64) -> bool {
+    let kept: Vec<ModelRow> = []
+    let deleted: bool = false
+    for row in s.models {
+        if row.table == table && row.id == id {
+            deleted = true
+        } else {
+            kept.push(row.clone())
+        }
+    }
+    s.models = kept
+    deleted
+}
+
+pub fn bridge_model_rows(s: BridgeState, table: str) -> Vec<ModelRow> {
+    let out: Vec<ModelRow> = []
+    for row in s.models {
+        if row.table == table {
+            out.push(row.clone())
+        }
+    }
+    out
+}
+
+/// Index of `col` in `columns`, or `.None`.
+pub fn model_column_index(columns: Vec<str>, col: str) -> Option<u64> {
+    for i in 0..columns.len() {
+        if columns[i] == col {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Filter `rows` by fragment equality: every `(column, value)`
+/// pair must match the stored value at that column's position.
+/// Shared by the bridge DbModel implementations.
+pub fn bridge_model_filter(rows: Vec<ModelRow>, columns: Vec<str>, fragment: Vec<(str, sql.Val)>) -> Vec<ModelRow> {
+    let out: Vec<ModelRow> = []
+    for row in rows {
+        let ok: bool = for (col, want) in fragment {
+            match model_column_index(columns, col) {
+                .Some(idx) => {
+                    if idx >= row.values.len() || row.values[idx] != want {
+                        break false
+                    }
+                },
+                .None => break false,
+            }
+        } else {
+            true
+        }
+        if ok {
+            out.push(row.clone())
+        }
+    }
+    out
 }
 
 // Layer `let` steps must call a non-generic helper in the same
@@ -323,6 +414,8 @@ pub fn bridge_begin(mut s: BridgeState) -> () {
     s.frames.push(TxFrame {
         users: s.users.clone(),
         next_id: s.next_id,
+        models: s.models.clone(),
+        next_model_id: s.next_model_id,
         pending_outbox: s.pending_outbox.clone(),
     })
     ()
@@ -335,7 +428,7 @@ pub fn bridge_commit(mut s: BridgeState) -> Vec<OutboxRecord> {
     if s.frames.is_empty() {
         return []
     }
-    let _popped: TxFrame = s.frames.pop() ?? TxFrame { users: [], next_id: 1, pending_outbox: [] }
+    let _popped: TxFrame = s.frames.pop() ?? TxFrame { users: [], next_id: 1, models: [], next_model_id: 1, pending_outbox: [] }
     if s.frames.is_empty() {
         let delivered: Vec<OutboxRecord> = outbox_deliver(s.pending_outbox, s.delivered)
         s.pending_outbox = []
@@ -355,9 +448,11 @@ pub fn bridge_rollback(mut s: BridgeState) -> () {
     if s.frames.is_empty() {
         return ()
     }
-    let popped: TxFrame = s.frames.pop() ?? TxFrame { users: [], next_id: 1, pending_outbox: [] }
+    let popped: TxFrame = s.frames.pop() ?? TxFrame { users: [], next_id: 1, models: [], next_model_id: 1, pending_outbox: [] }
     s.users = popped.users
     s.next_id = popped.next_id
+    s.models = popped.models
+    s.next_model_id = popped.next_model_id
     s.pending_outbox = popped.pending_outbox
     ()
 }
@@ -366,7 +461,7 @@ pub fn bridge_rollback(mut s: BridgeState) -> () {
 /// the same as an inner commit.
 pub fn bridge_release_savepoint(mut s: BridgeState) -> () {
     if !s.frames.is_empty() {
-        let _popped: TxFrame = s.frames.pop() ?? TxFrame { users: [], next_id: 1, pending_outbox: [] }
+        let _popped: TxFrame = s.frames.pop() ?? TxFrame { users: [], next_id: 1, models: [], next_model_id: 1, pending_outbox: [] }
     }
     ()
 }

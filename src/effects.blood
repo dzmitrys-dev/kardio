@@ -32,13 +32,51 @@ pub shareable service DbPaged {
     fn query_user_page(q: QueryUser, params: PageParams) -> Page<User> fails { ValidationErrors, DbError }
 }
 
+/// One stored model row: the table name, the assigned `id` and the
+/// field values in the caller's `columns` order (excluding `id`).
+/// Values are bound `sql.Val`s, never a JSON text column or a
+/// `Vec<(str, str)>` field store; the row store in the hermetic
+/// lanes is the only place rows are kept as `ModelRow`s.
+@derive(Show, Eq)
+pub struct ModelRow {
+    pub table: str,
+    pub id: u64,
+    pub values: Vec<sql.Val>,
+}
+
+/// Generic per-model persistence (MOD-03 / DB-02): generated
+/// `Db.insert_<model>` / `get_` / `update_` / `delete_` / `query_`
+/// operations delegate to `DbModel`. Refinement validation runs in
+/// the generated caller before any `DbModel` call. The hermetic
+/// lanes (`Db.Memory`, `DbConfig {}`) use the in-memory row store;
+/// live lanes (`Db.Sqlite` with a path, `Db.Postgres` with a URL)
+/// run per-model `sql.Template` / `sql.Query` templates.
+pub shareable service DbModel {
+    fn insert_model(table: str, columns: Vec<str>, values: Vec<sql.Val>) -> u64 fails { ValidationErrors, DbError }
+    fn get_model(table: str, columns: Vec<str>, id: u64) -> Vec<sql.Val> fails { DbError }
+    fn update_model(table: str, columns: Vec<str>, id: u64, values: Vec<sql.Val>) -> () fails { ValidationErrors, DbError }
+    fn delete_model(table: str, id: u64) -> () fails { DbError }
+    fn query_model_page(table: str, columns: Vec<str>, fragment: Vec<(str, sql.Val)>, params: PageParams, signing_key: [u8]) -> Page<ModelRow> fails { ValidationErrors, DbError }
+}
+
 priv struct DbState {
     next_id: u64,
+    next_model_id: u64,
     users: Vec<User>,
+    models: Vec<ModelRow>,
 }
 
 priv fn new_db_state() -> std.sync.Mutex<DbState> {
-    std.sync.Mutex.new(DbState { next_id: 1, users: [] })
+    std.sync.Mutex.new(DbState { next_id: 1, next_model_id: 1, users: [], models: [] })
+}
+
+priv fn find_model_row(rows: [ModelRow], table: str, id: u64) -> Option<ModelRow> {
+    for row in rows {
+        if row.table == table && row.id == id {
+            return .Some(row.clone())
+        }
+    }
+    .None
 }
 
 priv fn find_user(users: [User], id: u64) -> Option<User> {
@@ -97,7 +135,7 @@ priv fn email_taken(users: [User], email: str, exclude: Option<u64>) -> bool {
 }
 
 /// In-memory `Db` layer for deterministic tests and local prototypes.
-pub layer Db.Memory: Db, DbPaged {
+pub layer Db.Memory: Db, DbPaged, DbModel {
     let state: std.sync.Mutex<DbState> = new_db_state()
 
     fn insert_user(body: NewUser) -> User fails { ValidationErrors, DbError } {
@@ -236,6 +274,91 @@ pub layer Db.Memory: Db, DbPaged {
         // order); paginate_users validates PageParams (max limit)
         // before producing a page.
         let result: Result<Page<User>, ValidationError> = try paginate_users(pagination_signing_key(), filtered, params)
+        match result {
+            .Ok(page) => page,
+            .Err(err) => fail ValidationErrors { errors: [err] },
+        }
+    }
+
+    fn insert_model(table: str, columns: Vec<str>, values: Vec<sql.Val>) -> u64 fails { ValidationErrors, DbError } {
+        state.with { mut s =>
+            let id: u64 = s.next_model_id
+            s.next_model_id += 1
+            s.models.push(ModelRow { table: table.clone(), id, values: values.clone() })
+            id
+        }
+    }
+
+    fn get_model(table: str, columns: Vec<str>, id: u64) -> Vec<sql.Val> fails { DbError } {
+        let found: Option<ModelRow> = state.with { mut s => find_model_row(s.models, table, id) }
+        match found {
+            .Some(row) => row.values,
+            .None => fail DbError { message: "$table row $id not found", kind: "not_found" },
+        }
+    }
+
+    fn update_model(table: str, columns: Vec<str>, id: u64, values: Vec<sql.Val>) -> () fails { ValidationErrors, DbError } {
+        let found: bool = state.with { mut s =>
+            for i in 0..s.models.len() {
+                if s.models[i].table == table && s.models[i].id == id {
+                    s.models[i].values = values.clone()
+                    return true
+                }
+            }
+            false
+        }
+        if !found {
+            fail DbError { message: "$table row $id not found", kind: "not_found" }
+        }
+        ()
+    }
+
+    fn delete_model(table: str, id: u64) -> () fails { DbError } {
+        let deleted: bool = state.with { mut s =>
+            let kept: Vec<ModelRow> = []
+            let deleted_flag: bool = false
+            for row in s.models {
+                if row.table == table && row.id == id {
+                    deleted_flag = true
+                } else {
+                    kept.push(row.clone())
+                }
+            }
+            s.models = kept
+            deleted_flag
+        }
+        if !deleted {
+            fail DbError { message: "$table row $id not found", kind: "not_found" }
+        }
+        ()
+    }
+
+    fn query_model_page(table: str, columns: Vec<str>, fragment: Vec<(str, sql.Val)>, params: PageParams, signing_key: [u8]) -> Page<ModelRow> fails { ValidationErrors, DbError } {
+        // Validate PageParams before any filtering or side effect.
+        validate_page_params_errors(signing_key, params)?
+        let snapshot: Vec<ModelRow> = state.with { mut s => s.models.clone() }
+        let filtered: Vec<ModelRow> = []
+        for row in snapshot {
+            if row.table != table {
+                continue
+            }
+            let ok: bool = for (col, want) in fragment {
+                match model_column_index(columns, col) {
+                    .Some(idx) => {
+                        if idx >= row.values.len() || row.values[idx] != want {
+                            break false
+                        }
+                    },
+                    .None => break false,
+                }
+            } else {
+                true
+            }
+            if ok {
+                filtered.push(row.clone())
+            }
+        }
+        let result: Result<Page<ModelRow>, ValidationError> = try paginate_model_rows(signing_key, filtered, columns, params)
         match result {
             .Ok(page) => page,
             .Err(err) => fail ValidationErrors { errors: [err] },
