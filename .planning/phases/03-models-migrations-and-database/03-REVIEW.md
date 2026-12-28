@@ -1,262 +1,438 @@
 ---
 phase: 03-models-migrations-and-database
-reviewed: 2026-12-28T01:20:53Z
+reviewed: 2026-12-28T15:51:49Z
 depth: standard
-files_reviewed: 60
+files_reviewed: 29
 files_reviewed_list:
+  - bin/kardio.blood
   - package.blood
-  - schemas/map.schema.json
-  - src/actions.blood
-  - src/actions_tests.blood
-  - src/cli/analysis.blood
-  - src/cli/args.blood
-  - src/cli/args_tests.blood
-  - src/cli/checks.blood
-  - src/cli/check_tests.blood
-  - src/cli/codegen.blood
+  - src/cli/admin.blood
   - src/cli/dbcmd.blood
-  - src/cli/dbcmd_tests.blood
-  - src/cli/diagnostics.blood
-  - src/cli/diagnostics_tests.blood
   - src/cli/gen.blood
-  - src/cli/gen_tests.blood
-  - src/cli/http_helpers_tests.blood
   - src/cli/lower.blood
-  - src/cli/lower_tests.blood
   - src/cli/map.blood
-  - src/cli/map_tests.blood
-  - src/cli/mode_tests.blood
-  - src/cli/parse.blood
-  - src/cli/parse_tests.blood
-  - src/cli/project.blood
-  - src/cli/routes_tests.blood
-  - src/cli/sync.blood
-  - src/cli/sync_tests.blood
   - src/cli/templates.blood
-  - src/cli/templates_tests.blood
-  - src/cli/tls_tests.blood
-  - src/cli/workspace_tests.blood
   - src/db.blood
   - src/db_outbox.blood
   - src/db_pagination.blood
-  - src/db_pagination_tests.blood
   - src/db_postgres.blood
   - src/db_sqlite.blood
-  - src/db_tests.blood
   - src/db_types.blood
-  - src/db_types_tests.blood
   - src/effects.blood
-  - src/effects_tests.blood
-  - src/http/extract.blood
-  - src/http/extract_tests.blood
-  - src/http/middleware_tests.blood
-  - src/http/negotiation.blood
-  - src/http/runtime_host_tests.blood
-  - src/http/session_tests.blood
-  - src/types.blood
-  - src/validation.blood
-  - src/validation_tests.blood
   - templates/kardio.toml
-  - templates/SKILLS.md
+  - src/cli/admin_tests.blood
+  - src/cli/dbcmd_tests.blood
+  - src/cli/gen_tests.blood
+  - src/cli/lower_tests.blood
+  - src/cli/map_tests.blood
+  - src/cli/workspace_tests.blood
+  - src/db_pagination_tests.blood
+  - src/db_sqlite_tests.blood
+  - src/db_tests.blood
+  - src/db_types_tests.blood
+  - src/effects_tests.blood
   - tests/conformance/conformance_tests.blood
   - tests/conformance/pg_conformance_tests.blood
-  - tests/conformance/SUBSET.md
-  - tests/fixtures/app_workspace/app/app/actions/create_user.blood
-  - tests/fixtures/app_workspace/app/app/generated/routes.blood
-  - tests/fixtures/app_workspace/app/.kardio/generated.json
 findings:
-  critical: 6
-  warning: 14
+  critical: 5
+  warning: 12
   info: 5
-  total: 25
-  necessity: 0
+  total: 22
+  necessity: 1
 status: issues_found
 ---
 
 # Phase 03: Code Review Report
 
-**Reviewed:** 2026-12-28T01:20:53Z
+**Reviewed:** 2026-12-28T15:51:49Z
 **Depth:** standard
-**Files Reviewed:** 60
+**Files Reviewed:** 29
 **Status:** issues_found
 
 ## Summary
 
-Scope was determined from the six `03-0*-SUMMARY.md` files and `git diff cdb7650..HEAD` (base commit `cdb7650` before Wave 1, HEAD `6a0e0e9`). Substantive new code — the `Db` bridge, dialect layers, pagination, wrapper types, migration codegen, `dbcmd` library, parser/lowering extensions — was read in full; the many 2-line fixture updates for the `ValidationError.code` / `DbError.kind` change were reviewed as diffs.
+This review covers only the gap-closure delta since base commit `8e4bb15`
+(plans 03-07 through 03-15), not the original plans 03-01..03-06 except where
+touched. The prior `03-REVIEW.md` (2026-12-28T01:20) is superseded; git history
+preserves it.
 
-The phase contains real, well-tested deterministic layers for `Db.Memory` / `Db.Sqlite` / `Db.Postgres` (bridge, outbox, lock-update, pagination), but several shipped surfaces do not do what their comments, tests' titles, or user-facing docs claim: generated `db.blood` operations are stubs that return clones / empty pages, `Db.Postgres` does not enforce the unique-email constraint guaranteed for all backends, `db_parse_create_table` truncates at the first `)`, `db_status` reports `ok: true` on drift, and corrupt ledgers are silently treated as empty. `lock_update` also leaks its row lock on a validation failure, permanently poisoning the row for subsequent calls. `kardio db` parses and is advertised in `templates/SKILLS.md` as available, but dispatch still returns "not implemented yet".
+The claimed fixes for CR-01..CR-06 in `03-VERIFICATION.md` are present in the
+bridge/hermetic lanes, but the live lanes built in 03-11/03-12 and the
+generated-code path in 03-12 introduce new Critical defects that the 9/9
+verification does not exercise: live transactions and `lock_update` still run
+only against the in-memory bridge while CRUD writes go straight to a real
+database, `kardio db rollback` never executes down SQL, the production
+pagination signing key is a public constant, and `DbConfig.path`/`url` are
+never populated from `kardio.toml`, so the live lanes are unreachable from
+configuration. Generated `Db.*` operations are also broken for composite
+primary keys and nullable numeric/refined fields, which the single-PK
+fixtures do not cover.
 
-No `necessity:` findings were provable from the repository (the `necessity-review.md` rubric was read; the one dead field found is reported as Info dead code, not necessity). Performance issues were out of scope per the review brief.
+Test files were read only for reliability (e.g. the pg live lane bypassing
+config parsing by constructing `DbConfig { url: .Some(...) }` manually); no
+test-only style issues are reported. Vendored copies under
+`tests/fixtures/verify_app/src/` mirror `src/` and were not separately
+counted. `blood check` / `blood test` / `blood lint` passing (733/733) is
+treated as evidence of compilation, not of the live-lane and generated-code
+correctness above.
 
 ## Critical Issues
 
-### CR-01: `lock_update_with_state` leaks the row lock on validation failure
+### CR-01: Live `Db.Sqlite`/`Db.Postgres` transactions and `lock_update` run only on the in-memory bridge while CRUD writes go live
 
-**File:** `src/db.blood:395-427`
-**Issue:** `lock_update_with_state` acquires the lock via `bridge_lock_and_load`, then runs `validate_new_user(new_body)?` (line 419). On failure the `?` propagates `ValidationErrors` out of the function *without* calling `bridge_unlock_user` — the unlock at line 421 is only reached on the success path. The row stays in `BridgeState.locked` forever, so every later `lock_update_user` for that row retries 3 times and fails `lock_timeout`, and the update is permanently poisoned. The existing test `db sqlite lock_update validation failure leaves no partial write` (src/db_tests.blood:248) asserts only that no partial write escapes; it never attempts a second lock-update, so the leak is untested. The same defect exists on the PostgreSQL path because it shares `lock_update_with_state`.
-**Fix:**
-```blood
-let result: Result<Option<User>, ValidationErrors> = try {
-    validate_new_user(new_body)?
-    .Ok(state.with { mut s => bridge_update_user(mut s, id, new_body) })
-} catch {
-    ValidationErrors { .. } => .Err(...)
-}
-// unlock unconditionally before propagating / returning
-state.with { mut s => bridge_unlock_user(mut s, id) }
-```
-Prefer validating before locking, or wrap the locked section so the unlock runs on every exit (success, validation failure, and `bridge_update_user` returning `None`).
+**File:** `src/db_sqlite.blood:790-831`, `src/db_postgres.blood:676-717`, `src/db.blood:413-497,546-591`
+**Issue:** `begin_transaction`/`commit_transaction`/`rollback_transaction`/
+`savepoint`/`enqueue_outbox` in both dialect layers delegate only to
+`bridge_begin`/`bridge_commit`/`bridge_rollback`/`bridge_enqueue_outbox` on
+the in-memory `BridgeState`, and `lock_update_user` calls
+`lock_update_with_state(state, id, update)`, which locks/loads/validates/
+saves only that bridge store. But `insert_user`/`update_user`/`delete_user`/
+`query_user_page`/`insert_model` etc. in the same layers, when `path`/`url`
+is set, open a fresh `sql.sqlite.Open` / `sql.pg.Pool` per call and execute
+autocommitted statements. Consequences: (1) a row inserted live inside a
+transaction is durable immediately and `rollback_transaction` does not undo
+it, while `commit_transaction` delivers the outbox; (2) `lock_update_user`
+on a live row loads from the empty bridge and fails `not_found` (or, if a
+stale bridge row exists, updates only the bridge, leaving the live row
+unchanged). The two-process `FOR UPDATE` proof in
+`tests/conformance/pg_conformance_tests.blood` exercises raw `sql.pg.Pooled`
+/ `sql.tx_write`, not the `Db.Postgres` layer, so this gap is untested.
+**Fix:** In the live lanes, make transactions and lock-update operate on the
+same live connection/transaction as the CRUD calls (e.g. hold a live
+transaction handle in layer state, route CRUD through it while a
+transaction is open, and implement `lock_update` via `SELECT ... FOR UPDATE`
+in `sql.tx_write` as `postgres_live_update_user` already does). Until then,
+`DbBridge` methods in live lanes must fail with a typed `DbError` rather than
+silently acting on the bridge.
 
-### CR-02: Generated `Db.*` operations in `lower_db_ops` are stubs, not persistence
+### CR-02: Hardcoded, public pagination signing key used in all production paths
 
-**File:** `src/cli/lower.blood:184-428` (insert at 364, get at 381, update at 403, delete at 414, query at 428)
-**Issue:** The generated `app/generated/db.blood` functions declare `needs { kardio.Db }` and `fails { ValidationErrors, DbError }`, but their bodies never touch the service: `insert_` returns `body.clone()`, `get_` unconditionally fails `not_found`, `update_` returns `record.clone()`, `delete_` is a no-op `()`, and `query_` returns an empty `Page` without validating `PageParams` (max limit, cursor, sort) and without consulting any fragment. Generated model tests (`gen_model_test_content` in src/cli/gen.blood) therefore pass against the stub even though no data is persisted. Any generated app using these operations silently loses writes, reads back `not_found`, and returns empty pages — data loss behind a passing test suite. Tests for `lower_db_ops` only assert the emitted signatures / comment strings, never the behaviour.
-**Fix:** Implement the operations against `kardio.Db` (special-casing `User` with the existing service, and adding per-model service methods for other models), or emit only operations that are actually wired, and add a generated-app test that inserts, gets, updates, deletes and queries through `Db.Memory` and asserts the round-trip.
+**File:** `src/db_pagination.blood:86-88`, `src/db_sqlite.blood:654`, `src/db_postgres.blood:516`, `src/effects.blood:276`, `src/cli/lower.blood:618,809,823`
+**Issue:** `pagination_signing_key()` returns the constant `[0x4bu8; 32]`
+(`"K"` repeated), and every production call site — `Db.Memory`,
+`Db.Sqlite`, `Db.Postgres`, and the generated `Db.query_*` /
+`validate_page_params_errors` / `query_model_page` code — passes this key.
+The HMAC-SHA256 cursor signature therefore provides no integrity: anyone
+with the source can mint, tamper, and re-sign arbitrary cursors. The
+doc comment says production layers must supply a `KARDIO_SECRET_KEY` /
+`kardio.Crypto`-derived key, but no such wiring exists anywhere in the
+delta. This defeats the purpose of the 03-10 signed-cursor work.
+**Fix:** Derive the signing key from the configured secret (e.g.
+`KARDIO_SECRET_KEY` via the security layer) at layer construction and pass
+it through `DbPaged`/`DbModel` and generated code; fail closed when no key
+is available in production. Keep `pagination_signing_key()` only for
+deterministic test lanes, clearly gated, or remove it.
 
-### CR-03: `Db.Postgres` does not enforce unique email, breaking the all-backend guarantee
+### CR-03: `kardio db rollback` never executes down SQL against the live database
 
-**File:** `src/db_postgres.blood:81-101`
-**Issue:** `Db.Sqlite` (src/db_sqlite.blood:123-151) and `Db.Memory` (src/effects.blood:103-136) check `email_taken` before insert/update and fail with `kardio::db::unique_violation`. `Db.Postgres.insert_user` and `update_user` call only `validate_new_user` and then `bridge_insert_user` / `bridge_update_user` — no uniqueness check at all. `tests/conformance/SUBSET.md` guarantees unique-constraint mapping "for all backends", and the conformance test titled "on every backend" omits PostgreSQL entirely (only `Db.Memory` and `Db.Sqlite`), so the divergence is untested. Duplicate emails are silently accepted on the PostgreSQL layer.
-**Fix:** Hoist the email-taken check into a shared bridge helper (e.g. `bridge_email_taken`) and call it from all three layers' insert/update paths, including `lock_update`, and add a PostgreSQL duplicate-unique conformance case.
+**File:** `bin/kardio.blood:430-447`, `src/cli/dbcmd.blood:830-955`
+**Issue:** The `rollback` arm calls only `db_rollback`, which verifies down
+checksums, drops the table from the tracked `live_tables`, removes applied
+entries, and persists the ledger. It never applies the down SQL through
+`sql.migrate` or a `DbMigrateLive` lane — unlike `migrate`, which runs
+`DbMigrateLive.apply_pending` before `db_migrate`. After a successful
+rollback, the live SQLite/Postgres database still contains the table and
+its data, while the ledger reports the migration rolled back and `db status`
+/ `db diff` see only the tracked state. The built-binary gate in
+03-13/03-15 proves only the ledger behaviour.
+**Fix:** Add a live down-migration lane (e.g. `DbMigrateLive` rollback that
+executes the verified down SQL in reverse order through `sql.Db`, before
+persisting the ledger), or make `db_rollback` fail explicitly when a live
+lane is configured rather than reporting success.
 
-### CR-04: `db_parse_create_table` truncates the body at the first `)`
+### CR-04: Generated `Db.*` operations are broken for composite primary keys and no-PK models
 
-**File:** `src/cli/dbcmd.blood:254-268`
-**Issue:** The parser finds the first `(` after `CREATE TABLE`, then finds the first `)` in the remaining text (`content[body_start..].find(")")`) and treats that as the end of the column list. Any nested parenthesis ends the body early: a `CHECK (status IN (...))` clause, `VARCHAR(255)`, `DECIMAL(10,2)` or `PRIMARY KEY (...)` in the middle of the list drops every following column. The depth-tracking loop at lines 273-311 cannot recover because the body was already truncated. This corrupts `db_migration_columns`, `db_migrate`'s live schema, `compute_drift` and `db_diff_typed` for exactly the dialect-aware migrations Phase 03 generates (enum `CHECK`s are emitted by `gen_column_def`). Existing tests use only flat `INTEGER`/`TEXT` columns, so the bug is hidden.
-**Fix:** Scan from `body_start` tracking parenthesis depth and take the body up to the `)` that brings depth back to zero (the matching close of the opening `(`), not the first `)`.
+**File:** `src/cli/lower.blood:163-177,631-713,744-801`
+**Issue:** `lower_primary_keys` falls back to `fields[0]` when no field is a
+primary key, and `lower_db_ops` then treats every primary-key field as
+non-persisted (`non_pk` excludes all PKs) and uses only `keys[0]` for
+`get`/`update`/`delete` (`keys[0].name` at the `get_model`/`update_model`/
+`delete_model` calls). The generated `_decode` builds `app.<Model> { id, ...non_pk }`,
+so a model with two primary-key fields generates a struct literal missing
+the second key — it does not compile — and even if it compiled, `get`/`update`/
+`delete` would key by the first field only, ignoring the rest of the tuple.
+A model with zero fields traps on `keys[0]` during generation. The fixture
+in `tests/fixtures/verify_app` uses only single-PK `User`/`Invoice`, so this
+is untested despite SC5's composite-key claim (which holds only for
+migration metadata / `admin_resources`).
+**Fix:** Either generate `DbModel` calls keyed by the full PK tuple (requires
+a `DbModel` lookup API beyond `id`), or restrict generated `Db.*` ops to
+single-PK models and emit a typed error for composite/no-PK models at
+generation time instead of generating incorrect code.
 
-### CR-05: `db_status` reports `ok: true` even when drift is present
+### CR-05: `DbConfig.path`/`url` are never populated from `kardio.toml`, so live lanes are unreachable from configuration
 
-**File:** `src/cli/dbcmd.blood:699-714` (exit-code helper at 717-719)
-**Issue:** The doc comment says "`ok` is false when drift is non-empty", but the constructed `DbStatus` hardcodes `ok: true`. Callers that consume the JSON `ok` field therefore see a healthy status while `db_status_exit_code` correctly returns 1 from the drift list. The drift test asserts only the exit code, never `ok`.
-**Fix:** Set `ok: drift.is_empty()` in the `DbStatus` literal (compute `drift` before constructing the result).
-
-### CR-06: Corrupt ledger / non-UTF-8 migration files are silently treated as empty
-
-**File:** `src/cli/dbcmd.blood:494-512` (`db_load_ledger`), `src/cli/dbcmd.blood:375-385` (`db_read_text`) and `src/cli/dbcmd.blood:423-432` (`db_load_migration_files`)
-**Issue:** `db_load_ledger` catches `std.json.Bad` and returns a fresh empty ledger; a corrupt `.kardio/db_ledger.json` is then indistinguishable from "nothing applied" — `db_migrate` re-applies every migration and `db_validate` reports `ok`. `db_read_text` returns `.None` on `std.Malformed`, and `db_load_migration_files` converts that to `up_content = ""`, so a non-UTF-8 migration is applied with `sha256("")` recorded in the ledger and no `CREATE TABLE` parsed. Both paths destroy the integrity guarantee the checksums are meant to provide.
-**Fix:** Fail with a typed `CliError`/`IoError` on malformed JSON / non-UTF-8 input instead of returning an empty state or empty string; only an *absent* file should mean an empty ledger.
+**File:** `src/db.blood:130-145`, `src/cli/project.blood:1592-1612`, `templates/kardio.toml:54-56`
+**Issue:** `parse_db_config_text` parses only the five `*_ms` timeout keys and
+constructs `DbConfig { statement_ms, lock_ms, idle_ms, transaction_ms,
+busy_timeout_ms }` with `path`/`url` left at their `.None` defaults.
+`project.blood`'s `parse_db_config` is a thin wrapper over it and also
+never sets `path`/`url`. The template declares `[db] driver` and
+`[db] url = "{{db_url}}"`, but those values are ignored. The only callers
+that set `path`/`url` are tests constructing `DbConfig { path: .Some(...) }`
+/ `DbConfig { url: .Some(...) }` manually (e.g.
+`tests/conformance/pg_conformance_tests.blood:29`), and generated apps
+provide `kardio.Db.Memory` only. An application started from `kardio.toml`
+therefore always runs the hermetic bridge lane, even when a database URL
+is configured.
+**Fix:** Parse `driver`/`url` (and the SQLite path) from `[db]` into
+`DbConfig.path`/`DbConfig.url` (mapping `memory://` to `.None` for the
+test profile), and make the runtime layer selection use the parsed config
+instead of hardcoding `Db.Memory`.
 
 ## Warnings
 
-### WR-01: Check-then-act races on uniqueness and on update/delete index lookup
+### WR-01: Live `query_user` / `user_count` silently swallow `sql.Error` and return empty / 0
 
-**File:** `src/effects.blood:103-160`, `src/db_sqlite.blood:123-151`, `src/db_postgres.blood:81-101`
-**Issue:** Uniqueness is checked in one `state.with` block and the write happens in a second, separate lock acquisition. Two concurrent handlers can both observe "not taken" and both insert, defeating the unique-email guarantee despite the `Mutex`. `Db.Memory.update_user` / `delete_user` additionally find the index under one lock, release it, then mutate by stale index under a second lock — a concurrent delete can shift the index, causing the update to hit the wrong row or trap out of bounds.
-**Fix:** Hold the lock across check-and-write (single `state.with` block performing the check, insert/update, and index lookup), as `bridge_insert_user` / `bridge_update_user` already do.
+**File:** `src/db_sqlite.blood:614-632,661-673`, `src/db_postgres.blood:468-490,523-539`
+**Issue:** In the live lanes, `query_user` returns `[]` on any `sql.Error`
+and `user_count` returns `0u64`, while the adjacent `query_user_page`
+fails with a typed `DbError`. A downstream outage, bad migration, or pool
+failure is indistinguishable from an empty table / zero users. This is
+also inconsistent across the `Db` service face (which has no `fails`
+clause on `query_user`/`user_count`), so callers cannot detect the outage
+at all. The 03-11 SUMMARY disclosed this as known debt; it remains in the
+delta.
+**Fix:** Change `query_user`/`user_count` to fail with `DbError` (or return
+`Result`), and propagate `sql.Error` in the live lanes exactly as
+`query_user_page` does.
 
-### WR-02: `paginate_users` orders `id` lexically, not numerically
+### WR-02: `ensure_model_table` creates the schema from the first caller, including reads
 
-**File:** `src/db_pagination.blood:168-193`, `src/db_pagination.blood:198-238`
-**Issue:** `user_sort_value` renders `id` as a decimal string and `sort_users_by_key` compares with `av.cmp(bv)`, so id `10` sorts before id `2`. The `(sort_key, id)` tie-breaker is numeric, but the primary key for `sort_key == "id"` is not. The cursor `after` comparison uses the same lexical comparison, so a walk is internally consistent but in the wrong order, violating the documented deterministic `(sort_key, id)` ordering. Tests only use ids 1-4, hiding it.
-**Fix:** Special-case `sort_key == "id"` to compare `a.id.cmp(b.id)` numerically (or sort by a tuple `(numeric_id, ...)`), and use the same numeric comparison in the cursor `after` test.
+**File:** `src/db_sqlite.blood:384-401,437-445,462-468`, `src/db_postgres.blood:209-226,260-268,285-292`
+**Issue:** `sqlite_live_get_model`/`sqlite_live_query_model` and the
+Postgres equivalents call `ensure_model_table` with an empty `values`
+list, which creates the table with all-`TEXT` columns
+(`sqlite_val_type`/`postgres_val_type` fall through to `TEXT` when
+`i >= values.len()`). If a read happens before any insert, the table is
+created with the wrong affinity / type, and a later insert (which also
+calls `ensure`, now a no-op under `IF NOT EXISTS`) stores `Int`/`Real`
+values into `TEXT` columns — on SQLite this changes their affinity, and
+on Postgres a `BIGINT`/`DOUBLE PRECISION` parameter into a `TEXT` column
+fails. The schema therefore depends on call order, and `get_model` has a
+write side effect.
+**Fix:** Derive column types from the model declaration / `columns` metadata
+(never from the first row's values), and make `get`/`query` read-only —
+create the table only on insert, or in an explicit migration step.
 
-### WR-03: Pagination cursors are unauthenticated and trivially forgeable
+### WR-03: `ensure_model_table` DDL built by string concatenation with unescaped identifiers
 
-**File:** `src/db_pagination.blood:77-83`, `src/db_pagination.blood:140-163`
-**Issue:** The cursor "binding" is `sha256(sort_key || "\0" || filter)` — a plain hash of public inputs with no secret or HMAC. `decode_cursor` also never validates `payload.id` or `payload.sort_value` against anything. Anyone can mint a cursor for an arbitrary `sort_value`/`id` (recomputing the public hash) to skip or re-order pages, so the claimed sort/filter binding is cosmetic. This is not a data-access bypass (the query is still filtered), but it defeats the stated integrity property.
-**Fix:** Include `sort_value` and `id` in a keyed hash/HMAC of the cursor payload (or sign the payload) and reject tokens whose signature does not verify; treat the hash as integrity, not merely a filter tag.
+**File:** `src/db_sqlite.blood:384-399`, `src/db_postgres.blood:209-225`
+**Issue:** The DDL is built by `ddl.push(mt.table_name)` and
+`ddl.push(mt.columns[i].clone())` inside double quotes, without escaping
+`"` (doubling it). A table or column name containing `"` breaks out of the
+quoted identifier and injects arbitrary DDL into `sql.exec_script`. The
+other templates in the same files correctly use `push_ident` /
+`sql.tmpl` `b.ident`, so this path is an inconsistent, injectable
+exception. Model names currently come from developer-controlled files, so
+this is not a runtime user-input exploit today, but the public
+`ensure_model_table` helpers accept arbitrary strings.
+**Fix:** Build the DDL with `push_ident` (or escape `"` by doubling it) for
+table and column names, as the other templates do.
 
-### WR-04: Outbox dedupe is checked only against pending, not delivered records
+### WR-04: `paginate_model_rows` Int/Real cursor after-test is inconsistent with the numeric sort
 
-**File:** `src/db_outbox.blood:40-64`, `src/db.blood:331-350`
-**Issue:** `bridge_enqueue_outbox` dedupes only against `s.pending_outbox` and `outbox_deliver` dedupes only within the list being delivered. Re-enqueueing the same `dedupe_key` in a later transaction (or twice outside a transaction) delivers it a second time, contradicting the module's claim that "redelivering the same key never produces a second delivered record". Tests only exercise dedupe within a single transaction.
-**Fix:** Dedupe against both `pending_outbox` and `delivered` (or track delivered keys), so a key is delivered at most once per layer lifetime.
+**File:** `src/db_pagination.blood:418-443,467-482`
+**Issue:** `sort_model_rows` compares `Int`/`Real` values numerically via
+`compare_model_vals`, but the cursor after-test special-cases `Int` by
+comparing decimal-string length then lexically, and falls through to
+lexical string comparison for `Real`. For negative `Int` values the
+length rule is inverted (`-10` has length 3 > `-2` length 2, so it is
+treated as greater), and `Real` values such as `10.0` vs `2.0` compare
+lexically. A cursor minted at the last row can therefore skip or repeat
+rows, unlike `paginate_users`/`sort_users_by_key` which special-case `id`
+numerically.
+**Fix:** Compare `Int` values as integers and `Real` values numerically in
+the after-test (e.g. parse both sides, or carry the sort value in a typed
+form), mirroring `compare_model_vals`.
 
-### WR-05: `db_diff` dedupe compares a bare column name against qualified entries, and `changed` is always empty
+### WR-05: Cursor signature payload uses unframed `\0` separators, so tampered payloads can verify
 
-**File:** `src/cli/dbcmd.blood:793-808`, `src/cli/dbcmd.blood:829-835`
-**Issue:** `db_contains(added, col)` and `db_contains(removed, col)` compare the bare column name `col` against lists that hold qualified `"table.column"` strings, so they never match. When both a migration set and a live set are present, the same extra column is pushed twice into `removed` / `destructive_changes`. Separately, `db_diff` always returns `changed: []`; typed changes are only in `db_diff_typed`, so a `DbDiffReport` from `db_diff` never reports type narrowing and `db_diff_report_text` never prints `~` lines.
-**Fix:** Dedupe on the qualified `entry` string, and either merge `db_diff_typed` results into the report or document that `db_diff` deliberately excludes type changes.
+**File:** `src/db_pagination.blood:106-116,211-222`
+**Issue:** `cursor_payload_bytes` joins `sort_key`, decimal `id`,
+`sort_value`, and `filter_hash` with single `\0` bytes and no length
+prefixes. Distinct payloads can produce identical byte strings, e.g.
+`(id=12, sort_value="34")` and `(id=1, sort_value="2\034")` both hash
+to `"s\012\034\0f"`. A client holding a valid signed cursor can re-encode
+the payload with a different `id`/`sort_value` boundary, keeping the
+original signature, and `decode_cursor` will accept it (the sort-key and
+filter-hash checks do not constrain `sort_value`). This undermines the
+keyed-signature integrity added in 03-10.
+**Fix:** Frame each field with a length prefix (or use a structured
+encoding such as JSON with explicit fields) before signing, rather than
+bare `\0` separators.
 
-### WR-06: `db_migrate` / `db_rollback` mutate the caller's `state` before persisting and verify interleaved with mutation
+### WR-06: CLI `db diff` never reports `changed` — `db_diff_typed` is unreachable from the binary
 
-**File:** `src/cli/dbcmd.blood:586-628`, `src/cli/dbcmd.blood:636-693`
-**Issue:** `db_migrate` applies files into `state` in the loop and only calls `db_save_ledger` at the end; a checksum failure on a later file leaves the caller's in-memory `state` partially applied even though nothing was persisted. `db_rollback` similarly removes entries from `state.applied` as it goes and only saves at the end, while checking each down file's checksum one at a time — a failure mid-loop leaves mutated state. Callers that reuse the mutated `state` after catching the error will see a half-applied ledger.
-**Fix:** Verify all checksums / down files first, build a new state, and only then persist; or document and enforce that `state` must be discarded on failure (and reload from disk).
+**File:** `bin/kardio.blood:493`, `src/cli/dbcmd.blood:1133-1135,1168-1195`
+**Issue:** The `diff` arm calls `db_diff(...)`, the wrapper that delegates
+to `db_diff_with_files` with an empty file list, so `db_diff_typed` (the
+only source of `changed` entries) is never run from the CLI. `db_squash`
+does use `db_diff_with_files`, so `changed` appears only there. The
+03-09 SUMMARY claims `db_diff_with_files` merges `db_diff_typed` into
+`changed`, but the built binary does not. `db_squash` also hardcodes the
+`"sqlite"` dialect at `src/cli/dbcmd.blood:1223` regardless of the
+project's dialect.
+**Fix:** Call `db_diff_with_files` from the `diff` arm with
+`db_load_migration_files(root)?`, and pass the configured dialect to
+`db_squash`'s diff instead of `"sqlite"`.
 
-### WR-07: Unescaped identifiers and literals in generated SQL and lock fragments
+### WR-07: Migration ordering and applied-check use lexicographic / string equality, not numeric versions
 
-**File:** `src/cli/gen.blood:243-326` (`gen_column_def` / `gen_migration_content_for`), `src/db_postgres.blood:40-58`
-**Issue:** `gen_column_def` pushes a field's `default` verbatim after `DEFAULT ` and enum values as `'v'` without escaping single quotes; `gen_migration_content_for` pushes index names, index columns, foreign-key model/field names verbatim. A model file or `--fields` spec containing a quote, semicolon, or `; DROP ...` in a default or enum value injects into (or breaks) the generated DDL. `postgres_lock_sql` / `postgres_advisory_lock_sql` likewise interpolate `table`, `id_column` and `model` into SQL strings without identifier validation (currently only called with constants in tests).
-**Fix:** Validate identifiers against `^[A-Za-z_][A-Za-z0-9_]*$` (and table/column names) before emitting, escape string literals by doubling `'`, and validate/quote `default` values according to the field's SQL type.
+**File:** `src/cli/dbcmd.blood:403-423,600-607,660-672,784-819`, `src/cli/output.blood:326-329`
+**Issue:** `db_list_files` sorts migration filenames with `sorted_strings`
+(lexicographic), so `0010_...` sorts before `0002_...` and `10_...`
+before `2_...`. `db_pending_sql_migrations` preserves that order while
+commenting that `sql.migrate` sees "strictly ascending versions", and
+`db_migrate` applies `pending_plan` in the same order. Separately,
+`db_is_applied` compares version strings, so an applied `"0001"` and a
+file `"1"` (both numeric 1) are treated as different versions and the
+file is re-applied / reported pending. The numeric `db_rollback` fix in
+03-09 did not fix ordering or dedup for `db_migrate`.
+**Fix:** Sort pending/applied migrations by parsed numeric version
+(`db_parse_version_u64` / `db_version_i64`) before applying, and dedup by
+numeric version rather than string equality.
 
-### WR-08: `lower_models` / `lower_db_ops` define only `Email`; other wrapper types are unbound
+### WR-08: `parse_decimal` rejects large finite decimals via `f64`
 
-**File:** `src/cli/lower.blood:14-25`, `src/cli/lower.blood:298-330`
-**Issue:** Generated `models.blood` emits a local `Email` refined type only when an `Email` field exists. Models using `Uuid`, `Timestamp`, `Decimal` or `JsonValue` (all accepted by `decl_allowed_base` in src/cli/parse.blood) generate struct fields and fragment fields referencing those types in the `app` / `app.generated` namespaces, where they are not defined, and fragments get a `@derive(Show, Eq, std.Json)` that `JsonValue` does not satisfy. The generated files therefore fail `blood check` for such models. Tests assert the `Email` case only.
-**Fix:** Emit local refined-type definitions (or `kardio.*` qualified references) for every wrapper type used, and suppress the `std.Json` derive for fragments containing non-`Json` wrapper types, mirroring the existing `Email` handling.
+**File:** `src/db_types.blood:253-277`
+**Issue:** After normalizing, `parse_decimal` calls `std.num.parse_f64`
+and rejects the value when the result is non-finite. A syntactically
+valid, arbitrary-precision decimal string such as a 400-digit integer
+overflows `f64` to infinity and is rejected as `invalid_decimal`, even
+though `Decimal` is a canonical string type whose value is never
+converted to `f64` (the returned `Decimal` is the normalized string).
+This makes `parse_decimal` reject valid values based on an unrelated
+representation limit.
+**Fix:** Validate finiteness from the syntax/normalization only (e.g.
+reject empty, exponent, or non-digit forms already handled), and drop
+the `parse_f64` round-trip.
 
-### WR-09: `kardio db` is parsed and advertised but not dispatched
+### WR-09: `db_squash` concatenates files without separators and deletes old files before persisting the ledger
 
-**File:** `bin/kardio.blood:368-385` (dispatch falls through to `_ => "not implemented yet"`), `src/cli/templates.blood` (SKILLS text moved `db status` from "Planned" to "Available now")
-**Issue:** `parse_args` accepts `db migrate|rollback|status|validate|diff|squash` with `--to` / `--db` / `--force`, and the generated `SKILLS.md` now claims `kardio db status --json` is available, but `dispatch` has no `.Db` arm — every `kardio db` invocation returns the internal "not implemented yet" error. The `dbcmd` library is exercised only by `blood test`, so a user following the docs hits a dead end.
-**Fix:** Add a `run_db_command` dispatch that loads the project config/ledger and calls the `dbcmd` functions (or revert the `SKILLS.md` claim to "planned"). This was disclosed in the 03-04 summary as a follow-up; it must not ship as an advertised feature until wired.
+**File:** `src/cli/dbcmd.blood:1237-1269`
+**Issue:** `up_content`/`down_content` are built by `up_content.push(f.up_content)`
+for each file with no separator or newline guarantee; if a file does not
+end with `\n`, the next file's first line merges into the last line of
+the previous file, corrupting the baseline SQL. The old migration files
+are then deleted (lines 1253-1260) before `db_save_ledger` runs; a
+failure or crash in between leaves a ledger pointing at deleted files
+(`db_validate` then reports missing files). The same reverse-order
+concatenation is used for the destructive-guidance down SQL.
+**Fix:** Join file contents with `\n` (or preserve each file's trailing
+newline), and persist the new ledger before deleting the superseded
+files, or delete only after a successful save.
 
-### WR-10: `Decimal` refinement accepts non-canonical forms
+### WR-10: `lock_update_with_state` retries 3 immediate attempts, not `lock_ms`
 
-**File:** `src/db_types.blood:87-112`, `src/db_types.blood:174-177`
-**Issue:** `Decimal` is documented as "canonical form (no leading zeros, no trailing fraction zeros)", but its `where` predicate `is_decimal_format` accepts `001.20`, `1.0`, and `-0`. `parse_decimal` normalizes before constructing, so the parse boundary is correct, but direct construction `Decimal("001.20")` succeeds and bypasses canonicalization. `Uuid` and `Timestamp` predicates do enforce their canonical forms; `Decimal` does not.
-**Fix:** Strengthen `is_decimal_format` (or add a `is_canonical_decimal` predicate) to reject leading zeros (except a lone `0`), trailing fraction zeros, and negative zero.
+**File:** `src/db.blood:546-591`
+**Issue:** The retry loop fails with `lock_timeout` after 3 immediate
+attempts with no delay or elapsed-time check, and never reads
+`config.lock_ms` (default 10000). Under real contention it fails
+spuriously even when the holder would finish well within the timeout.
+The row lock is also a `locked: Vec<u64>` flag that is only held between
+individual `state.with` blocks, so the mutex is released during
+validation and the unique check; other CRUD paths do not check the flag,
+so the lock does not serialize updates against concurrent inserts or
+deletes.
+**Fix:** Retry based on elapsed time against `lock_ms` (with backoff),
+hold the lock across load/validate/save, or move the whole operation
+into one `state.with` block; make other write paths respect the row lock.
 
-### WR-11: `lock_update` bypasses unique-email enforcement
+### WR-11: `insert_model`/`update_model` trap on empty `columns`
 
-**File:** `src/db.blood:412-427`
-**Issue:** `lock_update_with_state` validates the updated body but never checks `email_taken` against other rows, unlike `insert_user` / `update_user` on all layers. A lock-update can set a user's email to another existing user's email, silently creating a duplicate unique value.
-**Fix:** Check uniqueness (excluding the row being updated) inside `lock_update_with_state` after validation, failing with `kardio::db::unique_violation` before saving.
+**File:** `src/db_sqlite.blood:683,723`, `src/db_postgres.blood:553,601`
+**Issue:** The live `insert_model`/`update_model` error branches use
+`columns[0].clone()` to name the field for `unique_violation`. When
+`columns` is empty (a model with only a primary key), the index traps
+instead of returning the typed `ValidationErrors`/`DbError`. The same
+pattern is absent from the bridge paths, which do not use `columns[0]`.
+**Fix:** Guard with a `columns.get_cloned(0)` fallback (e.g. field `"id"`)
+or omit the field name when `columns` is empty.
 
-### WR-12: `decl_parse_annotations` silently ignores malformed `foreign_key` / `enum` tokens
+### WR-12: SQLite `users` migration lacks `IF NOT EXISTS`, unlike Postgres, and is re-run on every live operation
 
-**File:** `src/cli/parse.blood:349-380`
-**Issue:** A malformed `foreign_key=...` (no `(` / `)`) or an `enum=` with no values is dropped without an error, and `decl_allowed_base` accepts any PascalCase type name. The resulting `ModelDecl` loses the foreign key / enum silently: generated DDL then omits the `REFERENCES` / `CHECK` constraint and drift checks see no constraint, with no diagnostic.
-**Fix:** Fail with a parse error on malformed `foreign_key=` / `enum=` tokens instead of ignoring them, and restrict PascalCase acceptance to declared enums or known wrapper types.
-
-### WR-13: `db_rollback --to` compares versions lexicographically and silently no-ops on unknown targets
-
-**File:** `src/cli/dbcmd.blood:643-654`
-**Issue:** Inclusion uses string comparison `entry.version > to_value`. For non-zero-padded versions (`9` vs `10`) the order is wrong, and an unknown `--to` value that matches nothing (or is greater than every version) returns `rolled_back: []` with no error — indistinguishable from a successful no-op rollback. The helper also relies on zero-padded versions without validating them.
-**Fix:** Parse versions numerically (reject non-numeric / non-padded forms), and fail with a typed error when `--to` names no applied migration.
-
-### WR-14: `sqlite_memory_with_migrations` claims version order but applies input order
-
-**File:** `src/db_sqlite.blood:55-69`
-**Issue:** The doc says migrations are applied "in version order", but the function iterates the caller's vector as given, without sorting or rejecting duplicate versions. Unsorted or duplicate input produces `applied` / `tables` in the wrong order, contradicting the conformance lane's stated contract.
-**Fix:** Sort by `version` (and reject duplicates) before applying, or rename the function to reflect that callers must supply sorted input.
+**File:** `src/db_sqlite.blood:96-98,236-299`, `src/db_postgres.blood:66-68`
+**Issue:** `sqlite_users_migrations` uses `CREATE TABLE users (...)` with
+no `IF NOT EXISTS`, while `postgres_users_migrations` uses
+`CREATE TABLE IF NOT EXISTS users ...`. Every live SQLite operation
+(`sqlite_live_insert_user`, `sqlite_live_get_user`, etc.) re-runs
+`sql.migrate(sqlite_users_migrations())`. If the table was created
+outside `sql.migrate`'s own ledger (e.g. by `kardio db migrate`'s file
+migrations), the next live operation attempts `CREATE TABLE users`
+again and fails, whereas the Postgres lane is idempotent. The two live
+lanes therefore do not have the same re-open behaviour.
+**Fix:** Use `CREATE TABLE IF NOT EXISTS users ...` in
+`sqlite_users_migrations` to match Postgres, and/or coordinate the
+`sql.migrate` ledger with the Kardio ledger so re-open is a no-op.
 
 ## Info
 
-### IN-01: `write_lock_held` is a dead field
+### IN-01: Stale header comments claiming `sql` is unbound / live wiring deferred
 
-**File:** `src/db.blood:188`, `src/db_sqlite.blood:114`, `src/db_postgres.blood:72`
-**Issue:** `BridgeState.write_lock_held` is initialized to `false` in both layers and in the test harness, and is never read or written anywhere. It is dead state with no reader.
-**Fix:** Remove the field (or wire it to the SQLite `BEGIN IMMEDIATE` / busy-timeout logic it was presumably intended for).
+**File:** `src/db_types.blood:9-17`, `src/cli/dbcmd.blood:5-17`
+**Issue:** Both headers state that `sql.Val` / `sql.*` are not bound in
+this package and that live wiring is deferred, but `package.blood` now
+declares `sql`, `bsqlite`, `sql.sqlite`, and `sql.pg`, and
+`src/db_pagination.blood` / `src/db_sqlite.blood` / `src/db_postgres.blood`
+use `sql.Val`, `sql.Query`, and `sql.migrate`. The comments mislead a
+reader about which lanes are live.
+**Fix:** Update the headers to describe the current `sql` dependency and
+live lanes.
 
-### IN-02: `validate_db_config_prod` does not check `busy_timeout_ms`, and the template omits it
+### IN-02: `DbVal` mirror is only used by tests, not by production lanes
 
-**File:** `src/db.blood:147-164`, `templates/kardio.toml:54-57`
-**Issue:** `DbConfig` carries `busy_timeout_ms` (parsed from `[db]`) but `validate_db_config_prod` only rejects `0` for the four other timeouts, so a production config can disable the SQLite busy timeout. The generated `templates/kardio.toml` likewise omits `busy_timeout_ms`, so users cannot set it from the template even though the parser supports it.
-**Fix:** Decide whether `busy_timeout_ms == 0` is acceptable in `prod` (and document it), and either add the check or add the key to the template.
+**File:** `src/db_types.blood:296-417`
+**Category:** necessity
+**Issue:** The `DbVal` enum and the `*_to_db_val` / `*_from_db_val`
+helpers exist to mirror `sql.Val` because it was previously unbound.
+Since 03-11, production lanes use `sql.Val` directly (`model_*_template`,
+`DbModel` row stores), and the only call sites for `DbVal` helpers are
+`src/db_types_tests.blood`. The mirror is a generality-without-instantiation
+in production code.
+**Fix:** Remove `DbVal` and its helpers (or keep them only in tests if they
+are needed to exercise the encode/decode helpers), and let production
+code use `sql.Val` directly.
 
-### IN-03: Dynamic-SQL check has false positives on `sql.` in strings and inline comments
+### IN-03: `decode_cursor` verifies the signature twice
 
-**File:** `src/cli/checks.blood:3465-3496` (`ck_line_dynamic_sql`)
-**Issue:** Any line containing `sql.` is flagged, including string literals mentioning `sql.` and code with a trailing `// ... sql.` comment (only lines *starting* with `//` are skipped). This produces spurious `kardio::db::dynamic_sql` diagnostics that block `kardio check`.
-**Fix:** Skip `sql.` matches inside string literals and trailing comments, or match a call pattern (`sql.<ident>`) rather than any `sql.` substring.
+**File:** `src/db_pagination.blood:211-222`
+**Issue:** `decode_cursor` first compares the hex `signature` with
+`std.crypto.ct_eq`, then hex-decodes it and calls
+`std.crypto.hmac_sha256_verify` over the same payload bytes. The second
+check is redundant — the first already proves the signature is the
+expected HMAC — and the hex decode / second verify adds a second failure
+path for a malformed signature.
+**Fix:** Keep one verification (either `ct_eq` on the hex form or
+`hmac_sha256_verify` on the decoded bytes), not both.
 
-### IN-04: `bridge_commit` / `bridge_rollback` / `bridge_release_savepoint` silently no-op on empty frames
+### IN-04: `postgres_lock_sql` / `postgres_advisory_lock_sql` are test-only helpers that build SQL by concatenation
 
-**File:** `src/db.blood:287-325`
-**Issue:** Calling commit, rollback, or release-savepoint with an empty frame stack returns success instead of failing, so unbalanced transaction calls are silently accepted. `bridge_release_savepoint` also pops the outermost frame without delivering the outbox, unlike `bridge_commit`, which is indistinguishable at the layer API because `begin_transaction` and `savepoint` both push the same frame type.
-**Fix:** Fail with a typed `DbError` when the frame stack is empty, and document (or encode) the distinction between a transaction frame and a savepoint frame.
+**File:** `src/db_postgres.blood:41-59`
+**Issue:** These public helpers concatenate `table`/`id_column`/`model`
+directly into SQL text and are used only by tests asserting the string
+contains `FOR UPDATE` / `pg_advisory_xact_lock`. No production code calls
+them (the live lock path uses `postgres_select_for_update_template` with
+`push_ident`). They are dead-ish public API and an injection pattern if
+ever reused.
+**Fix:** Delete them, or replace them with `push_ident`-based builders if
+they are needed for documentation; keep the test assertion on the real
+template.
 
-### IN-05: `db_squash` concatenates up/down SQL without a separator
+### IN-05: `admin_resources` in `kardio map --json` is not in `schemas/map.schema.json`
 
-**File:** `src/cli/dbcmd.blood:938-948`
-**Issue:** Baseline `up_content` / `down_content` are built by pushing each file's content with no separator or newline guarantee. If a migration file lacks a trailing newline, the next statement is merged onto the same line, which can corrupt the baseline SQL.
-**Fix:** Push a `\n` between concatenated files (or ensure each segment ends with a newline) before writing the baseline.
+**File:** `src/cli/map.blood:151-152,411-441`
+**Issue:** `MapResult` gained an `@std.Json(omit_empty) admin_resources`
+field for fullstack apps, but `schemas/map.schema.json` still declares
+`additionalProperties: false` without `admin_resources` (disclosed debt
+in `03-VERIFICATION.md` and 03-14). Strict schema validators will reject
+fullstack `map --json` output until the schema is updated.
+**Fix:** Add `admin_resources` to `schemas/map.schema.json` (bumping
+`schema_version` if the change is breaking for strict consumers) and add
+a schema test for fullstack output.
 
 ---
 
-_Reviewed: 2026-12-28T01:20:53Z_
+_Reviewed: 2026-12-28T15:51:49Z_
 _Reviewer: the agent (gsd-code-reviewer)_
 _Depth: standard_
