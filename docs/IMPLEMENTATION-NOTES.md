@@ -91,15 +91,13 @@ how the seed works around gaps. Kardio, its templates, CI and fixtures target Bl
 
 - **Bridge probe (2026-12-28, `blood 0.0.25`, `pkg.sig`):** `sql.sqlite.Memory`,
   `sql.sqlite.Open`, `sql.pg.Pooled`, `sql.tx` / `sql.savepoint` / `sql.frag` /
-  `sql.Template` are all unbound in this package — `package.blood` has no
-  `sql` dependency, so `blood check` rejects them, `blood map --sig 'sql.*'`
-  finds no match and `blood show sql.Db` is not found (same root cause as the
+  `sql.Template` were initially unbound in this package — `package.blood` had
+  no `sql` dependency, so `blood check` rejected them, `blood map --sig 'sql.*'`
+  found no match and `blood show sql.Db` was not found (same root cause as the
   `ToVal`/`FromVal` probe in Plan 03-01). The bridge in `src/db.blood` is
   therefore a deterministic manual-savepoint state machine (`BridgeState`
-  behind one `Mutex` per layer), not a call into `sql.*`. The live
-  `sql.sqlite.*` / `sql.pg.*` wiring is deferred until the `sql` dependency
-  is added; `Db.Sqlite` / `Db.Postgres` layers share the bridge helpers and
-  differ only in dialect and timeout setup.
+  behind one `Mutex` per layer), not a call into `sql.*`. The bridge remains
+  the hermetic lane when no path/url is configured (`DbConfig {}`).
   **Corrected 2026-12-28 (Plan 03-07, decision: feasible):** the
   "unbound" result was a missing-dependency result, not impossibility.
   `sql` alone does not expose `sql.sqlite.*`; the separate `sql.sqlite`
@@ -109,9 +107,16 @@ how the seed works around gaps. Kardio, its templates, CI and fixtures target Bl
   ok, `blood test` 2 passed) and `sql.pg` compiled compile-only with
   `Dialect.caps` and wrapper `ToVal`/`FromVal` passing (`blood test` 5
   passed). Live `sql.*` wiring is therefore unblocked for plans 03-08
-  through 03-15; the bridge remains an interim deterministic prototype,
-  not proof of impossibility. No live PostgreSQL connection was proven
-  (compile-only).
+  through 03-15; the bridge is the deterministic hermetic lane, not proof
+  of impossibility.
+  **Live wiring implemented (Plan 03-11):** `Db.Sqlite` opens
+  `sql.sqlite.Open` with `busy_ms` from `DbConfig.busy_timeout_ms` and
+  applies `sql.migrate` when a path is configured; `Db.Postgres` opens
+  `sql.pg.Pooled` from a `sql.pg.PoolConfig` built from the URL and issues
+  per-session `SET` timeouts from `DbConfig` when a URL is configured.
+  Live lanes use bound `sql.Query` / `sql.Template` fragments only; the
+  bridge store is used only for the hermetic `DbConfig {}` lane, not as
+  proof of a live run.
 - **Savepoint probe:** `sql.savepoint`'s body signature in the 0.0.25 sig is
   `() -> T` with no `Tx` argument (`sql.Tx` is linear), so nested `sql.tx`
   inside `sql.savepoint` is unproven and was not relied on. Nested
