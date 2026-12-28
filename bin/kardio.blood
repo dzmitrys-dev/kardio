@@ -345,7 +345,200 @@ priv fn run_test_command(pc: ParsedCommand) -> u8 needs { std.sys.Stdio, std.sys
     if ok { 0 } else { 1 }
 }
 
-priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, ToolRunner } fails { std.sys.IoError } {
+priv fn run_db_command(pc: ParsedCommand) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { std.sys.IoError } {
+    let dialect = match pc.db {
+        .Some(d) => d.clone(),
+        .None => "sqlite",
+    }
+    let action = match pc.db_action {
+        .Some(a) => a.clone(),
+        .None => "",
+    }
+    let root = try { find_project_root("")? } catch {
+        CliError { kind, code, message, hint } => {
+            let err = CliError { kind, code, message, hint }
+            return emit_failure_json(pc.json, "db", err)?
+        },
+        _ => ?,
+    }
+    let state = try { db_load_ledger(root)? } catch {
+        CliError { kind, code, message, hint } => {
+            let err = CliError { kind, code, message, hint }
+            return emit_failure_json(pc.json, "db", err)?
+        },
+        _ => ?,
+    }
+    match action {
+        "migrate" => {
+            let files = try { db_load_migration_files(root)? } catch {
+                CliError { kind, code, message, hint } => {
+                    let err = CliError { kind, code, message, hint }
+                    return emit_failure_json(pc.json, "db", err)?
+                },
+                _ => ?,
+            }
+            let pending = db_pending_sql_migrations(files, state)
+            if !pending.is_empty() {
+                if dialect == "postgres" {
+                    match std.sys.Env.var("KARDIO_PG_URL") {
+                        .Some(url) => {
+                            let _applied: u64 = try { provide { DbMigrateLive.Postgres(url) } { DbMigrateLive.apply_pending(pending)? } } catch {
+                                CliError { kind, code, message, hint } => {
+                                    let err = CliError { kind, code, message, hint }
+                                    return emit_failure_json(pc.json, "db", err)?
+                                },
+                            }
+                        },
+                        .None => {
+                            let err = CliError {
+                                kind: .Internal,
+                                code: CODE_DB_MIGRATION_FAILED.clone(),
+                                message: "KARDIO_PG_URL is not set for db migrate --db postgres",
+                                hint: "Set KARDIO_PG_URL or use --db sqlite; the Kardio ledger was not updated.",
+                            }
+                            return emit_failure_json(pc.json, "db", err)?
+                        },
+                    }
+                } else {
+                    let _applied: u64 = try { provide { DbMigrateLive.Sqlite } { DbMigrateLive.apply_pending(pending)? } } catch {
+                        CliError { kind, code, message, hint } => {
+                            let err = CliError { kind, code, message, hint }
+                            return emit_failure_json(pc.json, "db", err)?
+                        },
+                    }
+                }
+            }
+            let result = try { db_migrate(root, dialect, mut state)? } catch {
+                CliError { kind, code, message, hint } => {
+                    let err = CliError { kind, code, message, hint }
+                    return emit_failure_json(pc.json, "db", err)?
+                },
+                _ => ?,
+            }
+            if pc.json {
+                emit_json(result)?
+                return 0
+            }
+            let out = "applied_now: "
+            out.push(std.text.join(result.applied_now, ", "))
+            out.push("\npending: ")
+            out.push(std.text.join(result.pending, ", "))
+            out.push("\n")
+            std.sys.Stdio.write_out(out)?
+            0
+        },
+        "rollback" => {
+            let result = try { db_rollback(root, pc.db_to, mut state)? } catch {
+                CliError { kind, code, message, hint } => {
+                    let err = CliError { kind, code, message, hint }
+                    return emit_failure_json(pc.json, "db", err)?
+                },
+                _ => ?,
+            }
+            if pc.json {
+                emit_json(result)?
+                return 0
+            }
+            let out = "rolled_back: "
+            out.push(std.text.join(result.rolled_back, ", "))
+            out.push("\n")
+            std.sys.Stdio.write_out(out)?
+            0
+        },
+        "status" => {
+            let result = try { db_status(root, db_load_models(root)?, dialect, state)? } catch {
+                CliError { kind, code, message, hint } => {
+                    let err = CliError { kind, code, message, hint }
+                    return emit_failure_json(pc.json, "db", err)?
+                },
+                _ => ?,
+            }
+            if pc.json {
+                emit_json(result)?
+                return db_status_exit_code(result)
+            }
+            let out = "ok: "
+            out.push(if result.ok { "true" } else { "false" })
+            out.push("\napplied: ")
+            out.push(std.text.join(result.applied, ", "))
+            out.push("\npending: ")
+            out.push(std.text.join(result.pending, ", "))
+            out.push("\ndrift: ")
+            std.text.push_u64(mut out, result.drift.len())
+            out.push("\n")
+            std.sys.Stdio.write_out(out)?
+            db_status_exit_code(result)
+        },
+        "validate" => {
+            let result = try { db_validate(root, state)? } catch {
+                CliError { kind, code, message, hint } => {
+                    let err = CliError { kind, code, message, hint }
+                    return emit_failure_json(pc.json, "db", err)?
+                },
+                _ => ?,
+            }
+            if pc.json {
+                emit_json(result)?
+                return if result.ok { 0 } else { 1 }
+            }
+            let out = "ok: "
+            out.push(if result.ok { "true" } else { "false" })
+            out.push("\nerrors: ")
+            out.push(std.text.join(result.errors, "; "))
+            out.push("\n")
+            std.sys.Stdio.write_out(out)?
+            if result.ok { 0 } else { 1 }
+        },
+        "diff" => {
+            let result = try { db_diff(db_load_models(root)?, db_migration_column_sets(root)?, db_live_column_sets(state), dialect) } catch {
+                CliError { kind, code, message, hint } => {
+                    let err = CliError { kind, code, message, hint }
+                    return emit_failure_json(pc.json, "db", err)?
+                },
+                _ => ?,
+            }
+            let has_findings = !result.added.is_empty() || !result.removed.is_empty() || !result.changed.is_empty() || !result.destructive_changes.is_empty() || result.destructive
+            if pc.json {
+                emit_json(result)?
+                return if has_findings { 1 } else { 0 }
+            }
+            let out = db_diff_report_text(result)
+            if !out.is_empty() {
+                std.sys.Stdio.write_out(out)?
+            }
+            if has_findings { 1 } else { 0 }
+        },
+        "squash" => {
+            let result = try { db_squash(root, db_load_models(root)?, pc.force, mut state)? } catch {
+                CliError { kind, code, message, hint } => {
+                    let err = CliError { kind, code, message, hint }
+                    return emit_failure_json(pc.json, "db", err)?
+                },
+                _ => ?,
+            }
+            if pc.json {
+                emit_json(result)?
+                return 0
+            }
+            let out = "baseline_file: "
+            out.push(result.baseline_file)
+            out.push("\n")
+            std.sys.Stdio.write_out(out)?
+            0
+        },
+        _ => {
+            let err = CliError {
+                kind: .Usage,
+                code: CODE_USAGE_INVALID_VALUE.clone(),
+                message: "db requires a subcommand: migrate, rollback, status, validate, diff, or squash",
+                hint: "run kardio db --help for usage",
+            }
+            emit_failure_json(pc.json, "db", err)?
+        },
+    }
+}
+
+priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, ToolRunner, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { std.sys.IoError } {
     let parsed = try parse_args(args)
     match parsed {
         .Ok(pc) => {
@@ -362,6 +555,7 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.s
                     .Routes => run_routes_command(pc)?,
                     .Sync => run_sync_command(pc)?,
                     .Test => run_test_command(pc)?,
+                    .Db => run_db_command(pc)?,
                     _ => {
                         let message = "command \""
                         message.push(command_name(pc.command))
@@ -382,9 +576,9 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.s
 }
 
 /// Process entrypoint. Returns the exit status; never calls `std.os.exit`.
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
     let args = std.os.args()
-    let code = provide { ToolRunner.Live } {
+    let code = provide { ToolRunner.Live, DbMigrateLive.Sqlite } {
         try {
             dispatch(args)?
         } catch {

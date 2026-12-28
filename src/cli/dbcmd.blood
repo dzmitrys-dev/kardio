@@ -27,6 +27,7 @@ pub const CODE_DB_CORRUPT_FILE: str = "kardio::db::corrupt_file"
 pub const CODE_DB_CORRUPT_LEDGER: str = "kardio::db::corrupt_ledger"
 pub const CODE_DB_INVALID_VERSION: str = "kardio::db::invalid_version"
 pub const CODE_DB_UNKNOWN_TARGET: str = "kardio::db::unknown_target"
+pub const CODE_DB_MIGRATION_FAILED: str = "kardio::db::migration_failed"
 
 /// A live-schema table: its name and column names, in declaration order.
 @derive(Show, Eq, std.Json)
@@ -106,27 +107,27 @@ pub struct DbStatus {
 }
 
 /// Result of a `db migrate` run.
-@derive(Show, Eq)
+@derive(Show, Eq, std.Json)
 pub struct DbMigrateResult {
     pub applied_now: Vec<str>,
     pub pending: Vec<str>,
 }
 
 /// Result of a `db rollback` run.
-@derive(Show, Eq)
+@derive(Show, Eq, std.Json)
 pub struct DbRollbackResult {
     pub rolled_back: Vec<str>,
 }
 
 /// Result of a `db validate` run.
-@derive(Show, Eq)
+@derive(Show, Eq, std.Json)
 pub struct DbValidateResult {
     pub ok: bool,
     pub errors: Vec<str>,
 }
 
 /// Result of a `db diff` run.
-@derive(Show, Eq)
+@derive(Show, Eq, std.Json)
 pub struct DbDiffReport {
     pub added: Vec<str>,
     pub removed: Vec<str>,
@@ -136,7 +137,7 @@ pub struct DbDiffReport {
 }
 
 /// Result of a `db squash` run.
-@derive(Show, Eq)
+@derive(Show, Eq, std.Json)
 pub struct DbSquashResult {
     pub ok: bool,
     pub baseline_file: str,
@@ -622,6 +623,104 @@ priv fn db_pending_versions(files: Vec<MigrationFileInfo>, state: DbLedgerState)
         }
     }
     out
+}
+
+/// Parse a migration version to `i64` for `sql.Migration` without
+/// failing: digit-only versions parse (zero-padded and unpadded),
+/// anything else returns `.None` and the file is skipped by
+/// `db_pending_sql_migrations` (sql.migrate rejects non-positive
+/// versions, so a non-numeric version must not reach it).
+priv fn db_version_i64(value: str) -> Option<i64> {
+    if value.is_empty() {
+        return .None
+    }
+    let out: i64 = 0
+    let i: u64 = 0
+    while i < value.len() {
+        let ch = value.byte(i)
+        if ch < 48 || ch > 57 {
+            return .None
+        }
+        out = out * 10 + (ch - 48u8).to_i64()
+        i += 1
+    }
+    if out <= 0 {
+        .None
+    } else {
+        .Some(out)
+    }
+}
+
+/// Pure mapping from loaded migration files to `sql.Migration`
+/// values for the versions not yet in the ledger: `version` parsed
+/// to `i64`, `name` from the file stem, `up` the file's up SQL.
+/// File order is preserved (callers pass the sorted load), so
+/// `sql.migrate` sees strictly ascending versions. Files already
+/// applied and non-numeric versions are excluded.
+pub fn db_pending_sql_migrations(files: Vec<MigrationFileInfo>, state: DbLedgerState) -> Vec<sql.Migration> {
+    let out: Vec<sql.Migration> = []
+    for f in files {
+        if db_is_applied(state, f.version) {
+            continue
+        }
+        match db_version_i64(f.version) {
+            .Some(v) => out.push(sql.Migration { version: v, name: f.name.clone(), up: f.up_content.clone() }),
+            .None => {},
+        }
+    }
+    out
+}
+
+/// Apply pending `sql.Migration` values through `sql.migrate` on
+/// a provided `sql.Db` lane and return the count newly applied.
+/// Any `sql.Error` maps to a `CliError` with code
+/// `kardio::db::migration_failed`, so callers can fail before
+/// persisting the Kardio ledger and leave it unmutated.
+pub fn db_apply_pending_sql(pending: Vec<sql.Migration>) -> u64 needs { sql.Db } fails { CliError } {
+    try {
+        sql.migrate(pending)?
+    } catch {
+        _ => fail db_error(.Internal, CODE_DB_MIGRATION_FAILED.clone(), "sql.migrate failed", "Check the migration SQL and retry; the Kardio ledger was not updated."),
+    }
+}
+
+/// Live `sql.migrate` lane for `kardio db migrate`: applies pending
+/// `sql.Migration` values on a provided `sql.Db` lane. Layers open
+/// the dialect lane (SQLite file or PostgreSQL pool) and call
+/// `db_apply_pending_sql`; failures map to `kardio::db::migration_failed`
+/// so the caller fails before persisting the Kardio ledger.
+pub service DbMigrateLive {
+    fn apply_pending(pending: Vec<sql.Migration>) -> u64 fails { CliError }
+}
+
+pub layer DbMigrateLive.Sqlite: DbMigrateLive needs { std.sys.Fs, std.sys.Clock } {
+    fn apply_pending(pending: Vec<sql.Migration>) -> u64 fails { CliError } {
+        let root = try { find_project_root("")? } catch {
+            CliError { kind, code, message, hint } => fail CliError { kind, code: code.clone(), message: message.clone(), hint: hint.clone() },
+            _ => fail db_error(.Internal, CODE_DB_MIGRATION_FAILED.clone(), "cannot find the project root for the SQLite live lane", "Run kardio db migrate inside a Kardio project."),
+        }
+        let applied: u64 = try {
+            provide { std.sys.Clock.Fixed, std.sys.SystemFs, sql.sqlite.Open(std.path.join(root, ".kardio/dev.db"), busy_ms: 5000) } { db_apply_pending_sql(pending)? }
+        } catch {
+            _ => fail db_error(.Internal, CODE_DB_MIGRATION_FAILED.clone(), "sql.migrate failed in the SQLite live lane", "Check the migration SQL and retry; the Kardio ledger was not updated."),
+        }
+        applied
+    }
+}
+
+pub layer DbMigrateLive.Postgres(url: str): DbMigrateLive needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    fn apply_pending(pending: Vec<sql.Migration>) -> u64 fails { CliError } {
+        let pool: sql.pg.Pool = try { kardio.postgres_open_pool(url)? } catch {
+            _ => fail db_error(.Internal, CODE_DB_MIGRATION_FAILED.clone(), "failed to open the PostgreSQL pool", "Check KARDIO_PG_URL and retry; the Kardio ledger was not updated."),
+        }
+        let applied: u64 = try {
+            defer sql.pg.Pool.close(move pool)
+            provide { sql.pg.Pooled(pool) } { db_apply_pending_sql(pending)? }
+        } catch {
+            _ => fail db_error(.Internal, CODE_DB_MIGRATION_FAILED.clone(), "sql.migrate failed in the PostgreSQL live lane", "Check the migration SQL and retry; the Kardio ledger was not updated."),
+        }
+        applied
+    }
 }
 
 priv fn db_set_live_table(mut state: DbLedgerState, table: str, columns: Vec<str>) {

@@ -720,3 +720,77 @@ test "db diff dedupes on qualified entries and reports changed type once" {
         // temp dir cleaned by the deferred close above
     }
 }
+
+test "db pending sql migrations map fixture files and apply through sql.migrate" {
+    let files: Vec<MigrationFileInfo> = [MigrationFileInfo {
+        version: "0001",
+        name: "create_users",
+        file: "migrations/0001_create_users.sql",
+        down_file: "migrations/0001_create_users.down.sql",
+        up_content: "CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT NOT NULL UNIQUE, name TEXT);\n",
+        down_content: "DROP TABLE IF EXISTS users;\n",
+        has_down: true,
+    }]
+    let pending = db_pending_sql_migrations(files, new_db_ledger_state())
+    assert pending.len() == 1
+    assert pending[0].version == 1i64
+    assert pending[0].name == "create_users"
+    assert pending[0].up == "CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT NOT NULL UNIQUE, name TEXT);\n"
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let applied: u64 = db_apply_pending_sql(pending)?
+        assert applied == 1u64
+    }
+    let applied_state = DbLedgerState {
+        applied: [AppliedMigration { version: "0001", name: "create_users", file: "migrations/0001_create_users.sql", down_file: "migrations/0001_create_users.down.sql", up_checksum: "", down_checksum: "" }],
+        live_tables: [],
+    }
+    assert db_pending_sql_migrations(files, applied_state).is_empty()
+    // A second file after an applied one is still pending, in order.
+    let second = MigrationFileInfo {
+        version: "0002",
+        name: "create_posts",
+        file: "migrations/0002_create_posts.sql",
+        down_file: "migrations/0002_create_posts.down.sql",
+        up_content: "CREATE TABLE posts (id INTEGER PRIMARY KEY, title TEXT NOT NULL);\n",
+        down_content: "DROP TABLE IF EXISTS posts;\n",
+        has_down: true,
+    }
+    let two: Vec<MigrationFileInfo> = [files[0].clone(), second]
+    let pending_two = db_pending_sql_migrations(two, applied_state)
+    assert pending_two.len() == 1
+    assert pending_two[0].version == 2i64
+    assert pending_two[0].name == "create_posts"
+}
+
+test "db status sequencing for run_db_command: empty fixture clean, drifted fixture ok:false exit 1" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-dbcmd")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = dbt_make_project(t.path())?
+        // Empty fixture (run_db_command-equivalent: load ledger, no
+        // models): status is clean and exits 0.
+        let empty_status = db_status(root, db_load_models(root)?, "sqlite", db_load_ledger(root)?)?
+        assert empty_status.ok
+        assert empty_status.applied.is_empty()
+        assert empty_status.pending.is_empty()
+        assert empty_status.drift.is_empty()
+        assert db_status_exit_code(empty_status) == 0
+        // Drifted fixture: after migrate, an extra live column makes
+        // status ok:false with exit 1.
+        dbt_write_user_migration(root)?
+        let state = new_db_ledger_state()
+        let _ = db_migrate(root, "sqlite", mut state)?
+        let loaded = db_load_ledger(root)?
+        let drifted = loaded.clone()
+        drifted.live_tables[0].columns.push("legacy_flag")
+        let status = db_status(root, db_load_models(root)?, "sqlite", drifted)?
+        assert !status.ok
+        assert !status.drift.is_empty()
+        assert db_status_exit_code(status) == 1
+        // Clean fixture after migrate exits 0.
+        let clean = db_status(root, db_load_models(root)?, "sqlite", loaded)?
+        assert clean.ok
+        assert db_status_exit_code(clean) == 0
+        // temp dir cleaned by the deferred close above
+    }
+}
