@@ -432,3 +432,72 @@ test "cursor signed under one secret is rejected under another secret" {
     }
     assert cross_bad == "errors"
 }
+
+test "pagination length-framed payload rejects re-encoded boundary payload" {
+    let key: [u8; 32] = test_signing_key()
+    let token: str = encode_cursor(key, "sort_key", 12, "34", "")
+    let decoded: CursorPayload = decode_cursor(key, token, "sort_key", "")?
+    // Attacker re-encodes the same signed bytes as id=1,
+    // sort_value="2\034" (a NUL byte inside the value) keeping the
+    // original signature: length framing makes the framed bytes
+    // differ, so verification must reject it.
+    let mut_sv: str = ""
+    mut_sv.push("2")
+    mut_sv.push("\0")
+    mut_sv.push("34")
+    let attacker_payload: CursorPayload = CursorPayload { sort_key: decoded.sort_key.clone(), id: 1, sort_value: mut_sv.clone(), filter_hash: decoded.filter_hash.clone(), signature: decoded.signature.clone() }
+    let attacker_token: str = std.enc.base64_str(std.bytes.of_str(std.json.encode(attacker_payload)), .UrlNoPad)
+    let bad = try {
+        decode_cursor(key, attacker_token, "sort_key", "")?
+        "ok"
+    } catch {
+        ValidationError { field, code } => {
+            assert field == "cursor"
+            assert code == "kardio::pagination::invalid_cursor"
+            "errors"
+        },
+    }
+    assert bad == "errors"
+    // The legitimately encoded distinct payload has a different
+    // signature under the same key.
+    let legit: str = encode_cursor(key, "sort_key", 1, mut_sv, "")
+    assert decode_cursor(key, legit, "sort_key", "")?.signature != decoded.signature
+}
+
+test "paginate_model_rows Int after-test compares numerically for negative values" {
+    let rows: Vec<ModelRow> = [
+        ModelRow { table: "t", id: 1, values: [sql.int(-10i64)] },
+        ModelRow { table: "t", id: 2, values: [sql.int(-2i64)] },
+        ModelRow { table: "t", id: 3, values: [sql.int(10i64)] },
+    ]
+    let first: Page<ModelRow> = paginate_model_rows(test_signing_key(), rows, ["total"], PageParams { limit: 2, offset: 0, cursor: .None, sort_key: "total", max_limit: 100, filter: "" })?
+    assert first.items.len() == 2
+    assert first.items[0].id == 1
+    assert first.items[1].id == 2
+    assert first.has_more
+    let cursor1: str = first.next_cursor ?? ""
+    let second: Page<ModelRow> = paginate_model_rows(test_signing_key(), rows, ["total"], PageParams { limit: 2, offset: 0, cursor: .Some(cursor1), sort_key: "total", max_limit: 100, filter: "" })?
+    assert second.items.len() == 1
+    assert second.items[0].id == 3
+    assert !second.has_more
+}
+
+test "paginate_model_rows Real after-test compares numerically for fractional values" {
+    let rows: Vec<ModelRow> = [
+        ModelRow { table: "t", id: 1, values: [sql.real(2.0)] },
+        ModelRow { table: "t", id: 2, values: [sql.real(10.0)] },
+        ModelRow { table: "t", id: 3, values: [sql.real(20.5)] },
+    ]
+    let first: Page<ModelRow> = paginate_model_rows(test_signing_key(), rows, ["total"], PageParams { limit: 1, offset: 0, cursor: .None, sort_key: "total", max_limit: 100, filter: "" })?
+    assert first.items.len() == 1
+    assert first.items[0].id == 1
+    let cursor1: str = first.next_cursor ?? ""
+    let second: Page<ModelRow> = paginate_model_rows(test_signing_key(), rows, ["total"], PageParams { limit: 1, offset: 0, cursor: .Some(cursor1), sort_key: "total", max_limit: 100, filter: "" })?
+    assert second.items.len() == 1
+    assert second.items[0].id == 2
+    let cursor2: str = second.next_cursor ?? ""
+    let third: Page<ModelRow> = paginate_model_rows(test_signing_key(), rows, ["total"], PageParams { limit: 1, offset: 0, cursor: .Some(cursor2), sort_key: "total", max_limit: 100, filter: "" })?
+    assert third.items.len() == 1
+    assert third.items[0].id == 3
+    assert !third.has_more
+}
