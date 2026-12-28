@@ -70,6 +70,14 @@ how the seed works around gaps. Kardio, its templates, CI and fixtures target Bl
   `Decimal` and `JsonValue` are dialect-neutral; dialect mapping is
   encode/decode behaviour only. Adding a `sql` dependency (and `ToVal`/
   `FromVal` impls on top of it) is a later-plan decision, not done here.
+  **Corrected 2026-12-28 (Plan 03-07, decision: feasible):** the
+  "unbound" result was a missing-dependency result, not impossibility.
+  With `sql` added to `package.blood`, proof-local `Uuid` / `Decimal` /
+  `Timestamp` / `JsonValue` `ToVal`/`FromVal` impls compile via the
+  `Val::Text` / `Val::Ext` fallback (evidence in
+  `.planning/gate-evidence/03/proof-sql-2026-12-28.md`, `blood test` 5
+  passed). The `DbVal` fallback remains the encode/decode basis; live
+  wiring is unblocked for plans 03-08 through 03-15.
 - **Wrapper parse boundaries:** `parse_uuid`/`parse_timestamp`/
   `parse_decimal`/`parse_json` return the wrapper or fail `ValidationError`
   with the exact field and a stable `kardio::validation::*` code.
@@ -92,6 +100,18 @@ how the seed works around gaps. Kardio, its templates, CI and fixtures target Bl
   `sql.sqlite.*` / `sql.pg.*` wiring is deferred until the `sql` dependency
   is added; `Db.Sqlite` / `Db.Postgres` layers share the bridge helpers and
   differ only in dialect and timeout setup.
+  **Corrected 2026-12-28 (Plan 03-07, decision: feasible):** the
+  "unbound" result was a missing-dependency result, not impossibility.
+  `sql` alone does not expose `sql.sqlite.*`; the separate `sql.sqlite`
+  package (deps `["bsqlite", "sql"]`) is required. With `sql`, `bsqlite`,
+  `sql.sqlite` and `sql.pg` added (caps/grants in `package.blood`),
+  `sql.sqlite.Memory` + `sql.migrate` insert/select passed (`blood check`
+  ok, `blood test` 2 passed) and `sql.pg` compiled compile-only with
+  `Dialect.caps` and wrapper `ToVal`/`FromVal` passing (`blood test` 5
+  passed). Live `sql.*` wiring is therefore unblocked for plans 03-08
+  through 03-15; the bridge remains an interim deterministic prototype,
+  not proof of impossibility. No live PostgreSQL connection was proven
+  (compile-only).
 - **Savepoint probe:** `sql.savepoint`'s body signature in the 0.0.25 sig is
   `() -> T` with no `Tx` argument (`sql.Tx` is linear), so nested `sql.tx`
   inside `sql.savepoint` is unproven and was not relied on. Nested
@@ -105,7 +125,12 @@ how the seed works around gaps. Kardio, its templates, CI and fixtures target Bl
 - **`Dialect.caps` probe:** the sig declares `DialectCaps` fields
   (`has_returning`, `has_any_array`, `has_on_conflict`, ...) but not
   per-dialect values, so no DDL assumes them; the bridge uses only the
-  `DbDialect` enum.
+  `DbDialect` enum. **Corrected 2026-12-28 (Plan 03-07):** per-dialect
+  `Dialect.caps` values are now proven and recorded in
+  `.planning/gate-evidence/03/proof-sql-2026-12-28.md` (Sqlite:
+  `dollar_params: false`, `has_any_array: false`; Postgres:
+  `dollar_params: true`, `has_any_array: true`, `has_set_default: true`;
+  both `has_returning: true`, `has_on_conflict: true`).
 - **Outbox (D-18):** `src/db_outbox.blood` — records are transaction-local,
   deduplicated by `dedupe_key` on enqueue, delivered only at the outermost
   commit, discarded on rollback; no publish inside a transaction body.
@@ -1228,5 +1253,5 @@ All three must pass before a commit.
 
 ## Phase 3 (Plan 03-06): `sql`/`pg`/`bsqlite` are kardio-internal first-party deps
 
-- `package.blood` keeps only `toml`, `diff`, `http`. `sql`, `pg` and `bsqlite` are used only inside the kardio package's `Db` layers; generated apps depend only on `kardio` and never declare them. Live `sql.*` wiring remains deferred (same unbound probe as Plans 03-01/03-03/03-05): `Db.Memory` and SQLite parity is proven, live PostgreSQL is not.
+- `package.blood` declares `toml`, `diff`, `http` plus the kardio-internal first-party `sql`, `bsqlite`, `sql.sqlite` and `sql.pg` deps (added by Plan 03-07 Tasks 1–2; `pg` is transitive via `sql.pg`). `sql`/`bsqlite`/`sql.sqlite`/`sql.pg` are used only inside the kardio package's `Db` layers; generated apps depend only on `kardio` and never declare them. Live `sql.*` wiring is unblocked by the Plan 03-07 feasible proof (2026-12-28, `.planning/gate-evidence/03/proof-sql-2026-12-28.md`): SQLite `sql.sqlite.Memory` + `sql.migrate` insert/select passed; `sql.pg` is compile-only proven, so live PostgreSQL is still not proven.
 - `gen model`/`resource` now emit `app/generated/db.blood` via `lower_db_ops`; generated fragments qualify `Email` as `app.Email` and omit `Show`/`Eq`/`Json` derives on fragments over refined types, so the generated file compiles in real apps. `map --json` migrations carry `checksum` and real `applied`; `sync` reports `checksum=`/`status=applied|pending`. `kardio check` rejects dynamic SQL string building and `sql.*` usage.
