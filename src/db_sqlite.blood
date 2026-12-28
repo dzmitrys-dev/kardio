@@ -81,10 +81,245 @@ pub fn sqlite_lock_mode() -> str {
     "immediate"
 }
 
+/// Row shape for the `users` table in the live `sql.sqlite` lane:
+/// decoded with `@derive(sql.Row)` from `SELECT id, email, name`.
+@derive(Eq, Show, sql.Row)
+pub struct UserRow {
+    pub id: i64,
+    pub email: str,
+    pub name: Option<str>,
+}
+
+/// The pending migrations for the live lane: one `users` table
+/// with a unique `email`, applied through `sql.migrate` on every
+/// live open (idempotent: already-applied versions are skipped).
+pub fn sqlite_users_migrations() -> Vec<sql.Migration> {
+    [sql.Migration { version: 1i64, name: "create_users", up: "CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT NOT NULL UNIQUE, name TEXT)" }]
+}
+
+/// Convert a decoded `UserRow` back to the typed `User` model.
+pub fn user_row_to_user(row: UserRow) -> User {
+    User { id: row.id.to_u64(), email: Email(row.email.clone()), name: row.name.clone() }
+}
+
+/// Generic per-model insert template: `INSERT INTO <table>
+/// (<columns>) VALUES (?, ...) RETURNING id`. Identifiers go
+/// through `push_ident` and every value is a bound `sql.Val`;
+/// user data is never interpolated into SQL text.
+pub fn model_insert_template(table: str, columns: Vec<str>, values: Vec<sql.Val>) -> sql.Query {
+    let b: sql.QueryBuilder = sql.begin(values.len(), 256u64)
+    b.lit("INSERT INTO ")
+    b.push_ident(table)
+    b.lit(" (")
+    for i in 0..columns.len() {
+        if i > 0u64 {
+            b.lit(", ")
+        }
+        b.push_ident(columns[i].clone())
+    }
+    b.lit(") VALUES (")
+    for i in 0..values.len() {
+        if i > 0u64 {
+            b.lit(", ")
+        }
+        b.push_val(values[i].clone())
+    }
+    b.lit(") RETURNING ")
+    b.push_ident("id")
+    b.finish()
+}
+
+/// Generic per-model select template: `SELECT <columns> FROM
+/// <table> WHERE id = ?` with the id bound by value.
+pub fn model_select_template(table: str, columns: Vec<str>, move id: sql.Val) -> sql.Query {
+    let b: sql.QueryBuilder = sql.begin(1u64, 256u64)
+    b.lit("SELECT ")
+    for i in 0..columns.len() {
+        if i > 0u64 {
+            b.lit(", ")
+        }
+        b.push_ident(columns[i].clone())
+    }
+    b.lit(" FROM ")
+    b.push_ident(table)
+    b.lit(" WHERE ")
+    b.push_ident("id")
+    b.lit(" = ")
+    b.push_val(id)
+    b.finish()
+}
+
+/// Generic per-model update template: `UPDATE <table> SET
+/// <col> = ?, ... WHERE id = ?` with values bound by value.
+pub fn model_update_template(table: str, columns: Vec<str>, values: Vec<sql.Val>, move id: sql.Val) -> sql.Query {
+    let b: sql.QueryBuilder = sql.begin(values.len() + 1u64, 256u64)
+    b.lit("UPDATE ")
+    b.push_ident(table)
+    b.lit(" SET ")
+    for i in 0..columns.len() {
+        if i > 0u64 {
+            b.lit(", ")
+        }
+        b.push_ident(columns[i].clone())
+        b.lit(" = ")
+        b.push_val(values[i].clone())
+    }
+    b.lit(" WHERE ")
+    b.push_ident("id")
+    b.lit(" = ")
+    b.push_val(id)
+    b.finish()
+}
+
+/// Generic per-model delete template: `DELETE FROM <table>
+/// WHERE id = ?` with the id bound by value.
+pub fn model_delete_template(table: str, move id: sql.Val) -> sql.Query {
+    let b: sql.QueryBuilder = sql.begin(1u64, 128u64)
+    b.lit("DELETE FROM ")
+    b.push_ident(table)
+    b.lit(" WHERE ")
+    b.push_ident("id")
+    b.lit(" = ")
+    b.push_val(id)
+    b.finish()
+}
+
+/// Generic per-model query template: `SELECT <columns> FROM
+/// <table>` with optional equality filters (`WHERE col = ? AND
+/// ...`), an `ORDER BY <order_by>, id` clause, and an optional
+/// `LIMIT ?` bound by value. Filter values are bound `sql.Val`s;
+/// no user data is interpolated into SQL text.
+pub fn model_query_template(table: str, columns: Vec<str>, filters: Vec<(str, sql.Val)>, order_by: str, limit: Option<u64>) -> sql.Query {
+    let b: sql.QueryBuilder = sql.begin(filters.len() + if limit is .Some(_) { 1u64 } else { 0u64 }, 256u64)
+    b.lit("SELECT ")
+    for i in 0..columns.len() {
+        if i > 0u64 {
+            b.lit(", ")
+        }
+        b.push_ident(columns[i].clone())
+    }
+    b.lit(" FROM ")
+    b.push_ident(table)
+    if !filters.is_empty() {
+        b.lit(" WHERE ")
+        for i in 0..filters.len() {
+            if i > 0u64 {
+                b.lit(" AND ")
+            }
+            b.push_ident(filters[i].0.clone())
+            b.lit(" = ")
+            b.push_val(filters[i].1.clone())
+        }
+    }
+    if !order_by.is_empty() {
+        b.lit(" ORDER BY ")
+        b.push_ident(order_by)
+        if order_by != "id" {
+            b.lit(", ")
+            b.push_ident("id")
+        }
+    }
+    match limit {
+        .Some(n) => {
+            b.lit(" LIMIT ")
+            b.push_val(sql.int(n.to_i64()))
+        },
+        .None => {},
+    }
+    b.finish()
+}
+
+/// Live insert on a provided `sql.Db`: apply migrations, then
+/// insert via `model_insert_template` and return the new row.
+/// Fails with `sql.Error.UniqueViolation` on a duplicate email.
+/// Callers provide `sql.sqlite.Open(path, busy_ms: ...)` first.
+pub fn sqlite_live_insert_user(body: NewUser) -> User needs { sql.Db } fails { sql.Error } {
+    let _applied: u64 = sql.migrate(sqlite_users_migrations())?
+    let name_val: sql.Val = match body.name {
+        .Some(n) => sql.text(n),
+        .None => sql.null(),
+    }
+    let q: sql.Query = model_insert_template("users", ["email", "name"], [sql.text(body.email), name_val])
+    let id: i64 = q.scalar<i64>()?
+    User { id: id.to_u64(), email: Email(body.email.clone()), name: body.name.clone() }
+}
+
+/// Live get on a provided `sql.Db`: apply migrations, then select
+/// via `model_select_template`. Returns `.None` when absent.
+pub fn sqlite_live_get_user(id: u64) -> Option<UserRow> needs { sql.Db } fails { sql.Error } {
+    let _applied: u64 = sql.migrate(sqlite_users_migrations())?
+    let q: sql.Query = model_select_template("users", ["id", "email", "name"], sql.int(id.to_i64()))
+    q.query_opt<UserRow>()?
+}
+
+/// Live update on a provided `sql.Db`: apply migrations, then
+/// update via `model_update_template` and re-select. Returns
+/// `.None` when the id is absent.
+pub fn sqlite_live_update_user(id: u64, body: NewUser) -> Option<UserRow> needs { sql.Db } fails { sql.Error } {
+    let _applied: u64 = sql.migrate(sqlite_users_migrations())?
+    let name_val: sql.Val = match body.name {
+        .Some(n) => sql.text(n),
+        .None => sql.null(),
+    }
+    let q: sql.Query = model_update_template("users", ["email", "name"], [sql.text(body.email), name_val], sql.int(id.to_i64()))
+    let affected: i64 = q.exec()?
+    if affected == 0i64 {
+        .None
+    } else {
+        let sel: sql.Query = model_select_template("users", ["id", "email", "name"], sql.int(id.to_i64()))
+        sel.query_opt<UserRow>()?
+    }
+}
+
+/// Live delete on a provided `sql.Db`: apply migrations, then
+/// delete via `model_delete_template`. True when a row was removed.
+pub fn sqlite_live_delete_user(id: u64) -> bool needs { sql.Db } fails { sql.Error } {
+    let _applied: u64 = sql.migrate(sqlite_users_migrations())?
+    let q: sql.Query = model_delete_template("users", sql.int(id.to_i64()))
+    q.exec()? != 0i64
+}
+
+/// Live query on a provided `sql.Db`: apply migrations, then
+/// select via `model_query_template` with bound equality filters.
+/// Returns all matching rows in (order_by, id) order.
+pub fn sqlite_live_query_users(q: QueryUser) -> Vec<UserRow> needs { sql.Db } fails { sql.Error } {
+    let _applied: u64 = sql.migrate(sqlite_users_migrations())?
+    let filters: Vec<(str, sql.Val)> = []
+    match q.email {
+        .Some(e) => filters.push(("email", sql.text(e))),
+        .None => {},
+    }
+    match q.name {
+        .Some(n) => filters.push(("name", sql.text(n))),
+        .None => {},
+    }
+    let order: str = if q.order_by == "name" { "name" } else { "id" }
+    let query: sql.Query = model_query_template("users", ["id", "email", "name"], filters, order, .None)
+    query.query_as<UserRow>()?
+}
+
+/// Map a live `sql.Error` to the layer's `DbError` kind, except
+/// `UniqueViolation`, which callers turn into a
+/// `kardio::db::unique_violation` `ValidationErrors` aggregate.
+pub fn sqlite_live_error_kind(err: sql.Error) -> str {
+    match err {
+        .UniqueViolation => "unique_violation",
+        .NotFound => "not_found",
+        .Timeout => "statement_timeout",
+        _ => "db_error",
+    }
+}
+
+/// The `kardio::db::unique_violation` aggregate for live
+/// `sql.Error.UniqueViolation` failures (insert/update).
+priv fn sqlite_live_unique_error() -> ValidationErrors {
+    ValidationErrors { errors: [ValidationError { field: "email", code: "kardio::db::unique_violation", message: "must be unique" }] }
+}
+
 priv fn new_bridge_state(config: DbConfig) -> std.sync.Mutex<BridgeState> {
     std.sync.Mutex.new(BridgeState {
         dialect: .Sqlite,
-        config,
+        config: config.clone(),
         users: [],
         next_id: 1,
         frames: [],
@@ -99,55 +334,155 @@ priv fn new_bridge_state(config: DbConfig) -> std.sync.Mutex<BridgeState> {
 
 /// Db.Sqlite: typed per-model CRUD + bridge transactions,
 /// outbox and lock-update over the shared bridge helpers.
-pub layer Db.Sqlite(config: DbConfig): Db, DbBridge, DbPaged {
+/// The live lane (path configured) opens `sql.sqlite.Open`
+/// with `std.sys.Clock.Fixed` and `std.sys.SystemFs`;
+/// the hermetic bridge lane needs neither.
+pub layer Db.Sqlite(config: DbConfig): Db, DbBridge, DbPaged needs { std.sys.Fs, std.sys.Clock } {
     let state: std.sync.Mutex<BridgeState> = new_bridge_state(config)
 
     fn insert_user(body: NewUser) -> User fails { ValidationErrors, DbError } {
         validate_new_user(body)?
-        let result: Result<User, ValidationErrors> = state.with { mut s => bridge_insert_user_checked(mut s, body.clone()) }
-        match result {
-            .Ok(user) => user,
-            .Err(err) => fail err,
+        let cfg: DbConfig = state.with { mut s => s.config.clone() }
+        match cfg.path {
+            .Some(path) => {
+                let live: Result<User, sql.Error> = try { provide { std.sys.Clock.Fixed, std.sys.SystemFs, sql.sqlite.Open(path, busy_ms: cfg.busy_timeout_ms) } { sqlite_live_insert_user(body)? } }
+                match live {
+                    .Ok(user) => user,
+                    .Err(err) => match err {
+                        .UniqueViolation => fail sqlite_live_unique_error(),
+                        _ => fail DbError { message: "sqlite live insert failed", kind: sqlite_live_error_kind(err) },
+                    },
+                }
+            },
+            .None => {
+                let result: Result<User, ValidationErrors> = state.with { mut s => bridge_insert_user_checked(mut s, body.clone()) }
+                match result {
+                    .Ok(user) => user,
+                    .Err(err) => fail err,
+                }
+            },
         }
     }
 
     fn get_user(id: u64) -> User fails { DbError } {
-        let found: Option<User> = state.with { mut s => bridge_get_user(s, id) }
-        match found {
-            .Some(user) => user,
-            .None => fail DbError { message: "user $id not found", kind: "not_found" },
+        let cfg: DbConfig = state.with { mut s => s.config.clone() }
+        match cfg.path {
+            .Some(path) => {
+                let live: Result<Option<UserRow>, sql.Error> = try { provide { std.sys.Clock.Fixed, std.sys.SystemFs, sql.sqlite.Open(path, busy_ms: cfg.busy_timeout_ms) } { sqlite_live_get_user(id)? } }
+                match live {
+                    .Ok(found) => match found {
+                        .Some(row) => user_row_to_user(row),
+                        .None => fail DbError { message: "user $id not found", kind: "not_found" },
+                    },
+                    .Err(err) => fail DbError { message: "sqlite live get failed", kind: sqlite_live_error_kind(err) },
+                }
+            },
+            .None => {
+                let found: Option<User> = state.with { mut s => bridge_get_user(s, id) }
+                match found {
+                    .Some(user) => user,
+                    .None => fail DbError { message: "user $id not found", kind: "not_found" },
+                }
+            },
         }
     }
 
     fn update_user(id: u64, body: NewUser) -> User fails { ValidationErrors, DbError } {
         validate_new_user(body)?
-        let result: Result<Option<User>, ValidationErrors> = state.with { mut s => bridge_update_user_checked(mut s, id, body.clone()) }
-        let updated: Option<User> = match result {
-            .Ok(v) => v,
-            .Err(err) => fail err,
-        }
-        match updated {
-            .Some(user) => user,
-            .None => fail DbError { message: "user $id not found", kind: "not_found" },
+        let cfg: DbConfig = state.with { mut s => s.config.clone() }
+        match cfg.path {
+            .Some(path) => {
+                let live: Result<Option<UserRow>, sql.Error> = try { provide { std.sys.Clock.Fixed, std.sys.SystemFs, sql.sqlite.Open(path, busy_ms: cfg.busy_timeout_ms) } { sqlite_live_update_user(id, body)? } }
+                match live {
+                    .Ok(updated) => match updated {
+                        .Some(row) => user_row_to_user(row),
+                        .None => fail DbError { message: "user $id not found", kind: "not_found" },
+                    },
+                    .Err(err) => match err {
+                        .UniqueViolation => fail sqlite_live_unique_error(),
+                        _ => fail DbError { message: "sqlite live update failed", kind: sqlite_live_error_kind(err) },
+                    },
+                }
+            },
+            .None => {
+                let result: Result<Option<User>, ValidationErrors> = state.with { mut s => bridge_update_user_checked(mut s, id, body.clone()) }
+                let updated: Option<User> = match result {
+                    .Ok(v) => v,
+                    .Err(err) => fail err,
+                }
+                match updated {
+                    .Some(user) => user,
+                    .None => fail DbError { message: "user $id not found", kind: "not_found" },
+                }
+            },
         }
     }
 
     fn delete_user(id: u64) -> () fails { DbError } {
-        let deleted: bool = state.with { mut s => bridge_delete_user(mut s, id) }
-        if !deleted {
-            fail DbError { message: "user $id not found", kind: "not_found" }
+        let cfg: DbConfig = state.with { mut s => s.config.clone() }
+        match cfg.path {
+            .Some(path) => {
+                let live: Result<bool, sql.Error> = try { provide { std.sys.Clock.Fixed, std.sys.SystemFs, sql.sqlite.Open(path, busy_ms: cfg.busy_timeout_ms) } { sqlite_live_delete_user(id)? } }
+                match live {
+                    .Ok(deleted) => {
+                        if !deleted {
+                            fail DbError { message: "user $id not found", kind: "not_found" }
+                        }
+                        ()
+                    },
+                    .Err(err) => fail DbError { message: "sqlite live delete failed", kind: sqlite_live_error_kind(err) },
+                }
+            },
+            .None => {
+                let deleted: bool = state.with { mut s => bridge_delete_user(mut s, id) }
+                if !deleted {
+                    fail DbError { message: "user $id not found", kind: "not_found" }
+                }
+                ()
+            },
         }
-        ()
     }
 
     fn query_user(q: QueryUser) -> Vec<User> {
-        state.with { mut s => bridge_query_user(s, q.clone()) }
+        let cfg: DbConfig = state.with { mut s => s.config.clone() }
+        match cfg.path {
+            .Some(path) => {
+                let live: Result<Vec<UserRow>, sql.Error> = try { provide { std.sys.Clock.Fixed, std.sys.SystemFs, sql.sqlite.Open(path, busy_ms: cfg.busy_timeout_ms) } { sqlite_live_query_users(q)? } }
+                match live {
+                    .Ok(rows) => {
+                        let out: Vec<User> = []
+                        for row in rows {
+                            out.push(user_row_to_user(row))
+                        }
+                        out
+                    },
+                    .Err(_) => [],
+                }
+            },
+            .None => state.with { mut s => bridge_query_user(s, q.clone()) },
+        }
     }
 
     fn query_user_page(q: QueryUser, params: PageParams) -> Page<User> fails { ValidationErrors, DbError } {
-        // Typed fragment filter first, then the same (sort_key, id)
-        // deterministic ordering as Db.Memory before paginating.
-        let filtered: Vec<User> = state.with { mut s => bridge_query_user(s, q.clone()) }
+        let cfg: DbConfig = state.with { mut s => s.config.clone() }
+        let filtered: Vec<User> = match cfg.path {
+            .Some(path) => {
+                let live: Result<Vec<UserRow>, sql.Error> = try { provide { std.sys.Clock.Fixed, std.sys.SystemFs, sql.sqlite.Open(path, busy_ms: cfg.busy_timeout_ms) } { sqlite_live_query_users(q)? } }
+                match live {
+                    .Ok(rows) => {
+                        let out: Vec<User> = []
+                        for row in rows {
+                            out.push(user_row_to_user(row))
+                        }
+                        out
+                    },
+                    .Err(err) => fail DbError { message: "sqlite live query failed", kind: sqlite_live_error_kind(err) },
+                }
+            },
+            .None => state.with { mut s => bridge_query_user(s, q.clone()) },
+        }
+        // Same (sort_key, id) deterministic ordering as Db.Memory
+        // before paginating, in both lanes.
         let result: Result<Page<User>, ValidationError> = try paginate_users(pagination_signing_key(), filtered, params)
         match result {
             .Ok(page) => page,
@@ -156,7 +491,17 @@ pub layer Db.Sqlite(config: DbConfig): Db, DbBridge, DbPaged {
     }
 
     fn user_count() -> u64 {
-        state.with { mut s => s.users.len() }
+        let cfg: DbConfig = state.with { mut s => s.config.clone() }
+        match cfg.path {
+            .Some(path) => {
+                let live: Result<Vec<UserRow>, sql.Error> = try { provide { std.sys.Clock.Fixed, std.sys.SystemFs, sql.sqlite.Open(path, busy_ms: cfg.busy_timeout_ms) } { sqlite_live_query_users(QueryUser { email: .None, name: .None, order_by: "id" })? } }
+                match live {
+                    .Ok(rows) => rows.len(),
+                    .Err(_) => 0u64,
+                }
+            },
+            .None => state.with { mut s => s.users.len() },
+        }
     }
 
     fn dialect() -> str {
@@ -164,7 +509,7 @@ pub layer Db.Sqlite(config: DbConfig): Db, DbBridge, DbPaged {
     }
 
     fn config() -> DbConfig {
-        state.with { mut s => s.config }
+        state.with { mut s => s.config.clone() }
     }
 
     fn tx_depth() -> u64 {

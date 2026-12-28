@@ -1,0 +1,59 @@
+namespace kardio
+
+test "db sqlite model templates bind values without interpolating user data" {
+    let q: sql.Query = model_insert_template("users", ["email", "name"], [sql.text("x' OR '1'='1"), sql.null()])
+    let built: (str, Vec<sql.Val>) = q.build(sql.Dialect.Sqlite)?
+    assert built.0.contains("?")
+    assert !built.0.contains("x' OR")
+    assert built.1.len() == 2
+    assert built.1[0] == sql.text("x' OR '1'='1")
+    let sel: sql.Query = model_select_template("users", ["id", "email", "name"], sql.int(1i64))
+    let sel_built: (str, Vec<sql.Val>) = sel.build(sql.Dialect.Sqlite)?
+    assert sel_built.0.contains("WHERE")
+    assert sel_built.1.len() == 1
+    assert sqlite_users_migrations().len() == 1
+    assert sqlite_users_migrations()[0].version == 1i64
+}
+
+test "db sqlite live file-backed migrate insert get update delete duplicate" {
+    provide { std.sys.Host } {
+        let t: std.r#test.TempDir = std.r#test.TempDir.with_prefix("kardio-sqlite-live")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let db_path: str = std.r#test.TempDir.join(t, "test.db")?
+        provide { std.sys.Clock.Fixed, std.sys.SystemFs, Db.Sqlite(DbConfig { path: .Some(db_path.clone()) }) } {
+            // First live insert applies the pending migrations via sql.migrate.
+            let user: User = Db.insert_user(NewUser { email: "ada@example.com", name: .Some("Ada") })?
+            assert user.id == 1
+            assert Db.get_user(user.id)? == user
+            let updated: User = Db.update_user(user.id, NewUser { email: "ada2@example.com", name: .Some("Ada Lovelace") })?
+            assert updated.email == "ada2@example.com"
+            assert updated.name == .Some("Ada Lovelace")
+            assert Db.get_user(user.id)? == updated
+            let found: Vec<User> = Db.query_user(QueryUser { email: .Some("ada2@example.com"), name: .None, order_by: "id" })
+            assert found.len() == 1
+            assert found[0] == updated
+            let page: Page<User> = DbPaged.query_user_page(QueryUser { email: .None, name: .None, order_by: "id" }, PageParams { limit: 10, offset: 0, cursor: .None, sort_key: "id", max_limit: 100, filter: "" })?
+            assert page.items.len() == 1
+            assert page.items[0] == updated
+            let dup: str = try {
+                Db.insert_user(NewUser { email: "ada2@example.com", name: .Some("Other") })?
+                "ok"
+            } catch {
+                ValidationErrors { errors } => {
+                    assert errors.len() == 1
+                    assert errors[0].field == "email"
+                    assert errors[0].code == "kardio::db::unique_violation"
+                    "errors"
+                },
+                DbError { .. } => "db",
+            }
+            assert dup == "errors"
+            assert Db.user_count() == 1
+            Db.delete_user(user.id)?
+            assert Db.user_count() == 0
+            let missing: Result<User, DbError> = try Db.get_user(user.id)
+            assert missing.is_err()
+        }
+        assert std.sys.Fs.exists(db_path)?
+    }
+}
