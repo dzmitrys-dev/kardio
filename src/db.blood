@@ -142,8 +142,8 @@ pub fn parse_db_config_text(text: str) -> DbConfig fails { DbConfigError } {
 }
 
 /// Reject `0` (disabled) timeouts for the `prod` profile: a
-/// production profile must have a positive statement, lock, idle
-/// and transaction timeout. Other profiles keep the parsed values.
+/// production profile must have a positive statement, lock, idle,
+/// transaction and busy timeout. Other profiles keep the parsed values.
 pub fn validate_db_config_prod(config: DbConfig, profile: str) -> () fails { DbConfigError } {
     if profile != "prod" {
         return ()
@@ -159,6 +159,9 @@ pub fn validate_db_config_prod(config: DbConfig, profile: str) -> () fails { DbC
     }
     if config.transaction_ms == 0u64 {
         fail DbConfigError { key: "transaction_timeout_ms", message: "0 (disabled) is not accepted for the prod profile" }
+    }
+    if config.busy_timeout_ms == 0u64 {
+        fail DbConfigError { key: "busy_timeout_ms", message: "0 (disabled) is not accepted for the prod profile" }
     }
     ()
 }
@@ -331,7 +334,7 @@ pub fn bridge_commit(mut s: BridgeState) -> Vec<OutboxRecord> {
     }
     let _popped: TxFrame = s.frames.pop() ?? TxFrame { users: [], next_id: 1, pending_outbox: [] }
     if s.frames.is_empty() {
-        let delivered: Vec<OutboxRecord> = outbox_deliver(s.pending_outbox)
+        let delivered: Vec<OutboxRecord> = outbox_deliver(s.pending_outbox, s.delivered)
         s.pending_outbox = []
         for r in delivered {
             s.delivered.push(r.clone())
@@ -368,8 +371,13 @@ pub fn bridge_release_savepoint(mut s: BridgeState) -> () {
 /// Record a side effect in the transaction-local outbox.
 /// Inside a transaction it stays pending until the outermost
 /// commit; outside a transaction it is delivered at once.
-/// Enqueueing the same dedupe key twice keeps one record.
+/// Enqueueing a dedupe key already in `pending` or already
+/// `delivered` keeps one record and never delivers it a second
+/// time, so a key is delivered at most once per layer lifetime.
 pub fn bridge_enqueue_outbox(mut s: BridgeState, record: OutboxRecord) -> () {
+    if outbox_has_key(s.delivered, record.dedupe_key) || outbox_has_key(s.pending_outbox, record.dedupe_key) {
+        return ()
+    }
     let with_id: OutboxRecord = OutboxRecord {
         id: if record.id == 0u64 { s.next_outbox_id } else { record.id },
         dedupe_key: record.dedupe_key.clone(),
@@ -380,12 +388,12 @@ pub fn bridge_enqueue_outbox(mut s: BridgeState, record: OutboxRecord) -> () {
         s.next_outbox_id += 1
     }
     if s.frames.is_empty() {
-        let delivered: Vec<OutboxRecord> = outbox_deliver([with_id.clone()])
+        let delivered: Vec<OutboxRecord> = outbox_deliver([with_id.clone()], s.delivered)
         for r in delivered {
             s.delivered.push(r.clone())
         }
     } else {
-        s.pending_outbox = outbox_enqueue(mut s.pending_outbox, with_id)
+        s.pending_outbox = outbox_enqueue(mut s.pending_outbox, with_id, s.delivered)
     }
     ()
 }

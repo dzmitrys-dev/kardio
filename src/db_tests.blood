@@ -476,3 +476,47 @@ test "db lock acquisition times out on a contended row" {
     state.with { mut s => assert (bridge_get_user(s, 1) ?? User { id: 0, email: Email(""), name: .None }) == User { id: 1, email: Email("ada2@example.com"), name: .Some("Ada Lovelace") } }
     let _final: BridgeState = std.sync.Mutex.into_inner<BridgeState>(move state)
 }
+
+test "db config prod rejects busy_timeout_ms 0 and dev accepts it" {
+    let bad = try {
+        validate_db_config_prod(DbConfig { busy_timeout_ms: 0 }, "prod")?
+        "ok"
+    } catch {
+        DbConfigError { key, .. } => key,
+    }
+    assert bad == "busy_timeout_ms"
+    let ok_dev = try {
+        validate_db_config_prod(DbConfig { busy_timeout_ms: 0 }, "dev")?
+        "ok"
+    } catch {
+        DbConfigError { .. } => "error",
+    }
+    assert ok_dev == "ok"
+    let parsed = parse_db_config_text("[db]\nbusy_timeout_ms = 5000\n")?
+    assert parsed.busy_timeout_ms == 5000
+    assert parsed.statement_ms == 30_000
+}
+
+test "db bridge outbox delivered dedupe key is not delivered a second time" {
+    provide { Db.Sqlite(DbConfig {}) } {
+        DbBridge.begin_transaction()?
+        DbBridge.enqueue_outbox(OutboxRecord { id: 0, dedupe_key: "welcome-1", payload: "welcome", state: .Pending })?
+        let first = DbBridge.commit_transaction()?
+        assert first.len() == 1
+        assert DbBridge.delivered_outbox().len() == 1
+        // Re-enqueue outside a transaction: must not deliver again.
+        DbBridge.enqueue_outbox(OutboxRecord { id: 0, dedupe_key: "welcome-1", payload: "welcome again", state: .Pending })?
+        assert DbBridge.delivered_outbox().len() == 1
+        // Re-enqueue inside a new transaction and commit: still one.
+        DbBridge.begin_transaction()?
+        DbBridge.enqueue_outbox(OutboxRecord { id: 0, dedupe_key: "welcome-1", payload: "welcome third", state: .Pending })?
+        assert DbBridge.pending_outbox().is_empty()
+        let second = DbBridge.commit_transaction()?
+        assert second.is_empty()
+        assert DbBridge.delivered_outbox().len() == 1
+        assert DbBridge.delivered_outbox()[0].dedupe_key == "welcome-1"
+        // A different key still delivers.
+        DbBridge.enqueue_outbox(OutboxRecord { id: 0, dedupe_key: "other-1", payload: "other", state: .Pending })?
+        assert DbBridge.delivered_outbox().len() == 2
+    }
+}
