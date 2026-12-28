@@ -19,7 +19,7 @@
 </div>
 
 > [!WARNING]
-> **Pre-alpha.** A Kardio app serves HTTP, SSE and WebSocket today. The database, HTML pages, login and
+> **Pre-alpha.** A Kardio app serves HTTP, SSE and WebSocket today, with models, migrations and a `Db.Memory`/SQLite database. HTML pages, login and
 > `kardio dev` are still planned. Do not use Kardio in production; its API, output and file layout will change.
 
 In a Kardio app each function lists the services it needs and the errors it can return. Blood checks
@@ -114,13 +114,13 @@ measured its speed yet, and the start page of a new app is still sent as plain t
 With `--json` each command prints one object that follows a schema in [`schemas/`](schemas). All flags
 and exit codes are in [`docs/CLI.md`](docs/CLI.md).
 
-**Planned, in this order:** database, `kardio dev`, HTML pages, login, a job queue and `kardio build`, full
+**Planned, in this order:** live PostgreSQL wiring, `kardio dev`, HTML pages, login, a job queue and `kardio build`, full
 realtime hub (PostgreSQL adapter, presence, browser client), admin panel. Nothing in this list works yet.
 See the [roadmap](ROADMAP.md) and the [design](docs/SPEC.md).
 
 ## When to use something else
 
-- **You want a production server today.** Kardio's HTTP server is pre-alpha, and its database, build
+- **You want a production server today.** Kardio's HTTP server is pre-alpha, and its live PostgreSQL, build
   and dev commands are still planned. [Plasma](https://github.com/hlix-ai/plasma) and
   [Heme](https://github.com/carlosxfelipe/heme) are web frameworks for Blood too. On 27 December 2026
   their READMEs describe a working HTTP server and OpenAPI. We have not tested them.

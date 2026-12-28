@@ -12,7 +12,8 @@ What changed for people who use Kardio. There is no release yet, and anything ca
   HTTP requests and stops it.
 - `kardio new` creates a fullstack or API app with a JSON create example (`POST /users`,
   `kardio.Json` → `kardio.Created`) and `Http.Memory` smoke tests.
-- `kardio gen` writes actions, models, jobs, channels and resources, and previews them with `--dry-run`.
+- `kardio gen` writes actions, models, jobs, channels and resources, and previews them with `--dry-run`. `gen model`/`resource` also write dialect migrations with `.down.sql` files and generated `app/generated/db.blood` typed operations, plus `Db.Memory` round-trip tests.
+- Phase 3 database: `kardio db migrate|rollback|status|seed|validate|diff|squash` with checksum verification, dialect-aware migrations, schema-drift checks in `kardio check`, multi-error validation, `Page<T>`/`PageParams` pagination, and a shared `Db.Memory` + SQLite conformance suite. `map --json` and `sync` report migration checksums and applied/pending status. Live PostgreSQL `sql.*` wiring is still deferred (planned).
 - `kardio check` finds undeclared `needs` and `fails`, wrong routes and unsafe production TLS settings,
   and offers patches.
 - `kardio check --deploy` runs the production security preflight (secrets, crypto layer,

@@ -1225,3 +1225,8 @@ All three must pass before a commit.
     `OBS-01` telemetry_tests; `RT-01` channel_tests; `RT-02` realtime_scope_tests; `RT-03`
     sse_tests (+ realtime_tests); `DOCS-01` templates_tests; `DX-01` parse_tests (+ check/routes/
     gen_tests); `TOOL-01` toolchain_tests.
+
+## Phase 3 (Plan 03-06): `sql`/`pg`/`bsqlite` are kardio-internal first-party deps
+
+- `package.blood` keeps only `toml`, `diff`, `http`. `sql`, `pg` and `bsqlite` are used only inside the kardio package's `Db` layers; generated apps depend only on `kardio` and never declare them. Live `sql.*` wiring remains deferred (same unbound probe as Plans 03-01/03-03/03-05): `Db.Memory` and SQLite parity is proven, live PostgreSQL is not.
+- `gen model`/`resource` now emit `app/generated/db.blood` via `lower_db_ops`; generated fragments qualify `Email` as `app.Email` and omit `Show`/`Eq`/`Json` derives on fragments over refined types, so the generated file compiles in real apps. `map --json` migrations carry `checksum` and real `applied`; `sync` reports `checksum=`/`status=applied|pending`. `kardio check` rejects dynamic SQL string building and `sql.*` usage.

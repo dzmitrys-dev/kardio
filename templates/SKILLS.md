@@ -20,10 +20,10 @@ Available now:
 - `kardio gen <action|model|job|channel|resource> <Name> --dry-run --json` — preview codegen.
 - `kardio sync` — refresh the GENERATED blocks of this file.
 - `kardio test [--changed] --json` — run tests (targets forwarded to `blood test`; `--changed` runs only affected tests from the green baseline, plus invariant checks).
+- `kardio db status --json` — migrations and schema drift; `db seed|validate|diff|squash` for seeding/integrity. `gen model`/`resource` also write generated `app/generated/db.blood` typed operations.
 
 Planned, not implemented yet. Do not call these:
 
-- `kardio db status --json` — migrations and schema drift; `db seed|validate|diff|squash` for seeding/integrity.
 - `kardio gen auth` — turns on login served by the library; `--eject <screen>` moves one screen into the app.
 - `kardio worker` / `kardio schedule` / `kardio jobs` — durable job runtime and ops.
 - `kardio doctor --profile prod --json` — config/connectivity/migration/deploy preflight.

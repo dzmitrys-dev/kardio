@@ -60,11 +60,11 @@ Phase 2 is implemented and accepted on Blood 0.0.25: repo, verify fixture and ge
 
 ## Phase 3 — Models, migrations, database, transactions
 
-- [ ] `kardio.Table` codegen: SQL mapping, relations/FK/indexes/enums/JSON/composite keys, typed ops.
-- [ ] Multi-error validation + DB constraint mapping; migration DSL/checksums/`db validate|diff|squash`.
-- [ ] `kardio.Db.transaction` in both styles, enqueue-after-commit/outbox, `Page<T>`/`PageParams` pagination.
-- [ ] One call that locks a row, applies a function and saves it.
-- [ ] `kardio db migrate|rollback|status|seed`; SQLite/PostgreSQL layers; `Db.Memory` parity; schema drift.
+- [x] `kardio.Table` codegen: SQL mapping, relations/FK/indexes/enums/JSON/composite keys, typed ops.
+- [x] Multi-error validation + DB constraint mapping; migration DSL/checksums/`db validate|diff|squash`.
+- [x] `kardio.Db.transaction` in both styles, enqueue-after-commit/outbox, `Page<T>`/`PageParams` pagination.
+- [x] One call that locks a row, applies a function and saves it.
+- [x] `kardio db migrate|rollback|status|seed`; SQLite/PostgreSQL layers; `Db.Memory` parity; schema drift. (Live PostgreSQL `sql.*` wiring deferred: `sql` is still unbound in this package.)
 - [ ] Safe default timeouts for queries, locks and transactions.
 
 ## Phase 3.1 — Local development
