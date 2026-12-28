@@ -263,3 +263,65 @@ test "pg live query_user propagates sql.Error as DbError on bad url (WR-01)" {
         }
     }
 }
+
+test "pg live timeout lane expires slow queries and forgotten transactions (SC9)" {
+    provide { std.sys.Host } {
+        assert postgres_session_sql(DbConfig { statement_ms: 10, lock_ms: 10, idle_ms: 10 }).contains("SET statement_timeout = '10'")
+        assert postgres_session_sql(DbConfig { statement_ms: 10, lock_ms: 10, idle_ms: 10 }).contains("SET lock_timeout = '10'")
+        assert postgres_session_sql(DbConfig { statement_ms: 10, lock_ms: 10, idle_ms: 10 }).contains("SET idle_in_transaction_session_timeout = '10'")
+        let url: Option<str> = std.sys.Env.var("KARDIO_PG_URL")
+        match url {
+            .None => {},
+            .Some(pg_url) => {
+                // The live lane keeps a large statement/lock budget so
+                // its own pool queries are not killed by the 10 ms
+                // bounds under test; the slow-query measurement uses a
+                // forced 10 ms deadline instead.
+                provide { std.sys.Clock.Test, Db.Postgres(DbConfig { url: .Some(pg_url.clone()), statement_ms: 30_000, lock_ms: 30_000, idle_ms: 60_000, transaction_ms: 10 }) } {
+                    std.sys.Clock.Test.reset()
+                    std.sys.Clock.Test.set_step(std.time.nanos(0u64))
+                    DbBridge.run_live_statement()?
+                    DbBridge.set_forced_deadline_ms(10)
+                    std.sys.Clock.Test.reset()
+                    std.sys.Clock.Test.set_step(std.time.millis(20i64))
+                    let slow: str = try {
+                        DbBridge.run_live_statement()?
+                        "ok"
+                    } catch {
+                        DbError { kind } => kind,
+                    }
+                    assert slow == "statement_timeout"
+                    DbBridge.clear_forced_deadline()
+                    std.sys.Clock.Test.reset()
+                    std.sys.Clock.Test.set_step(std.time.nanos(0u64))
+                    for old_user in Db.query_user(QueryUser { email: .Some("pg-timeout@example.com"), name: .None, order_by: "id" })? {
+                        Db.delete_user(old_user.id)?
+                    }
+                    DbBridge.begin_transaction()?
+                    let user: User = Db.insert_user(NewUser { email: "pg-timeout@example.com", name: .Some("Pg Timeout") })?
+                    assert Db.get_user(user.id)? == user
+                    std.sys.Clock.Test.advance(std.time.millis(10i64))
+                    let expired: str = try {
+                        DbBridge.commit_transaction()?
+                        "ok"
+                    } catch {
+                        DbError { kind } => kind,
+                    }
+                    assert expired == "transaction_timeout"
+                    assert DbBridge.tx_depth() == 0
+                    let missing: Result<User, DbError> = try Db.get_user(user.id)
+                    assert missing.is_err()
+                    // Handle released: a fresh transaction begins and
+                    // rolls back cleanly, and the live lane accepts a
+                    // new insert outside any transaction.
+                    DbBridge.begin_transaction()?
+                    DbBridge.rollback_transaction()?
+                    assert DbBridge.tx_depth() == 0
+                    let next: User = Db.insert_user(NewUser { email: "pg-timeout-next@example.com", name: .Some("Pg Timeout Next") })?
+                    assert Db.get_user(next.id)? == next
+                    Db.delete_user(next.id)?
+                }
+            },
+        }
+    }
+}
