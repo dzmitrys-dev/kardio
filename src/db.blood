@@ -429,10 +429,14 @@ pub fn bridge_unlock_user(mut s: BridgeState, id: u64) -> () {
 }
 
 /// One-call lock-update over a layer's `Mutex<BridgeState>`:
-/// lock, load, apply the typed update function, validate, save
-/// and unlock, retrying only lock acquisition (up to 3 attempts).
-/// Shared by Db.Sqlite and Db.Postgres, so both dialects run the
-/// same code path; they differ only in dialect and timeout setup.
+/// lock, load, apply the typed update function, validate, check
+/// unique email excluding the row, save and unlock, retrying only
+/// lock acquisition (up to 3 attempts). The row lock is released
+/// on every exit path — success, validation failure, unique
+/// failure and not_found — so a failed update never poisons the
+/// row. Shared by Db.Sqlite and Db.Postgres, so both dialects
+/// run the same code path; they differ only in dialect and
+/// timeout setup.
 pub fn lock_update_with_state(state: std.sync.Mutex<BridgeState>, id: u64, update: (User) -> NewUser) -> User fails { ValidationErrors, DbError } {
     let attempts: u64 = 0
     let loaded: Option<User> = loop {
@@ -457,7 +461,19 @@ pub fn lock_update_with_state(state: std.sync.Mutex<BridgeState>, id: u64, updat
         },
         .Some(current) => {
             let new_body: NewUser = update(current)
-            validate_new_user(new_body)?
+            let _validated: () = try {
+                validate_new_user(new_body)?
+                let taken: bool = state.with { mut s => bridge_email_taken(s.users, new_body.email, .Some(id)) }
+                if taken {
+                    fail ValidationErrors { errors: [ValidationError { field: "email", code: "kardio::db::unique_violation", message: "must be unique" }] }
+                }
+                ()
+            } catch {
+                ValidationErrors { errors } => {
+                    state.with { mut s => bridge_unlock_user(mut s, id) }
+                    fail ValidationErrors { errors }
+                },
+            }
             let updated: Option<User> = state.with { mut s => bridge_update_user(mut s, id, new_body) }
             state.with { mut s => bridge_unlock_user(mut s, id) }
             match updated {

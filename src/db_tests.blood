@@ -277,6 +277,10 @@ priv fn invalid_user(_user: User) -> NewUser {
     NewUser { email: "bad", name: .Some("") }
 }
 
+priv fn to_other_email(_user: User) -> NewUser {
+    NewUser { email: "bob@example.com", name: .Some("Ada") }
+}
+
 test "db sqlite lock_update applies the typed update in one call" {
     provide { Db.Sqlite(DbConfig {}) } {
         let user = Db.insert_user(NewUser { email: "ada@example.com", name: .Some("Ada") })?
@@ -303,6 +307,92 @@ test "db sqlite lock_update validation failure leaves no partial write" {
         assert bad == "errors"
         assert Db.get_user(user.id)?.email == "ada@example.com"
         assert Db.get_user(user.id)?.name == .Some("Ada")
+    }
+}
+
+test "db sqlite lock_update second attempt after validation failure succeeds" {
+    provide { Db.Sqlite(DbConfig {}) } {
+        let user = Db.insert_user(NewUser { email: "ada@example.com", name: .Some("Ada") })?
+        let bad = try {
+            DbBridge.lock_update_user(user.id, invalid_user)?
+            "ok"
+        } catch {
+            ValidationErrors { .. } => "errors",
+            DbError { kind } => kind,
+        }
+        assert bad == "errors"
+        assert Db.get_user(user.id)?.email == "ada@example.com"
+        let updated = DbBridge.lock_update_user(user.id, rename_user)?
+        assert updated.email == "ada2@example.com"
+        assert Db.get_user(user.id)? == updated
+        assert Db.user_count() == 1
+    }
+}
+
+test "db sqlite lock_update to a duplicate email fails unique_violation and leaves the row unchanged and unlocked" {
+    provide { Db.Sqlite(DbConfig {}) } {
+        let first = Db.insert_user(NewUser { email: "ada@example.com", name: .Some("Ada") })?
+        let _second = Db.insert_user(NewUser { email: "bob@example.com", name: .Some("Bob") })?
+        let dup = try {
+            DbBridge.lock_update_user(first.id, to_other_email)?
+            "ok"
+        } catch {
+            ValidationErrors { errors } => {
+                assert errors.len() == 1
+                assert errors[0].field == "email"
+                assert errors[0].code == "kardio::db::unique_violation"
+                "errors"
+            },
+            DbError { .. } => "db",
+        }
+        assert dup == "errors"
+        assert Db.get_user(first.id)?.email == "ada@example.com"
+        assert Db.get_user(first.id)?.name == .Some("Ada")
+        let updated = DbBridge.lock_update_user(first.id, rename_user)?
+        assert updated.email == "ada2@example.com"
+        assert Db.user_count() == 2
+    }
+}
+
+test "db postgres lock_update second attempt after validation failure succeeds" {
+    provide { Db.Postgres(DbConfig {}) } {
+        let user = Db.insert_user(NewUser { email: "ada@example.com", name: .Some("Ada") })?
+        let bad = try {
+            DbBridge.lock_update_user(user.id, invalid_user)?
+            "ok"
+        } catch {
+            ValidationErrors { .. } => "errors",
+            DbError { kind } => kind,
+        }
+        assert bad == "errors"
+        assert Db.get_user(user.id)?.email == "ada@example.com"
+        let updated = DbBridge.lock_update_user(user.id, rename_user)?
+        assert updated.email == "ada2@example.com"
+        assert Db.get_user(user.id)? == updated
+    }
+}
+
+test "db postgres lock_update to a duplicate email fails unique_violation and leaves the row unchanged and unlocked" {
+    provide { Db.Postgres(DbConfig {}) } {
+        let first = Db.insert_user(NewUser { email: "ada@example.com", name: .Some("Ada") })?
+        let _second = Db.insert_user(NewUser { email: "bob@example.com", name: .Some("Bob") })?
+        let dup = try {
+            DbBridge.lock_update_user(first.id, to_other_email)?
+            "ok"
+        } catch {
+            ValidationErrors { errors } => {
+                assert errors.len() == 1
+                assert errors[0].field == "email"
+                assert errors[0].code == "kardio::db::unique_violation"
+                "errors"
+            },
+            DbError { .. } => "db",
+        }
+        assert dup == "errors"
+        assert Db.get_user(first.id)?.email == "ada@example.com"
+        let updated = DbBridge.lock_update_user(first.id, rename_user)?
+        assert updated.email == "ada2@example.com"
+        assert Db.user_count() == 2
     }
 }
 
