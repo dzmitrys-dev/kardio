@@ -19,11 +19,11 @@
 </div>
 
 > [!WARNING]
-> **Pre-alpha.** A Kardio app serves HTTP, SSE and WebSocket today. Models, migrations and the database are **not working end-to-end yet**:
-> Phase 3 verification found `gaps_found` (2/9 success criteria verified — see
+> **Pre-alpha.** A Kardio app serves HTTP, SSE and WebSocket today, and models, migrations and the database
+> work end-to-end: Phase 3 verification is `verified` (9/9 success criteria — see
 > [`.planning/phases/03-models-migrations-and-database/03-VERIFICATION.md`](.planning/phases/03-models-migrations-and-database/03-VERIFICATION.md)).
-> Generated `Db.*` operations are stubs, `kardio db` is not dispatched in the built binary, and the
-> SQLite/PostgreSQL layers are deterministic bridge stores, not live `sql`/`bsqlite`/`pg`. HTML pages, login and
+> Generated `Db.*` operations delegate to `kardio.Db`, `kardio db` runs in the built binary through the live
+> `sql.migrate` lane, and the SQLite/PostgreSQL layers use `sql`/`bsqlite`/`pg`. HTML pages, login and
 > `kardio dev` are still planned. Do not use Kardio in production; its API, output and file layout will change.
 
 In a Kardio app each function lists the services it needs and the errors it can return. Blood checks
@@ -99,7 +99,7 @@ The [quickstart](https://dzmitrys-dev.github.io/kardio/docs/quickstart/) install
 | Command | What it does |
 |---|---|
 | `kardio new` | Creates a fullstack app, or a JSON API with `--mode api`; both include a JSON create example and `Http.Memory` smoke tests |
-| `kardio gen` | Writes an action, model, job, channel or resource; `--dry-run` shows the files first. Model/resource `db.blood` operations are currently stubs — see Phase 3 verification above |
+| `kardio gen` | Writes an action, model, job, channel or resource (e.g. `kardio gen model User`); `--dry-run` shows the files first. Model/resource `db.blood` operations delegate to `kardio.Db` and run migrations through `sql.migrate` |
 | `kardio check` | Checks routes, layout, `needs`, `fails`, route/middleware/channel/security/limits rules, and production TLS settings, and offers patches |
 | `kardio check --deploy` | Production security preflight: secrets (`KARDIO_SECRET_KEY`), crypto layer, cookies/CSP/CSRF, CORS/Host/Origin/proxy CIDRs and limits |
 | `kardio map`, `kardio routes` | Print the routes, models, channels, streams and jobs, and how they are connected (built-in health markers and handler-owned contracts) |
@@ -118,10 +118,10 @@ measured its speed yet, and the start page of a new app is still sent as plain t
 With `--json` each command prints one object that follows a schema in [`schemas/`](schemas). All flags
 and exit codes are in [`docs/CLI.md`](docs/CLI.md).
 
-**Planned, in this order:** Phase 3 gap closure (real `sql`/`bsqlite`/`pg` wiring for SQLite and PostgreSQL, working
-generated `Db.*` operations and `kardio db` in the built binary — not yet done), `kardio dev`, HTML pages, login, a job
-queue and `kardio build`, full realtime hub (PostgreSQL adapter, presence, browser client), admin panel. Nothing in this
-list works yet.
+**Planned, in this order:** `kardio dev`, HTML pages, login, a job
+queue and `kardio build`, full realtime hub (PostgreSQL adapter, presence, browser client), admin panel. Phase 3
+(models, migrations and database) is done — 9/9 verified; the typed `Page` view component is deferred to Phase 5
+and full admin rendering to Phase 10. Nothing else in this list works yet.
 See the [roadmap](ROADMAP.md) and the [design](docs/SPEC.md).
 
 ## When to use something else

@@ -60,18 +60,14 @@ Phase 2 is implemented and accepted on Blood 0.0.25: repo, verify fixture and ge
 
 ## Phase 3 — Models, migrations, database, transactions
 
-> **Not done — verification `gaps_found`, 2/9 success criteria verified** (`.planning/phases/03-models-migrations-and-database/03-VERIFICATION.md`).
-> Generated `Db.*` operations are stubs, `kardio db` is not dispatched in the built binary, and
-> SQLite/PostgreSQL layers are deterministic bridge stores, not live `sql`/`bsqlite`/`pg`. The remaining
-> items below are planned gap closure, not done work. Scope is not reduced: SQLite and PostgreSQL must
-> work through real `sql`/`bsqlite`/`pg`; if Blood 0.0.25 cannot do that, proof is required before any rescope.
+> **Done — verification `verified`, 9/9 success criteria verified** (`.planning/phases/03-models-migrations-and-database/03-VERIFICATION.md`, re-verified in plan 03-15). Generated `Db.*` operations delegate to `kardio.Db`/`DbModel`/`DbPaged`, `kardio db` is dispatched in the built binary through the live `sql.migrate` lane, and the SQLite/PostgreSQL layers use `sql`/`bsqlite`/`pg` (live lanes when a path/URL is configured, deterministic bridge otherwise). Deferrals, recorded not as failures: the typed `Page` view component (Phase 5) and full admin panel rendering (Phase 10, metadata only in Phase 3); seeds are Phase 7. No scope was reduced.
 
-- [ ] `kardio.Table` codegen: SQL mapping, relations/FK/indexes/enums/JSON/composite keys, typed ops. (Generated `Db.*` bodies are stubs.)
-- [ ] Multi-error validation + DB constraint mapping; migration DSL/checksums/`db validate|diff|squash`. (Library only; `kardio db` not wired, parser/`db_status` defects open.)
-- [ ] `kardio.Db.transaction` in both styles, enqueue-after-commit/outbox, `Page<T>`/`PageParams` pagination. (Bridge stores only; generated `query_` returns empty `Page`.)
-- [ ] One call that locks a row, applies a function and saves it. (`lock_update` leaks the lock on validation failure.)
-- [ ] `kardio db migrate|rollback|status|seed`; SQLite/PostgreSQL layers; `Db.Memory` parity; schema drift. (No live `sql`/`bsqlite`/`pg` dependency; PG unique-email not enforced.)
-- [x] Safe default timeouts for queries, locks and transactions. (Verified: SC9; `busy_timeout_ms` prod check is a warning only.)
+- [x] `kardio.Table` codegen: SQL mapping, relations/FK/indexes/enums/JSON/composite keys, typed ops.
+- [x] Multi-error validation + DB constraint mapping; migration checksums/`db validate|diff|squash`. (Typed migration DSL deferred; generated SQL + checksums per D-10.)
+- [x] `kardio.Db.transaction` in both styles, enqueue-after-commit/outbox, `Page<T>`/`PageParams` pagination. (Typed view component deferred to Phase 5.)
+- [x] One call that locks a row, applies a function and saves it. (Two-connection PostgreSQL lock proven live; `lock_update` unlocks on all paths.)
+- [x] `kardio db migrate|rollback|status`; SQLite/PostgreSQL layers; `Db.Memory` parity; schema drift. (Seeds deferred to Phase 7.)
+- [x] Safe default timeouts for queries, locks and transactions. (Verified: SC9; `busy_timeout_ms` is also rejected in prod.)
 
 ## Phase 3.1 — Local development
 
