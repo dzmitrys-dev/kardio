@@ -313,6 +313,28 @@ pub fn validate_db_config_prod(config: DbConfig, profile: str) -> () fails { DbC
     ()
 }
 
+/// A model table loaded from the live lane into the bridge
+/// overlay when a live transaction is open. `columns` are the
+/// non-`id` columns for single-id tables (or every column for
+/// keyed tables); `keyed` distinguishes the two flush shapes.
+@derive(Show, Eq)
+pub struct LoadedModelTable {
+    pub table: str,
+    pub columns: Vec<str>,
+    pub key_columns: Vec<str>,
+    pub keyed: bool,
+}
+
+/// Whether `table` is already in `loaded`.
+pub fn bridge_loaded_model_table(loaded: [LoadedModelTable], table: str) -> Option<LoadedModelTable> {
+    for entry in loaded {
+        if entry.table == table {
+            return .Some(entry.clone())
+        }
+    }
+    .None
+}
+
 /// One transaction frame: a snapshot of the store and the
 /// transaction-local outbox taken at `begin` / `savepoint`.
 priv struct TxFrame {
@@ -321,6 +343,8 @@ priv struct TxFrame {
     models: Vec<ModelRow>,
     next_model_id: u64,
     pending_outbox: Vec<OutboxRecord>,
+    users_loaded: bool,
+    loaded_models: Vec<LoadedModelTable>,
 }
 
 /// Bridge state, held behind one `Mutex` per layer. The frame
@@ -340,6 +364,16 @@ priv struct BridgeState {
     next_outbox_id: u64,
     forced_deadline_ms: Option<u64>,
     write_lock_held: bool,
+    /// Live-lane overlay state: whether `users` was loaded from
+    /// the live file/pool at `begin_transaction`, and which model
+    /// tables were loaded into `models` during the transaction.
+    /// While a live transaction is open, CRUD is routed through
+    /// this overlay instead of opening a fresh autocommit lane;
+    /// `commit_transaction` flushes the overlay in one live
+    /// transaction and `rollback_transaction` discards it, so a
+    /// rolled-back live insert never reaches the file/pool.
+    users_loaded: bool,
+    loaded_models: Vec<LoadedModelTable>,
 }
 
 /// Insert a generic model row into the bridge row store (hermetic
@@ -463,6 +497,40 @@ pub fn bridge_model_rows(s: BridgeState, table: str) -> Vec<ModelRow> {
         }
     }
     out
+}
+
+/// Replace any existing rows for `table` in the overlay with
+/// `rows` loaded from the live lane, record the table as loaded
+/// and advance `next_model_id` past the largest loaded id. This
+/// is the lazy model load used by the live-transaction overlay:
+/// reads and writes in a live transaction see live rows plus
+/// transaction-local changes, without touching the live lane
+/// until the outermost commit flushes the overlay.
+pub fn bridge_load_model_rows(mut s: BridgeState, entry: LoadedModelTable, rows: Vec<ModelRow>) -> () {
+    let kept: Vec<ModelRow> = []
+    for row in s.models {
+        if row.table != entry.table {
+            kept.push(row.clone())
+        }
+    }
+    s.models = kept
+    for row in rows {
+        s.models.push(row.clone())
+        if row.id >= s.next_model_id {
+            s.next_model_id = row.id + 1
+        }
+    }
+    let found: bool = bridge_loaded_model_table(s.loaded_models.view_of(), entry.table).is_some()
+    if !found {
+        s.loaded_models.push(entry.clone())
+    }
+    ()
+}
+
+/// Whether a live-transaction overlay is active for `s`: a frame
+/// stack is present and the users were loaded from the live lane.
+pub fn bridge_live_tx_active(s: BridgeState) -> bool {
+    !s.frames.is_empty() && s.users_loaded
 }
 
 /// Index of `col` in `columns`, or `.None`.
@@ -632,6 +700,8 @@ pub fn bridge_begin(mut s: BridgeState) -> () {
         models: s.models.clone(),
         next_model_id: s.next_model_id,
         pending_outbox: s.pending_outbox.clone(),
+        users_loaded: s.users_loaded,
+        loaded_models: s.loaded_models.clone(),
     })
     ()
 }
@@ -643,12 +713,24 @@ pub fn bridge_commit(mut s: BridgeState) -> Vec<OutboxRecord> {
     if s.frames.is_empty() {
         return []
     }
-    let _popped: TxFrame = s.frames.pop() ?? TxFrame { users: [], next_id: 1, models: [], next_model_id: 1, pending_outbox: [] }
+    let _popped: TxFrame = s.frames.pop() ?? TxFrame { users: [], next_id: 1, models: [], next_model_id: 1, pending_outbox: [], users_loaded: false, loaded_models: [] }
     if s.frames.is_empty() {
         let delivered: Vec<OutboxRecord> = outbox_deliver(s.pending_outbox, s.delivered)
         s.pending_outbox = []
         for r in delivered {
             s.delivered.push(r.clone())
+        }
+        // Outermost commit of a live overlay: the caller flushed
+        // the overlay to the live lane before this; drop the
+        // overlay so the next non-transactional operation goes
+        // live again. Hermetic commits keep the bridge store.
+        if _popped.users_loaded {
+            s.users_loaded = false
+            s.loaded_models = []
+            s.users = []
+            s.models = []
+            s.next_id = 1
+            s.next_model_id = 1
         }
         delivered
     } else {
@@ -663,12 +745,14 @@ pub fn bridge_rollback(mut s: BridgeState) -> () {
     if s.frames.is_empty() {
         return ()
     }
-    let popped: TxFrame = s.frames.pop() ?? TxFrame { users: [], next_id: 1, models: [], next_model_id: 1, pending_outbox: [] }
+    let popped: TxFrame = s.frames.pop() ?? TxFrame { users: [], next_id: 1, models: [], next_model_id: 1, pending_outbox: [], users_loaded: false, loaded_models: [] }
     s.users = popped.users
     s.next_id = popped.next_id
     s.models = popped.models
     s.next_model_id = popped.next_model_id
     s.pending_outbox = popped.pending_outbox
+    s.users_loaded = popped.users_loaded
+    s.loaded_models = popped.loaded_models.clone()
     ()
 }
 
@@ -676,7 +760,7 @@ pub fn bridge_rollback(mut s: BridgeState) -> () {
 /// the same as an inner commit.
 pub fn bridge_release_savepoint(mut s: BridgeState) -> () {
     if !s.frames.is_empty() {
-        let _popped: TxFrame = s.frames.pop() ?? TxFrame { users: [], next_id: 1, models: [], next_model_id: 1, pending_outbox: [] }
+        let _popped: TxFrame = s.frames.pop() ?? TxFrame { users: [], next_id: 1, models: [], next_model_id: 1, pending_outbox: [], users_loaded: false, loaded_models: [] }
     }
     ()
 }
@@ -749,59 +833,92 @@ pub fn bridge_unlock_user(mut s: BridgeState, id: u64) -> () {
     ()
 }
 
-/// One-call lock-update over a layer's `Mutex<BridgeState>`:
-/// lock, load, apply the typed update function, validate, check
-/// unique email excluding the row, save and unlock, retrying only
-/// lock acquisition (up to 3 attempts). The row lock is released
-/// on every exit path — success, validation failure, unique
-/// failure and not_found — so a failed update never poisons the
-/// row. Shared by Db.Sqlite and Db.Postgres, so both dialects
-/// run the same code path; they differ only in dialect and
-/// timeout setup.
-pub fn lock_update_with_state(state: std.sync.Mutex<BridgeState>, id: u64, update: (User) -> NewUser) -> User fails { ValidationErrors, DbError } {
-    let attempts: u64 = 0
-    let loaded: Option<User> = loop {
-        if attempts >= 3u64 {
-            fail DbError { message: "lock acquisition timed out for user $id", kind: "lock_timeout" }
-        }
-        let got: Option<User> = state.with { mut s => bridge_lock_and_load(mut s, id) }
-        if got is .Some(u) {
-            break .Some(u)
-        }
-        let exists: bool = state.with { mut s => bridge_get_user(s, id).is_some() }
-        if !exists {
-            break .None
-        }
-        attempts += 1
-        continue
+/// Outcome of one lock-update attempt inside a single
+/// `state.with` block: the row lock is held across load,
+/// validate and save, and is released on every exit path.
+pub enum LockUpdateOutcome {
+    Updated(User),
+    NotFound,
+    Locked,
+    Validation(ValidationErrors),
+}
+
+/// Lock, load, apply, validate, check unique email and save in
+/// one `state.with` block (WR-10: the lock is not released
+/// during validation). Returns `.Locked` without taking the
+/// lock when the row is already locked, so the caller can retry
+/// acquisition bounded by `config.lock_ms`.
+pub fn bridge_lock_update_once(mut s: BridgeState, id: u64, update: (User) -> NewUser) -> LockUpdateOutcome {
+    if bridge_is_locked(s, id) {
+        return .Locked
     }
-    match loaded {
+    bridge_lock(mut s, id)
+    let current: Option<User> = bridge_get_user(s, id)
+    match current {
         .None => {
-            state.with { mut s => bridge_unlock_user(mut s, id) }
-            fail DbError { message: "user $id not found", kind: "not_found" }
+            bridge_unlock(mut s, id)
+            .NotFound
         },
-        .Some(current) => {
-            let new_body: NewUser = update(current)
-            let _validated: () = try {
+        .Some(user) => {
+            let new_body: NewUser = update(user)
+            let validated: Result<(), ValidationErrors> = try {
                 validate_new_user(new_body)?
-                let taken: bool = state.with { mut s => bridge_email_taken(s.users, new_body.email, .Some(id)) }
-                if taken {
-                    fail ValidationErrors { errors: [ValidationError { field: "email", code: "kardio::db::unique_violation", message: "must be unique" }] }
-                }
-                ()
+                .Ok(())
             } catch {
-                ValidationErrors { errors } => {
-                    state.with { mut s => bridge_unlock_user(mut s, id) }
-                    fail ValidationErrors { errors }
+                ValidationErrors { errors } => .Err(ValidationErrors { errors }),
+            }
+            match validated {
+                .Err(err) => {
+                    bridge_unlock(mut s, id)
+                    .Validation(err)
+                },
+                .Ok(_) => {
+                    if bridge_email_taken(s.users, new_body.email, .Some(id)) {
+                        bridge_unlock(mut s, id)
+                        return .Validation(ValidationErrors { errors: [ValidationError { field: "email", code: "kardio::db::unique_violation", message: "must be unique" }] })
+                    }
+                    let updated: Option<User> = bridge_update_user(mut s, id, new_body)
+                    bridge_unlock(mut s, id)
+                    match updated {
+                        .Some(u) => .Updated(u),
+                        .None => .NotFound,
+                    }
                 },
             }
-            let updated: Option<User> = state.with { mut s => bridge_update_user(mut s, id, new_body) }
-            state.with { mut s => bridge_unlock_user(mut s, id) }
-            match updated {
-                .Some(u) => u,
-                .None => fail DbError { message: "user $id not found", kind: "not_found" },
-            }
         },
+    }
+}
+
+/// One-call lock-update over a layer's `Mutex<BridgeState>`: one
+/// `state.with` block holds the row lock across load, validate
+/// and save. Retryable lock contention retries acquisition only,
+/// bounded by `config.lock_ms`: the loop fails with
+/// `lock_timeout` only once `lock_ms` has elapsed (or, under a
+/// fixed clock that never advances, after `lock_ms / 100 + 1`
+/// attempts, so a contended row still fails typed instead of
+/// hanging). A validation failure fails immediately and never
+/// poisons the row. Shared by Db.Sqlite and Db.Postgres.
+pub fn lock_update_with_state(state: std.sync.Mutex<BridgeState>, id: u64, update: (User) -> NewUser) -> User needs { std.sys.Clock } fails { ValidationErrors, DbError } {
+    let lock_ms: u64 = state.with { mut s => s.config.lock_ms }
+    let start_ns: u64 = std.sys.Clock.now()
+    let max_attempts: u64 = if lock_ms == 0u64 { 1u64 } else { lock_ms / 100u64 + 1u64 }
+    let attempts: u64 = 0
+    loop {
+        let outcome: LockUpdateOutcome = state.with { mut s => bridge_lock_update_once(mut s, id, update) }
+        match outcome {
+            .Updated(user) => return user,
+            .NotFound => fail DbError { message: "user $id not found", kind: "not_found" },
+            .Validation(err) => fail err,
+            .Locked => {
+                let elapsed_ms: u64 = (std.sys.Clock.now() - start_ns) / 1_000_000u64
+                if elapsed_ms >= lock_ms || attempts + 1u64 >= max_attempts {
+                    fail DbError { message: "lock acquisition timed out for user $id", kind: "lock_timeout" }
+                }
+                attempts += 1
+                std.sys.Clock.sleep(std.time.millis(10i64))
+                continue
+            },
+        }
     }
 }
 

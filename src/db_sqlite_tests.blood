@@ -142,3 +142,65 @@ test "db model sql.Template select and delete bind the id" {
     assert del_built.0.contains("DELETE FROM")
     assert del_built.1.len() == 1
 }
+
+test "db sqlite live transaction rollback undoes live insert and commit persists" {
+    provide { std.sys.Host } {
+        let t: std.r#test.TempDir = std.r#test.TempDir.with_prefix("kardio-sqlite-tx")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let db_path: str = std.r#test.TempDir.join(t, "tx.db")?
+        provide { std.sys.Clock.Fixed, std.sys.SystemFs, Db.Sqlite(DbConfig { path: .Some(db_path.clone()) }) } {
+            DbBridge.begin_transaction()?
+            let user: User = Db.insert_user(NewUser { email: "tx@example.com", name: .Some("Tx") })?
+            assert Db.get_user(user.id)? == user
+            assert Db.user_count() == 1
+            DbBridge.rollback_transaction()?
+            let missing: Result<User, DbError> = try Db.get_user(user.id)
+            assert missing.is_err()
+            assert Db.user_count() == 0
+            DbBridge.begin_transaction()?
+            let committed: User = Db.insert_user(NewUser { email: "tx2@example.com", name: .Some("Tx Two") })?
+            DbBridge.commit_transaction()?
+            assert Db.get_user(committed.id)? == committed
+            assert Db.user_count() == 1
+            // Nested begin is a savepoint: inner rollback discards
+            // only the inner write.
+            DbBridge.begin_transaction()?
+            let outer: User = Db.insert_user(NewUser { email: "outer@example.com", name: .Some("Outer") })?
+            DbBridge.begin_transaction()?
+            let inner: User = Db.insert_user(NewUser { email: "inner@example.com", name: .Some("Inner") })?
+            DbBridge.rollback_transaction()?
+            assert Db.get_user(outer.id)? == outer
+            let inner_missing: Result<User, DbError> = try Db.get_user(inner.id)
+            assert inner_missing.is_err()
+            DbBridge.commit_transaction()?
+            assert Db.user_count() == 2
+        }
+    }
+}
+
+test "db sqlite live transaction outbox delivered only after live commit" {
+    provide { std.sys.Host } {
+        let t: std.r#test.TempDir = std.r#test.TempDir.with_prefix("kardio-sqlite-outbox")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let db_path: str = std.r#test.TempDir.join(t, "outbox.db")?
+        provide { std.sys.Clock.Fixed, std.sys.SystemFs, Db.Sqlite(DbConfig { path: .Some(db_path.clone()) }) } {
+            DbBridge.begin_transaction()?
+            DbBridge.enqueue_outbox(OutboxRecord { id: 0, dedupe_key: "tx-outbox-1", payload: "hello", state: .Pending })?
+            assert DbBridge.pending_outbox().len() == 1
+            assert DbBridge.delivered_outbox().is_empty()
+            DbBridge.rollback_transaction()?
+            assert DbBridge.pending_outbox().is_empty()
+            assert DbBridge.delivered_outbox().is_empty()
+            DbBridge.begin_transaction()?
+            DbBridge.enqueue_outbox(OutboxRecord { id: 0, dedupe_key: "tx-outbox-2", payload: "world", state: .Pending })?
+            assert DbBridge.pending_outbox().len() == 1
+            assert DbBridge.delivered_outbox().is_empty()
+            let delivered: Vec<OutboxRecord> = DbBridge.commit_transaction()?
+            assert delivered.len() == 1
+            assert delivered[0].dedupe_key == "tx-outbox-2"
+            assert DbBridge.delivered_outbox().len() == 1
+            assert DbBridge.pending_outbox().is_empty()
+        }
+    }
+}
+
