@@ -54,6 +54,14 @@ priv fn dbt_migrate_error_code(root: str) -> str needs { std.sys.Fs } fails { Cl
     }
 }
 
+/// Roll back through the hermetic DbMigrateLive.Memory lane, so
+/// verified down SQL is executed (against in-memory SQLite) before
+/// the ledger is persisted. Callers inside `provide { std.sys.Host }`
+/// see the mutated `state` after the call, as with db_migrate.
+priv fn dbt_rollback_memory(root: str, to: Option<str>, mut state: DbLedgerState) -> DbRollbackResult needs { std.sys.Fs, std.sys.Clock } fails { CliError, std.sys.IoError } {
+    provide { DbMigrateLive.Memory } { db_rollback(root, to, mut state)? }
+}
+
 test "db migrate applies, status shows applied, rollback restores pending and removes the live table" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("kardio-dbcmd")?
@@ -81,7 +89,7 @@ test "db migrate applies, status shows applied, rollback restores pending and re
         assert status.drift.is_empty()
         assert db_status_exit_code(status) == 0
         let rolled_state = db_load_ledger(root)?
-        let rolled = db_rollback(root, .None, mut rolled_state)?
+        let rolled = dbt_rollback_memory(root, .None, mut rolled_state)?
         assert rolled.rolled_back == ["0001"]
         assert rolled_state.applied.is_empty()
         assert rolled_state.live_tables.is_empty()
@@ -134,7 +142,7 @@ test "db rollback loads persisted down SQL and refuses missing or mismatched dow
         // Separate invocation: load the persisted ledger, then roll back.
         // The down SQL must come from the persisted file, not regenerated DDL.
         let persisted = db_load_ledger(root)?
-        let rolled = db_rollback(root, .None, mut persisted)?
+        let rolled = dbt_rollback_memory(root, .None, mut persisted)?
         assert rolled.rolled_back == ["0001"]
         assert db_load_ledger(root)?.applied.is_empty()
         // temp dir cleaned by the deferred close above
@@ -148,7 +156,7 @@ test "db rollback loads persisted down SQL and refuses missing or mismatched dow
         let _ = db_migrate(root, "sqlite", mut state)?
         std.sys.Fs.remove(std.path.join(root, "migrations/0001_create_users.down.sql"))?
         let persisted = db_load_ledger(root)?
-        let missing = try { db_rollback(root, .None, mut persisted)?; "ok" } catch { CliError { code, .. } => code.clone(), _ => ? }
+        let missing = try { dbt_rollback_memory(root, .None, mut persisted)?; "ok" } catch { CliError { code, .. } => code.clone(), _ => ? }
         assert missing == CODE_DB_MISSING_DOWN
         // temp dir cleaned by the deferred close above
     }
@@ -161,7 +169,7 @@ test "db rollback loads persisted down SQL and refuses missing or mismatched dow
         let _ = db_migrate(root, "sqlite", mut state)?
         dbt_write(root, "migrations/0001_create_users.down.sql", "DROP TABLE IF EXISTS users;\n-- hand edited\n")?
         let persisted = db_load_ledger(root)?
-        let mismatched = try { db_rollback(root, .None, mut persisted)?; "ok" } catch { CliError { code, .. } => code.clone(), _ => ? }
+        let mismatched = try { dbt_rollback_memory(root, .None, mut persisted)?; "ok" } catch { CliError { code, .. } => code.clone(), _ => ? }
         assert mismatched == CODE_DB_CHECKSUM_MISMATCH
         // temp dir cleaned by the deferred close above
     }
@@ -187,7 +195,7 @@ test "db rollback --to rolls back only versions above the target" {
         let state = new_db_ledger_state()
         let _ = db_migrate(root, "sqlite", mut state)?
         let persisted = db_load_ledger(root)?
-        let rolled = db_rollback(root, .Some("0001"), mut persisted)?
+        let rolled = dbt_rollback_memory(root, .Some("0001"), mut persisted)?
         assert rolled.rolled_back == ["0002"]
         assert persisted.applied.len() == 1
         assert persisted.applied[0].version == "0001"
@@ -601,7 +609,7 @@ test "db rollback --to compares versions numerically, 9 vs 10" {
         dbt_write(root, "migrations/0009_nines.down.sql", "DROP TABLE IF EXISTS nines;\n")?
         dbt_write(root, "migrations/0010_tens.down.sql", "DROP TABLE IF EXISTS tens;\n")?
         let state = dbt_manual_9_10_state()
-        let rolled = db_rollback(root, .Some("9"), mut state)?
+        let rolled = dbt_rollback_memory(root, .Some("9"), mut state)?
         assert rolled.rolled_back == ["10"]
         assert state.applied.len() == 1
         assert state.applied[0].version == "9"
@@ -617,15 +625,15 @@ test "db rollback --to compares versions numerically, 9 vs 10" {
         dbt_write(root, "migrations/0010_tens.down.sql", "DROP TABLE IF EXISTS tens;\n")?
         let state = dbt_manual_9_10_state()
         // "10" names an applied migration, but nothing is above it.
-        let rolled = db_rollback(root, .Some("10"), mut state)?
+        let rolled = dbt_rollback_memory(root, .Some("10"), mut state)?
         assert rolled.rolled_back.is_empty()
         assert state.applied.len() == 2
         // Unknown target => typed error, not a silent no-op.
-        let unknown = try { db_rollback(root, .Some("999"), mut state)?; "ok" } catch { CliError { code, .. } => code.clone(), _ => ? }
+        let unknown = try { dbt_rollback_memory(root, .Some("999"), mut state)?; "ok" } catch { CliError { code, .. } => code.clone(), _ => ? }
         assert unknown == CODE_DB_UNKNOWN_TARGET
         assert state.applied.len() == 2
         // Non-numeric target => invalid_version.
-        let invalid = try { db_rollback(root, .Some("abc"), mut state)?; "ok" } catch { CliError { code, .. } => code.clone(), _ => ? }
+        let invalid = try { dbt_rollback_memory(root, .Some("abc"), mut state)?; "ok" } catch { CliError { code, .. } => code.clone(), _ => ? }
         assert invalid == CODE_DB_INVALID_VERSION
         // temp dir cleaned by the deferred close above
     }
@@ -643,7 +651,7 @@ test "db rollback verifies all down files before mutating state" {
         // Tamper the down file for version 2, the second target in
         // reverse order: the original code would roll back 3 first.
         dbt_write(root, "migrations/0002_two.down.sql", "DROP TABLE IF EXISTS two;\n-- hand edited\n")?
-        let failed = try { db_rollback(root, .Some("1"), mut state)?; "ok" } catch { CliError { code, .. } => code.clone(), _ => ? }
+        let failed = try { dbt_rollback_memory(root, .Some("1"), mut state)?; "ok" } catch { CliError { code, .. } => code.clone(), _ => ? }
         assert failed == CODE_DB_CHECKSUM_MISMATCH
         assert state.applied.len() == 3
         assert state.applied[2].version == "3"
@@ -831,6 +839,82 @@ test "db status sequencing for run_db_command: empty fixture clean, drifted fixt
         let clean = db_status(root, db_load_models(root)?, "sqlite", loaded)?
         assert clean.ok
         assert db_status_exit_code(clean) == 0
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "db apply down sql executes in reverse numeric version order" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE seq (v INTEGER);")?
+        let downs: Vec<sql.Migration> = [
+            sql.Migration { version: 1, name: "one", up: "INSERT INTO seq VALUES (1);" },
+            sql.Migration { version: 2, name: "two", up: "INSERT INTO seq VALUES (2);" },
+            sql.Migration { version: 10, name: "ten", up: "INSERT INTO seq VALUES (10);" },
+        ]
+        let count = db_apply_down_sql(downs)?
+        assert count == 3u64
+        let first: i64 = sql.scalar("SELECT v FROM seq LIMIT 1 OFFSET 0", [])?
+        let second: i64 = sql.scalar("SELECT v FROM seq LIMIT 1 OFFSET 1", [])?
+        let third: i64 = sql.scalar("SELECT v FROM seq LIMIT 1 OFFSET 2", [])?
+        assert first == 10i64
+        assert second == 2i64
+        assert third == 1i64
+    }
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE widgets (id INTEGER PRIMARY KEY);")?
+        let downs: Vec<sql.Migration> = [
+            sql.Migration { version: 1, name: "one", up: "DROP TABLE IF EXISTS widgets;\n" },
+        ]
+        let count = db_apply_down_sql(downs)?
+        assert count == 1u64
+    }
+}
+
+test "db rollback executes down SQL before persisting ledger: bad down SQL leaves ledger untouched" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-dbcmd")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = dbt_make_project(t.path())?
+        let bad_down = "BAD SQL;\n"
+        dbt_write(root, "migrations/0001_one.down.sql", bad_down)?
+        let state = DbLedgerState {
+            applied: [AppliedMigration {
+                version: "1",
+                name: "one",
+                file: "migrations/0001_one.sql",
+                down_file: "migrations/0001_one.down.sql",
+                up_checksum: "",
+                down_checksum: sha256_hex(bad_down),
+            }],
+            live_tables: [LiveTable { table: "one", columns: ["id"] }],
+        }
+        db_save_ledger(root, state)?
+        let failed = try { dbt_rollback_memory(root, .None, mut state)?; "ok" } catch { CliError { code, .. } => code.clone(), _ => ? }
+        assert failed == CODE_DB_MIGRATION_FAILED
+        assert state.applied.len() == 1
+        assert state.applied[0].version == "1"
+        assert db_load_ledger(root)?.applied.len() == 1
+        assert db_load_ledger(root)?.applied[0].version == "1"
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "db rollback --to rolls back multiple migrations in reverse order through the live lane" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-dbcmd")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = dbt_make_project(t.path())?
+        dbt_write(root, "migrations/0001_one.down.sql", "DROP TABLE IF EXISTS one;\n")?
+        dbt_write(root, "migrations/0002_two.down.sql", "DROP TABLE IF EXISTS two;\n")?
+        dbt_write(root, "migrations/0003_three.down.sql", "DROP TABLE IF EXISTS three;\n")?
+        let state = dbt_manual_1_2_3_state()
+        let rolled = dbt_rollback_memory(root, .Some("1"), mut state)?
+        assert rolled.rolled_back == ["3", "2"]
+        assert state.applied.len() == 1
+        assert state.applied[0].version == "1"
+        assert state.live_tables.len() == 1
+        assert state.live_tables[0].table == "one"
+        assert db_load_ledger(root)?.applied.len() == 1
         // temp dir cleaned by the deferred close above
     }
 }

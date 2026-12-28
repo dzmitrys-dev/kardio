@@ -428,12 +428,39 @@ priv fn run_db_command(pc: ParsedCommand) -> u8 needs { std.sys.Stdio, std.sys.E
             0
         },
         "rollback" => {
-            let result = try { db_rollback(root, pc.db_to, mut state)? } catch {
-                CliError { kind, code, message, hint } => {
-                    let err = CliError { kind, code, message, hint }
-                    return emit_failure_json(pc.json, "db", err)?
-                },
-                _ => ?,
+            // Mirror the migrate arm: provide the live lane before
+            // db_rollback, which verifies, executes down SQL through
+            // DbMigrateLive.apply_down, then persists the ledger.
+            // Postgres without KARDIO_PG_URL fails typed, ledger untouched.
+            let result = if dialect == "postgres" {
+                match std.sys.Env.var("KARDIO_PG_URL") {
+                    .Some(url) => {
+                        try { provide { DbMigrateLive.Postgres(url) } { db_rollback(root, pc.db_to, mut state)? } } catch {
+                            CliError { kind, code, message, hint } => {
+                                let err = CliError { kind, code, message, hint }
+                                return emit_failure_json(pc.json, "db", err)?
+                            },
+                            _ => ?,
+                        }
+                    },
+                    .None => {
+                        let err = CliError {
+                            kind: .Internal,
+                            code: CODE_DB_MIGRATION_FAILED.clone(),
+                            message: "KARDIO_PG_URL is not set for db rollback --db postgres",
+                            hint: "Set KARDIO_PG_URL or use --db sqlite; the Kardio ledger was not updated.",
+                        }
+                        return emit_failure_json(pc.json, "db", err)?
+                    },
+                }
+            } else {
+                try { provide { DbMigrateLive.Sqlite } { db_rollback(root, pc.db_to, mut state)? } } catch {
+                    CliError { kind, code, message, hint } => {
+                        let err = CliError { kind, code, message, hint }
+                        return emit_failure_json(pc.json, "db", err)?
+                    },
+                    _ => ?,
+                }
             }
             if pc.json {
                 emit_json(result)?

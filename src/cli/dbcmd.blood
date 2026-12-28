@@ -684,13 +684,44 @@ pub fn db_apply_pending_sql(pending: Vec<sql.Migration>) -> u64 needs { sql.Db }
     }
 }
 
-/// Live `sql.migrate` lane for `kardio db migrate`: applies pending
-/// `sql.Migration` values on a provided `sql.Db` lane. Layers open
-/// the dialect lane (SQLite file or PostgreSQL pool) and call
-/// `db_apply_pending_sql`; failures map to `kardio::db::migration_failed`
-/// so the caller fails before persisting the Kardio ledger.
+/// Sort down migrations by numeric version descending, so the
+/// highest version is executed first (reverse order).
+priv fn db_sort_down_desc(move downs: Vec<sql.Migration>) -> Vec<sql.Migration> {
+    downs.sort_by { a, b => b.version.cmp(a.version) }
+    downs
+}
+
+/// Execute verified down SQL through the provided `sql.Db` lane in
+/// reverse version order (highest version first). Each down
+/// migration's `up` field carries the down SQL; `sql.exec_script`
+/// runs it directly (not `sql.migrate`, which is up-only and would
+/// record the version as applied). Failures map to
+/// `kardio::db::migration_failed` so the caller fails before
+/// persisting the Kardio ledger.
+pub fn db_apply_down_sql(downs: Vec<sql.Migration>) -> u64 needs { sql.Db } fails { CliError } {
+    let sorted = db_sort_down_desc(downs.clone())
+    let count: u64 = 0
+    for m in sorted {
+        try {
+            sql.exec_script(m.up)?
+        } catch {
+            _ => fail db_error(.Internal, CODE_DB_MIGRATION_FAILED.clone(), "down migration failed", "Check the down SQL and retry; the Kardio ledger was not updated."),
+        }
+        count += 1
+    }
+    count
+}
+
+/// Live `sql.migrate` lane for `kardio db migrate` and `kardio db
+/// rollback`: applies pending `sql.Migration` values and executes
+/// verified down SQL on a provided `sql.Db` lane. Layers open the
+/// dialect lane (SQLite file or PostgreSQL pool) and call
+/// `db_apply_pending_sql` / `db_apply_down_sql`; failures map to
+/// `kardio::db::migration_failed` so the caller fails before
+/// persisting the Kardio ledger.
 pub service DbMigrateLive {
     fn apply_pending(pending: Vec<sql.Migration>) -> u64 fails { CliError }
+    fn apply_down(downs: Vec<sql.Migration>) -> u64 fails { CliError }
 }
 
 pub layer DbMigrateLive.Sqlite: DbMigrateLive needs { std.sys.Fs, std.sys.Clock } {
@@ -706,6 +737,40 @@ pub layer DbMigrateLive.Sqlite: DbMigrateLive needs { std.sys.Fs, std.sys.Clock 
         }
         applied
     }
+    fn apply_down(downs: Vec<sql.Migration>) -> u64 fails { CliError } {
+        let root = try { find_project_root("")? } catch {
+            CliError { kind, code, message, hint } => fail CliError { kind, code: code.clone(), message: message.clone(), hint: hint.clone() },
+            _ => fail db_error(.Internal, CODE_DB_MIGRATION_FAILED.clone(), "cannot find the project root for the SQLite live lane", "Run kardio db rollback inside a Kardio project."),
+        }
+        let applied: u64 = try {
+            provide { std.sys.Clock.Fixed, std.sys.SystemFs, sql.sqlite.Open(std.path.join(root, ".kardio/dev.db"), busy_ms: 5000) } { db_apply_down_sql(downs)? }
+        } catch {
+            _ => fail db_error(.Internal, CODE_DB_MIGRATION_FAILED.clone(), "down migration failed in the SQLite live lane", "Check the down SQL and retry; the Kardio ledger was not updated."),
+        }
+        applied
+    }
+}
+
+/// Hermetic `DbMigrateLive` lane for tests: runs pending and down
+/// SQL against an in-memory SQLite database. Down SQL using
+/// `DROP TABLE IF EXISTS` succeeds; invalid SQL fails typed, so
+/// `db_rollback`'s verify-then-execute-then-persist ordering is
+/// exercised without a real database file or project root.
+pub layer DbMigrateLive.Memory: DbMigrateLive needs { std.sys.Clock } {
+    fn apply_pending(pending: Vec<sql.Migration>) -> u64 fails { CliError } {
+        try {
+            provide { std.sys.Clock.Fixed, sql.sqlite.Memory } { db_apply_pending_sql(pending)? }
+        } catch {
+            _ => fail db_error(.Internal, CODE_DB_MIGRATION_FAILED.clone(), "sql.migrate failed in the memory live lane", "Check the migration SQL and retry; the Kardio ledger was not updated."),
+        }
+    }
+    fn apply_down(downs: Vec<sql.Migration>) -> u64 fails { CliError } {
+        try {
+            provide { std.sys.Clock.Fixed, sql.sqlite.Memory } { db_apply_down_sql(downs)? }
+        } catch {
+            _ => fail db_error(.Internal, CODE_DB_MIGRATION_FAILED.clone(), "down migration failed in the memory live lane", "Check the down SQL and retry; the Kardio ledger was not updated."),
+        }
+    }
 }
 
 pub layer DbMigrateLive.Postgres(url: str): DbMigrateLive needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
@@ -718,6 +783,18 @@ pub layer DbMigrateLive.Postgres(url: str): DbMigrateLive needs { std.sys.Net, s
             provide { sql.pg.Pooled(pool) } { db_apply_pending_sql(pending)? }
         } catch {
             _ => fail db_error(.Internal, CODE_DB_MIGRATION_FAILED.clone(), "sql.migrate failed in the PostgreSQL live lane", "Check the migration SQL and retry; the Kardio ledger was not updated."),
+        }
+        applied
+    }
+    fn apply_down(downs: Vec<sql.Migration>) -> u64 fails { CliError } {
+        let pool: sql.pg.Pool = try { kardio.postgres_open_pool(url)? } catch {
+            _ => fail db_error(.Internal, CODE_DB_MIGRATION_FAILED.clone(), "failed to open the PostgreSQL pool", "Check KARDIO_PG_URL and retry; the Kardio ledger was not updated."),
+        }
+        let applied: u64 = try {
+            defer sql.pg.Pool.close(move pool)
+            provide { sql.pg.Pooled(pool) } { db_apply_down_sql(downs)? }
+        } catch {
+            _ => fail db_error(.Internal, CODE_DB_MIGRATION_FAILED.clone(), "down migration failed in the PostgreSQL live lane", "Check the down SQL and retry; the Kardio ledger was not updated."),
         }
         applied
     }
@@ -826,8 +903,13 @@ pub fn db_migrate(root: str, dialect: str, mut state: DbLedgerState) -> DbMigrat
 /// VERSION (default: latest only), applying the persisted `.down.sql`
 /// loaded from the ledger-recorded down-file path and verified
 /// against its ledger checksum. Missing or mismatched down files
-/// refuse before any rollback. Persists the ledger.
-pub fn db_rollback(root: str, to: Option<str>, mut state: DbLedgerState) -> DbRollbackResult needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+/// refuse before any rollback. Two phases: (1) verify-all-first —
+/// load and checksum every targeted down file before mutating state
+/// or executing anything; (2) execute the verified down SQL through
+/// the `DbMigrateLive` live lane in reverse version order, then only
+/// then remove the applied entries and persist the ledger. A live
+/// lane failure leaves the ledger untouched.
+pub fn db_rollback(root: str, to: Option<str>, mut state: DbLedgerState) -> DbRollbackResult needs { std.sys.Fs, DbMigrateLive } fails { CliError, std.sys.IoError } {
     // Numeric version comparison (WR-13): parse `--to` and every
     // applied version as u64; reject non-numeric forms and fail on
     // an unknown `--to` target instead of silently no-oping.
@@ -892,8 +974,9 @@ pub fn db_rollback(root: str, to: Option<str>, mut state: DbLedgerState) -> DbRo
         return DbRollbackResult { rolled_back: [] }
     }
     // Verify-all-first (WR-06): load and checksum every down file
-    // and collect the dropped tables before mutating `state`.
-    let verified: Vec<(AppliedMigration, Option<str>)> = []
+    // and collect the down SQL + dropped tables before mutating
+    // `state` or executing anything.
+    let verified: Vec<(AppliedMigration, Option<str>, str, u64)> = []
     for ti in target_indices {
         let entry = state.applied.get_cloned(ti) ?? AppliedMigration { version: "", name: "", file: "", down_file: "", up_checksum: "", down_checksum: "" }
         let down_file = if !entry.down_file.is_empty() {
@@ -921,9 +1004,17 @@ pub fn db_rollback(root: str, to: Option<str>, mut state: DbLedgerState) -> DbRo
             m.push(entry.version)
             fail db_error(.Findings, CODE_DB_CHECKSUM_MISMATCH.clone(), m, "Restore the .down.sql file or regenerate it from the model.")
         }
-        verified.push((entry.clone(), db_parse_drop_table(down_content)))
+        verified.push((entry.clone(), db_parse_drop_table(down_content), down_content.clone(), parsed_versions.get_cloned(ti) ?? 0))
     }
-    // All down files verified: build the new state and persist once.
+    // All down files verified: execute the verified down SQL through
+    // the live lane in reverse version order before touching the
+    // ledger. `DbMigrateLive.apply_down` sorts descending itself.
+    let downs: Vec<sql.Migration> = []
+    for v in verified {
+        downs.push(sql.Migration { version: (v.3).to_i64(), name: v.0.name.clone(), up: v.2.clone() })
+    }
+    let _executed: u64 = DbMigrateLive.apply_down(downs)?
+    // All down SQL executed: build the new state and persist once.
     let kept: Vec<AppliedMigration> = []
     let ki: u64 = 0
     while ki < state.applied.len() {
