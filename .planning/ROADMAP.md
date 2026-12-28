@@ -235,33 +235,39 @@ Plans:
 **Plans:** 15/15 plans executed
 
 Plans:
-- [x] 03-07-PLAN.md
-- [x] 03-08-PLAN.md
-- [x] 03-09-PLAN.md
-- [x] 03-10-PLAN.md
-- [x] 03-11-PLAN.md
-- [x] 03-12-PLAN.md
-- [x] 03-13-PLAN.md
-- [x] 03-14-PLAN.md
-- [x] 03-15-PLAN.md
-
 **Wave 1**
+- [x] 03-07-PLAN.md
 - [x] 03-01-PLAN.md — Multi-error ValidationError decision, wrapper types, constraint mapping, Phase 2 catch arms
 
 **Wave 2** *(blocked on Wave 1 completion)*
+- [x] 03-08-PLAN.md
 - [x] 03-02-PLAN.md — Codegen-only model lowering, generated Db ops, Db.Memory CRUD subset
 
 **Wave 3** *(blocked on Wave 2 completion)*
+- [x] 03-09-PLAN.md
 - [x] 03-03-PLAN.md — kardio.Db/sql.Db bridge, nested transactions, outbox, timeouts, lock-update
 
 **Wave 4** *(blocked on Wave 3 completion)*
+- [x] 03-10-PLAN.md
 - [x] 03-04-PLAN.md — Dialect-aware migrations, kardio db commands, check drift exit 1
 
 **Wave 5** *(blocked on Wave 4 completion)*
+- [x] 03-11-PLAN.md
 - [x] 03-05-PLAN.md — Page<T>/PageParams and shared conformance suite
 
 **Wave 6** *(blocked on Wave 5 completion)*
+- [x] 03-12-PLAN.md
 - [x] 03-06-PLAN.md — gen model/resource, templates, map/sync/check integration, Phase Gate
+
+**Wave 7** *(blocked on Wave 6 completion)*
+- [x] 03-13-PLAN.md
+
+**Wave 8** *(blocked on Wave 7 completion)*
+- [x] 03-14-PLAN.md
+
+**Wave 9** *(blocked on Wave 8 completion)*
+- [x] 03-15-PLAN.md
+
 **UI hint**: no
 
 **After this phase**: prototype `Entity` (`ACT-01`), a record with behaviour that handles one request at a time. Go/no-go after Phase 7; see `docs/research/virtual-actors.md`.
