@@ -80,25 +80,6 @@ pub fn sqlite_lock_mode() -> str {
     "immediate"
 }
 
-/// Whether `email` is already taken by a stored user other than
-/// `exclude`. Mirrors `email_taken` in effects.blood so Db.Sqlite
-/// reports the same `kardio::db::unique_violation` as Db.Memory.
-priv fn sqlite_email_taken(users: [User], email: str, exclude: Option<u64>) -> bool {
-    for user in users {
-        if user.email == email {
-            match exclude {
-                .Some(id) => {
-                    if user.id != id {
-                        return true
-                    }
-                },
-                .None => return true,
-            }
-        }
-    }
-    false
-}
-
 priv fn new_bridge_state(config: DbConfig) -> std.sync.Mutex<BridgeState> {
     std.sync.Mutex.new(BridgeState {
         dialect: .Sqlite,
@@ -122,11 +103,11 @@ pub layer Db.Sqlite(config: DbConfig): Db, DbBridge, DbPaged {
 
     fn insert_user(body: NewUser) -> User fails { ValidationErrors, DbError } {
         validate_new_user(body)?
-        let taken: bool = state.with { mut s => sqlite_email_taken(s.users, body.email, .None) }
-        if taken {
-            fail ValidationErrors { errors: [ValidationError { field: "email", code: "kardio::db::unique_violation", message: "must be unique" }] }
+        let result: Result<User, ValidationErrors> = state.with { mut s => bridge_insert_user_checked(mut s, body.clone()) }
+        match result {
+            .Ok(user) => user,
+            .Err(err) => fail err,
         }
-        state.with { mut s => bridge_insert_user(mut s, body.clone()) }
     }
 
     fn get_user(id: u64) -> User fails { DbError } {
@@ -139,11 +120,11 @@ pub layer Db.Sqlite(config: DbConfig): Db, DbBridge, DbPaged {
 
     fn update_user(id: u64, body: NewUser) -> User fails { ValidationErrors, DbError } {
         validate_new_user(body)?
-        let taken: bool = state.with { mut s => sqlite_email_taken(s.users, body.email, .Some(id)) }
-        if taken {
-            fail ValidationErrors { errors: [ValidationError { field: "email", code: "kardio::db::unique_violation", message: "must be unique" }] }
+        let result: Result<Option<User>, ValidationErrors> = state.with { mut s => bridge_update_user_checked(mut s, id, body.clone()) }
+        let updated: Option<User> = match result {
+            .Ok(v) => v,
+            .Err(err) => fail err,
         }
-        let updated: Option<User> = state.with { mut s => bridge_update_user(mut s, id, body.clone()) }
         match updated {
             .Some(user) => user,
             .None => fail DbError { message: "user $id not found", kind: "not_found" },

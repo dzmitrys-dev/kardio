@@ -207,6 +207,51 @@ test "db postgres layer shares the bridge CRUD path with sqlite" {
     }
 }
 
+test "db postgres duplicate insert fails with unique_violation and leaves user_count unchanged" {
+    provide { Db.Postgres(DbConfig {}) } {
+        let _ = Db.insert_user(NewUser { email: "ada@example.com", name: .Some("Ada") })?
+        let dup = try {
+            Db.insert_user(NewUser { email: "ada@example.com", name: .Some("Other") })?
+            "ok"
+        } catch {
+            ValidationErrors { errors } => {
+                assert errors.len() == 1
+                assert errors[0].field == "email"
+                assert errors[0].code == "kardio::db::unique_violation"
+                "errors"
+            },
+            DbError { .. } => "db",
+        }
+        assert dup == "errors"
+        assert Db.user_count() == 1
+    }
+}
+
+test "db postgres update to another email fails while updating to its own email succeeds" {
+    provide { Db.Postgres(DbConfig {}) } {
+        let first = Db.insert_user(NewUser { email: "ada@example.com", name: .Some("Ada") })?
+        let _second = Db.insert_user(NewUser { email: "bob@example.com", name: .Some("Bob") })?
+        let dup = try {
+            Db.update_user(first.id, NewUser { email: "bob@example.com", name: .Some("Ada") })?
+            "ok"
+        } catch {
+            ValidationErrors { errors } => {
+                assert errors.len() == 1
+                assert errors[0].field == "email"
+                assert errors[0].code == "kardio::db::unique_violation"
+                "errors"
+            },
+            DbError { .. } => "db",
+        }
+        assert dup == "errors"
+        assert Db.get_user(first.id)?.email == "ada@example.com"
+        let own = Db.update_user(first.id, NewUser { email: "ada@example.com", name: .Some("Ada Lovelace") })?
+        assert own.email == "ada@example.com"
+        assert own.name == .Some("Ada Lovelace")
+        assert Db.user_count() == 2
+    }
+}
+
 test "db postgres transaction outbox uses the same bridge semantics" {
     provide { Db.Postgres(DbConfig {}) } {
         DbBridge.begin_transaction()?

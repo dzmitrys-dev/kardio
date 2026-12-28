@@ -203,6 +203,47 @@ pub fn bridge_insert_user(mut s: BridgeState, body: NewUser) -> User {
     user
 }
 
+/// Whether `email` is already taken by a stored user other than
+/// `exclude` (the record being updated). Shared by Db.Postgres,
+/// Db.Sqlite and `lock_update_with_state` so every bridge layer
+/// reports the same `kardio::db::unique_violation` as Db.Memory.
+pub fn bridge_email_taken(users: Vec<User>, email: str, exclude: Option<u64>) -> bool {
+    for user in users {
+        if user.email == email {
+            match exclude {
+                .Some(id) => {
+                    if user.id != id {
+                        return true
+                    }
+                },
+                .None => return true,
+            }
+        }
+    }
+    false
+}
+
+/// Insert after a unique-email check, in one call on one
+/// `BridgeState`: the check and the write are a single operation
+/// under one lock acquisition, never a separate read-then-write.
+pub fn bridge_insert_user_checked(mut s: BridgeState, body: NewUser) -> Result<User, ValidationErrors> {
+    if bridge_email_taken(s.users, body.email, .None) {
+        return .Err(ValidationErrors { errors: [ValidationError { field: "email", code: "kardio::db::unique_violation", message: "must be unique" }] })
+    }
+    .Ok(bridge_insert_user(mut s, body))
+}
+
+/// Update after a unique-email check excluding `id`, in one call
+/// on one `BridgeState`: the check and the write are a single
+/// operation under one lock acquisition. Returns `.Ok(.None)`
+/// when the id is absent (callers fail `DbError` not_found).
+pub fn bridge_update_user_checked(mut s: BridgeState, id: u64, body: NewUser) -> Result<Option<User>, ValidationErrors> {
+    if bridge_email_taken(s.users, body.email, .Some(id)) {
+        return .Err(ValidationErrors { errors: [ValidationError { field: "email", code: "kardio::db::unique_violation", message: "must be unique" }] })
+    }
+    .Ok(bridge_update_user(mut s, id, body))
+}
+
 pub fn bridge_get_user(s: BridgeState, id: u64) -> Option<User> {
     for i in 0..s.users.len() {
         if s.users[i].id == id {
