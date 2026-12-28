@@ -232,26 +232,36 @@ Plans:
   7. `kardio.Db.transaction` works in both data-access styles with enqueue-after-commit defaults and transactional outbox primitives; `Page<T>`/`PageParams` support limit/offset + cursor pagination with max limits and a typed view component.
   8. One call locks a row, applies a function and saves the result in one transaction; two processes changing the same row on PostgreSQL never lose an update.
   9. A slow query or a forgotten transaction ends at a default limit with a typed error.
-**Plans:** 6 plans
+**Plans:** 7/15 plans executed
 
 Plans:
+- [x] 03-07-PLAN.md
+- [ ] 03-08-PLAN.md
+- [ ] 03-09-PLAN.md
+- [ ] 03-10-PLAN.md
+- [ ] 03-11-PLAN.md
+- [ ] 03-12-PLAN.md
+- [ ] 03-13-PLAN.md
+- [ ] 03-14-PLAN.md
+- [ ] 03-15-PLAN.md
+
 **Wave 1**
-- [ ] 03-01-PLAN.md — Multi-error ValidationError decision, wrapper types, constraint mapping, Phase 2 catch arms
+- [x] 03-01-PLAN.md — Multi-error ValidationError decision, wrapper types, constraint mapping, Phase 2 catch arms
 
 **Wave 2** *(blocked on Wave 1 completion)*
-- [ ] 03-02-PLAN.md — Codegen-only model lowering, generated Db ops, Db.Memory CRUD subset
+- [x] 03-02-PLAN.md — Codegen-only model lowering, generated Db ops, Db.Memory CRUD subset
 
 **Wave 3** *(blocked on Wave 2 completion)*
-- [ ] 03-03-PLAN.md — kardio.Db/sql.Db bridge, nested transactions, outbox, timeouts, lock-update
+- [x] 03-03-PLAN.md — kardio.Db/sql.Db bridge, nested transactions, outbox, timeouts, lock-update
 
 **Wave 4** *(blocked on Wave 3 completion)*
-- [ ] 03-04-PLAN.md — Dialect-aware migrations, kardio db commands, check drift exit 1
+- [x] 03-04-PLAN.md — Dialect-aware migrations, kardio db commands, check drift exit 1
 
 **Wave 5** *(blocked on Wave 4 completion)*
-- [ ] 03-05-PLAN.md — Page<T>/PageParams and shared conformance suite
+- [x] 03-05-PLAN.md — Page<T>/PageParams and shared conformance suite
 
 **Wave 6** *(blocked on Wave 5 completion)*
-- [ ] 03-06-PLAN.md — gen model/resource, templates, map/sync/check integration, Phase Gate
+- [x] 03-06-PLAN.md — gen model/resource, templates, map/sync/check integration, Phase Gate
 **UI hint**: no
 
 **After this phase**: prototype `Entity` (`ACT-01`), a record with behaviour that handles one request at a time. Go/no-go after Phase 7; see `docs/research/virtual-actors.md`.
@@ -493,7 +503,7 @@ Phases execute in numeric order: 1 → 2 → 2.1 → 2.2 → 3 → 3.1 → 4 →
 | 2. HTTP, Routing, and Channels | 30/30 | Complete    | 2026-12-27 |
 | 2.1. CLI Output and Questions | 0/0 | Not started | - |
 | 2.2. Releases and Upgrades | 0/0 | Not started | - |
-| 3. Models, Migrations, and Database | 0/0 | Not started | - |
+| 3. Models, Migrations, and Database | 7/15 | In Progress | - |
 | 3.1. Local Development | 0/0 | Not started | - |
 | 4. Optional ActiveRecord-Style Query Layer | 0/0 | Not started | - |
 | 5. Views, Forms, Components, and SEO | 0/0 | Not started | - |
