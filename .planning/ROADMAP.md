@@ -26,7 +26,7 @@ Decimal phases appear between their surrounding integers in numeric order.
 - [x] **Phase 2: HTTP, Routing, and Channels** - Serve and test routes, middleware groups, request types, sessions/CSRF, security/HTTP hardening, crypto/health/logging primitives, and SSE/WebSocket channels over `kardio.Http` with a compiled route tree and multi-core runtime. (completed 2026-12-27)
 - [ ] **Phase 2.1: CLI Output and Questions** (INSERTED) - Shared printed output and questions over `pkg/tui`, with plain text for pipes, CI and agents.
 - [ ] **Phase 2.2: Releases and Upgrades** (INSERTED) - An app with its own services starts without edits in generated files, the demo is a real running app, and `kardio upgrade`, version records, fixed defaults, deprecation dates and CI checks keep new versions from surprising users.
-- [ ] **Phase 3: Models, Migrations, and Database** - Lower models with relations/constraints to typed SQL over `pkg/sql`, shared migrations, transactions/outbox, pagination, seeds/factories, and drift checks across SQLite, PostgreSQL, and `Db.Memory`.
+- [x] **Phase 3: Models, Migrations, and Database** - Lower models with relations/constraints to typed SQL over `pkg/sql`, shared migrations, transactions/outbox, pagination, seeds/factories, and drift checks across SQLite, PostgreSQL, and `Db.Memory`. (completed 2026-12-29)
 - [ ] **Phase 3.1: Local Development** (INSERTED) - One command after cloning an app gives a running app with its database; missing services start in containers, and the orchestrator is refused in production.
 - [ ] **Phase 4: Optional ActiveRecord-Style Query Layer** - Add an opt-in model-centric API and typed query composition with explicit preloads, joins, transactions, pagination, and no lazy loading or callbacks.
 - [ ] **Phase 5: Views, Forms, Components, and SEO** - Typed HTML views in Blood, generated list, show and form pages, library components, assets and SEO checks; everything works without JavaScript.
@@ -232,9 +232,17 @@ Plans:
   7. `kardio.Db.transaction` works in both data-access styles with enqueue-after-commit defaults and transactional outbox primitives; `Page<T>`/`PageParams` support limit/offset + cursor pagination with max limits and a typed view component.
   8. One call locks a row, applies a function and saves the result in one transaction; two processes changing the same row on PostgreSQL never lose an update.
   9. A slow query or a forgotten transaction ends at a default limit with a typed error.
-**Plans:** 15/15 plans executed
+**Plans:** 22/22 plans complete
 
 Plans:
+- [x] 03-16-PLAN.md
+- [x] 03-17-PLAN.md
+- [x] 03-18-PLAN.md
+- [x] 03-19-PLAN.md
+- [x] 03-20-PLAN.md
+- [x] 03-21-PLAN.md
+- [x] 03-22-PLAN.md
+
 **Wave 1**
 - [x] 03-07-PLAN.md
 - [x] 03-01-PLAN.md — Multi-error ValidationError decision, wrapper types, constraint mapping, Phase 2 catch arms
@@ -509,7 +517,7 @@ Phases execute in numeric order: 1 → 2 → 2.1 → 2.2 → 3 → 3.1 → 4 →
 | 2. HTTP, Routing, and Channels | 30/30 | Complete    | 2026-12-27 |
 | 2.1. CLI Output and Questions | 0/0 | Not started | - |
 | 2.2. Releases and Upgrades | 0/0 | Not started | - |
-| 3. Models, Migrations, and Database | 15/15 | In Progress | - |
+| 3. Models, Migrations, and Database | 22/22 | Complete    | 2026-12-29 |
 | 3.1. Local Development | 0/0 | Not started | - |
 | 4. Optional ActiveRecord-Style Query Layer | 0/0 | Not started | - |
 | 5. Views, Forms, Components, and SEO | 0/0 | Not started | - |
