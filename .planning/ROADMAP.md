@@ -232,7 +232,7 @@ Plans:
   7. `kardio.Db.transaction` works in both data-access styles with enqueue-after-commit defaults and transactional outbox primitives; `Page<T>`/`PageParams` support limit/offset + cursor pagination with max limits and a typed view component.
   8. One call locks a row, applies a function and saves the result in one transaction; two processes changing the same row on PostgreSQL never lose an update.
   9. A slow query or a forgotten transaction ends at a default limit with a typed error.
-**Plans:** 12/15 plans executed
+**Plans:** 13/15 plans executed
 
 Plans:
 - [x] 03-07-PLAN.md
@@ -241,7 +241,7 @@ Plans:
 - [x] 03-10-PLAN.md
 - [x] 03-11-PLAN.md
 - [x] 03-12-PLAN.md
-- [ ] 03-13-PLAN.md
+- [x] 03-13-PLAN.md
 - [ ] 03-14-PLAN.md
 - [ ] 03-15-PLAN.md
 
@@ -503,7 +503,7 @@ Phases execute in numeric order: 1 → 2 → 2.1 → 2.2 → 3 → 3.1 → 4 →
 | 2. HTTP, Routing, and Channels | 30/30 | Complete    | 2026-12-27 |
 | 2.1. CLI Output and Questions | 0/0 | Not started | - |
 | 2.2. Releases and Upgrades | 0/0 | Not started | - |
-| 3. Models, Migrations, and Database | 12/15 | In Progress | - |
+| 3. Models, Migrations, and Database | 13/15 | In Progress | - |
 | 3.1. Local Development | 0/0 | Not started | - |
 | 4. Optional ActiveRecord-Style Query Layer | 0/0 | Not started | - |
 | 5. Views, Forms, Components, and SEO | 0/0 | Not started | - |
