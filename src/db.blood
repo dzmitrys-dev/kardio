@@ -37,7 +37,7 @@ pub enum DbDialect {
 /// `sql.sqlite.Open` lane for `Db.Sqlite` and `url` selects the live
 /// `sql.pg.Pooled` lane for `Db.Postgres`; both absent (`DbConfig {}`)
 /// keeps the deterministic hermetic bridge lane.
-@derive(Show, Eq)
+@derive(Eq)
 pub struct DbConfig {
     pub statement_ms: u64 = 30_000,
     pub lock_ms: u64 = 10_000,
@@ -46,6 +46,17 @@ pub struct DbConfig {
     pub busy_timeout_ms: u64 = 5_000,
     pub path: Option<str> = .None,
     pub url: Option<str> = .None,
+    /// Profile the layer is constructed for (`"test"` by default,
+    /// so existing hermetic `DbConfig {}` constructions keep the
+    /// explicitly gated deterministic test signing key). Startup
+    /// wiring sets this from the effective profile and supplies
+    /// `signing_key` derived from `KARDIO_SECRET_KEY`.
+    pub profile: str = "test",
+    /// HKDF-derived pagination signing key resolved at startup
+    /// from `KARDIO_SECRET_KEY` (see `derive_signing_key`). Never
+    /// the raw secret, and never shown: `DbConfig` no longer
+    /// derives `Show` so key material cannot be printed.
+    pub signing_key: Option<[u8; 32]> = .None,
 }
 
 pub fn default_db_config() -> DbConfig {
@@ -263,6 +274,8 @@ pub fn parse_db_config_text(text: str) -> DbConfig fails { DbConfigError } {
         busy_timeout_ms: db_config_int(db_table, "busy_timeout_ms", d.busy_timeout_ms)?,
         path: resolved_path,
         url: resolved_url,
+        profile: d.profile.clone(),
+        signing_key: .None,
     }
 }
 
@@ -353,6 +366,12 @@ priv struct TxFrame {
 priv struct BridgeState {
     dialect: DbDialect,
     config: DbConfig,
+    /// Pagination signing key resolved once at layer construction
+    /// from `DbConfig` (HKDF-derived from `KARDIO_SECRET_KEY`, or
+    /// the explicitly gated `"test"` profile key). Used by
+    /// `query_user_page` / `query_model_page*` instead of any
+    /// caller-supplied constant.
+    signing_key: [u8; 32],
     users: Vec<User>,
     next_id: u64,
     models: Vec<ModelRow>,

@@ -1051,8 +1051,33 @@ priv fn startup_main() -> u8
         },
         .None => {},
     }
-    let db_config: kardio.DbConfig = db_parsed.0
-    let db_kind: kardio.DbLayerKind = kardio.select_db_layer(db_config)
+    let mut_db_config: kardio.DbConfig = db_parsed.0
+    mut_db_config.profile = eff.profile.clone()
+    // Resolve the pagination signing key once at startup from
+    // KARDIO_SECRET_KEY (HKDF-derived; never read in handlers).
+    // Non-test profiles fail closed (exit 2) when the secret is
+    // missing or too short; the test profile keeps the gated
+    // deterministic test key.
+    let signing_key_result: (Option<[u8; 32]>, Option<str>) = try {
+        match std.sys.Env.var("KARDIO_SECRET_KEY") {
+            .Some(secret) => (.Some(kardio.derive_signing_key(secret)?), Option.None),
+            .None => if eff.profile == "test" { (.None, Option.None) } else { (.None, .Some("KARDIO_SECRET_KEY is required for the $eff.profile profile")) },
+        }
+    } catch {
+        kardio.PaginationKeyError { message } => (.None, .Some(message.clone())),
+    }
+    match signing_key_result.1 {
+        .Some(msg) => {
+            std.sys.Stdio.eprintln(msg)
+            return 2u8
+        },
+        .None => {},
+    }
+    match signing_key_result.0 {
+        .Some(key) => mut_db_config.signing_key = .Some(key),
+        .None => {},
+    }
+    let db_kind: kardio.DbLayerKind = kardio.select_db_layer(mut_db_config)
     match db_kind {
         .Sqlite => {
             provide {
@@ -1063,7 +1088,7 @@ priv fn startup_main() -> u8
                 kardio.Health.Custom(kardio.HealthSettings { details_token: health_details_token }),
                 kardio.SessionStore.Memory,
                 kardio.Hub.Memory,
-                kardio.Db.Sqlite(db_config.clone()),
+                kardio.Db.Sqlite(mut_db_config.clone()),
                 kardio.Queue.Inline,
             } {
                 kardio.Http.run(configured.settings)
@@ -1078,7 +1103,7 @@ priv fn startup_main() -> u8
                 kardio.Health.Custom(kardio.HealthSettings { details_token: health_details_token }),
                 kardio.SessionStore.Memory,
                 kardio.Hub.Memory,
-                kardio.Db.Postgres(db_config.clone()),
+                kardio.Db.Postgres(mut_db_config.clone()),
                 kardio.Queue.Inline,
             } {
                 kardio.Http.run(configured.settings)

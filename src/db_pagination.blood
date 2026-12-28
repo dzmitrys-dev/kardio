@@ -78,13 +78,97 @@ priv fn pagination_error(field: str, code: str, message: str) -> ValidationError
     ValidationError { field: field.clone(), code: code.clone(), message: message.clone() }
 }
 
-/// Deterministic 32-byte signing key for the pure / bridge layers
-/// (Db.Memory, Db.Sqlite), which hold no Crypto state. Production
-/// layers must supply a `KARDIO_SECRET_KEY` / `kardio.Crypto`-derived
-/// key instead; this constant only keeps the deterministic lanes
-/// consistent with each other, never a production secret.
-pub fn pagination_signing_key() -> [u8; 32] {
+/// Deterministic 32-byte signing key for the explicitly gated
+/// deterministic test lanes (Db.Memory, `DbConfig` with profile
+/// `"test"`). Production layers must supply a `KARDIO_SECRET_KEY`
+/// -derived key instead (see `derive_signing_key` /
+/// `resolve_pagination_signing_key`); this constant only keeps the
+/// deterministic lanes consistent with each other, never a
+/// production secret.
+pub fn pagination_test_signing_key() -> [u8; 32] {
     [0x4bu8; 32]
+}
+
+/// Typed failure from signing-key derivation / resolution. The
+/// message names `KARDIO_SECRET_KEY` but never carries its value.
+@derive(Show, Eq)
+pub struct PaginationKeyError {
+    pub message: str,
+}
+
+/// Fixed HKDF info string for pagination cursor signing. Domain
+/// separation: a key derived for any other purpose (sessions,
+/// CSRF, ...) from the same secret cannot sign cursors.
+pub const PAGINATION_HKDF_INFO: str = "kardio-pagination-v1"
+
+/// Fixed HKDF salt for pagination cursor signing.
+pub const PAGINATION_HKDF_SALT: str = "kardio-pagination-v1-salt"
+
+/// Minimum `KARDIO_SECRET_KEY` length in bytes (matches the
+/// minimum signing-key length enforced in `decode_cursor`).
+pub const PAGINATION_MIN_SECRET_LEN: u64 = 16
+
+/// Derive a 32-byte cursor signing key from a configured secret
+/// via HKDF-SHA256 (RFC 5869): extract with the fixed salt and
+/// the secret as IKM, then expand with the fixed info string.
+/// Empty or too-short secrets fail with `PaginationKeyError`
+/// naming `KARDIO_SECRET_KEY`; the secret value is never stored
+/// or printed. Rotating the secret invalidates all previously
+/// issued cursors (they are short-lived and re-minted).
+pub fn derive_signing_key(secret: str) -> [u8; 32] fails { PaginationKeyError } {
+    if secret.len() < PAGINATION_MIN_SECRET_LEN {
+        fail PaginationKeyError { message: "KARDIO_SECRET_KEY must be at least 16 bytes" }
+    }
+    let prk: [u8; 32] = std.crypto.hkdf_sha256_extract(std.bytes.of_str(PAGINATION_HKDF_SALT), std.bytes.of_str(secret))
+    let expanded: Vec<u8> = try {
+        std.crypto.hkdf_sha256_expand(prk, std.bytes.of_str(PAGINATION_HKDF_INFO), 32)?
+    } catch {
+        std.crypto.HkdfError.OutputTooLong => fail PaginationKeyError { message: "KARDIO_SECRET_KEY derivation failed" },
+    }
+    if expanded.len() != 32 {
+        fail PaginationKeyError { message: "KARDIO_SECRET_KEY derivation failed" }
+    }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        out[i] = expanded.get_cloned(i) ?? 0u8
+    }
+    out
+}
+
+/// Resolve the signing key for a `DbConfig` at layer construction:
+/// a stored derived key wins; the explicitly gated `"test"` profile
+/// uses the deterministic test key; every other profile (including
+/// `"prod"` and `"dev"`) without a derived key fails typed, naming
+/// `KARDIO_SECRET_KEY` — never a silent constant fallback.
+pub fn resolve_pagination_signing_key(config: DbConfig) -> [u8; 32] fails { PaginationKeyError } {
+    match config.signing_key {
+        .Some(key) => key,
+        .None => {
+            if config.profile == "test" {
+                pagination_test_signing_key()
+            } else {
+                fail PaginationKeyError { message: "KARDIO_SECRET_KEY is required for the ${config.profile} profile" }
+            }
+        },
+    }
+}
+
+/// Resolve a signing key from an explicit secret and profile
+/// (startup wiring): a present secret is derived via
+/// `derive_signing_key`; an absent secret in the `"test"` profile
+/// uses the deterministic test key; an absent or too-short secret
+/// in any other profile fails typed, naming `KARDIO_SECRET_KEY`.
+pub fn pagination_signing_key_for(secret: Option<str>, profile: str) -> [u8; 32] fails { PaginationKeyError } {
+    match secret {
+        .Some(value) => derive_signing_key(value)?,
+        .None => {
+            if profile == "test" {
+                pagination_test_signing_key()
+            } else {
+                fail PaginationKeyError { message: "KARDIO_SECRET_KEY is required for the $profile profile" }
+            }
+        },
+    }
 }
 
 /// Keyed hash binding a cursor to its sort key and filter. The

@@ -56,7 +56,7 @@ pub shareable service DbModel {
     fn get_model(table: str, columns: Vec<str>, id: u64) -> Vec<sql.Val> fails { DbError }
     fn update_model(table: str, columns: Vec<str>, id: u64, values: Vec<sql.Val>) -> () fails { ValidationErrors, DbError }
     fn delete_model(table: str, id: u64) -> () fails { DbError }
-    fn query_model_page(table: str, columns: Vec<str>, fragment: Vec<(str, sql.Val)>, params: PageParams, signing_key: [u8]) -> Page<ModelRow> fails { ValidationErrors, DbError }
+    fn query_model_page(table: str, columns: Vec<str>, fragment: Vec<(str, sql.Val)>, params: PageParams) -> Page<ModelRow> fails { ValidationErrors, DbError }
     /// Tuple-keyed variants for composite (or non-`id`) primary keys:
     /// `columns`/`values` carry every field in declaration order and
     /// `key_columns`/`key_values` locate the row by the full PK tuple.
@@ -68,7 +68,7 @@ pub shareable service DbModel {
     fn get_model_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, key_values: Vec<sql.Val>) -> Vec<sql.Val> fails { DbError }
     fn update_model_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, key_values: Vec<sql.Val>, values: Vec<sql.Val>) -> () fails { ValidationErrors, DbError }
     fn delete_model_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, key_values: Vec<sql.Val>) -> () fails { DbError }
-    fn query_model_page_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, fragment: Vec<(str, sql.Val)>, params: PageParams, signing_key: [u8]) -> Page<ModelRow> fails { ValidationErrors, DbError }
+    fn query_model_page_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, fragment: Vec<(str, sql.Val)>, params: PageParams) -> Page<ModelRow> fails { ValidationErrors, DbError }
 }
 
 priv struct DbState {
@@ -76,10 +76,14 @@ priv struct DbState {
     next_model_id: u64,
     users: Vec<User>,
     models: Vec<ModelRow>,
+    /// Pagination signing key for this deterministic test lane:
+    /// the explicitly gated `pagination_test_signing_key`, never
+    /// a production secret.
+    signing_key: [u8; 32],
 }
 
-priv fn new_db_state() -> std.sync.Mutex<DbState> {
-    std.sync.Mutex.new(DbState { next_id: 1, next_model_id: 1, users: [], models: [] })
+priv fn new_db_state(signing_key: [u8; 32]) -> std.sync.Mutex<DbState> {
+    std.sync.Mutex.new(DbState { next_id: 1, next_model_id: 1, users: [], models: [], signing_key })
 }
 
 priv fn find_model_row(rows: [ModelRow], table: str, id: u64) -> Option<ModelRow> {
@@ -148,7 +152,10 @@ priv fn email_taken(users: [User], email: str, exclude: Option<u64>) -> bool {
 
 /// In-memory `Db` layer for deterministic tests and local prototypes.
 pub layer Db.Memory: Db, DbPaged, DbModel {
-    let state: std.sync.Mutex<DbState> = new_db_state()
+    // Explicitly gated deterministic test lane: only the test
+    // signing key is ever used here; production layers derive
+    // theirs from `KARDIO_SECRET_KEY` at construction.
+    let state: std.sync.Mutex<DbState> = new_db_state(pagination_test_signing_key())
 
     fn insert_user(body: NewUser) -> User fails { ValidationErrors, DbError } {
         validate_new_user(body)?
@@ -285,7 +292,8 @@ pub layer Db.Memory: Db, DbPaged, DbModel {
         // Sort by (sort_key, id) before paginating (never insertion
         // order); paginate_users validates PageParams (max limit)
         // before producing a page.
-        let result: Result<Page<User>, ValidationError> = try paginate_users(pagination_signing_key(), filtered, params)
+        let signing_key: [u8; 32] = state.with { mut s => s.signing_key }
+        let result: Result<Page<User>, ValidationError> = try paginate_users(signing_key, filtered, params)
         match result {
             .Ok(page) => page,
             .Err(err) => fail ValidationErrors { errors: [err] },
@@ -345,7 +353,8 @@ pub layer Db.Memory: Db, DbPaged, DbModel {
         ()
     }
 
-    fn query_model_page(table: str, columns: Vec<str>, fragment: Vec<(str, sql.Val)>, params: PageParams, signing_key: [u8]) -> Page<ModelRow> fails { ValidationErrors, DbError } {
+    fn query_model_page(table: str, columns: Vec<str>, fragment: Vec<(str, sql.Val)>, params: PageParams) -> Page<ModelRow> fails { ValidationErrors, DbError } {
+        let signing_key: [u8; 32] = state.with { mut s => s.signing_key }
         // Validate PageParams before any filtering or side effect.
         validate_page_params_errors(signing_key, params)?
         let snapshot: Vec<ModelRow> = state.with { mut s => s.models.clone() }
@@ -435,8 +444,9 @@ pub layer Db.Memory: Db, DbPaged, DbModel {
         ()
     }
 
-    fn query_model_page_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, fragment: Vec<(str, sql.Val)>, params: PageParams, signing_key: [u8]) -> Page<ModelRow> fails { ValidationErrors, DbError } {
+    fn query_model_page_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, fragment: Vec<(str, sql.Val)>, params: PageParams) -> Page<ModelRow> fails { ValidationErrors, DbError } {
         let _ = key_columns
+        let signing_key: [u8; 32] = state.with { mut s => s.signing_key }
         validate_page_params_errors(signing_key, params)?
         let snapshot: Vec<ModelRow> = state.with { mut s => s.models.clone() }
         let filtered: Vec<ModelRow> = []

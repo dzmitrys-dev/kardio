@@ -619,10 +619,12 @@ pub fn postgres_live_lock_update_outcome(config: DbConfig, id: u64, update: (Use
     outcome
 }
 
-priv fn new_pg_bridge_state(config: DbConfig) -> std.sync.Mutex<BridgeState> {
+priv fn new_pg_bridge_state(config: DbConfig) -> std.sync.Mutex<BridgeState> fails { PaginationKeyError } {
+    let signing_key: [u8; 32] = resolve_pagination_signing_key(config)?
     std.sync.Mutex.new(BridgeState {
         dialect: .Postgres,
         config: config.clone(),
+        signing_key,
         users: [],
         next_id: 1,
         models: [],
@@ -641,8 +643,8 @@ priv fn new_pg_bridge_state(config: DbConfig) -> std.sync.Mutex<BridgeState> {
 
 /// Db.Postgres: typed per-model CRUD + bridge transactions,
 /// outbox and lock-update over the shared bridge helpers.
-pub layer Db.Postgres(config: DbConfig): Db, DbBridge, DbPaged, DbModel needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
-    let state: std.sync.Mutex<BridgeState> = new_pg_bridge_state(config)
+pub layer Db.Postgres(config: DbConfig): Db, DbBridge, DbPaged, DbModel needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { PaginationKeyError } {
+    let state: std.sync.Mutex<BridgeState> = new_pg_bridge_state(config)?
 
     fn insert_user(body: NewUser) -> User fails { ValidationErrors, DbError } {
         validate_new_user(body)?
@@ -823,7 +825,8 @@ pub layer Db.Postgres(config: DbConfig): Db, DbBridge, DbPaged, DbModel needs { 
         }
         // Same (sort_key, id) deterministic ordering as Db.Memory
         // and Db.Sqlite before paginating, in both lanes.
-        let result: Result<Page<User>, ValidationError> = try paginate_users(pagination_signing_key(), filtered, params)
+        let signing_key: [u8; 32] = state.with { mut s => s.signing_key }
+        let result: Result<Page<User>, ValidationError> = try paginate_users(signing_key, filtered, params)
         match result {
             .Ok(page) => page,
             .Err(err) => fail ValidationErrors { errors: [err] },
@@ -1017,7 +1020,8 @@ pub layer Db.Postgres(config: DbConfig): Db, DbBridge, DbPaged, DbModel needs { 
         }
     }
 
-    fn query_model_page(table: str, columns: Vec<str>, fragment: Vec<(str, sql.Val)>, params: PageParams, signing_key: [u8]) -> Page<ModelRow> fails { ValidationErrors, DbError } {
+    fn query_model_page(table: str, columns: Vec<str>, fragment: Vec<(str, sql.Val)>, params: PageParams) -> Page<ModelRow> fails { ValidationErrors, DbError } {
+        let signing_key: [u8; 32] = state.with { mut s => s.signing_key }
         validate_page_params_errors(signing_key, params)?
         let cfg: DbConfig = state.with { mut s => s.config.clone() }
         let in_tx: bool = state.with { mut s => bridge_live_tx_active(s) }
@@ -1225,7 +1229,8 @@ pub layer Db.Postgres(config: DbConfig): Db, DbBridge, DbPaged, DbModel needs { 
         }
     }
 
-    fn query_model_page_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, fragment: Vec<(str, sql.Val)>, params: PageParams, signing_key: [u8]) -> Page<ModelRow> fails { ValidationErrors, DbError } {
+    fn query_model_page_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, fragment: Vec<(str, sql.Val)>, params: PageParams) -> Page<ModelRow> fails { ValidationErrors, DbError } {
+        let signing_key: [u8; 32] = state.with { mut s => s.signing_key }
         validate_page_params_errors(signing_key, params)?
         let cfg: DbConfig = state.with { mut s => s.config.clone() }
         let in_tx: bool = state.with { mut s => bridge_live_tx_active(s) }

@@ -350,3 +350,85 @@ test "pagination signed cursor rejects a short signing key" {
     }
     assert short_bad == "errors"
 }
+
+test "derive_signing_key is deterministic, secret-dependent, 32 bytes" {
+    let a: [u8; 32] = derive_signing_key("correct horse battery staple")?
+    let b: [u8; 32] = derive_signing_key("correct horse battery staple")?
+    let c: [u8; 32] = derive_signing_key("different secret value here")?
+    assert a == b
+    assert a != c
+    assert a != pagination_test_signing_key()
+    // Too-short and empty secrets fail typed, naming KARDIO_SECRET_KEY.
+    let short_bad = try {
+        derive_signing_key("short")?
+        "ok"
+    } catch {
+        PaginationKeyError { message } => {
+            assert message.contains("KARDIO_SECRET_KEY")
+            "errors"
+        },
+    }
+    assert short_bad == "errors"
+    let empty_bad = try {
+        derive_signing_key("")?
+        "ok"
+    } catch {
+        PaginationKeyError { .. } => "errors",
+    }
+    assert empty_bad == "errors"
+}
+
+test "resolve_pagination_signing_key fails closed outside the test profile" {
+    // Default DbConfig{} is the explicitly gated test profile.
+    assert resolve_pagination_signing_key(DbConfig {})? == pagination_test_signing_key()
+    // Prod/dev without a derived key fail typed, never the constant.
+    let prod_bad = try {
+        resolve_pagination_signing_key(DbConfig { profile: "prod" })?
+        "ok"
+    } catch {
+        PaginationKeyError { message } => {
+            assert message.contains("KARDIO_SECRET_KEY")
+            "errors"
+        },
+    }
+    assert prod_bad == "errors"
+    let dev_bad = try {
+        resolve_pagination_signing_key(DbConfig { profile: "dev" })?
+        "ok"
+    } catch {
+        PaginationKeyError { .. } => "errors",
+    }
+    assert dev_bad == "errors"
+    // A stored derived key wins in any profile.
+    let derived: [u8; 32] = derive_signing_key("correct horse battery staple")?
+    assert resolve_pagination_signing_key(DbConfig { profile: "prod", signing_key: .Some(derived) })? == derived
+    // Startup resolution helper: absent secret in test is gated, in prod fails.
+    assert pagination_signing_key_for(.None, "test")? == pagination_test_signing_key()
+    let startup_bad = try {
+        pagination_signing_key_for(.None, "prod")?
+        "ok"
+    } catch {
+        PaginationKeyError { .. } => "errors",
+    }
+    assert startup_bad == "errors"
+    assert pagination_signing_key_for(.Some("correct horse battery staple"), "prod")? == derived
+}
+
+test "cursor signed under one secret is rejected under another secret" {
+    let key_a: [u8; 32] = derive_signing_key("first secret value long enough")?
+    let key_b: [u8; 32] = derive_signing_key("second secret value long enough")?
+    let token: str = encode_cursor(key_a, "sort_key", 1, "a", "email=ada@example.com")
+    let ok_decoded: CursorPayload = decode_cursor(key_a, token, "sort_key", "email=ada@example.com")?
+    assert ok_decoded.id == 1
+    let cross_bad = try {
+        decode_cursor(key_b, token, "sort_key", "email=ada@example.com")?
+        "ok"
+    } catch {
+        ValidationError { field, code } => {
+            assert field == "cursor"
+            assert code == "kardio::pagination::invalid_cursor"
+            "errors"
+        },
+    }
+    assert cross_bad == "errors"
+}

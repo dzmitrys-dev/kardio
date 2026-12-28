@@ -812,10 +812,12 @@ pub fn sqlite_live_flush_model(entry: LoadedModelTable, rows: Vec<ModelRow>) -> 
     ()
 }
 
-priv fn new_bridge_state(config: DbConfig) -> std.sync.Mutex<BridgeState> {
+priv fn new_bridge_state(config: DbConfig) -> std.sync.Mutex<BridgeState> fails { PaginationKeyError } {
+    let signing_key: [u8; 32] = resolve_pagination_signing_key(config)?
     std.sync.Mutex.new(BridgeState {
         dialect: .Sqlite,
         config: config.clone(),
+        signing_key,
         users: [],
         next_id: 1,
         models: [],
@@ -837,8 +839,8 @@ priv fn new_bridge_state(config: DbConfig) -> std.sync.Mutex<BridgeState> {
 /// The live lane (path configured) opens `sql.sqlite.Open`
 /// with `std.sys.Clock.Fixed` and `std.sys.SystemFs`;
 /// the hermetic bridge lane needs neither.
-pub layer Db.Sqlite(config: DbConfig): Db, DbBridge, DbPaged, DbModel needs { std.sys.Fs, std.sys.Clock } {
-    let state: std.sync.Mutex<BridgeState> = new_bridge_state(config)
+pub layer Db.Sqlite(config: DbConfig): Db, DbBridge, DbPaged, DbModel needs { std.sys.Fs, std.sys.Clock } fails { PaginationKeyError } {
+    let state: std.sync.Mutex<BridgeState> = new_bridge_state(config)?
 
     fn insert_user(body: NewUser) -> User fails { ValidationErrors, DbError } {
         validate_new_user(body)?
@@ -995,7 +997,8 @@ pub layer Db.Sqlite(config: DbConfig): Db, DbBridge, DbPaged, DbModel needs { st
         }
         // Same (sort_key, id) deterministic ordering as Db.Memory
         // before paginating, in both lanes.
-        let result: Result<Page<User>, ValidationError> = try paginate_users(pagination_signing_key(), filtered, params)
+        let signing_key: [u8; 32] = state.with { mut s => s.signing_key }
+        let result: Result<Page<User>, ValidationError> = try paginate_users(signing_key, filtered, params)
         match result {
             .Ok(page) => page,
             .Err(err) => fail ValidationErrors { errors: [err] },
@@ -1169,7 +1172,8 @@ pub layer Db.Sqlite(config: DbConfig): Db, DbBridge, DbPaged, DbModel needs { st
         }
     }
 
-    fn query_model_page(table: str, columns: Vec<str>, fragment: Vec<(str, sql.Val)>, params: PageParams, signing_key: [u8]) -> Page<ModelRow> fails { ValidationErrors, DbError } {
+    fn query_model_page(table: str, columns: Vec<str>, fragment: Vec<(str, sql.Val)>, params: PageParams) -> Page<ModelRow> fails { ValidationErrors, DbError } {
+        let signing_key: [u8; 32] = state.with { mut s => s.signing_key }
         validate_page_params_errors(signing_key, params)?
         let cfg: DbConfig = state.with { mut s => s.config.clone() }
         let in_tx: bool = state.with { mut s => bridge_live_tx_active(s) }
@@ -1357,7 +1361,8 @@ pub layer Db.Sqlite(config: DbConfig): Db, DbBridge, DbPaged, DbModel needs { st
         }
     }
 
-    fn query_model_page_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, fragment: Vec<(str, sql.Val)>, params: PageParams, signing_key: [u8]) -> Page<ModelRow> fails { ValidationErrors, DbError } {
+    fn query_model_page_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, fragment: Vec<(str, sql.Val)>, params: PageParams) -> Page<ModelRow> fails { ValidationErrors, DbError } {
+        let signing_key: [u8; 32] = state.with { mut s => s.signing_key }
         validate_page_params_errors(signing_key, params)?
         let cfg: DbConfig = state.with { mut s => s.config.clone() }
         let in_tx: bool = state.with { mut s => bridge_live_tx_active(s) }
