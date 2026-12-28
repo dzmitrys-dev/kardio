@@ -1,6 +1,6 @@
 // The single list of what works and what does not. Update it in the same commit as the code.
 export const summary =
-  'You can create, check and test an app, build it with blood build, and serve HTTP, SSE and WebSocket. Models, migrations and the database work end-to-end (Phase 3 verification: verified, 9/9). HTML pages, login, kardio dev and kardio build are planned.';
+  'You can create, check and test an app, build it with blood build, and serve HTTP, SSE and WebSocket. Models, migrations and the database work end-to-end (Phase 3 verification: verified, 9/9, re-verified in plan 03-22 with live evidence). HTML pages, login, kardio dev and kardio build are planned.';
 
 export const works = [
   '`blood build` turns an app into a server that answers over HTTP, SSE and WebSocket and finishes open requests on SIGTERM',

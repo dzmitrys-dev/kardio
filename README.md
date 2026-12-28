@@ -20,7 +20,8 @@
 
 > [!WARNING]
 > **Pre-alpha.** A Kardio app serves HTTP, SSE and WebSocket today, and models, migrations and the database
-> work end-to-end: Phase 3 verification is `verified` (9/9 success criteria — see
+> work end-to-end: Phase 3 verification is `verified` (9/9 success criteria, re-verified in plan 03-22
+> against gap plans 03-16..03-21 with live evidence — see
 > [`.planning/phases/03-models-migrations-and-database/03-VERIFICATION.md`](.planning/phases/03-models-migrations-and-database/03-VERIFICATION.md)).
 > Generated `Db.*` operations delegate to `kardio.Db`, `kardio db` runs in the built binary through the live
 > `sql.migrate` lane, and the SQLite/PostgreSQL layers use `sql`/`bsqlite`/`pg`. HTML pages, login and
