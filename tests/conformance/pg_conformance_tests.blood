@@ -1,38 +1,68 @@
 namespace kardio
 
-// Opt-in PostgreSQL conformance lane (MOD-07 / D-15): run only
-// explicitly when a Docker PostgreSQL container is up, e.g.
-// `blood test --json tests/conformance/pg_conformance_tests.blood`.
-// The skipped test below is the live-lane gate; the default suite
-// must not depend on it. The deterministic bridge lane in the
-// second test runs without a container and asserts the same
-// CRUD / outbox shapes as the SQLite conformance lane.
-// Live `sql.pg.Pooled` wiring is deferred with the bridge probe
-// (see docs/IMPLEMENTATION-NOTES.md).
+// Opt-in PostgreSQL conformance lane (MOD-07 / D-15): the live
+// test below runs only when `KARDIO_PG_URL` is set, e.g.
+// `KARDIO_PG_URL=postgres://postgres:postgres@127.0.0.1:5433/postgres \
+//   blood test --json tests/conformance/pg_conformance_tests.blood`.
+// It exercises the live `sql.pg.Pooled` lane (per-session `SET`
+// timeouts and `SELECT ... FOR UPDATE` in `sql.tx_write`) against
+// a real PostgreSQL container. With no URL the test is a no-op,
+// so the default suite never depends on a container. The second
+// test asserts the same CRUD / outbox shapes on the deterministic
+// bridge lane without a container.
 
-@skip("opt-in: requires a Docker PostgreSQL container; run explicitly with a live PostgreSQL, the default suite must not depend on it")
 test "pg conformance live lane runs the documented subset against Db.Postgres" {
-    provide { Db.Postgres(DbConfig {}) } {
-        let user = Db.insert_user(NewUser { email: "ada@example.com", name: .Some("Ada") })?
-        assert Db.get_user(user.id)? == user
-        let updated = Db.update_user(user.id, NewUser { email: "ada2@example.com", name: .Some("Ada Lovelace") })?
-        assert updated.email == "ada2@example.com"
-        let found = Db.query_user(QueryUser { email: .Some("ada2@example.com"), name: .None, order_by: "id" })
-        assert found.len() == 1
-        assert found[0] == updated
-        Db.delete_user(user.id)?
-        assert Db.user_count() == 0
-        DbBridge.begin_transaction()?
-        Db.insert_user(NewUser { email: "ada@example.com", name: .Some("Ada") })?
-        DbBridge.enqueue_outbox(OutboxRecord { id: 0, dedupe_key: "welcome-1", payload: "welcome", state: .Pending })?
-        DbBridge.rollback_transaction()?
-        assert Db.user_count() == 0
-        assert DbBridge.delivered_outbox().is_empty()
+    provide { std.sys.Host } {
+    // Unconditional shape checks: the live lane is well-formed even
+    // when no URL is configured (the live run itself is opt-in).
+    assert postgres_users_migrations().len() == 1
+    assert postgres_users_migrations()[0].name == "create_users"
+    assert postgres_session_sql(DbConfig {}).contains("statement_timeout")
+    assert postgres_lock_sql("users", "id").contains("FOR UPDATE")
+    let url: Option<str> = std.sys.Env.var("KARDIO_PG_URL")
+    match url {
+        .None => {},
+        .Some(pg_url) => {
+            provide { Db.Postgres(DbConfig { url: .Some(pg_url.clone()) }) } {
+                // Clean up a previous run's row so the test is repeatable.
+                let prior: Vec<User> = Db.query_user(QueryUser { email: .Some("pg-live@example.com"), name: .None, order_by: "id" })
+                for old_user in prior {
+                    Db.delete_user(old_user.id)?
+                }
+                let user = Db.insert_user(NewUser { email: "pg-live@example.com", name: .Some("Pg Live") })?
+                assert Db.get_user(user.id)? == user
+                // Update goes through SELECT ... FOR UPDATE in sql.tx_write.
+                let updated = Db.update_user(user.id, NewUser { email: "pg-live2@example.com", name: .Some("Pg Live Two") })?
+                assert updated.email == "pg-live2@example.com"
+                assert Db.get_user(user.id)? == updated
+                let found: Vec<User> = Db.query_user(QueryUser { email: .Some("pg-live2@example.com"), name: .None, order_by: "id" })
+                assert found.len() == 1
+                assert found[0] == updated
+                // Duplicate email fails unique_violation on the live lane.
+                let dup: str = try {
+                    Db.insert_user(NewUser { email: "pg-live2@example.com", name: .Some("Dup") })?
+                    "ok"
+                } catch {
+                    ValidationErrors { errors } => {
+                        assert errors.len() == 1
+                        assert errors[0].code == "kardio::db::unique_violation"
+                        "errors"
+                    },
+                    DbError { .. } => "db",
+                }
+                assert dup == "errors"
+                Db.delete_user(user.id)?
+                let missing: Result<User, DbError> = try Db.get_user(user.id)
+                assert missing.is_err()
+                assert Db.query_user(QueryUser { email: .Some("pg-live2@example.com"), name: .None, order_by: "id" }).is_empty()
+            }
+        },
+    }
     }
 }
 
 test "pg bridge lane deterministic CRUD and outbox parity" {
-    provide { Db.Postgres(DbConfig {}) } {
+    provide { std.sys.Host, Db.Postgres(DbConfig {}) } {
         assert DbBridge.dialect() == "postgres"
         let user = Db.insert_user(NewUser { email: "ada@example.com", name: .Some("Ada") })?
         assert Db.get_user(user.id)? == user
