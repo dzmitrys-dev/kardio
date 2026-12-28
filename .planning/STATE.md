@@ -4,11 +4,11 @@ milestone: v0.4.1
 current_phase: "02.1"
 current_phase_name: CLI Output and Questions
 status: executing
-stopped_at: Completed 02.1-04-PLAN.md
-last_updated: "2026-12-27T20:16:13.179Z"
-last_activity: 2026-12-27
-last_activity_desc: Phase 02.1 execution started
-state_head: d560460d8d66a13c2ad68aa3fc54de65cdaec250
+stopped_at: Halted 02.1-05 at Task 1 checkpoint (owner stop-return-owner) — awaiting owner signal; main merge pending
+last_updated: "2026-12-28T04:19:33Z"
+last_activity: 2026-12-28
+last_activity_desc: Plan 02.1-05 halted at Task 1 checkpoint — awaiting owner signal (main merge pending)
+state_head: 1af72ffeca8d924b406e9c48aeec73e5da1a36d7
 progress:
   total_phases: 17
   completed_phases: 2
@@ -27,10 +27,10 @@ See: .planning/PROJECT.md (updated 2026-12-27)
 
 ## Current Position
 
-Phase: 02.1 (CLI Output and Questions) — EXECUTING
-Plan: 5 of 8
-Status: Ready to execute
-Last activity: 2026-12-27 — Phase 02.1 execution started
+Phase: 02.1 (CLI Output and Questions) — EXECUTING (Plan 05 halted)
+Plan: 5 of 8 — HALTED at Task 1 checkpoint (Plans 01-04 complete; Plan 05 stopped, not completed)
+Status: Halted — awaiting owner signal (then merge main → resolve conflicts → run all checks → restart Plan 05 from Task 1)
+Last activity: 2026-12-28 — Plan 02.1-05 halted at Task 1 checkpoint (stop-return-owner)
 
 Progress: [█░░░░░░░░░] 12%
 Also planned: Phase 3 (Models, Migrations, and Database) — 6 plans
@@ -209,6 +209,7 @@ Recent decisions affecting current work:
 - [Phase 02.1]: IN-04 classified no-break refactor: signatures unchanged, sse_tests green pre/post, no disclosure entry
 - [Phase 02.1]: New-app smoke passed against existing KARDIO_GIT_REV pin; no pin shift (02.1-03)
 - [Phase 02.1]: Criterion 11 closed binary: 36 proof + 1 cited strike (A-37 TOOL-01 0.0.24 pin superseded by Blood 0.0.25)
+- [Phase 02.1]: Plan 05 HALTED at Task 1 checkpoint (owner stop-return-owner, not complete): branch is behind main — Phase 3 executed 6/6 on main but verification gave 2/9 and gap closure is in progress in src/cli there; on this branch Phase 3 SUMMARYs are 0/6 and src/cli refs total 195. Awaiting owner signal, then merge main → resolve conflicts → all checks → restart Plan 05 from Task 1. CLI-12 not completed; nothing moved
 
 ### Roadmap Evolution
 
@@ -228,6 +229,7 @@ Recent decisions affecting current work:
 ### Blockers/Concerns
 
 - Open questions from docs/SPEC.md §9: `kardio.Table` as compiler derive vs codegen step; `kardio check --json` envelope shape; pin `linq` version/API and resolve `kardio.Db` vs `sql.Db` bridge plus join/preload coverage before Phase 4; documented `Db.Memory` parity subset; hub browser-client packaging/presence semantics; channel/hub model-spec format; WASM packaging for pure routes.
+- [Phase 02.1-05 HALTED] Branch `phase-02.1-cli-output` is behind `main`: Phase 3 executed 6/6 on main, verification 2/9, gap closure in progress in `src/cli` on main. Plan 05 (CLI-12 split) waits for the owner's signal; restart protocol (merge main → resolve → blood check/test/lint → restart from Task 1) is recorded in 02.1-05-SUMMARY.md. Plans 06-07 blocked until the split completes.
 - Blood 0.0.24 limitations (no package-defined attributes on functions, `sql.Table` refuses refined fields, no generic CRUD service op) must be handled by codegen/plain wrappers.
 - [Phase 2 disclosed debt] Body-WR warnings remain open for re-verification: WR-01 telemetry shard key, WR-06 profile fail-open, WR-07 placeholder secret, WR-08 health Clock.sleep reactor blocking, WR-11/WR-18 asset edges, WR-15 scaffold mime, WR-16 pending WS upgrade leak; code-review IN-04 (SSE activate/open_descriptor dedupe) deferred; non-empty middleware `needs` fn-pointer limitation (pre-existing disclosed). Assigned by the owner on 2026-12-27: defects, open assumptions and the `verify.breaks` set to Phase 2.1 (criteria 10-12, before the CLI work); middleware `needs` to Phase 6; real Caddy/nginx check to Phase 7 (criterion 17).
 
@@ -241,9 +243,9 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-27T20:16:12.919Z
-Stopped at: Completed 02.1-04-PLAN.md
-Resume file: None
+Last session: 2026-12-28T04:19:33Z
+Stopped at: Halted 02.1-05-PLAN.md at Task 1 checkpoint (stop-return-owner, not complete) — awaiting owner signal, then merge main and restart Plan 05 from Task 1
+Resume file: .planning/phases/02.1-cli-output-and-questions/02.1-05-SUMMARY.md
 
 ## Rebuild Log
 
