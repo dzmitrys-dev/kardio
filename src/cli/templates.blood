@@ -1025,18 +1025,80 @@ priv fn startup_main() -> u8
         std.sys.Stdio.eprintln(warning.code)
     }
     let security_settings: kardio.SecuritySettings = kardio.cli.effective_security_settings(eff)
-    provide {
-        app.Routes,
-        kardio.Crypto.Live(crypto_boot.material),
-        kardio.Security.Custom(security_settings),
-        kardio.Telemetry.Pretty,
-        kardio.Health.Custom(kardio.HealthSettings { details_token: health_details_token }),
-        kardio.SessionStore.Memory,
-        kardio.Hub.Memory,
-        kardio.Db.Memory,
-        kardio.Queue.Inline,
-    } {
-        kardio.Http.run(configured.settings)
+    // Select the Db layer from the parsed [db] config (CR-05):
+    // parse_db_config + select_db_layer, unconditionally. A bad
+    // driver/url/path fails here with the typed CliError (exit 2),
+    // never a silent Db.Memory fallback.
+    let db_text_result: (str, bool) = try {
+        (std.sys.Fs.read_text("kardio.toml")?, true)
+    } catch {
+        std.sys.IoError { .. } => ("", false),
+        std.Malformed { .. } => ("", false),
+    }
+    if !db_text_result.1 {
+        std.sys.Stdio.eprintln("kardio::config::invalid")
+        return 2u8
+    }
+    let db_parsed: (kardio.DbConfig, Option<str>) = try {
+        (kardio.cli.parse_db_config(db_text_result.0, eff.profile)?, Option.None)
+    } catch {
+        kardio.cli.CliError { message } => (kardio.DbConfig {}, .Some(message.clone()))
+    }
+    match db_parsed.1 {
+        .Some(msg) => {
+            std.sys.Stdio.eprintln(msg)
+            return 2u8
+        },
+        .None => {},
+    }
+    let db_config: kardio.DbConfig = db_parsed.0
+    let db_kind: kardio.DbLayerKind = kardio.select_db_layer(db_config)
+    match db_kind {
+        .Sqlite => {
+            provide {
+                app.Routes,
+                kardio.Crypto.Live(crypto_boot.material),
+                kardio.Security.Custom(security_settings),
+                kardio.Telemetry.Pretty,
+                kardio.Health.Custom(kardio.HealthSettings { details_token: health_details_token }),
+                kardio.SessionStore.Memory,
+                kardio.Hub.Memory,
+                kardio.Db.Sqlite(db_config.clone()),
+                kardio.Queue.Inline,
+            } {
+                kardio.Http.run(configured.settings)
+            }
+        },
+        .Postgres => {
+            provide {
+                app.Routes,
+                kardio.Crypto.Live(crypto_boot.material),
+                kardio.Security.Custom(security_settings),
+                kardio.Telemetry.Pretty,
+                kardio.Health.Custom(kardio.HealthSettings { details_token: health_details_token }),
+                kardio.SessionStore.Memory,
+                kardio.Hub.Memory,
+                kardio.Db.Postgres(db_config.clone()),
+                kardio.Queue.Inline,
+            } {
+                kardio.Http.run(configured.settings)
+            }
+        },
+        .Memory => {
+            provide {
+                app.Routes,
+                kardio.Crypto.Live(crypto_boot.material),
+                kardio.Security.Custom(security_settings),
+                kardio.Telemetry.Pretty,
+                kardio.Health.Custom(kardio.HealthSettings { details_token: health_details_token }),
+                kardio.SessionStore.Memory,
+                kardio.Hub.Memory,
+                kardio.Db.Memory,
+                kardio.Queue.Inline,
+            } {
+                kardio.Http.run(configured.settings)
+            }
+        },
     }
 }
 
