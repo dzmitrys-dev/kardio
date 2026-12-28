@@ -770,3 +770,49 @@ test "db prod profile rejects zero for all five timeouts and keeps parsed values
     validate_db_config_prod(parsed, "prod")?
 }
 
+test "db postgres forgotten transaction expires with transaction_timeout and releases the handle" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Test, Db.Postgres(DbConfig { transaction_ms: 10, idle_ms: 60_000 }) } {
+            std.sys.Clock.Test.reset()
+            DbBridge.begin_transaction()?
+            let user: User = Db.insert_user(NewUser { email: "pg-forgotten@example.com", name: .Some("Pg Forgotten") })?
+            assert Db.get_user(user.id)? == user
+            std.sys.Clock.Test.advance(std.time.millis(10i64))
+            let expired: str = try {
+                DbBridge.commit_transaction()?
+                "ok"
+            } catch {
+                DbError { kind } => kind,
+            }
+            assert expired == "transaction_timeout"
+            assert DbBridge.tx_depth() == 0
+            DbBridge.begin_transaction()?
+            DbBridge.rollback_transaction()?
+            assert DbBridge.tx_depth() == 0
+        }
+    }
+}
+
+test "db postgres idle transaction expires with idle_timeout and session sql carries the small limits" {
+    let sql: str = postgres_session_sql(DbConfig { statement_ms: 10, lock_ms: 10, idle_ms: 5 })
+    assert sql.contains("SET statement_timeout = '10'")
+    assert sql.contains("SET lock_timeout = '10'")
+    assert sql.contains("SET idle_in_transaction_session_timeout = '5'")
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Test, Db.Postgres(DbConfig { transaction_ms: 60_000, idle_ms: 5 }) } {
+            std.sys.Clock.Test.reset()
+            DbBridge.begin_transaction()?
+            let _user: User = Db.insert_user(NewUser { email: "pg-idle@example.com", name: .Some("Pg Idle") })?
+            std.sys.Clock.Test.advance(std.time.millis(5i64))
+            let expired: str = try {
+                DbBridge.commit_transaction()?
+                "ok"
+            } catch {
+                DbError { kind } => kind,
+            }
+            assert expired == "idle_timeout"
+            assert DbBridge.tx_depth() == 0
+        }
+    }
+}
+
