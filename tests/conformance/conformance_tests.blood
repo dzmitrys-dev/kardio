@@ -447,6 +447,67 @@ test "conformance lock_update after failed validation succeeds on sqlite and pos
     }
 }
 
+test "conformance file-backed sqlite via parsed [db] config with live rollback and outbox dedupe" {
+    provide { std.sys.Host } {
+        let t: std.r#test.TempDir = std.r#test.TempDir.with_prefix("kardio-conformance-parsed")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let db_path: str = std.r#test.TempDir.join(t, "parsed.db")?
+        // CR-05 reachability: the file-backed lane is selected from
+        // a [db] text through parse_db_config_text, not a hand-built
+        // DbConfig literal.
+        let cfg_text: str = "[db]\ndriver = \"sqlite\"\npath = \"${db_path}\"\n"
+        let parsed: DbConfig = parse_db_config_text(cfg_text)?
+        assert parsed.path == .Some(db_path.clone())
+        assert parsed.url.is_none()
+        assert select_db_layer(parsed) == .Sqlite
+        provide { std.sys.Clock.Fixed, std.sys.SystemFs, Db.Sqlite(parsed) } {
+            for i in 1..=20 {
+                let email: str = "user-"
+                std.text.push_u64(mut email, i)
+                email.push("@example.com")
+                Db.insert_user(NewUser { email: email.clone(), name: .Some("User") })?
+            }
+            let page: Page<User> = DbPaged.query_user_page(QueryUser { email: .None, name: .None, order_by: "id" }, PageParams { limit: 20, offset: 0, cursor: .None, sort_key: "id", max_limit: 100, filter: "" })?
+            assert page.items.len() == 20
+            assert page.items[1].id == 2
+            assert page.items[9].id == 10
+            assert page.items[19].id == 20
+            for i in 0..page.items.len() {
+                assert page.items[i].id == i + 1
+            }
+            assert conformance_duplicate_code("user-1@example.com") == "kardio::db::unique_violation"
+            assert Db.user_count()? == 20
+            assert conformance_missing_get_kind(99) == "not_found"
+            assert conformance_missing_update_kind(99) == "not_found"
+            assert conformance_missing_delete_kind(99) == "not_found"
+            Db.delete_user(1)?
+            assert Db.user_count()? == 19
+            // Live-transaction rollback on the file-backed lane:
+            // insert inside a transaction, rollback, row is gone.
+            DbBridge.begin_transaction()?
+            let rolled: User = Db.insert_user(NewUser { email: "rolled@example.com", name: .Some("Rolled") })?
+            assert Db.get_user(rolled.id)? == rolled
+            assert Db.user_count()? == 20
+            DbBridge.rollback_transaction()?
+            let missing: Result<User, DbError> = try Db.get_user(rolled.id)
+            assert missing.is_err()
+            assert Db.user_count()? == 19
+            // Outbox dedupe on the file-backed lane.
+            DbBridge.begin_transaction()?
+            DbBridge.enqueue_outbox(OutboxRecord { id: 0, dedupe_key: "welcome-1", payload: "welcome", state: .Pending })?
+            DbBridge.enqueue_outbox(OutboxRecord { id: 0, dedupe_key: "welcome-1", payload: "welcome again", state: .Pending })?
+            let delivered = DbBridge.commit_transaction()?
+            assert delivered.len() == 1
+            assert DbBridge.delivered_outbox().len() == 1
+            DbBridge.enqueue_outbox(OutboxRecord { id: 0, dedupe_key: "welcome-1", payload: "welcome third", state: .Pending })?
+            assert DbBridge.delivered_outbox().len() == 1
+            DbBridge.enqueue_outbox(OutboxRecord { id: 0, dedupe_key: "other-1", payload: "other", state: .Pending })?
+            assert DbBridge.delivered_outbox().len() == 2
+        }
+        assert std.sys.Fs.exists(db_path)?
+    }
+}
+
 test "conformance outbox dedupe after delivery on sqlite and postgres bridge" {
     provide { std.sys.Clock.Fixed, std.sys.SystemFs, Db.Sqlite(DbConfig {}) } {
         DbBridge.begin_transaction()?
