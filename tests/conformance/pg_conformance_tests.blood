@@ -171,3 +171,81 @@ test "pg bridge lane deterministic CRUD and outbox parity" {
         assert Db.user_count() == 1
     }
 }
+
+priv fn pg_lock_rename(_user: User) -> NewUser {
+    NewUser { email: "pg-lock-renamed@example.com", name: .Some("Pg Lock Renamed") }
+}
+
+test "pg live Db layer lock_update_user uses FOR UPDATE and lock_ms" {
+    provide { std.sys.Host } {
+        assert postgres_users_migrations().len() == 1
+        assert postgres_lock_sql("users", "id").contains("FOR UPDATE")
+        let url: Option<str> = std.sys.Env.var("KARDIO_PG_URL")
+        match url {
+            .None => {},
+            .Some(pg_url) => {
+                provide { Db.Postgres(DbConfig { url: .Some(pg_url.clone()), lock_ms: 500 }) } {
+                    for old_user in Db.query_user(QueryUser { email: .Some("pg-lock@example.com"), name: .None, order_by: "id" }) {
+                        Db.delete_user(old_user.id)?
+                    }
+                    let user = Db.insert_user(NewUser { email: "pg-lock@example.com", name: .Some("Pg Lock") })?
+                    let updated = DbBridge.lock_update_user(user.id, pg_lock_rename)?
+                    assert updated.email == "pg-lock-renamed@example.com"
+                    assert Db.get_user(user.id)? == updated
+                    Db.delete_user(user.id)?
+                }
+            },
+        }
+    }
+}
+
+test "pg live Db layer lock_update blocks on held FOR UPDATE then succeeds after commit" {
+    provide { std.sys.Host } {
+        assert postgres_users_migrations().len() == 1
+        assert postgres_lock_sql("users", "id").contains("FOR UPDATE")
+        let url: Option<str> = std.sys.Env.var("KARDIO_PG_URL")
+        match url {
+            .None => {},
+            .Some(pg_url) => {
+                // Insert the row through the Db layer first.
+                let user: User = provide { Db.Postgres(DbConfig { url: .Some(pg_url.clone()) }) } {
+                    for old_user in Db.query_user(QueryUser { email: .Some("pg-lock-held@example.com"), name: .None, order_by: "id" }) {
+                        Db.delete_user(old_user.id)?
+                    }
+                    Db.insert_user(NewUser { email: "pg-lock-held@example.com", name: .Some("Pg Lock Held") })?
+                }
+                // Connection A holds SELECT ... FOR UPDATE.
+                let pg_cfg: pg.Config = try { pg.Config.from_url(pg_url)? } catch { _ => fail sql.Error.Usage }
+                let pool: sql.pg.Pool = sql.pg.Pool.open(sql.pg.PoolConfig { pg: pg_cfg, max_size: 2 })?
+                defer sql.pg.Pool.close(move pool)
+                let tx_a: u64 = provide { sql.pg.Pooled(pool) } { sql.Db.begin(sql.TxMode.Immediate)? }
+                provide { sql.pg.Pooled(pool) } {
+                    provide { sql.InTx(tx_a) } {
+                        let locked: sql.Query = postgres_select_for_update_template(sql.int(user.id.to_i64()))
+                        let existing: Option<UserRow> = locked.query_opt<UserRow>()?
+                        assert existing is .Some(_)
+                    }
+                }
+                // The Db layer's lock_update must fail with
+                // lock_timeout while A holds the row lock.
+                let blocked: str = provide { Db.Postgres(DbConfig { url: .Some(pg_url.clone()), lock_ms: 500 }) } {
+                    try {
+                        let _u: User = DbBridge.lock_update_user(user.id, pg_lock_rename)?
+                        "not-blocked"
+                    } catch {
+                        DbError { kind } => kind,
+                        ValidationErrors { .. } => "errors",
+                    }
+                }
+                assert blocked == "lock_timeout"
+                provide { sql.pg.Pooled(pool) } { sql.Db.commit(tx_a)? }
+                // After A commits, the Db layer succeeds.
+                provide { Db.Postgres(DbConfig { url: .Some(pg_url.clone()), lock_ms: 500 }) } {
+                    let updated = DbBridge.lock_update_user(user.id, pg_lock_rename)?
+                    assert updated.email == "pg-lock-renamed@example.com"
+                    Db.delete_user(user.id)?
+                }
+            },
+        }
+    }
+}
