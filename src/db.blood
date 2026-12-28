@@ -123,9 +123,125 @@ priv fn db_config_int(table: Option<toml.Value>, key: str, fallback: u64) -> u64
     }
 }
 
-/// Parse the `[db]` timeout keys from `kardio.toml` text:
-/// `statement_timeout_ms`, `lock_timeout_ms`, `idle_timeout_ms`,
-/// `transaction_timeout_ms` (and `busy_timeout_ms`). Absent keys
+/// Read one `[db]` string key from a parsed `toml.Value` table.
+/// Absent keys return `.None`; non-string values fail with a
+/// `DbConfigError` naming the key.
+priv fn db_config_str(table: Option<toml.Value>, key: str) -> Option<str> fails { DbConfigError } {
+    match table {
+        .Some(v) => match v.get(key) {
+            .Some(toml.Value.Str { v: s }) => .Some(s.clone()),
+            .Some(_) => fail DbConfigError { key: key.clone(), message: "must be a string" },
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+/// Extract the filesystem path from a `sqlite://` / `sqlite:` url,
+/// stripping the scheme and a leading `./`. An empty remainder
+/// (for example `sqlite://` alone) fails naming `url`.
+priv fn sqlite_path_from_url(url: str) -> str fails { DbConfigError } {
+    let rest: str = if url.starts_with("sqlite://") {
+        url[9..].clone()
+    } else if url.starts_with("sqlite:") {
+        url[7..].clone()
+    } else {
+        fail DbConfigError { key: "url", message: "must start with sqlite:// or sqlite:" }
+    }
+    let stripped: str = if rest.starts_with("./") { rest[2..].clone() } else { rest }
+    if stripped.is_empty() {
+        fail DbConfigError { key: "url", message: "sqlite url must name a file path" }
+    }
+    stripped
+}
+
+/// Resolve `driver`/`url`/`path` into `(path, url)`. Decision
+/// (03-16 Task 1, `driver-url-path`): `sqlite` derives `path` from
+/// a `sqlite://` / `sqlite:` url (an explicit `path` overrides it)
+/// and leaves `url` `.None`; `postgres` (or `postgresql://`) sets
+/// `url` to the full url and leaves `path` `.None`; `memory` or a
+/// `memory://` url sets both `.None`. Without a `driver`, the url
+/// scheme (or an explicit `path`) decides. Unknown drivers and
+/// malformed urls fail typed, naming `driver` or `url`.
+priv fn resolve_db_location(driver: Option<str>, url: Option<str>, path: Option<str>) -> (Option<str>, Option<str>) fails { DbConfigError } {
+    match driver {
+        .Some(d) => {
+            if d.is_empty() {
+                fail DbConfigError { key: "driver", message: "must be sqlite, postgres or memory" }
+            }
+            if d == "memory" {
+                match url {
+                    .Some(u) => {
+                        if u != "memory://" && !u.starts_with("memory://") {
+                            fail DbConfigError { key: "url", message: "must be memory:// for driver memory" }
+                        }
+                    },
+                    .None => {},
+                }
+                return (.None, .None)
+            }
+            if d == "sqlite" {
+                match url {
+                    .Some(u) => {
+                        if u.starts_with("memory://") {
+                            fail DbConfigError { key: "url", message: "must be a sqlite:// url for driver sqlite" }
+                        }
+                        let derived: Option<str> = .Some(sqlite_path_from_url(u)?)
+                        return (match path { .Some(p) => .Some(p.clone()), .None => derived }, .None)
+                    },
+                    .None => return (match path { .Some(p) => .Some(p.clone()), .None => .None }, .None),
+                }
+            }
+            if d == "postgres" || d == "postgresql" {
+                match url {
+                    .Some(u) => {
+                        if !u.starts_with("postgres://") && !u.starts_with("postgresql://") {
+                            fail DbConfigError { key: "url", message: "must start with postgres:// or postgresql://" }
+                        }
+                        return (.None, .Some(u.clone()))
+                    },
+                    .None => fail DbConfigError { key: "url", message: "must be a postgres:// or postgresql:// url for driver postgres" },
+                }
+            }
+            fail DbConfigError { key: "driver", message: "unknown driver" }
+        },
+        .None => {
+            match url {
+                .Some(u) => {
+                    if u.is_empty() {
+                        fail DbConfigError { key: "url", message: "must not be empty" }
+                    }
+                    if u == "memory://" || u.starts_with("memory://") {
+                        return (.None, .None)
+                    }
+                    if u.starts_with("sqlite://") || u.starts_with("sqlite:") {
+                        return (match path { .Some(p) => .Some(p.clone()), .None => .Some(sqlite_path_from_url(u)?) }, .None)
+                    }
+                    if u.starts_with("postgres://") || u.starts_with("postgresql://") {
+                        return (.None, .Some(u.clone()))
+                    }
+                    fail DbConfigError { key: "url", message: "must start with sqlite://, postgres://, postgresql:// or memory://" }
+                },
+                .None => {
+                    match path {
+                        .Some(p) => {
+                            if p.is_empty() {
+                                fail DbConfigError { key: "path", message: "must not be empty" }
+                            }
+                            return (.Some(p.clone()), .None)
+                        },
+                        .None => return (.None, .None),
+                    }
+                },
+            }
+        },
+    }
+}
+
+/// Parse the `[db]` keys from `kardio.toml` text: timeouts
+/// (`statement_timeout_ms`, `lock_timeout_ms`, `idle_timeout_ms`,
+/// `transaction_timeout_ms`, `busy_timeout_ms`) plus `driver`,
+/// `url` and `path` (see `resolve_db_location`). Absent timeouts
 /// take the safe defaults; malformed values fail typed.
 pub fn parse_db_config_text(text: str) -> DbConfig fails { DbConfigError } {
     let parsed: toml.Value = try {
@@ -134,6 +250,10 @@ pub fn parse_db_config_text(text: str) -> DbConfig fails { DbConfigError } {
         toml.Error { .. } => fail DbConfigError { key: "db", message: "kardio.toml is not valid TOML" },
     }
     let db_table: Option<toml.Value> = parsed.get_table("db")
+    let driver: Option<str> = db_config_str(db_table, "driver")?
+    let url: Option<str> = db_config_str(db_table, "url")?
+    let path: Option<str> = db_config_str(db_table, "path")?
+    let (resolved_path, resolved_url): (Option<str>, Option<str>) = resolve_db_location(driver, url, path)?
     let d: DbConfig = DbConfig {}
     DbConfig {
         statement_ms: db_config_int(db_table, "statement_timeout_ms", d.statement_ms)?,
@@ -141,7 +261,31 @@ pub fn parse_db_config_text(text: str) -> DbConfig fails { DbConfigError } {
         idle_ms: db_config_int(db_table, "idle_timeout_ms", d.idle_ms)?,
         transaction_ms: db_config_int(db_table, "transaction_timeout_ms", d.transaction_ms)?,
         busy_timeout_ms: db_config_int(db_table, "busy_timeout_ms", d.busy_timeout_ms)?,
+        path: resolved_path,
+        url: resolved_url,
     }
+}
+
+/// Which concrete `Db` layer a parsed `DbConfig` selects.
+@derive(Copy, Show, Eq)
+pub enum DbLayerKind {
+    Memory,
+    Sqlite,
+    Postgres,
+}
+
+/// Select the live layer for a parsed `DbConfig`: `Sqlite` when
+/// `path` is set, `Postgres` when `url` is set, `Memory` when both
+/// are `.None`. When both are set (which `parse_db_config_text`
+/// never produces) `Postgres` takes precedence.
+pub fn select_db_layer(config: DbConfig) -> DbLayerKind {
+    if config.url.is_some() {
+        return .Postgres
+    }
+    if config.path.is_some() {
+        return .Sqlite
+    }
+    .Memory
 }
 
 /// Reject `0` (disabled) timeouts for the `prod` profile: a

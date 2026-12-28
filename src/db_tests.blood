@@ -557,3 +557,90 @@ test "db bridge outbox delivered dedupe key is not delivered a second time" {
         assert DbBridge.delivered_outbox().len() == 2
     }
 }
+
+test "db config parses driver/url/path into DbConfig path and url" {
+    let sqlite = parse_db_config_text("[db]\ndriver = \"sqlite\"\nurl = \"sqlite://var/dev.db\"\n")?
+    assert sqlite.path == .Some("var/dev.db")
+    assert sqlite.url == .None
+    assert sqlite.statement_ms == 30_000
+    assert sqlite.lock_ms == 10_000
+    assert sqlite.idle_ms == 60_000
+    assert sqlite.transaction_ms == 120_000
+    assert sqlite.busy_timeout_ms == 5_000
+    let sqlite_dot = parse_db_config_text("[db]\ndriver = \"sqlite\"\nurl = \"sqlite:./var/dev.db\"\n")?
+    assert sqlite_dot.path == .Some("var/dev.db")
+    assert sqlite_dot.url == .None
+    let explicit = parse_db_config_text("[db]\ndriver = \"sqlite\"\nurl = \"sqlite://var/dev.db\"\npath = \"other.db\"\n")?
+    assert explicit.path == .Some("other.db")
+    assert explicit.url == .None
+    let postgres = parse_db_config_text("[db]\ndriver = \"postgres\"\nurl = \"postgres://localhost:5432/demo\"\n")?
+    assert postgres.url == .Some("postgres://localhost:5432/demo")
+    assert postgres.path == .None
+    let postgresql = parse_db_config_text("[db]\ndriver = \"postgres\"\nurl = \"postgresql://localhost:5432/demo\"\n")?
+    assert postgresql.url == .Some("postgresql://localhost:5432/demo")
+    assert postgresql.path == .None
+    let memory = parse_db_config_text("[db]\ndriver = \"memory\"\nurl = \"memory://\"\n")?
+    assert memory.path == .None
+    assert memory.url == .None
+    let memory_url = parse_db_config_text("[db]\nurl = \"memory://\"\n")?
+    assert memory_url.path == .None
+    assert memory_url.url == .None
+    let inferred = parse_db_config_text("[db]\nurl = \"sqlite://var/dev.db\"\n")?
+    assert inferred.path == .Some("var/dev.db")
+    assert inferred.url == .None
+    let path_only = parse_db_config_text("[db]\npath = \"var/dev.db\"\n")?
+    assert path_only.path == .Some("var/dev.db")
+    assert path_only.url == .None
+    let cli_cfg = kardio.cli.parse_db_config("[db]\ndriver = \"sqlite\"\nurl = \"sqlite://var/dev.db\"\n", "dev")?
+    assert cli_cfg.path == .Some("var/dev.db")
+    assert cli_cfg.url == .None
+}
+
+test "db config rejects unknown driver and malformed url/path with typed error naming the key" {
+    let unknown = try {
+        parse_db_config_text("[db]\ndriver = \"mysql\"\nurl = \"mysql://localhost/db\"\n")?
+        "ok"
+    } catch {
+        DbConfigError { key, .. } => key,
+    }
+    assert unknown == "driver"
+    let bad_url = try {
+        parse_db_config_text("[db]\ndriver = \"sqlite\"\nurl = \"postgres://localhost:5432/demo\"\n")?
+        "ok"
+    } catch {
+        DbConfigError { key, .. } => key,
+    }
+    assert bad_url == "url"
+    let non_string_url = try {
+        parse_db_config_text("[db]\ndriver = \"postgres\"\nurl = 42\n")?
+        "ok"
+    } catch {
+        DbConfigError { key, .. } => key,
+    }
+    assert non_string_url == "url"
+    let non_string_path = try {
+        parse_db_config_text("[db]\npath = 42\n")?
+        "ok"
+    } catch {
+        DbConfigError { key, .. } => key,
+    }
+    assert non_string_path == "path"
+    let missing_url = try {
+        parse_db_config_text("[db]\ndriver = \"postgres\"\n")?
+        "ok"
+    } catch {
+        DbConfigError { key, .. } => key,
+    }
+    assert missing_url == "url"
+    let cli_err = try {
+        kardio.cli.parse_db_config("[db]\ndriver = \"mysql\"\n", "dev")?
+        "ok"
+    } catch {
+        kardio.cli.CliError { kind, code, .. } => {
+            assert kind == .Config
+            assert code == kardio.cli.CODE_CONFIG_INVALID
+            "error"
+        },
+    }
+    assert cli_err == "error"
+}
