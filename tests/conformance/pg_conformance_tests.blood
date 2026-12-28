@@ -264,6 +264,55 @@ test "pg live query_user propagates sql.Error as DbError on bad url (WR-01)" {
     }
 }
 
+test "pg live Db layer transaction rollback discards live insert" {
+    provide { std.sys.Host } {
+        assert postgres_users_migrations().len() == 1
+        assert postgres_users_migrations()[0].name == "create_users"
+        assert postgres_session_sql(DbConfig {}).contains("statement_timeout")
+        let url: Option<str> = std.sys.Env.var("KARDIO_PG_URL")
+        match url {
+            .None => {},
+            .Some(pg_url) => {
+                provide { Db.Postgres(DbConfig { url: .Some(pg_url.clone()) }) } {
+                    for old_user in Db.query_user(QueryUser { email: .Some("pg-tx@example.com"), name: .None, order_by: "id" })? {
+                        Db.delete_user(old_user.id)?
+                    }
+                    DbBridge.begin_transaction()?
+                    let rolled: User = Db.insert_user(NewUser { email: "pg-tx@example.com", name: .Some("Pg Tx") })?
+                    assert Db.get_user(rolled.id)? == rolled
+                    DbBridge.rollback_transaction()?
+                    let missing: Result<User, DbError> = try Db.get_user(rolled.id)
+                    assert missing.is_err()
+                }
+            },
+        }
+    }
+}
+
+test "pg live Db layer transaction commit persists live insert" {
+    provide { std.sys.Host } {
+        assert postgres_users_migrations().len() == 1
+        assert postgres_users_migrations()[0].name == "create_users"
+        assert postgres_session_sql(DbConfig {}).contains("statement_timeout")
+        let url: Option<str> = std.sys.Env.var("KARDIO_PG_URL")
+        match url {
+            .None => {},
+            .Some(pg_url) => {
+                provide { Db.Postgres(DbConfig { url: .Some(pg_url.clone()) }) } {
+                    for old_user in Db.query_user(QueryUser { email: .Some("pg-tx-commit@example.com"), name: .None, order_by: "id" })? {
+                        Db.delete_user(old_user.id)?
+                    }
+                    DbBridge.begin_transaction()?
+                    let committed: User = Db.insert_user(NewUser { email: "pg-tx-commit@example.com", name: .Some("Pg Tx Commit") })?
+                    DbBridge.commit_transaction()?
+                    assert Db.get_user(committed.id)? == committed
+                    Db.delete_user(committed.id)?
+                }
+            },
+        }
+    }
+}
+
 test "pg live timeout lane expires slow queries and forgotten transactions (SC9)" {
     provide { std.sys.Host } {
         assert postgres_session_sql(DbConfig { statement_ms: 10, lock_ms: 10, idle_ms: 10 }).contains("SET statement_timeout = '10'")
