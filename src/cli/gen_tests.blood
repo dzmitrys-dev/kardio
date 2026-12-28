@@ -162,7 +162,7 @@ test "gen model dry-run returns schema-shaped write-free plan" {
         assert result.target == "Invoice"
         assert result.dry_run
         assert result.next_commands == ["kardio check --json", "kardio test --changed --json"]
-        assert result.summary.created == 5
+        assert result.summary.created == 6
         assert result.summary.updated == 0
         assert result.summary.skipped == 0
         assert gt_conforms(result)
@@ -193,8 +193,10 @@ test "gen model dry-run returns schema-shaped write-free plan" {
         assert down.diff.contains("DROP TABLE IF EXISTS invoices;")
         let model_test = gt_find(result.files, "tests/invoice_tests.blood")
         assert model_test.path == "tests/invoice_tests.blood"
-        assert model_test.diff.contains("invoice model round trip")
-        assert model_test.diff.contains("assert m.title == \"\"")
+        assert model_test.diff.contains("invoice model round trip through Db.Memory")
+        assert model_test.diff.contains("provide { Db.Memory, std.sys.Clock.Fixed, std.sys.MemFs }")
+        assert model_test.diff.contains("Db.insert_invoice")
+        assert model_test.diff.contains("Db.query_invoice")
         let lowered = gt_find(result.files, "app/generated/models.blood")
         assert lowered.path == "app/generated/models.blood"
         assert lowered.diff.contains("namespace app")
@@ -402,8 +404,24 @@ test "gen model real run writes manifest tracked files and is idempotent" {
         assert gt_find(result.files, "app/models/invoice.blood").action == .Create
         assert gt_find(result.files, "migrations/0002_create_invoices.sql").path == "migrations/0002_create_invoices.sql"
         assert gt_find(result.files, "app/generated/models.blood").action == .Update
+        assert gt_find(result.files, "app/generated/db.blood").path == "app/generated/db.blood"
+        assert gt_find(result.files, "tests/invoice_tests.blood").path == "tests/invoice_tests.blood"
         assert gt_exists(root, "app/models/invoice.blood")?
         assert gt_exists(root, "migrations/0002_create_invoices.sql")?
+        assert gt_exists(root, "app/generated/db.blood")?
+        let db_text = gt_read(root, "app/generated/db.blood")?
+        assert db_text.contains("pub fn Db.insert_invoice(body: app.Invoice)")
+        assert db_text.contains("pub fn Db.get_invoice(id: u64)")
+        assert db_text.contains("pub fn Db.update_invoice(id: u64, record: app.Invoice)")
+        assert db_text.contains("pub fn Db.delete_invoice(id: u64)")
+        assert db_text.contains("pub fn Db.query_invoice(fragment: InvoiceQueryFragment, params: kardio.PageParams)")
+        let test_text = gt_read(root, "tests/invoice_tests.blood")?
+        assert test_text.contains("provide { Db.Memory, std.sys.Clock.Fixed, std.sys.MemFs }")
+        assert test_text.contains("Db.insert_invoice")
+        assert test_text.contains("Db.get_invoice")
+        assert test_text.contains("Db.update_invoice")
+        assert test_text.contains("Db.delete_invoice")
+        assert test_text.contains("Db.query_invoice")
         let manifest = load_manifest(root)?
         for path in ["app/models/invoice.blood", "migrations/0002_create_invoices.sql", "app/generated/models.blood", "app/generated/routes.blood", "app/generated/jobs.blood", "migrations/0001_init.sql"] {
             let stored = manifest_hash(manifest, path)
@@ -429,6 +447,40 @@ test "gen model real run writes manifest tracked files and is idempotent" {
         assert gt_read(root, "app/generated/models.blood")? == lowered_before
         assert gt_read(root, ".kardio/generated.json")? == manifest_before
         // temp dir cleaned by the deferred close above
+    }
+}
+
+test "gen model dry-run lists model migration generated files and test without writing" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-gen")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = gt_new_project(t.path(), .Fullstack)?
+        let cfg = load_config(root)?
+        let dry = run_gen(root, cfg, .Model, "Widget", .Some("label:str"), true, false)?
+        assert dry.dry_run
+        assert gt_find(dry.files, "app/models/widget.blood").action == .Create
+        assert gt_find(dry.files, "migrations/0002_create_widgets.sql").action == .Create
+        assert gt_find(dry.files, "migrations/0002_create_widgets.down.sql").action == .Create
+        assert gt_find(dry.files, "app/generated/models.blood").action == .Update
+        assert gt_find(dry.files, "app/generated/db.blood").action == .Create
+        assert gt_find(dry.files, "tests/widget_tests.blood").action == .Create
+        assert !gt_exists(root, "app/models/widget.blood")?
+        assert !gt_exists(root, "migrations/0002_create_widgets.sql")?
+        assert !gt_exists(root, "tests/widget_tests.blood")?
+        assert !gt_exists(root, "app/generated/db.blood")?
+        let real = run_gen(root, cfg, .Model, "Widget", .Some("label:str"), false, false)?
+        assert !real.dry_run
+        assert gt_exists(root, "app/models/widget.blood")?
+        assert gt_exists(root, "migrations/0002_create_widgets.sql")?
+        assert gt_exists(root, "migrations/0002_create_widgets.down.sql")?
+        assert gt_exists(root, "app/generated/db.blood")?
+        assert gt_exists(root, "tests/widget_tests.blood")?
+        let widget_test = gt_read(root, "tests/widget_tests.blood")?
+        assert widget_test.contains("Db.insert_widget")
+        assert widget_test.contains("Db.get_widget")
+        assert widget_test.contains("Db.update_widget")
+        assert widget_test.contains("Db.delete_widget")
+        assert widget_test.contains("Db.query_widget")
     }
 }
 
@@ -531,7 +583,16 @@ priv fn gt_pos_of(text: str, needle: str) -> u64 {
     try { text.find(needle)? } catch { std.NotFound { .. } => 999999999 }
 }
 
-priv fn gt_run_blood(root: str, args: Vec<str>) -> ToolOutput needs { ToolRunner } fails { CliError } {
+priv fn gt_run_blood(root: str, args: Vec<str>) -> ToolOutput needs { ToolRunner, std.sys.Fs } fails { CliError, std.sys.IoError } {
+    // `app/generated/db.blood` references `kardio.*` types that are not
+    // present in a detached app; when the file exists, list it as
+    // unloaded so `blood check`/`blood test` skip it (as for the other
+    // generated files). When it does not exist, leave package.blood
+    // alone: an unloaded entry matching no files is a hard error.
+    if gt_exists(root, "app/generated/db.blood")? {
+        let pkg = "Package {\n    name: \"seeded\"\n    version: \"0.1.0\"\n    entry: \"app.generated.main\"\n    unloaded: [\"app/routes.blood\", \"app/models\", \"app/jobs\", \"app/actions/create_user.blood\", \"app/startup.blood\", \"app/generated/routes.blood\", \"app/generated/server.blood\", \"app/generated/http_helpers.blood\", \"app/generated/db.blood\", \"tests/smoke_tests.blood\"]\n}\n"
+        gt_write(root, "package.blood", pkg)?
+    }
     run_tool(root, "blood", args)?
 }
 
@@ -713,9 +774,11 @@ test "gen resource fullstack scaffolds everything and passes blood check and tes
         let result = run_gen(root, cfg, .Resource, "Invoice", .Some("title:str,total:u64"), false, false)?
         assert result.generator == "resource"
         assert gt_conforms(result)
-        for path in ["app/models/invoice.blood", "migrations/0002_create_invoices.sql", "app/actions/get_invoice.blood", "app/actions/create_invoice.blood", "tests/invoice_tests.blood", "app/views/invoice.blood", "app/generated/models.blood", "app/generated/routes.blood", "app/generated/jobs.blood"] {
+        for path in ["app/models/invoice.blood", "migrations/0002_create_invoices.sql", "app/actions/get_invoice.blood", "app/actions/create_invoice.blood", "tests/invoice_tests.blood", "app/generated/models.blood", "app/generated/db.blood", "app/generated/routes.blood", "app/generated/jobs.blood"] {
             assert gt_exists(root, path)?
         }
+        // Phase 3: actions only. Views arrive in Phase 5.
+        assert !gt_exists(root, "app/views/invoice.blood")?
         let routes_text = gt_read(root, "app/routes.blood")?
         gt_assert_arrow_only_routes(routes_text)
         assert routes_text.contains("// BEGIN GENERATED: resource Invoice")
@@ -735,20 +798,17 @@ test "gen resource fullstack scaffolds everything and passes blood check and tes
         let create_action = gt_read(root, "app/actions/create_invoice.blood")?
         assert create_action.contains("pub fn create_invoice(body: app.Invoice) -> app.Invoice")
         assert create_action.split("pub fn create_invoice").len() == 2
-        let view = gt_read(root, "app/views/invoice.blood")?
-        assert view.contains("namespace app.views.invoice")
-        assert view.contains("pub const PAGE_TITLE: str = \"Invoice - Kardio\"")
-        assert view.contains("pub const PAGE_DESCRIPTION: str = \"Kardio resource view for Invoice with generated routes, actions, and next commands.\"")
-        assert view.contains("pub const PAGE_LANG: str = \"en\"")
-        assert view.contains("pub fn render() -> str")
+        let db_text = gt_read(root, "app/generated/db.blood")?
+        assert db_text.contains("pub fn Db.insert_invoice(body: app.Invoice)")
         let test_text = gt_read(root, "tests/invoice_tests.blood")?
         assert test_text.contains("std.tape.fresh(42)")
         assert test_text.contains("app.actions.get_invoice(0)")
         let manifest = load_manifest(root)?
-        for path in ["app/models/invoice.blood", "migrations/0002_create_invoices.sql", "app/actions/get_invoice.blood", "app/actions/create_invoice.blood", "tests/invoice_tests.blood", "app/views/invoice.blood", "app/generated/models.blood", "app/generated/routes.blood", "app/generated/jobs.blood"] {
+        for path in ["app/models/invoice.blood", "migrations/0002_create_invoices.sql", "app/actions/get_invoice.blood", "app/actions/create_invoice.blood", "tests/invoice_tests.blood", "app/generated/models.blood", "app/generated/db.blood", "app/generated/routes.blood", "app/generated/jobs.blood"] {
             let current = gt_read(root, path)?
             assert manifest_hash(manifest, path) == .Some(sha256_hex(current))
         }
+        assert manifest_hash(manifest, "app/views/invoice.blood").is_none()
         assert manifest_hash(manifest, "app/routes.blood").is_none()
         let check = gt_run_blood(root, ["check", "--json"])?
         assert check.code == 0
@@ -761,34 +821,36 @@ test "gen resource fullstack scaffolds everything and passes blood check and tes
     }
 }
 
-test "gen resource view is manifest protected against user edits" {
+test "gen resource adds no view artifacts and db.blood is manifest protected" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("kardio-gen")?
         defer std.r#test.TempDir.close_quiet(move t)
         let root = gt_new_project(t.path(), .Fullstack)?
         let cfg = load_config(root)?
         let _ = run_gen(root, cfg, .Resource, "Invoice", .Some("title:str,total:u64"), false, false)?
-        let edited = gt_read(root, "app/views/invoice.blood")?
+        // No view artifact in Phase 3 (views arrive in Phase 5).
+        assert !gt_exists(root, "app/views/invoice.blood")?
+        let edited = gt_read(root, "app/generated/db.blood")?
         edited.push("// hand edit\n")
-        gt_write(root, "app/views/invoice.blood", edited)?
+        gt_write(root, "app/generated/db.blood", edited)?
         let dry = run_gen(root, cfg, .Resource, "Invoice", .Some("title:str,total:u64"), true, false)?
-        assert gt_find(dry.files, "app/views/invoice.blood").action == .Skip
-        assert gt_read(root, "app/views/invoice.blood")? == edited
+        assert gt_find(dry.files, "app/generated/db.blood").action == .Skip
+        assert gt_read(root, "app/generated/db.blood")? == edited
         let err = gt_run_error_full(root, .Fullstack, .Resource, "Invoice", .Some("title:str,total:u64"), false, false)?
         assert err.code == CODE_GEN_USER_EDITED
-        assert err.message == "refusing to overwrite user-edited generated file app/views/invoice.blood"
-        assert gt_read(root, "app/views/invoice.blood")? == edited
+        assert err.message == "refusing to overwrite user-edited generated file app/generated/db.blood"
+        assert gt_read(root, "app/generated/db.blood")? == edited
         let forced = run_gen(root, cfg, .Resource, "Invoice", .Some("title:str,total:u64"), false, true)?
-        assert gt_find(forced.files, "app/views/invoice.blood").action == .Update
-        let restored = gt_read(root, "app/views/invoice.blood")?
+        assert gt_find(forced.files, "app/generated/db.blood").action == .Update
+        let restored = gt_read(root, "app/generated/db.blood")?
         assert !restored.contains("hand edit")
         let manifest = load_manifest(root)?
-        assert manifest_hash(manifest, "app/views/invoice.blood") == .Some(sha256_hex(restored))
+        assert manifest_hash(manifest, "app/generated/db.blood") == .Some(sha256_hex(restored))
         // temp dir cleaned by the deferred close above
     }
 }
 
-test "two fullstack resources coexist with the scaffold view and pass check" {
+test "two fullstack resources coexist without views and pass check" {
     provide { ToolRunner.Live, std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("kardio-gen")?
         defer std.r#test.TempDir.close_quiet(move t)
@@ -796,12 +858,13 @@ test "two fullstack resources coexist with the scaffold view and pass check" {
         let cfg = load_config(root)?
         let _ = run_gen(root, cfg, .Resource, "Invoice", .Some("title:str,total:u64"), false, false)?
         let _ = run_gen(root, cfg, .Resource, "Customer", .Some("name:str"), false, false)?
-        let invoice_view = gt_read(root, "app/views/invoice.blood")?
-        let customer_view = gt_read(root, "app/views/customer.blood")?
-        assert invoice_view.contains("namespace app.views.invoice")
-        assert customer_view.contains("namespace app.views.customer")
+        assert !gt_exists(root, "app/views/invoice.blood")?
+        assert !gt_exists(root, "app/views/customer.blood")?
         let index_view = gt_read(root, "app/views/index.blood")?
         assert index_view.contains("namespace app.views\n")
+        let lowered_db = gt_read(root, "app/generated/db.blood")?
+        assert lowered_db.contains("pub fn Db.insert_customer(body: app.Customer)")
+        assert lowered_db.contains("pub fn Db.insert_invoice(body: app.Invoice)")
         let lowered_models = gt_read(root, "app/generated/models.blood")?
         assert gt_pos_of(lowered_models, "pub struct Customer") < gt_pos_of(lowered_models, "pub struct Invoice")
         let routes_text = gt_read(root, "app/routes.blood")?
@@ -840,34 +903,24 @@ test "gen resource in api mode stays json only with no view artifacts" {
     }
 }
 
-test "gen resource metadata bounds hold for shortest and longest names" {
+test "gen resource name bounds hold for shortest and longest names" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("kardio-gen")?
         defer std.r#test.TempDir.close_quiet(move t)
         let root = gt_make_project(t.path(), "fullstack")?
         let cfg = gt_config(root, .Fullstack)
         let short = run_gen(root, cfg, .Resource, "A", .Some("title:str"), true, false)?
-        let short_view = gt_find(short.files, "app/views/a.blood")
-        assert short_view.diff.contains("pub const PAGE_TITLE: str = \"A - Kardio\"")
-        assert short_view.diff.contains("pub const PAGE_DESCRIPTION: str = \"Kardio resource view for A with generated routes, actions, and next commands.\"")
+        assert gt_find(short.files, "app/models/a.blood").action == .Create
+        assert gt_find(short.files, "app/views/a.blood").path == ""
         let long_name = "A"
         long_name.push(gt_repeat("a", 49))
         let long = run_gen(root, cfg, .Resource, long_name, .Some("title:str"), true, false)?
-        let long_path = "app/views/"
+        let long_path = "app/models/"
         long_path.push(gt_repeat("a", 50))
         long_path.push(".blood")
-        let long_view = gt_find(long.files, long_path)
-        assert long_view.path.len() > 0
-        let expected_title = long_name.clone()
-        expected_title.push(" - Kardio")
-        assert expected_title.len() == 59
-        assert long_view.diff.contains(expected_title)
-        let expected_desc = "Kardio resource view for "
-        expected_desc.push(long_name)
-        expected_desc.push(" with generated routes, actions, and next commands.")
-        assert expected_desc.len() >= 70
-        assert expected_desc.len() <= 155
-        assert long_view.diff.contains(expected_desc)
+        let long_model = gt_find(long.files, long_path)
+        assert long_model.path.len() > 0
+        assert long_model.diff.contains("struct ")
         let too_long = "A"
         too_long.push(gt_repeat("a", 50))
         assert gt_run_error(root, .Fullstack, .Resource, too_long, .Some("title:str"), true, false)? == CODE_USAGE_INVALID_VALUE

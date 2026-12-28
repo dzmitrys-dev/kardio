@@ -767,6 +767,7 @@ priv fn gen_default_value(field: ModelField) -> str {
         "str" => "\"\"",
         "f64" => "0.0",
         "bool" => "false",
+        "Email" => "Email(\"ada@example.com\")",
         _ => "0",
     }
 }
@@ -1007,26 +1008,58 @@ pub fn close_for_error(err: kardio.ChannelError) -> kardio.ChannelClose {
     template.replace("__SNAKE__", snake)
 }
 
+/// Typed query-fragment literal for a generated model test: every
+/// non-key field is `.None` (no filter) and `order_by` is the stable
+/// `id` key, matching the fragment `lower_db_ops` emits.
+priv fn gen_fragment_literal(name: str, fields: Vec<ModelField>) -> str {
+    let frag = if name == "User" { "QueryUser" } else {
+        let out = name.clone()
+        out.push("QueryFragment")
+        out
+    }
+    let out = "app.generated."
+    out.push(frag)
+    out.push(" { ")
+    let first = true
+    for f in fields {
+        if f.primary_key {
+            continue
+        }
+        if !first {
+            out.push(", ")
+        }
+        first = false
+        out.push(f.name)
+        out.push(": .None")
+    }
+    if !first {
+        out.push(", ")
+    }
+    out.push("order_by: \"id\" }")
+    out
+}
+
+/// Generated model test: exercises the generated insert/get/update/
+/// delete/query operations through the deterministic `Db.Memory`
+/// prelude (D-08, DB-02), not a struct-literal default check.
 priv fn gen_model_test_content(name: str, snake: str, fields: Vec<ModelField>) -> str {
     let out = "namespace app.tests\n\ntest \""
     out.push(snake)
-    out.push(" model round trip\" {\n    provide { TestEnv } {\n        let m = ")
+    out.push(" model round trip through Db.Memory\" {\n    provide { Db.Memory, std.sys.Clock.Fixed, std.sys.MemFs } {\n        let m = ")
     out.push(gen_struct_literal(name, fields))
-    out.push("\n")
-    for f in fields {
-        if f.nullable {
-            out.push("        assert m.")
-            out.push(f.name)
-            out.push(".is_none()\n")
-        } else {
-            out.push("        assert m.")
-            out.push(f.name)
-            out.push(" == ")
-            out.push(gen_default_value(f))
-            out.push("\n")
-        }
-    }
-    out.push("    }\n}\n")
+    out.push("\n        let inserted = Db.insert_")
+    out.push(snake)
+    out.push("(m)?\n        let fetched = Db.get_")
+    out.push(snake)
+    out.push("(inserted.id)?\n        assert fetched == inserted\n        let updated = Db.update_")
+    out.push(snake)
+    out.push("(inserted.id, fetched)?\n        assert updated == fetched\n        let page = Db.query_")
+    out.push(snake)
+    out.push("(")
+    out.push(gen_fragment_literal(name, fields))
+    out.push(", kardio.PageParams { limit: 1, sort_key: \"id\" })?\n        assert page.items.len() == 1\n        Db.delete_")
+    out.push(snake)
+    out.push("(inserted.id)?\n    }\n}\n")
     out
 }
 
@@ -1054,23 +1087,8 @@ priv fn gen_resource_test_content(name: str, snake: str, fields: Vec<ModelField>
     out
 }
 
-priv fn gen_resource_view_content(name: str, snake: str) -> str {
-    let title = name.clone()
-    title.push(" - Kardio")
-    let desc = "Kardio resource view for "
-    desc.push(name)
-    desc.push(" with generated routes, actions, and next commands.")
-    let out = "namespace app.views."
-    out.push(snake)
-    out.push("\n\npub const PAGE_TITLE: str = \"")
-    out.push(title)
-    out.push("\"\npub const PAGE_DESCRIPTION: str = \"")
-    out.push(desc)
-    out.push("\"\npub const PAGE_LANG: str = \"en\"\n\npub fn render() -> str {\n    let out = \"<!doctype html>\\n\"\n    out.push(\"<html lang=\\\"\")\n    out.push(PAGE_LANG)\n    out.push(\"\\\">\\n<head>\\n<meta charset=\\\"utf-8\\\">\\n<meta name=\\\"viewport\\\" content=\\\"width=device-width, initial-scale=1\\\">\\n<title>\")\n    out.push(PAGE_TITLE)\n    out.push(\"</title>\\n<meta name=\\\"description\\\" content=\\\"\")\n    out.push(PAGE_DESCRIPTION)\n    out.push(\"\\\">\\n</head>\\n<body>\\n<main>\\n<h1>\")\n    out.push(\"")
-    out.push(name)
-    out.push("\")\n    out.push(\"</h1>\\n<p>Kardio resource view with generated routes, actions, and next commands.</p>\\n</main>\\n</body>\\n</html>\\n\")\n    out\n}\n")
-    out
-}
+// Resource views are a Phase 5 artifact: `gen resource` in Phase 3
+// scaffolds actions only, so no view generator is kept here.
 
 priv fn gen_collect_jobs(root: str, exclude_name: str, extras: Vec<JobDecl>) -> Vec<JobDecl> needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
     let files = gen_list_blood_files(root, "app/jobs")?
@@ -1185,6 +1203,7 @@ priv fn gen_plan_model(root: str, config: ProjectConfig, name: str, spec: str) -
     let all_models = gen_collect_models(root, new_model)?
     let lowered = lower_models(all_models)
     planned.push(gen_entry("app/generated/models.blood", lowered, true)?)
+    planned.push(gen_entry("app/generated/db.blood", lower_db_ops(all_models), true)?)
     planned
 }
 
@@ -1308,14 +1327,11 @@ priv fn gen_plan_resource(root: str, config: ProjectConfig, name: str, spec: str
     test_path.push(snake)
     test_path.push("_tests.blood")
     planned.push(gen_entry(test_path, gen_resource_test_content(name, snake, parsed_fields), true)?)
-    if config.mode == .Fullstack {
-        let view_path = "app/views/"
-        view_path.push(snake)
-        view_path.push(".blood")
-        planned.push(gen_entry(view_path, gen_resource_view_content(name, snake), true)?)
-    }
+    // Actions only in Phase 3: views (and SEO) arrive in Phase 5, so no
+    // app/views/<snake>.blood artifact is scaffolded here.
     let all_models = gen_collect_models(root, new_model)?
     planned.push(gen_entry("app/generated/models.blood", lower_models(all_models), true)?)
+    planned.push(gen_entry("app/generated/db.blood", lower_db_ops(all_models), true)?)
     let get_fn = "get_"
     get_fn.push(snake)
     let create_fn = "create_"
