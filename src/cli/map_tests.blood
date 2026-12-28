@@ -140,6 +140,35 @@ priv struct MtMapSummary {
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
+priv struct MtAdminField {
+    pub name: str,
+    pub type: str,
+    pub refinement: Option<str>,
+    pub nullable: bool,
+    pub primary_key: bool,
+    pub foreign_key: Option<MtForeignKey>,
+    pub indexes: Vec<str>,
+    pub enum_values: Option<Vec<str>>,
+    pub default: Option<str>,
+    pub read_only: bool,
+    pub masked: bool,
+    pub label: str,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct MtAdminResource {
+    pub name: str,
+    pub table: str,
+    pub file: str,
+    pub label: str,
+    pub fields: Vec<MtAdminField>,
+    pub primary_keys: Vec<str>,
+    pub relations: Vec<MtRelation>,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
 priv struct MtMapResult {
     pub schema_version: str,
     pub command: str,
@@ -151,6 +180,8 @@ priv struct MtMapResult {
     pub migrations: Vec<MtMapMigration>,
     pub graph: MtMapGraph,
     pub summary: MtMapSummary,
+    @std.Json(omit_empty)
+    pub admin_resources: Vec<MtAdminResource>,
 }
 
 priv fn mt_dummy_result() -> MtMapResult {
@@ -165,6 +196,7 @@ priv fn mt_dummy_result() -> MtMapResult {
         migrations: [],
         graph: MtMapGraph { nodes: [], edges: [] },
         summary: MtMapSummary { routes: 0, channels: 0, models: 0, jobs: 0, migrations: 0 },
+        admin_resources: [],
     }
 }
 
@@ -175,7 +207,7 @@ priv fn mt_conforms(result: MapResult) -> bool {
     } catch {
         std.json.Bad { .. } => (mt_dummy_result(), false),
     }
-    decoded.1 && decoded.0.routes.len() == result.routes.len() && decoded.0.channels.len() == result.channels.len() && decoded.0.models.len() == result.models.len() && decoded.0.jobs.len() == result.jobs.len() && decoded.0.migrations.len() == result.migrations.len()
+    decoded.1 && decoded.0.routes.len() == result.routes.len() && decoded.0.channels.len() == result.channels.len() && decoded.0.models.len() == result.models.len() && decoded.0.jobs.len() == result.jobs.len() && decoded.0.migrations.len() == result.migrations.len() && decoded.0.admin_resources.len() == result.admin_resources.len()
 }
 
 priv fn mt_write(root: str, rel: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -722,6 +754,59 @@ test "map exposes MOD-04 metadata from the single model declaration" {
         mt_write(root, "app/models/invoice.blood", "@derive(std.Json, kardio.Table(name: \"invoices\"))\nstruct Invoice {\n    pub order_id: u64 primary_key,\n    pub position: u64 primary_key,\n    pub title: str,\n}\n")?
         let composite = build_map_result(analyze_project(root, cfg)?).models[2].clone()
         assert composite.primary_keys == ["order_id", "position"]
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "fullstack map includes admin_resources derived from ModelDecl" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-map")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = mt_make_fixture(t.path())?
+        mt_write(root, "app/models/invoice.blood", "@derive(std.Json, kardio.Table(name: \"invoices\"))\nstruct Invoice {\n    pub id: u64,\n    pub customer_id: u64 foreign_key=Customer(id) on_delete=cascade,\n    pub email: Email refined=email unique,\n    pub status: Status enum=Draft|Open|Closed default=Draft,\n    pub title: str,\n    belongs_to Customer via customer_id on_delete=cascade,\n}\n")?
+        let cfg = load_config(root)?
+        assert cfg.mode == .Fullstack
+        let result = build_map_result(analyze_project(root, cfg)?)
+        assert mt_conforms(result)
+        assert result.admin_resources.len() == 3
+        let invoice = result.admin_resources[2].clone()
+        assert invoice.name == "Invoice"
+        assert invoice.table == "invoices"
+        assert invoice.file == "app/models/invoice.blood"
+        assert invoice.label == "Invoice"
+        assert invoice.primary_keys == ["id"]
+        assert invoice.fields.len() == 5
+        assert invoice.fields[0].name == "id"
+        assert invoice.fields[0].read_only
+        assert invoice.fields[1].foreign_key == .Some(ForeignKey { model: "Customer", field: "id", on_delete: "cascade" })
+        assert invoice.fields[2].refinement == .Some("email")
+        assert invoice.fields[2].indexes == ["unique_email"]
+        assert invoice.fields[3].enum_values == .Some(["Draft", "Open", "Closed"])
+        assert invoice.fields[3].default == .Some("Draft")
+        assert invoice.relations.len() == 1
+        assert invoice.relations[0].target == "Customer"
+        let encoded = std.json.encode(result)
+        assert encoded.contains("\"admin_resources\"")
+        assert encoded.contains("\"table\":\"invoices\"")
+        assert encoded.contains("\"name\":\"Invoice\"")
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "api map omits admin_resources" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-map")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = std.path.join(t.path(), "apiapp")
+        let _ = run_new(root, "apiapp", .Api, "sqlite", false)?
+        let cfg = load_config(root)?
+        assert cfg.mode == .Api
+        let result = build_map_result(analyze_project(root, cfg)?)
+        assert result.app.mode == "api"
+        assert result.admin_resources.is_empty()
+        assert mt_conforms(result)
+        let encoded = std.json.encode(result)
+        assert !encoded.contains("admin_resources")
         // temp dir cleaned by the deferred close above
     }
 }
