@@ -1,12 +1,65 @@
 namespace kardio
 
 // Shared conformance suite (MOD-07 / D-13 / D-15 / D-16): the same
-// typed operations run against Db.Memory and Db.Sqlite, and any
-// divergence inside the documented subset (see SUBSET.md) fails
-// the suite. Transaction/outbox is asserted only on the Db.Sqlite
-// lane (and the opt-in PostgreSQL lane), because Db.Memory has no
-// transaction/outbox in the documented subset. Hermetic:
-// no Docker, ports, network or wall-clock.
+// typed operations run against Db.Memory, Db.Sqlite (hermetic and
+// file-backed via sql.sqlite.Open in a temporary directory) and
+// Db.Postgres (deterministic bridge), and any divergence inside
+// the documented subset (see SUBSET.md) fails the suite. The
+// duplicate-unique and missing-record error shapes are asserted
+// identically on every lane. Transaction/outbox and lock-update
+// are asserted only where DbBridge exists (Db.Sqlite and the
+// Db.Postgres bridge): Db.Memory has no transaction/outbox in the
+// documented subset, and the file-backed Db.Sqlite lane's
+// lock_update uses the bridge state, not the live file, so it is
+// not asserted there. Hermetic except the file-backed lane's
+// temporary directory: no Docker, ports, network or wall-clock.
+
+priv fn conformance_rename_user(_user: User) -> NewUser {
+    NewUser { email: "ada2@example.com", name: .Some("Ada Lovelace") }
+}
+
+priv fn conformance_invalid_user(_user: User) -> NewUser {
+    NewUser { email: "bad", name: .Some("") }
+}
+
+priv fn conformance_duplicate_code(email: str) -> str needs { Db } {
+    try {
+        Db.insert_user(NewUser { email: email.clone(), name: .Some("Dup") })?
+        "ok"
+    } catch {
+        ValidationErrors { errors } => {
+            if errors.is_empty() { "empty" } else { errors[0].code.clone() }
+        },
+        DbError { .. } => "db",
+    }
+}
+
+priv fn conformance_missing_get_kind(id: u64) -> str needs { Db } {
+    let result: Result<User, DbError> = try Db.get_user(id)
+    match result {
+        .Ok(_) => "ok",
+        .Err(e) => e.kind,
+    }
+}
+
+priv fn conformance_missing_update_kind(id: u64) -> str needs { Db } {
+    try {
+        Db.update_user(id, NewUser { email: "x@example.com", name: .Some("X") })?
+        "ok"
+    } catch {
+        DbError { kind } => kind,
+        ValidationErrors { .. } => "errors",
+    }
+}
+
+priv fn conformance_missing_delete_kind(id: u64) -> str needs { Db } {
+    try {
+        Db.delete_user(id)?
+        "ok"
+    } catch {
+        DbError { kind } => kind,
+    }
+}
 
 test "conformance memory and sqlite CRUD query and error shapes agree" {
     provide { Db.Memory } {
@@ -230,4 +283,195 @@ test "conformance sqlite MemoryWith applies generated migrations in order" {
     let empty: SqliteMemory = sqlite_memory_with_migrations([])
     assert empty.tables.is_empty()
     assert empty.applied.is_empty()
+}
+
+test "conformance all backends numeric id page duplicate and missing agree" {
+    provide { Db.Memory } {
+        for i in 1..=20 {
+            let email: str = "user-"
+            std.text.push_u64(mut email, i)
+            email.push("@example.com")
+            Db.insert_user(NewUser { email: email.clone(), name: .Some("User") })?
+        }
+        let page: Page<User> = DbPaged.query_user_page(QueryUser { email: .None, name: .None, order_by: "id" }, PageParams { limit: 20, offset: 0, cursor: .None, sort_key: "id", max_limit: 100, filter: "" })?
+        assert page.items.len() == 20
+        assert page.items[1].id == 2
+        assert page.items[9].id == 10
+        assert page.items[19].id == 20
+        for i in 0..page.items.len() {
+            assert page.items[i].id == i + 1
+        }
+        assert !page.has_more
+        assert page.next_cursor.is_none()
+        assert conformance_duplicate_code("user-1@example.com") == "kardio::db::unique_violation"
+        assert Db.user_count() == 20
+        assert conformance_missing_get_kind(99) == "not_found"
+        assert conformance_missing_update_kind(99) == "not_found"
+        assert conformance_missing_delete_kind(99) == "not_found"
+        Db.delete_user(1)?
+        assert Db.user_count() == 19
+        assert conformance_missing_get_kind(1) == "not_found"
+    }
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, Db.Sqlite(DbConfig {}) } {
+        for i in 1..=20 {
+            let email: str = "user-"
+            std.text.push_u64(mut email, i)
+            email.push("@example.com")
+            Db.insert_user(NewUser { email: email.clone(), name: .Some("User") })?
+        }
+        let page: Page<User> = DbPaged.query_user_page(QueryUser { email: .None, name: .None, order_by: "id" }, PageParams { limit: 20, offset: 0, cursor: .None, sort_key: "id", max_limit: 100, filter: "" })?
+        assert page.items.len() == 20
+        assert page.items[1].id == 2
+        assert page.items[9].id == 10
+        assert page.items[19].id == 20
+        for i in 0..page.items.len() {
+            assert page.items[i].id == i + 1
+        }
+        assert !page.has_more
+        assert page.next_cursor.is_none()
+        assert conformance_duplicate_code("user-1@example.com") == "kardio::db::unique_violation"
+        assert Db.user_count() == 20
+        assert conformance_missing_get_kind(99) == "not_found"
+        assert conformance_missing_update_kind(99) == "not_found"
+        assert conformance_missing_delete_kind(99) == "not_found"
+        Db.delete_user(1)?
+        assert Db.user_count() == 19
+        assert conformance_missing_get_kind(1) == "not_found"
+    }
+    provide { std.sys.Host, Db.Postgres(DbConfig {}) } {
+        for i in 1..=20 {
+            let email: str = "user-"
+            std.text.push_u64(mut email, i)
+            email.push("@example.com")
+            Db.insert_user(NewUser { email: email.clone(), name: .Some("User") })?
+        }
+        let page: Page<User> = DbPaged.query_user_page(QueryUser { email: .None, name: .None, order_by: "id" }, PageParams { limit: 20, offset: 0, cursor: .None, sort_key: "id", max_limit: 100, filter: "" })?
+        assert page.items.len() == 20
+        assert page.items[1].id == 2
+        assert page.items[9].id == 10
+        assert page.items[19].id == 20
+        for i in 0..page.items.len() {
+            assert page.items[i].id == i + 1
+        }
+        assert !page.has_more
+        assert page.next_cursor.is_none()
+        assert conformance_duplicate_code("user-1@example.com") == "kardio::db::unique_violation"
+        assert Db.user_count() == 20
+        assert conformance_missing_get_kind(99) == "not_found"
+        assert conformance_missing_update_kind(99) == "not_found"
+        assert conformance_missing_delete_kind(99) == "not_found"
+        Db.delete_user(1)?
+        assert Db.user_count() == 19
+        assert conformance_missing_get_kind(1) == "not_found"
+    }
+    provide { std.sys.Host } {
+        let t: std.r#test.TempDir = std.r#test.TempDir.with_prefix("kardio-conformance-file")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let db_path: str = std.r#test.TempDir.join(t, "conformance.db")?
+        provide { std.sys.Clock.Fixed, std.sys.SystemFs, Db.Sqlite(DbConfig { path: .Some(db_path.clone()) }) } {
+            for i in 1..=20 {
+                let email: str = "user-"
+                std.text.push_u64(mut email, i)
+                email.push("@example.com")
+                Db.insert_user(NewUser { email: email.clone(), name: .Some("User") })?
+            }
+            let page: Page<User> = DbPaged.query_user_page(QueryUser { email: .None, name: .None, order_by: "id" }, PageParams { limit: 20, offset: 0, cursor: .None, sort_key: "id", max_limit: 100, filter: "" })?
+            assert page.items.len() == 20
+            assert page.items[1].id == 2
+            assert page.items[9].id == 10
+            assert page.items[19].id == 20
+            for i in 0..page.items.len() {
+                assert page.items[i].id == i + 1
+            }
+            assert !page.has_more
+            assert page.next_cursor.is_none()
+            assert conformance_duplicate_code("user-1@example.com") == "kardio::db::unique_violation"
+            assert Db.user_count() == 20
+            assert conformance_missing_get_kind(99) == "not_found"
+            assert conformance_missing_update_kind(99) == "not_found"
+            assert conformance_missing_delete_kind(99) == "not_found"
+            Db.delete_user(1)?
+            assert Db.user_count() == 19
+            assert conformance_missing_get_kind(1) == "not_found"
+        }
+        assert std.sys.Fs.exists(db_path)?
+    }
+}
+
+test "conformance lock_update after failed validation succeeds on sqlite and postgres bridge" {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, Db.Sqlite(DbConfig {}) } {
+        let user = Db.insert_user(NewUser { email: "ada@example.com", name: .Some("Ada") })?
+        let bad = try {
+            DbBridge.lock_update_user(user.id, conformance_invalid_user)?
+            "ok"
+        } catch {
+            ValidationErrors { .. } => "errors",
+            DbError { .. } => "db",
+        }
+        assert bad == "errors"
+        assert Db.get_user(user.id)?.email == "ada@example.com"
+        let updated = DbBridge.lock_update_user(user.id, conformance_rename_user)?
+        assert updated.email == "ada2@example.com"
+        assert Db.get_user(user.id)? == updated
+        let missing = try {
+            DbBridge.lock_update_user(99, conformance_rename_user)?
+            "ok"
+        } catch {
+            DbError { kind } => kind,
+            ValidationErrors { .. } => "errors",
+        }
+        assert missing == "not_found"
+    }
+    provide { std.sys.Host, Db.Postgres(DbConfig {}) } {
+        let user = Db.insert_user(NewUser { email: "ada@example.com", name: .Some("Ada") })?
+        let bad = try {
+            DbBridge.lock_update_user(user.id, conformance_invalid_user)?
+            "ok"
+        } catch {
+            ValidationErrors { .. } => "errors",
+            DbError { .. } => "db",
+        }
+        assert bad == "errors"
+        assert Db.get_user(user.id)?.email == "ada@example.com"
+        let updated = DbBridge.lock_update_user(user.id, conformance_rename_user)?
+        assert updated.email == "ada2@example.com"
+        assert Db.get_user(user.id)? == updated
+        let missing = try {
+            DbBridge.lock_update_user(99, conformance_rename_user)?
+            "ok"
+        } catch {
+            DbError { kind } => kind,
+            ValidationErrors { .. } => "errors",
+        }
+        assert missing == "not_found"
+    }
+}
+
+test "conformance outbox dedupe after delivery on sqlite and postgres bridge" {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, Db.Sqlite(DbConfig {}) } {
+        DbBridge.begin_transaction()?
+        DbBridge.enqueue_outbox(OutboxRecord { id: 0, dedupe_key: "welcome-1", payload: "welcome", state: .Pending })?
+        DbBridge.enqueue_outbox(OutboxRecord { id: 0, dedupe_key: "welcome-1", payload: "welcome again", state: .Pending })?
+        let delivered = DbBridge.commit_transaction()?
+        assert delivered.len() == 1
+        assert DbBridge.delivered_outbox().len() == 1
+        assert DbBridge.pending_outbox().is_empty()
+        DbBridge.enqueue_outbox(OutboxRecord { id: 0, dedupe_key: "welcome-1", payload: "welcome third", state: .Pending })?
+        assert DbBridge.delivered_outbox().len() == 1
+        DbBridge.enqueue_outbox(OutboxRecord { id: 0, dedupe_key: "other-1", payload: "other", state: .Pending })?
+        assert DbBridge.delivered_outbox().len() == 2
+    }
+    provide { std.sys.Host, Db.Postgres(DbConfig {}) } {
+        DbBridge.begin_transaction()?
+        DbBridge.enqueue_outbox(OutboxRecord { id: 0, dedupe_key: "welcome-1", payload: "welcome", state: .Pending })?
+        DbBridge.enqueue_outbox(OutboxRecord { id: 0, dedupe_key: "welcome-1", payload: "welcome again", state: .Pending })?
+        let delivered = DbBridge.commit_transaction()?
+        assert delivered.len() == 1
+        assert DbBridge.delivered_outbox().len() == 1
+        assert DbBridge.pending_outbox().is_empty()
+        DbBridge.enqueue_outbox(OutboxRecord { id: 0, dedupe_key: "welcome-1", payload: "welcome third", state: .Pending })?
+        assert DbBridge.delivered_outbox().len() == 1
+        DbBridge.enqueue_outbox(OutboxRecord { id: 0, dedupe_key: "other-1", payload: "other", state: .Pending })?
+        assert DbBridge.delivered_outbox().len() == 2
+    }
 }

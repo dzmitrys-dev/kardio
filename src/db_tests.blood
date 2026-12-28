@@ -499,6 +499,41 @@ test "db config prod rejects busy_timeout_ms 0 and dev accepts it" {
     assert parsed.statement_ms == 30_000
 }
 
+// Conformance documented-subset boundary (D-13 / D-15 / D-16,
+// tests/conformance/SUBSET.md): the shared conformance suite
+// guarantees only CRUD (insert/get/update/delete/query),
+// constraints and validation, pagination, and — where DbBridge
+// exists — transaction/outbox and lock-update. Outside the
+// documented subset, and therefore not a conformance failure
+// when a backend diverges: joins, aggregates, full SQL
+// semantics, and full transaction semantics beyond nested
+// savepoints. Db.Memory additionally guarantees no
+// transaction/outbox at all. The test below records the
+// boundary by exercising only the documented subset on
+// Db.Memory (no DbBridge in its provide block) and asserts
+// the same error shapes as the SQL lanes.
+test "db conformance documented subset boundary excludes joins aggregates and full transactions" {
+    provide { Db.Memory } {
+        let user = Db.insert_user(NewUser { email: "ada@example.com", name: .Some("Ada") })?
+        assert Db.get_user(user.id)? == user
+        let bad = try {
+            Db.insert_user(NewUser { email: "ada@example.com", name: .Some("Other") })?
+            "ok"
+        } catch {
+            ValidationErrors { errors } => {
+                assert errors[0].field == "email"
+                assert errors[0].code == "kardio::db::unique_violation"
+                "errors"
+            },
+            DbError { .. } => "db",
+        }
+        assert bad == "errors"
+        assert Db.user_count() == 1
+        Db.delete_user(user.id)?
+        assert Db.user_count() == 0
+    }
+}
+
 test "db bridge outbox delivered dedupe key is not delivered a second time" {
     provide { std.sys.Clock.Fixed, std.sys.SystemFs, Db.Sqlite(DbConfig {}) } {
         DbBridge.begin_transaction()?

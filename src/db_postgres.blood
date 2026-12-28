@@ -343,7 +343,7 @@ priv fn new_pg_bridge_state(config: DbConfig) -> std.sync.Mutex<BridgeState> {
 
 /// Db.Postgres: typed per-model CRUD + bridge transactions,
 /// outbox and lock-update over the shared bridge helpers.
-pub layer Db.Postgres(config: DbConfig): Db, DbBridge, DbModel needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+pub layer Db.Postgres(config: DbConfig): Db, DbBridge, DbPaged, DbModel needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     let state: std.sync.Mutex<BridgeState> = new_pg_bridge_state(config)
 
     fn insert_user(body: NewUser) -> User fails { ValidationErrors, DbError } {
@@ -486,6 +486,37 @@ pub layer Db.Postgres(config: DbConfig): Db, DbBridge, DbModel needs { std.sys.N
                 }
             },
             .None => state.with { mut s => bridge_query_user(s, q.clone()) },
+        }
+    }
+
+    fn query_user_page(q: QueryUser, params: PageParams) -> Page<User> fails { ValidationErrors, DbError } {
+        let cfg: DbConfig = state.with { mut s => s.config.clone() }
+        let filtered: Vec<User> = match cfg.url {
+            .Some(url) => {
+                let live: Result<Vec<UserRow>, sql.Error> = try {
+                    let pool: sql.pg.Pool = postgres_open_pool(url)?
+                    defer sql.pg.Pool.close(move pool)
+                    provide { sql.pg.Pooled(pool) } { postgres_live_query_users(cfg, q)? }
+                }
+                match live {
+                    .Ok(rows) => {
+                        let out: Vec<User> = []
+                        for row in rows {
+                            out.push(user_row_to_user(row))
+                        }
+                        out
+                    },
+                    .Err(err) => fail DbError { message: "postgres live query failed", kind: postgres_live_error_kind(err) },
+                }
+            },
+            .None => state.with { mut s => bridge_query_user(s, q.clone()) },
+        }
+        // Same (sort_key, id) deterministic ordering as Db.Memory
+        // and Db.Sqlite before paginating, in both lanes.
+        let result: Result<Page<User>, ValidationError> = try paginate_users(pagination_signing_key(), filtered, params)
+        match result {
+            .Ok(page) => page,
+            .Err(err) => fail ValidationErrors { errors: [err] },
         }
     }
 
