@@ -43,7 +43,7 @@ priv fn dbt_write_user_migration(root: str) needs { std.sys.Fs } fails { CliErro
     dbt_write(root, "migrations/0001_create_users.down.sql", gen_down_migration_content_for(decl, "sqlite"))?
 }
 
-priv fn dbt_migrate_error_code(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn dbt_migrate_error_code(root: str) -> str needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
     let state = db_load_ledger(root)?
     try {
         let _ = db_migrate(root, "sqlite", mut state)?
@@ -463,4 +463,69 @@ test "db_parse_create_table returns all columns for nested-paren CHECK, VARCHAR,
     }
     // Unbalanced opening parenthesis: no depth-zero close.
     assert db_parse_create_table("CREATE TABLE t (id INTEGER;") == .None
+}
+
+test "db status ok is false exactly when drift is non-empty" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-dbcmd")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = dbt_make_project(t.path())?
+        dbt_write_user_migration(root)?
+        let state = new_db_ledger_state()
+        let _ = db_migrate(root, "sqlite", mut state)?
+        let loaded = db_load_ledger(root)?
+        let clean = db_status(root, db_load_models(root)?, "sqlite", loaded)?
+        assert clean.ok
+        assert clean.drift.is_empty()
+        assert db_status_exit_code(clean) == 0
+        let drifted = loaded.clone()
+        drifted.live_tables[0].columns.push("legacy_flag")
+        let status = db_status(root, db_load_models(root)?, "sqlite", drifted)?
+        assert !status.drift.is_empty()
+        assert !status.ok
+        assert db_status_exit_code(status) == 1
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "db load ledger fails on corrupt JSON and non-UTF-8, absent is empty" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-dbcmd")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = dbt_make_project(t.path())?
+        // Absent ledger => empty state.
+        let absent = db_load_ledger(root)?
+        assert absent.applied.is_empty()
+        assert absent.live_tables.is_empty()
+        // Corrupt JSON ledger => typed CliError, not an empty state.
+        dbt_write(root, ".kardio/db_ledger.json", "{not json\n")?
+        let corrupt = try { db_load_ledger(root)?; "ok" } catch { CliError { code, .. } => code.clone(), _ => ? }
+        assert corrupt == CODE_DB_CORRUPT_LEDGER
+        // temp dir cleaned by the deferred close above
+    }
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-dbcmd")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = dbt_make_project(t.path())?
+        dbt_write_user_migration(root)?
+        // Non-UTF-8 migration file => typed CliError, not empty up_content.
+        std.sys.Fs.make_dir_all(std.path.join(root, "migrations"))?
+        let bad: Vec<u8> = [0xffu8, 0xfeu8, 0xfd]
+        std.sys.Fs.write_atomic(std.path.join(root, "migrations/0001_create_users.sql"), bad)?
+        let bad_file = try { db_load_migration_files(root)?; "ok" } catch { CliError { code, .. } => code.clone(), _ => ? }
+        assert bad_file == CODE_DB_CORRUPT_FILE
+        // temp dir cleaned by the deferred close above
+    }
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-dbcmd")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = dbt_make_project(t.path())?
+        // Non-UTF-8 ledger file => typed CliError.
+        std.sys.Fs.make_dir_all(std.path.join(root, ".kardio"))?
+        let bad: Vec<u8> = [0xffu8, 0xfeu8]
+        std.sys.Fs.write_atomic(std.path.join(root, ".kardio/db_ledger.json"), bad)?
+        let bad_ledger = try { db_load_ledger(root)?; "ok" } catch { CliError { code, .. } => code.clone(), _ => ? }
+        assert bad_ledger == CODE_DB_CORRUPT_FILE
+        // temp dir cleaned by the deferred close above
+    }
 }

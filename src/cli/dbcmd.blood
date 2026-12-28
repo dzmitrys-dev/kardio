@@ -23,6 +23,8 @@ pub const CODE_DB_PENDING: str = "kardio::db::pending"
 pub const CODE_DB_DESTRUCTIVE: str = "kardio::db::destructive"
 pub const CODE_DB_DRIFT: str = "kardio::db::drift"
 pub const CODE_DB_DYNAMIC_SQL: str = "kardio::db::dynamic_sql"
+pub const CODE_DB_CORRUPT_FILE: str = "kardio::db::corrupt_file"
+pub const CODE_DB_CORRUPT_LEDGER: str = "kardio::db::corrupt_ledger"
 
 /// A live-schema table: its name and column names, in declaration order.
 @derive(Show, Eq, std.Json)
@@ -392,15 +394,43 @@ priv fn db_list_files(root: str, rel_dir: str, suffix: str) -> Vec<str> needs { 
     sorted_strings(names)
 }
 
-priv fn db_read_text(abs: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
-    if !std.sys.Fs.exists(abs)? {
-        return .None
-    }
-    try {
-        .Some(std.sys.Fs.read_text(abs)?)
+/// Read a text file distinguishing absence from a read failure:
+/// a missing file returns `.Ok(.None)` (empty state), while a
+/// non-UTF-8 / unreadable file returns `.Err(CliError)` with
+/// `kardio::db::corrupt_file` naming the path. Only absence means
+/// empty state.
+priv fn db_read_text_result(abs: str) -> Result<Option<str>, CliError> needs { std.sys.Fs } {
+    let result: Result<Option<str>, CliError> = try {
+        if !std.sys.Fs.exists(abs)? {
+            Result.Ok(Option.None)
+        } else {
+            Result.Ok(Option.Some(std.sys.Fs.read_text(abs)?))
+        }
     } catch {
-        std.Malformed { .. } => .None,
-        _ => ?,
+        std.Malformed { .. } => {
+            let m = "file is not valid UTF-8: "
+            m.push(abs)
+            Result.Err(db_error(.Findings, CODE_DB_CORRUPT_FILE.clone(), m, "Restore the file or regenerate it from the model."))
+        },
+        std.sys.IoError { .. } => {
+            let m = "cannot read file: "
+            m.push(abs)
+            Result.Err(db_error(.Findings, CODE_DB_CORRUPT_FILE.clone(), m, "Restore the file or regenerate it from the model."))
+        },
+    }
+    result
+}
+
+/// Extract the text from a `db_read_text_result`, using `fallback`
+/// when the file is absent and failing with the typed CliError on a
+/// corrupt / unreadable file.
+priv fn db_text_from_result(result: Result<Option<str>, CliError>, fallback: str) -> str fails { CliError } {
+    match result {
+        .Ok(opt) => match opt {
+            .Some(t) => t.clone(),
+            .None => fallback.clone(),
+        },
+        .Err(e) => fail CliError { kind: e.kind, code: e.code.clone(), message: e.message.clone(), hint: e.hint.clone() },
     }
 }
 
@@ -440,15 +470,9 @@ pub fn db_load_migration_files(root: str) -> Vec<MigrationFileInfo> needs { std.
         if rel.ends_with(".down.sql") {
             continue
         }
-        let up_content = match db_read_text(std.path.join(root, rel))? {
-            .Some(t) => t.clone(),
-            .None => "",
-        }
+        let up_content = db_text_from_result(db_read_text_result(std.path.join(root, rel)), "")?
         let down_file = gen_down_migration_path(rel)
-        let down_content = match db_read_text(std.path.join(root, down_file))? {
-            .Some(t) => t.clone(),
-            .None => "",
-        }
+        let down_content = db_text_from_result(db_read_text_result(std.path.join(root, down_file)), "")?
         let vn = db_migration_version_name(rel)
         files.push(MigrationFileInfo {
             version: vn.0,
@@ -468,10 +492,7 @@ pub fn db_load_models(root: str) -> Vec<ModelDecl> needs { std.sys.Fs } fails { 
     let files = db_list_files(root, "app/models", ".blood")?
     let models: Vec<ModelDecl> = []
     for rel in files {
-        let text = match db_read_text(std.path.join(root, rel))? {
-            .Some(t) => t.clone(),
-            .None => "",
-        }
+        let text = db_text_from_result(db_read_text_result(std.path.join(root, rel)), "")?
         if text.is_empty() {
             continue
         }
@@ -512,22 +533,30 @@ pub fn db_ledger_path(root: str) -> str {
 }
 
 /// Load the persisted ledger; an absent ledger is an empty state.
-pub fn db_load_ledger(root: str) -> DbLedgerState needs { std.sys.Fs } fails { std.sys.IoError } {
+/// A corrupt (bad JSON or non-UTF-8) ledger fails with a typed
+/// CliError instead of being treated as empty.
+pub fn db_load_ledger(root: str) -> DbLedgerState needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
     let path = db_ledger_path(root)
-    if !std.sys.Fs.exists(path)? {
-        return new_db_ledger_state()
-    }
-    let text = match db_read_text(path)? {
-        .Some(t) => t.clone(),
-        .None => "",
-    }
-    if text.is_empty() {
-        return new_db_ledger_state()
-    }
-    try {
-        std.json.decode<DbLedgerState>(text)?
-    } catch {
-        std.json.Bad { .. } => new_db_ledger_state(),
+    match db_read_text_result(path) {
+        .Ok(opt) => match opt {
+            .None => new_db_ledger_state(),
+            .Some(text) => {
+                if text.is_empty() {
+                    new_db_ledger_state()
+                } else {
+                    try {
+                        std.json.decode<DbLedgerState>(text)?
+                    } catch {
+                        std.json.Bad { .. } => {
+                            let m = "corrupt ledger file: "
+                            m.push(path)
+                            fail db_error(.Findings, CODE_DB_CORRUPT_LEDGER.clone(), m, "Restore the file or regenerate it from the model.")
+                        },
+                    }
+                }
+            },
+        },
+        .Err(e) => fail CliError { kind: e.kind, code: e.code.clone(), message: e.message.clone(), hint: e.hint.clone() },
     }
 }
 
@@ -679,15 +708,18 @@ pub fn db_rollback(root: str, to: Option<str>, mut state: DbLedgerState) -> DbRo
         } else {
             gen_down_migration_path(entry.file)
         }
-        let down_content = match db_read_text(std.path.join(root, down_file))? {
-            .Some(t) => t,
-            .None => {
-                let m = "down migration "
-                m.push(down_file)
-                m.push(" is missing for version ")
-                m.push(entry.version)
-                fail db_error(.Findings, CODE_DB_MISSING_DOWN.clone(), m, "Regenerate the migration so the .down.sql file exists before rolling back.")
+        let down_content = match db_read_text_result(std.path.join(root, down_file)) {
+            .Ok(opt) => match opt {
+                .Some(t) => t,
+                .None => {
+                    let m = "down migration "
+                    m.push(down_file)
+                    m.push(" is missing for version ")
+                    m.push(entry.version)
+                    fail db_error(.Findings, CODE_DB_MISSING_DOWN.clone(), m, "Regenerate the migration so the .down.sql file exists before rolling back.")
+                },
             },
+            .Err(e) => fail CliError { kind: e.kind, code: e.code.clone(), message: e.message.clone(), hint: e.hint.clone() },
         }
         if entry.down_checksum.is_empty() || sha256_hex(down_content) != entry.down_checksum {
             let m = "down migration "
@@ -722,14 +754,15 @@ pub fn db_status(root: str, models: Vec<ModelDecl>, dialect: str, state: DbLedge
     for a in state.applied {
         applied.push(a.version.clone())
     }
+    let drift = compute_drift(models, db_migration_column_sets(root)?, db_live_column_sets(state))
     DbStatus {
         schema_version: "1",
         command: "db.status",
-        ok: true,
+        ok: drift.is_empty(),
         driver: dialect.clone(),
         applied,
         pending: db_pending_versions(files, state),
-        drift: compute_drift(models, db_migration_column_sets(root)?, db_live_column_sets(state)),
+        drift,
     }
 }
 
@@ -741,37 +774,43 @@ pub fn db_status_exit_code(status: DbStatus) -> u8 {
 /// `db validate`: recompute SHA-256 for every applied migration file
 /// and compare against the ledger; missing files and checksum
 /// mismatches are errors (exit 1 via `ok == false`).
-pub fn db_validate(root: str, state: DbLedgerState) -> DbValidateResult needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn db_validate(root: str, state: DbLedgerState) -> DbValidateResult needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
     let errors: Vec<str> = []
     for entry in state.applied {
-        match db_read_text(std.path.join(root, entry.file))? {
-            .Some(content) => {
-                if sha256_hex(content) != entry.up_checksum {
-                    let m = "checksum mismatch for "
-                    m.push(entry.file)
-                    errors.push(m)
-                }
-            },
-            .None => {
-                let m = "missing migration file "
-                m.push(entry.file)
-                errors.push(m)
-            },
-        }
-        if !entry.down_file.is_empty() {
-            match db_read_text(std.path.join(root, entry.down_file))? {
+        match db_read_text_result(std.path.join(root, entry.file)) {
+            .Ok(opt) => match opt {
                 .Some(content) => {
-                    if sha256_hex(content) != entry.down_checksum {
-                        let m = "down checksum mismatch for "
-                        m.push(entry.down_file)
+                    if sha256_hex(content) != entry.up_checksum {
+                        let m = "checksum mismatch for "
+                        m.push(entry.file)
                         errors.push(m)
                     }
                 },
                 .None => {
-                    let m = "missing down migration file "
-                    m.push(entry.down_file)
+                    let m = "missing migration file "
+                    m.push(entry.file)
                     errors.push(m)
                 },
+            },
+            .Err(e) => fail CliError { kind: e.kind, code: e.code.clone(), message: e.message.clone(), hint: e.hint.clone() },
+        }
+        if !entry.down_file.is_empty() {
+            match db_read_text_result(std.path.join(root, entry.down_file)) {
+                .Ok(opt) => match opt {
+                    .Some(content) => {
+                        if sha256_hex(content) != entry.down_checksum {
+                            let m = "down checksum mismatch for "
+                            m.push(entry.down_file)
+                            errors.push(m)
+                        }
+                    },
+                    .None => {
+                        let m = "missing down migration file "
+                        m.push(entry.down_file)
+                        errors.push(m)
+                    },
+                },
+                .Err(e) => fail CliError { kind: e.kind, code: e.code.clone(), message: e.message.clone(), hint: e.hint.clone() },
             }
         }
     }
