@@ -200,7 +200,7 @@ test "lowering renders a ValidationErrors catch arm iterating every error" {
 test "lower_db_ops emits five Db methods for a refined model" {
     let text = "@derive(std.Json, kardio.Table(name: \"users\"))\nstruct User {\n    pub id: u64,\n    pub email: Email refined=email unique,\n    pub name: str,\n}\n"
     let parsed = parse_model_declarations("app/models/user.blood", text)?
-    let lowered = lower_db_ops(parsed)
+    let lowered = lower_db_ops(parsed)?
     assert lowered.contains("pub fn Db.insert_user(body: app.User) -> app.User needs { kardio.Db } fails { kardio.ValidationErrors, kardio.DbError }")
     assert lowered.contains("pub fn Db.get_user(id: u64) -> app.User needs { kardio.Db } fails { kardio.DbError }")
     assert lowered.contains("pub fn Db.update_user(id: u64, record: app.User) -> app.User needs { kardio.Db } fails { kardio.ValidationErrors, kardio.DbError }")
@@ -238,7 +238,7 @@ test "lower_models and lower_db_ops emit full MOD-04 metadata" {
     assert lowered.contains("// field author_id: u64 foreign_key=Author(id) on_delete=cascade")
     assert !lowered.contains("@kardio.")
     assert !lowered.contains("kardio.Table")
-    let db = lower_db_ops(parsed)
+    let db = lower_db_ops(parsed)?
     assert db.contains("// relation has_many Comment via post_id on_delete=cascade")
     assert db.contains("// index idx_posts_author_title unique (author_id, title)")
     assert db.contains("pub fn Db.insert_post(body: app.Post)")
@@ -250,12 +250,45 @@ test "lower_models and lower_db_ops emit full MOD-04 metadata" {
 test "lower_db_ops keys composite primary keys by the full tuple" {
     let text = "@derive(std.Json, kardio.Table(name: \"line_items\"))\nstruct LineItem {\n    pub order_id: u64 primary_key foreign_key=Order(id) on_delete=cascade,\n    pub position: u64 primary_key,\n    pub title: str,\n}\n"
     let parsed = parse_model_declarations("app/models/line_item.blood", text)?
-    let lowered = lower_db_ops(parsed)
+    let lowered = lower_db_ops(parsed)?
     assert lowered.contains("pub fn Db.get_line_item(order_id: u64, position: u64) -> app.LineItem")
     assert lowered.contains("pub fn Db.delete_line_item(order_id: u64, position: u64) -> ()")
     assert lowered.contains("pub fn Db.update_line_item(order_id: u64, position: u64, record: app.LineItem)")
     assert lowered.contains("pub fn Db.insert_line_item(body: app.LineItem)")
     assert lowered.contains("pub fn Db.query_line_item(fragment: LineItemQueryFragment, params: kardio.PageParams)")
+    // Full-tuple keying: no `keys[0]`-only calls, every PK is encoded
+    // and decoded, and the tuple-keyed DbModel methods are used.
+    assert lowered.contains("priv fn line_item_decode(values: Vec<sql.Val>) -> app.LineItem")
+    assert lowered.contains("let order_id: u64 = match values[0]")
+    assert lowered.contains("let position: u64 = match values[1]")
+    assert lowered.contains("kardio.DbModel.insert_model_by_key(\"line_items\", [\"order_id\", \"position\", \"title\"], [\"order_id\", \"position\"], values)?")
+    assert lowered.contains("kardio.DbModel.get_model_by_key(\"line_items\", [\"order_id\", \"position\", \"title\"], [\"order_id\", \"position\"], key_values)?")
+    assert lowered.contains("kardio.DbModel.update_model_by_key(\"line_items\", [\"order_id\", \"position\", \"title\"], [\"order_id\", \"position\"], key_values, values)?")
+    assert lowered.contains("kardio.DbModel.delete_model_by_key(\"line_items\", [\"order_id\", \"position\", \"title\"], [\"order_id\", \"position\"], key_values)?")
+    assert lowered.contains("kardio.DbModel.query_model_page_by_key(\"line_items\", [\"order_id\", \"position\", \"title\"], [\"order_id\", \"position\"], frag, params, kardio.pagination_signing_key())?")
+    assert lowered.contains("let key_values: Vec<sql.Val> = [sql.int(order_id.to_i64()), sql.int(position.to_i64())]")
+    assert !lowered.contains("kardio.DbModel.get_model(\"")
+    assert !lowered.contains("kardio.DbModel.delete_model(\"")
+    assert !lowered.contains("priv fn line_item_decode(id: u64")
+}
+
+test "lower_db_ops keys a single non-id primary key by the tuple" {
+    let text = "@derive(std.Json, kardio.Table(name: \"slugs\"))\nstruct Slug {\n    pub slug: str primary_key,\n    pub title: str,\n}\n"
+    let parsed = parse_model_declarations("app/models/slug.blood", text)?
+    let lowered = lower_db_ops(parsed)?
+    assert lowered.contains("pub fn Db.get_slug(slug: str) -> app.Slug")
+    assert lowered.contains("kardio.DbModel.get_model_by_key(\"slugs\", [\"slug\", \"title\"], [\"slug\"], key_values)?")
+    assert lowered.contains("priv fn slug_decode(values: Vec<sql.Val>) -> app.Slug")
+    assert !lowered.contains("kardio.DbModel.get_model(\"")
+}
+
+test "lower_db_ops fails with a typed error for a no-PK model" {
+    let text = "@derive(std.Json, kardio.Table(name: \"notes\"))\nstruct Note {\n    pub title: str,\n    pub body: str,\n}\n"
+    let parsed = parse_model_declarations("app/models/note.blood", text)?
+    let outcome: str = try { lower_db_ops(parsed)?; "ok" } catch { CliError { code, message, .. } => "${code}|${message}" }
+    assert outcome.contains("kardio::gen::no_primary_key")
+    assert outcome.contains("Note")
+    assert outcome.contains("no primary key")
 }
 
 
@@ -263,7 +296,7 @@ test "lower_db_ops keys composite primary keys by the full tuple" {
 test "lower_db_ops delegates non-User models to DbModel with encode/decode" {
     let text = "@derive(std.Json, kardio.Table(name: \"invoices\"))\nstruct Invoice {\n    pub id: u64,\n    pub title: str,\n    pub total: Decimal refined=decimal,\n}\n"
     let parsed = parse_model_declarations("app/models/invoice.blood", text)?
-    let lowered = lower_db_ops(parsed)
+    let lowered = lower_db_ops(parsed)?
     assert lowered.contains("priv fn invoice_table() -> kardio.ModelTable")
     assert lowered.contains("kardio.ModelTable { table_name: \"invoices\", pk_column: \"id\", columns: [\"title\", \"total\"] }")
     assert lowered.contains("priv fn invoice_encode(body: app.Invoice) -> Vec<sql.Val>")
@@ -283,7 +316,7 @@ test "lower_db_ops delegates non-User models to DbModel with encode/decode" {
 test "lower_db_ops query returns Page<Model> with PageParams and validates before side effects" {
     let text = "@derive(std.Json, kardio.Table(name: \"users\"))\nstruct User {\n    pub id: u64,\n    pub email: Email refined=email unique,\n    pub name: str,\n}\n"
     let parsed = parse_model_declarations("app/models/user.blood", text)?
-    let lowered = lower_db_ops(parsed)
+    let lowered = lower_db_ops(parsed)?
     assert lowered.contains("pub fn Db.query_user(fragment: QueryUser, params: kardio.PageParams) -> kardio.Page<app.User>")
     assert lowered.contains("// validate PageParams (including max limit) before any side effect; deterministic (sort_key, id) ordering")
     assert lowered.contains("kardio.validate_page_params_errors(kardio.pagination_signing_key(), params)?")
@@ -291,5 +324,5 @@ test "lower_db_ops query returns Page<Model> with PageParams and validates befor
     assert !lowered.contains("items: []")
     let post_text = "@derive(std.Json, kardio.Table(name: \"posts\"))\nstruct Post {\n    pub id: u64,\n    pub title: str,\n}\n"
     let post_parsed = parse_model_declarations("app/models/post.blood", post_text)?
-    assert lower_db_ops(post_parsed).contains("pub fn Db.query_post(fragment: PostQueryFragment, params: kardio.PageParams) -> kardio.Page<app.Post>")
+    assert lower_db_ops(post_parsed)?.contains("pub fn Db.query_post(fragment: PostQueryFragment, params: kardio.PageParams) -> kardio.Page<app.Post>")
 }

@@ -158,8 +158,9 @@ pub fn lower_models(models: Vec<ModelDecl>) -> str {
     out
 }
 
-/// Primary-key fields of `m` in declaration order; falls back to the
-/// first field when no field is marked primary_key.
+/// Primary-key fields of `m` in declaration order. No fallback:
+/// a model with no explicit `primary_key` field is a generation
+/// error (see `lower_db_ops`), never silently keyed by `fields[0]`.
 priv fn lower_primary_keys(m: ModelDecl) -> Vec<ModelField> {
     let keys: Vec<ModelField> = []
     for f in m.fields {
@@ -167,13 +168,21 @@ priv fn lower_primary_keys(m: ModelDecl) -> Vec<ModelField> {
             keys.push(f.clone())
         }
     }
-    if !keys.is_empty() {
-        return keys
-    }
-    if !m.fields.is_empty() {
-        keys.push(m.fields[0].clone())
-    }
     keys
+}
+
+/// Typed generation error for a model with no primary key, naming
+/// the model. `kardio::gen::no_primary_key`.
+priv fn lower_no_pk_error(m: ModelDecl) -> CliError {
+    let msg: str = "model "
+    msg.push(m.name)
+    msg.push(" has no primary key field; declare a primary_key field before generating Db.* operations")
+    CliError {
+        kind: .Findings,
+        code: CODE_GEN_NO_PRIMARY_KEY.clone(),
+        message: msg,
+        hint: "add `primary_key` to one or more fields in the model declaration",
+    }
 }
 
 /// Typed query-fragment type name for `m`: `QueryUser` for the User
@@ -442,7 +451,250 @@ priv fn lower_db_field_type(f: ModelField) -> str {
     model_field_type(f)
 }
 
-pub fn lower_db_ops(models: Vec<ModelDecl>) -> str {
+/// Full-tuple keyed Db.* operations for models whose primary key is
+/// not a single `id: u64` (composite keys and single non-`id` keys).
+/// `columns`/`values` carry every field in declaration order; the
+/// key is the full PK tuple in declaration order, converted to bound
+/// `sql.Val`s and passed to the `*_model_by_key` DbModel methods.
+/// `_decode` therefore rebuilds the struct from every field, not
+/// from `id` plus non-PK fields.
+priv fn lower_keyed_db_ops(m: ModelDecl, snake: str, keys: Vec<ModelField>) -> str {
+    let out = ""
+    // All columns, in declaration order.
+    let columns: Vec<str> = []
+    for f in m.fields {
+        columns.push(f.name.clone())
+    }
+    let cols_text: str = ""
+    let first_col: bool = true
+    for c in columns {
+        if !first_col { cols_text.push(", ") }
+        first_col = false
+        cols_text.push("\"")
+        cols_text.push(c)
+        cols_text.push("\"")
+    }
+    let key_cols_text: str = ""
+    let first_key: bool = true
+    for k in keys {
+        if !first_key { key_cols_text.push(", ") }
+        first_key = false
+        key_cols_text.push("\"")
+        key_cols_text.push(k.name)
+        key_cols_text.push("\"")
+    }
+    let non_pk: Vec<ModelField> = []
+    for f in m.fields {
+        if !f.primary_key {
+            non_pk.push(f.clone())
+        }
+    }
+    // sql.Table mapping: pk_column is the first key column.
+    out.push("\n// sql.Table mapping: table=")
+    out.push(m.table)
+    out.push(" pk_column=\"")
+    out.push(keys[0].name)
+    out.push("\" columns=[")
+    out.push(cols_text)
+    out.push("]\n")
+    out.push("priv fn ")
+    out.push(snake)
+    out.push("_table() -> kardio.ModelTable {\n    kardio.ModelTable { table_name: \"")
+    out.push(m.table)
+    out.push("\", pk_column: \"")
+    out.push(keys[0].name)
+    out.push("\", columns: [")
+    out.push(cols_text)
+    out.push("] }\n}\n")
+    // Encode: every field (including every PK) through parse boundaries.
+    out.push("\npriv fn ")
+    out.push(snake)
+    out.push("_encode(body: app.")
+    out.push(m.name)
+    out.push(") -> Vec<sql.Val> fails { kardio.ValidationErrors } {\n    let values: Vec<sql.Val> = []\n")
+    for f in m.fields {
+        out.push("    // parse boundary: ")
+        out.push(f.name)
+        match f.refinement {
+            .Some(r) => {
+                out.push(" refined=")
+                out.push(r)
+                out.push("\n")
+            },
+            .None => out.push("\n"),
+        }
+        out.push("    values.push(")
+        let bexpr: str = "body."
+        bexpr.push(f.name)
+        out.push(lower_db_val_expr(f, bexpr))
+        out.push(")\n")
+    }
+    out.push("    values\n}\n")
+    // Decode: every field, by declaration-order index.
+    out.push("\npriv fn ")
+    out.push(snake)
+    out.push("_decode(values: Vec<sql.Val>) -> app.")
+    out.push(m.name)
+    out.push(" fails { kardio.DbError } {\n")
+    for i in 0..m.fields.len() {
+        out.push("    let ")
+        out.push(m.fields[i].name)
+        out.push(": ")
+        out.push(lower_db_field_type(m.fields[i]))
+        out.push(" = ")
+        out.push(lower_db_decode_expr(m.fields[i], i))
+        out.push("\n")
+    }
+    out.push("    app.")
+    out.push(m.name)
+    out.push(" { ")
+    let first_f: bool = true
+    for f in m.fields {
+        if !first_f { out.push(", ") }
+        first_f = false
+        out.push(f.name)
+        out.push(": ")
+        out.push(f.name)
+    }
+    out.push(" }\n}\n")
+    // Build the generated key_values Vec<sql.Val> expression.
+    let key_values_expr: str = "let key_values: Vec<sql.Val> = ["
+    let first_kv: bool = true
+    for k in keys {
+        if !first_kv { key_values_expr.push(", ") }
+        first_kv = false
+        key_values_expr.push(lower_db_scalar_expr(k, k.name))
+    }
+    key_values_expr.push("]\n")
+    // insert: PK values come from the body; no synthetic id.
+    out.push("\npub fn Db.insert_")
+    out.push(snake)
+    out.push("(body: app.")
+    out.push(m.name)
+    out.push(") -> app.")
+    out.push(m.name)
+    out.push(" needs { kardio.DbModel } fails { kardio.ValidationErrors, kardio.DbError } {\n    // parse boundaries run before any side effect; sql.Template / sql.Table fragment, bound sql.Val only\n    let values: Vec<sql.Val> = ")
+    out.push(snake)
+    out.push("_encode(body)?\n    kardio.DbModel.insert_model_by_key(\"")
+    out.push(m.table)
+    out.push("\", [")
+    out.push(cols_text)
+    out.push("], [")
+    out.push(key_cols_text)
+    out.push("], values)?\n    ")
+    out.push(snake)
+    out.push("_decode(values)?\n}\n")
+    // get: keyed by the full PK tuple.
+    out.push("\npub fn Db.get_")
+    out.push(snake)
+    out.push("(")
+    let first: bool = true
+    for k in keys {
+        if !first { out.push(", ") }
+        first = false
+        out.push(k.name)
+        out.push(": ")
+        out.push(k.type_name)
+    }
+    out.push(") -> app.")
+    out.push(m.name)
+    out.push(" needs { kardio.DbModel } fails { kardio.DbError } {\n    // typed fragment lookup by the full primary-key tuple, bound values only\n    ")
+    out.push(key_values_expr)
+    out.push("    let values: Vec<sql.Val> = kardio.DbModel.get_model_by_key(\"")
+    out.push(m.table)
+    out.push("\", [")
+    out.push(cols_text)
+    out.push("], [")
+    out.push(key_cols_text)
+    out.push("], key_values)?\n    ")
+    out.push(snake)
+    out.push("_decode(values)?\n}\n")
+    // update: keyed by the full PK tuple; record carries all fields.
+    out.push("\npub fn Db.update_")
+    out.push(snake)
+    out.push("(")
+    let first: bool = true
+    for k in keys {
+        if !first { out.push(", ") }
+        first = false
+        out.push(k.name)
+        out.push(": ")
+        out.push(k.type_name)
+    }
+    if !keys.is_empty() { out.push(", ") }
+    out.push("record: app.")
+    out.push(m.name)
+    out.push(") -> app.")
+    out.push(m.name)
+    out.push(" needs { kardio.DbModel } fails { kardio.ValidationErrors, kardio.DbError } {\n    // parse boundaries run before any side effect; sql.Template update by full primary-key tuple\n    let values: Vec<sql.Val> = ")
+    out.push(snake)
+    out.push("_encode(record)?\n    ")
+    out.push(key_values_expr)
+    out.push("    kardio.DbModel.update_model_by_key(\"")
+    out.push(m.table)
+    out.push("\", [")
+    out.push(cols_text)
+    out.push("], [")
+    out.push(key_cols_text)
+    out.push("], key_values, values)?\n    ")
+    out.push(snake)
+    out.push("_decode(values)?\n}\n")
+    // delete: keyed by the full PK tuple.
+    out.push("\npub fn Db.delete_")
+    out.push(snake)
+    out.push("(")
+    let first: bool = true
+    for k in keys {
+        if !first { out.push(", ") }
+        first = false
+        out.push(k.name)
+        out.push(": ")
+        out.push(k.type_name)
+    }
+    out.push(") -> () needs { kardio.DbModel } fails { kardio.DbError } {\n    // typed fragment delete by the full primary-key tuple, bound values only\n    ")
+    out.push(key_values_expr)
+    out.push("    kardio.DbModel.delete_model_by_key(\"")
+    out.push(m.table)
+    out.push("\", [")
+    out.push(cols_text)
+    out.push("], [")
+    out.push(key_cols_text)
+    out.push("], key_values)?\n    ()\n}\n")
+    // query: fragment filters are the non-PK fields; rows decode from
+    // every field in declaration order.
+    out.push("\npub fn Db.query_")
+    out.push(snake)
+    out.push("(fragment: ")
+    out.push(lower_fragment_name(m))
+    out.push(", params: kardio.PageParams) -> kardio.Page<app.")
+    out.push(m.name)
+    out.push("> needs { kardio.DbModel } fails { kardio.ValidationErrors, kardio.DbError } {\n    // validate PageParams (including max limit) before any side effect; deterministic (sort_key, id) ordering\n    kardio.validate_page_params_errors(kardio.pagination_signing_key(), params)?\n    let frag: Vec<(str, sql.Val)> = []\n")
+    for f in non_pk {
+        out.push("    match fragment.")
+        out.push(f.name)
+        out.push(" {\n        .Some(v) => frag.push((\"")
+        out.push(f.name)
+        out.push("\", ")
+        out.push(lower_db_val_expr(f, "v"))
+        out.push(")),\n        .None => {},\n    }\n")
+    }
+    out.push("    let page: kardio.Page<kardio.ModelRow> = kardio.DbModel.query_model_page_by_key(\"")
+    out.push(m.table)
+    out.push("\", [")
+    out.push(cols_text)
+    out.push("], [")
+    out.push(key_cols_text)
+    out.push("], frag, params, kardio.pagination_signing_key())?\n    let items: Vec<app.")
+    out.push(m.name)
+    out.push("> = []\n    for row in page.items {\n        let decoded: app.")
+    out.push(m.name)
+    out.push(" = ")
+    out.push(snake)
+    out.push("_decode(row.values)?\n        items.push(decoded)\n    }\n    kardio.Page { items, next_cursor: page.next_cursor.clone(), has_more: page.has_more, limit: page.limit, effective_limit: page.effective_limit }\n}\n")
+    out
+}
+
+pub fn lower_db_ops(models: Vec<ModelDecl>) -> str fails { CliError } {
     let sorted = models.clone()
     sorted.sort_by { a, b => a.name.cmp(b.name) }
     let out = "namespace app.generated\n\n"
@@ -628,6 +880,13 @@ pub fn lower_db_ops(models: Vec<ModelDecl>) -> str {
             }
             out.push(block)
         } else {
+            if keys.is_empty() {
+                fail lower_no_pk_error(m)
+            }
+            let single_id: bool = keys.len() == 1 && keys[0].name == "id" && keys[0].type_name == "u64"
+            if !single_id {
+                out.push(lower_keyed_db_ops(m, snake, keys))
+            } else {
             let non_pk: Vec<ModelField> = []
             for f in m.fields {
                 if !f.primary_key {
@@ -827,6 +1086,7 @@ pub fn lower_db_ops(models: Vec<ModelDecl>) -> str {
             out.push(" = ")
             out.push(snake)
             out.push("_decode(row.id, row.values)?\n        items.push(decoded)\n    }\n    kardio.Page { items, next_cursor: page.next_cursor.clone(), has_more: page.has_more, limit: page.limit, effective_limit: page.effective_limit }\n}\n")
+            }
         }
     }
     out

@@ -57,6 +57,18 @@ pub shareable service DbModel {
     fn update_model(table: str, columns: Vec<str>, id: u64, values: Vec<sql.Val>) -> () fails { ValidationErrors, DbError }
     fn delete_model(table: str, id: u64) -> () fails { DbError }
     fn query_model_page(table: str, columns: Vec<str>, fragment: Vec<(str, sql.Val)>, params: PageParams, signing_key: [u8]) -> Page<ModelRow> fails { ValidationErrors, DbError }
+    /// Tuple-keyed variants for composite (or non-`id`) primary keys:
+    /// `columns`/`values` carry every field in declaration order and
+    /// `key_columns`/`key_values` locate the row by the full PK tuple.
+    /// `insert_model_by_key` takes the PK values from the caller (no
+    /// synthetic `id` is assigned); `get_model_by_key` returns values
+    /// in `columns` order; `query_model_page_by_key` returns
+    /// `ModelRow`s whose `values` are in `columns` order.
+    fn insert_model_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, values: Vec<sql.Val>) -> () fails { ValidationErrors, DbError }
+    fn get_model_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, key_values: Vec<sql.Val>) -> Vec<sql.Val> fails { DbError }
+    fn update_model_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, key_values: Vec<sql.Val>, values: Vec<sql.Val>) -> () fails { ValidationErrors, DbError }
+    fn delete_model_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, key_values: Vec<sql.Val>) -> () fails { DbError }
+    fn query_model_page_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, fragment: Vec<(str, sql.Val)>, params: PageParams, signing_key: [u8]) -> Page<ModelRow> fails { ValidationErrors, DbError }
 }
 
 priv struct DbState {
@@ -335,6 +347,96 @@ pub layer Db.Memory: Db, DbPaged, DbModel {
 
     fn query_model_page(table: str, columns: Vec<str>, fragment: Vec<(str, sql.Val)>, params: PageParams, signing_key: [u8]) -> Page<ModelRow> fails { ValidationErrors, DbError } {
         // Validate PageParams before any filtering or side effect.
+        validate_page_params_errors(signing_key, params)?
+        let snapshot: Vec<ModelRow> = state.with { mut s => s.models.clone() }
+        let filtered: Vec<ModelRow> = []
+        for row in snapshot {
+            if row.table != table {
+                continue
+            }
+            let ok: bool = for (col, want) in fragment {
+                match model_column_index(columns, col) {
+                    .Some(idx) => {
+                        if idx >= row.values.len() || row.values[idx] != want {
+                            break false
+                        }
+                    },
+                    .None => break false,
+                }
+            } else {
+                true
+            }
+            if ok {
+                filtered.push(row.clone())
+            }
+        }
+        let result: Result<Page<ModelRow>, ValidationError> = try paginate_model_rows(signing_key, filtered, columns, params)
+        match result {
+            .Ok(page) => page,
+            .Err(err) => fail ValidationErrors { errors: [err] },
+        }
+    }
+
+    fn insert_model_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, values: Vec<sql.Val>) -> () fails { ValidationErrors, DbError } {
+        state.with { mut s =>
+            s.models.push(ModelRow { table: table.clone(), id: model_key_id(values.clone()), values: values.clone() })
+            ()
+        }
+    }
+
+    fn get_model_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, key_values: Vec<sql.Val>) -> Vec<sql.Val> fails { DbError } {
+        let found: Option<Vec<sql.Val>> = state.with { mut s =>
+            for row in s.models {
+                if row.table == table && bridge_model_key_matches(row, columns, key_columns, key_values) {
+                    return .Some(row.values.clone())
+                }
+            }
+            .None
+        }
+        match found {
+            .Some(values) => values,
+            .None => fail DbError { message: "$table row not found", kind: "not_found" },
+        }
+    }
+
+    fn update_model_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, key_values: Vec<sql.Val>, values: Vec<sql.Val>) -> () fails { ValidationErrors, DbError } {
+        let updated: bool = state.with { mut s =>
+            for i in 0..s.models.len() {
+                if s.models[i].table == table && bridge_model_key_matches(s.models[i], columns, key_columns, key_values) {
+                    s.models[i].values = values.clone()
+                    return true
+                }
+            }
+            false
+        }
+        if !updated {
+            fail DbError { message: "$table row not found", kind: "not_found" }
+        }
+        ()
+    }
+
+    fn delete_model_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, key_values: Vec<sql.Val>) -> () fails { DbError } {
+        let deleted: bool = state.with { mut s =>
+            let kept: Vec<ModelRow> = []
+            let deleted_flag: bool = false
+            for row in s.models {
+                if row.table == table && bridge_model_key_matches(row, columns, key_columns, key_values) {
+                    deleted_flag = true
+                } else {
+                    kept.push(row.clone())
+                }
+            }
+            s.models = kept
+            deleted_flag
+        }
+        if !deleted {
+            fail DbError { message: "$table row not found", kind: "not_found" }
+        }
+        ()
+    }
+
+    fn query_model_page_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, fragment: Vec<(str, sql.Val)>, params: PageParams, signing_key: [u8]) -> Page<ModelRow> fails { ValidationErrors, DbError } {
+        let _ = key_columns
         validate_page_params_errors(signing_key, params)?
         let snapshot: Vec<ModelRow> = state.with { mut s => s.models.clone() }
         let filtered: Vec<ModelRow> = []

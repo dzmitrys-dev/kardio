@@ -384,6 +384,77 @@ pub fn bridge_model_delete(mut s: BridgeState, table: str, id: u64) -> bool {
     deleted
 }
 
+/// First `Int` value's `u64` form, else `0`: the `id` tie-breaker
+/// stored on `ModelRow`s for tuple-keyed rows (whose values are in
+/// `columns` declaration order, so the first key is not always the
+/// first value). Only used for pagination ordering, never for keying.
+pub fn model_key_id(values: Vec<sql.Val>) -> u64 {
+    for v in values {
+        match v {
+            .Int(n) => return n.to_u64(),
+            _ => {},
+        }
+    }
+    0u64
+}
+
+/// Whether `row.values` (in `columns` order) matches every
+/// `(key_column, key_value)` pair.
+pub fn bridge_model_key_matches(row: ModelRow, columns: Vec<str>, key_columns: Vec<str>, key_values: Vec<sql.Val>) -> bool {
+    for i in 0..key_columns.len() {
+        match model_column_index(columns, key_columns[i]) {
+            .Some(idx) => {
+                if idx >= row.values.len() || row.values[idx] != key_values[i] {
+                    return false
+                }
+            },
+            .None => return false,
+        }
+    }
+    true
+}
+
+/// Insert a tuple-keyed model row into the bridge row store: the
+/// `values` already carry every field (including every PK) in
+/// `columns` order, so no synthetic `id` is assigned.
+pub fn bridge_model_insert_by_key(mut s: BridgeState, table: str, values: Vec<sql.Val>) -> () {
+    s.models.push(ModelRow { table: table.clone(), id: model_key_id(values), values: values.clone() })
+    ()
+}
+
+pub fn bridge_model_get_by_key(s: BridgeState, table: str, columns: Vec<str>, key_columns: Vec<str>, key_values: Vec<sql.Val>) -> Option<Vec<sql.Val>> {
+    for row in s.models {
+        if row.table == table && bridge_model_key_matches(row, columns, key_columns, key_values) {
+            return .Some(row.values.clone())
+        }
+    }
+    .None
+}
+
+pub fn bridge_model_update_by_key(mut s: BridgeState, table: str, columns: Vec<str>, key_columns: Vec<str>, key_values: Vec<sql.Val>, values: Vec<sql.Val>) -> bool {
+    for i in 0..s.models.len() {
+        if s.models[i].table == table && bridge_model_key_matches(s.models[i], columns, key_columns, key_values) {
+            s.models[i].values = values.clone()
+            return true
+        }
+    }
+    false
+}
+
+pub fn bridge_model_delete_by_key(mut s: BridgeState, table: str, columns: Vec<str>, key_columns: Vec<str>, key_values: Vec<sql.Val>) -> bool {
+    let kept: Vec<ModelRow> = []
+    let deleted: bool = false
+    for row in s.models {
+        if row.table == table && bridge_model_key_matches(row, columns, key_columns, key_values) {
+            deleted = true
+        } else {
+            kept.push(row.clone())
+        }
+    }
+    s.models = kept
+    deleted
+}
+
 pub fn bridge_model_rows(s: BridgeState, table: str) -> Vec<ModelRow> {
     let out: Vec<ModelRow> = []
     for row in s.models {
