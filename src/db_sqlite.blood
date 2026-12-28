@@ -843,6 +843,10 @@ pub layer Db.Sqlite(config: DbConfig): Db, DbBridge, DbPaged, DbModel needs { st
     let state: std.sync.Mutex<BridgeState> = new_bridge_state(config)?
 
     fn insert_user(body: NewUser) -> User fails { ValidationErrors, DbError } {
+        match bridge_check_deadline(state, std.sys.Clock.now()) {
+            .Some(deadline_kind) => fail deadline_db_error(deadline_kind),
+            .None => (),
+        }
         validate_new_user(body)?
         let cfg: DbConfig = state.with { mut s => s.config.clone() }
         let in_tx: bool = state.with { mut s => bridge_live_tx_active(s) }
@@ -869,6 +873,10 @@ pub layer Db.Sqlite(config: DbConfig): Db, DbBridge, DbPaged, DbModel needs { st
     }
 
     fn get_user(id: u64) -> User fails { DbError } {
+        match bridge_check_deadline(state, std.sys.Clock.now()) {
+            .Some(deadline_kind) => fail deadline_db_error(deadline_kind),
+            .None => (),
+        }
         let cfg: DbConfig = state.with { mut s => s.config.clone() }
         let in_tx: bool = state.with { mut s => bridge_live_tx_active(s) }
         let live_path: Option<str> = if in_tx { .None } else { cfg.path }
@@ -894,6 +902,10 @@ pub layer Db.Sqlite(config: DbConfig): Db, DbBridge, DbPaged, DbModel needs { st
     }
 
     fn update_user(id: u64, body: NewUser) -> User fails { ValidationErrors, DbError } {
+        match bridge_check_deadline(state, std.sys.Clock.now()) {
+            .Some(deadline_kind) => fail deadline_db_error(deadline_kind),
+            .None => (),
+        }
         validate_new_user(body)?
         let cfg: DbConfig = state.with { mut s => s.config.clone() }
         let in_tx: bool = state.with { mut s => bridge_live_tx_active(s) }
@@ -927,6 +939,10 @@ pub layer Db.Sqlite(config: DbConfig): Db, DbBridge, DbPaged, DbModel needs { st
     }
 
     fn delete_user(id: u64) -> () fails { DbError } {
+        match bridge_check_deadline(state, std.sys.Clock.now()) {
+            .Some(deadline_kind) => fail deadline_db_error(deadline_kind),
+            .None => (),
+        }
         let cfg: DbConfig = state.with { mut s => s.config.clone() }
         let in_tx: bool = state.with { mut s => bridge_live_tx_active(s) }
         let live_path: Option<str> = if in_tx { .None } else { cfg.path }
@@ -954,6 +970,10 @@ pub layer Db.Sqlite(config: DbConfig): Db, DbBridge, DbPaged, DbModel needs { st
     }
 
     fn query_user(q: QueryUser) -> Vec<User> fails { DbError } {
+        match bridge_check_deadline(state, std.sys.Clock.now()) {
+            .Some(deadline_kind) => fail deadline_db_error(deadline_kind),
+            .None => (),
+        }
         let cfg: DbConfig = state.with { mut s => s.config.clone() }
         let in_tx: bool = state.with { mut s => bridge_live_tx_active(s) }
         let live_path: Option<str> = if in_tx { .None } else { cfg.path }
@@ -976,6 +996,10 @@ pub layer Db.Sqlite(config: DbConfig): Db, DbBridge, DbPaged, DbModel needs { st
     }
 
     fn query_user_page(q: QueryUser, params: PageParams) -> Page<User> fails { ValidationErrors, DbError } {
+        match bridge_check_deadline(state, std.sys.Clock.now()) {
+            .Some(deadline_kind) => fail deadline_db_error(deadline_kind),
+            .None => (),
+        }
         let cfg: DbConfig = state.with { mut s => s.config.clone() }
         let in_tx: bool = state.with { mut s => bridge_live_tx_active(s) }
         let live_path: Option<str> = if in_tx { .None } else { cfg.path }
@@ -1006,6 +1030,10 @@ pub layer Db.Sqlite(config: DbConfig): Db, DbBridge, DbPaged, DbModel needs { st
     }
 
     fn user_count() -> u64 fails { DbError } {
+        match bridge_check_deadline(state, std.sys.Clock.now()) {
+            .Some(deadline_kind) => fail deadline_db_error(deadline_kind),
+            .None => (),
+        }
         let cfg: DbConfig = state.with { mut s => s.config.clone() }
         let in_tx: bool = state.with { mut s => bridge_live_tx_active(s) }
         let live_path: Option<str> = if in_tx { .None } else { cfg.path }
@@ -1412,6 +1440,11 @@ pub layer Db.Sqlite(config: DbConfig): Db, DbBridge, DbPaged, DbModel needs { st
     }
 
     fn begin_transaction() -> () fails { DbError } {
+        let start_ns: u64 = std.sys.Clock.now()
+        match bridge_check_deadline(state, start_ns) {
+            .Some(deadline_kind) => fail deadline_db_error(deadline_kind),
+            .None => (),
+        }
         let already: bool = state.with { mut s => !s.frames.is_empty() }
         if already {
             state.with { mut s => bridge_begin(mut s) }
@@ -1419,7 +1452,7 @@ pub layer Db.Sqlite(config: DbConfig): Db, DbBridge, DbPaged, DbModel needs { st
         }
         let cfg: DbConfig = state.with { mut s => s.config.clone() }
         match cfg.path {
-            .None => state.with { mut s => bridge_begin(mut s) },
+            .None => state.with { mut s => { bridge_start_tx(mut s, start_ns); bridge_begin(mut s) } },
             .Some(path) => {
                 let loaded: Result<Vec<User>, sql.Error> = try { provide { std.sys.Clock.Fixed, std.sys.SystemFs, sql.sqlite.Open(path, busy_ms: cfg.busy_timeout_ms) } { sqlite_live_load_all_users()? } }
                 match loaded {
@@ -1432,6 +1465,7 @@ pub layer Db.Sqlite(config: DbConfig): Db, DbBridge, DbPaged, DbModel needs { st
                             s.users = users.clone()
                             s.next_id = next_id
                             s.users_loaded = true
+                            bridge_start_tx(mut s, start_ns)
                             bridge_begin(mut s)
                         } }
                         ()
@@ -1443,6 +1477,10 @@ pub layer Db.Sqlite(config: DbConfig): Db, DbBridge, DbPaged, DbModel needs { st
     }
 
     fn commit_transaction() -> Vec<OutboxRecord> fails { DbError } {
+        match bridge_check_deadline(state, std.sys.Clock.now()) {
+            .Some(deadline_kind) => fail deadline_db_error(deadline_kind),
+            .None => (),
+        }
         let outermost_live: bool = state.with { mut s => !s.frames.is_empty() && s.frames.len() == 1 && s.users_loaded }
         if outermost_live {
             let cfg: DbConfig = state.with { mut s => s.config.clone() }
@@ -1472,22 +1510,42 @@ pub layer Db.Sqlite(config: DbConfig): Db, DbBridge, DbPaged, DbModel needs { st
     }
 
     fn rollback_transaction() -> () fails { DbError } {
+        match bridge_check_deadline(state, std.sys.Clock.now()) {
+            .Some(deadline_kind) => fail deadline_db_error(deadline_kind),
+            .None => (),
+        }
         state.with { mut s => bridge_rollback(mut s) }
     }
 
     fn savepoint() -> () fails { DbError } {
+        match bridge_check_deadline(state, std.sys.Clock.now()) {
+            .Some(deadline_kind) => fail deadline_db_error(deadline_kind),
+            .None => (),
+        }
         state.with { mut s => bridge_begin(mut s) }
     }
 
     fn release_savepoint() -> () fails { DbError } {
+        match bridge_check_deadline(state, std.sys.Clock.now()) {
+            .Some(deadline_kind) => fail deadline_db_error(deadline_kind),
+            .None => (),
+        }
         state.with { mut s => bridge_release_savepoint(mut s) }
     }
 
     fn rollback_savepoint() -> () fails { DbError } {
+        match bridge_check_deadline(state, std.sys.Clock.now()) {
+            .Some(deadline_kind) => fail deadline_db_error(deadline_kind),
+            .None => (),
+        }
         state.with { mut s => bridge_rollback(mut s) }
     }
 
     fn enqueue_outbox(record: OutboxRecord) -> () fails { DbError } {
+        match bridge_check_deadline(state, std.sys.Clock.now()) {
+            .Some(deadline_kind) => fail deadline_db_error(deadline_kind),
+            .None => (),
+        }
         state.with { mut s => bridge_enqueue_outbox(mut s, record.clone()) }
     }
 
@@ -1500,6 +1558,10 @@ pub layer Db.Sqlite(config: DbConfig): Db, DbBridge, DbPaged, DbModel needs { st
     }
 
     fn lock_update_user(id: u64, update: (User) -> NewUser) -> User fails { ValidationErrors, DbError } {
+        match bridge_check_deadline(state, std.sys.Clock.now()) {
+            .Some(deadline_kind) => fail deadline_db_error(deadline_kind),
+            .None => (),
+        }
         // SQLite takes the write lock first (Immediate), then
         // the shared bridge locks, loads, applies, validates
         // and saves in one call.
@@ -1511,6 +1573,24 @@ pub layer Db.Sqlite(config: DbConfig): Db, DbBridge, DbPaged, DbModel needs { st
         if !ok {
             fail DbError { message: "statement timeout", kind: "statement_timeout" }
         }
+        ()
+    }
+
+    fn run_live_statement() -> () fails { DbError } {
+        let cfg: DbConfig = state.with { mut s => s.config.clone() }
+        let forced: Option<u64> = state.with { mut s => s.forced_deadline_ms }
+        let start_ns: u64 = std.sys.Clock.now()
+        match cfg.path {
+            .Some(path) => {
+                let live: Result<(), sql.Error> = try { provide { std.sys.Clock.Fixed, std.sys.SystemFs, sql.sqlite.Open(path, busy_ms: cfg.busy_timeout_ms) } { sql.exec_script("SELECT 1")?; () } }
+                match live {
+                    .Ok(_) => (),
+                    .Err(err) => fail DbError { message: "sqlite live statement failed", kind: sqlite_live_error_kind(err) },
+                }
+            },
+            .None => fail DbError { message: "live statement requires a configured sqlite path", kind: "statement_timeout" },
+        }
+        check_live_statement(start_ns, std.sys.Clock.now(), cfg, forced)?
         ()
     }
 

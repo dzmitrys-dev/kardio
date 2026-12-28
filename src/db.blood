@@ -358,6 +358,8 @@ priv struct TxFrame {
     pending_outbox: Vec<OutboxRecord>,
     users_loaded: bool,
     loaded_models: Vec<LoadedModelTable>,
+    tx_started_ns: u64,
+    last_activity_ns: u64,
 }
 
 /// Bridge state, held behind one `Mutex` per layer. The frame
@@ -393,6 +395,16 @@ priv struct BridgeState {
     /// rolled-back live insert never reaches the file/pool.
     users_loaded: bool,
     loaded_models: Vec<LoadedModelTable>,
+    /// Start of the current outermost transaction, in
+    /// `std.sys.Clock.now()` nanoseconds (0 when no transaction
+    /// is open). Checked against `config.transaction_ms` on
+    /// every bridge operation while a transaction is open.
+    tx_started_ns: u64 = 0,
+    /// Last bridge operation inside the open transaction, in
+    /// `std.sys.Clock.now()` nanoseconds. Checked against
+    /// `config.idle_ms` (idle-in-transaction) on every bridge
+    /// operation while a transaction is open.
+    last_activity_ns: u64 = 0,
 }
 
 /// Insert a generic model row into the bridge row store (hermetic
@@ -721,6 +733,8 @@ pub fn bridge_begin(mut s: BridgeState) -> () {
         pending_outbox: s.pending_outbox.clone(),
         users_loaded: s.users_loaded,
         loaded_models: s.loaded_models.clone(),
+        tx_started_ns: s.tx_started_ns,
+        last_activity_ns: s.last_activity_ns,
     })
     ()
 }
@@ -732,8 +746,10 @@ pub fn bridge_commit(mut s: BridgeState) -> Vec<OutboxRecord> {
     if s.frames.is_empty() {
         return []
     }
-    let _popped: TxFrame = s.frames.pop() ?? TxFrame { users: [], next_id: 1, models: [], next_model_id: 1, pending_outbox: [], users_loaded: false, loaded_models: [] }
+    let _popped: TxFrame = s.frames.pop() ?? TxFrame { users: [], next_id: 1, models: [], next_model_id: 1, pending_outbox: [], users_loaded: false, loaded_models: [], tx_started_ns: 0, last_activity_ns: 0 }
     if s.frames.is_empty() {
+        s.tx_started_ns = 0
+        s.last_activity_ns = 0
         let delivered: Vec<OutboxRecord> = outbox_deliver(s.pending_outbox, s.delivered)
         s.pending_outbox = []
         for r in delivered {
@@ -764,7 +780,7 @@ pub fn bridge_rollback(mut s: BridgeState) -> () {
     if s.frames.is_empty() {
         return ()
     }
-    let popped: TxFrame = s.frames.pop() ?? TxFrame { users: [], next_id: 1, models: [], next_model_id: 1, pending_outbox: [], users_loaded: false, loaded_models: [] }
+    let popped: TxFrame = s.frames.pop() ?? TxFrame { users: [], next_id: 1, models: [], next_model_id: 1, pending_outbox: [], users_loaded: false, loaded_models: [], tx_started_ns: 0, last_activity_ns: 0 }
     s.users = popped.users
     s.next_id = popped.next_id
     s.models = popped.models
@@ -772,6 +788,115 @@ pub fn bridge_rollback(mut s: BridgeState) -> () {
     s.pending_outbox = popped.pending_outbox
     s.users_loaded = popped.users_loaded
     s.loaded_models = popped.loaded_models.clone()
+    s.tx_started_ns = popped.tx_started_ns
+    s.last_activity_ns = popped.last_activity_ns
+    if s.frames.is_empty() {
+        s.tx_started_ns = 0
+        s.last_activity_ns = 0
+    }
+    ()
+}
+
+/// Record the start of an outermost transaction at `now_ns`
+/// (from `std.sys.Clock.now()`). Nested begins keep the
+/// outermost start, captured in the frame snapshot.
+pub fn bridge_start_tx(mut s: BridgeState, now_ns: u64) -> () {
+    s.tx_started_ns = now_ns
+    s.last_activity_ns = now_ns
+    ()
+}
+
+/// Record activity inside an open transaction at `now_ns`.
+pub fn bridge_touch(mut s: BridgeState, now_ns: u64) -> () {
+    if !s.frames.is_empty() {
+        s.last_activity_ns = now_ns
+    }
+    ()
+}
+
+/// Which deadline, if any, an open transaction has passed at
+/// `now_ns`: transaction first (the whole transaction is too
+/// old), then idle (no activity for `idle_ms`, the
+/// idle-in-transaction bound). `.None` when no transaction is
+/// open or neither bound is reached. Pure: callers expire and
+/// fail typed after this returns.
+pub fn bridge_deadline_kind(s: BridgeState, now_ns: u64) -> Option<DbTimeoutKind> {
+    if s.frames.is_empty() {
+        return .None
+    }
+    if now_ns >= s.tx_started_ns && (now_ns - s.tx_started_ns) / 1_000_000u64 >= timeout_limit(s.config, .Transaction) {
+        return .Some(.Transaction)
+    }
+    if now_ns >= s.last_activity_ns && (now_ns - s.last_activity_ns) / 1_000_000u64 >= timeout_limit(s.config, .Idle) {
+        return .Some(.Idle)
+    }
+    .None
+}
+
+/// Expire every open frame by rolling each back in turn, so the
+/// state returns to the outermost snapshot and no transaction
+/// is left dangling after a deadline failure.
+pub fn bridge_expire_all(mut s: BridgeState) -> () {
+    while !s.frames.is_empty() {
+        bridge_rollback(mut s)
+    }
+    s.tx_started_ns = 0
+    s.last_activity_ns = 0
+    ()
+}
+
+/// Check an open transaction's deadlines against the real
+/// clock reading `now_ns`. On expiry the transaction is
+/// rolled back and released and the deadline kind is returned
+/// (the caller fails with a typed `DbError`); otherwise the
+/// operation counts as activity. `.None` when no transaction
+/// is open or neither bound is reached.
+pub fn bridge_check_deadline(state: std.sync.Mutex<BridgeState>, now_ns: u64) -> Option<DbTimeoutKind> {
+    let kind: Option<DbTimeoutKind> = state.with { s => bridge_deadline_kind(s, now_ns) }
+    match kind {
+        .Some(k) => {
+            state.with { mut s => bridge_expire_all(mut s) }
+            .Some(k)
+        },
+        .None => {
+            state.with { mut s => bridge_touch(mut s, now_ns) }
+            .None
+        },
+    }
+}
+
+/// Typed `DbError` for a deadline expiry, with the canonical
+/// kind name (`transaction_timeout` / `idle_timeout`).
+pub fn deadline_db_error(kind: DbTimeoutKind) -> DbError {
+    DbError { message: "transaction deadline expired: ${timeout_kind_name(kind)}", kind: timeout_kind_name(kind) }
+}
+
+/// Elapsed milliseconds between two `std.sys.Clock.now()`
+/// readings, saturating at 0 when the clock went backwards.
+pub fn live_elapsed_ms(start_ns: u64, now_ns: u64) -> u64 {
+    if now_ns <= start_ns {
+        0u64
+    } else {
+        (now_ns - start_ns) / 1_000_000u64
+    }
+}
+
+/// Enforce a live statement deadline measured with the real
+/// clock: fails with typed `statement_timeout` when the
+/// measured elapsed reaches `config.statement_ms` (or a forced
+/// deadline set via `set_forced_deadline_ms`, a tighter bound
+/// for tests). Never a hang.
+pub fn check_live_statement(start_ns: u64, now_ns: u64, config: DbConfig, forced: Option<u64>) -> () fails { DbError } {
+    let elapsed: u64 = live_elapsed_ms(start_ns, now_ns)
+    match forced {
+        .Some(deadline) => {
+            if elapsed >= deadline {
+                fail DbError { message: "live statement exceeded forced deadline of ${deadline} ms", kind: "statement_timeout" }
+            }
+        },
+        .None => (),
+    }
+    enforce_timeout(.Statement, elapsed, config)?
     ()
 }
 
@@ -779,7 +904,7 @@ pub fn bridge_rollback(mut s: BridgeState) -> () {
 /// the same as an inner commit.
 pub fn bridge_release_savepoint(mut s: BridgeState) -> () {
     if !s.frames.is_empty() {
-        let _popped: TxFrame = s.frames.pop() ?? TxFrame { users: [], next_id: 1, models: [], next_model_id: 1, pending_outbox: [], users_loaded: false, loaded_models: [] }
+        let _popped: TxFrame = s.frames.pop() ?? TxFrame { users: [], next_id: 1, models: [], next_model_id: 1, pending_outbox: [], users_loaded: false, loaded_models: [], tx_started_ns: 0, last_activity_ns: 0 }
     }
     ()
 }
@@ -1005,6 +1130,14 @@ pub shareable service DbBridge {
     fn delivered_outbox() -> Vec<OutboxRecord>
     fn lock_update_user(id: u64, update: (User) -> NewUser) -> User fails { ValidationErrors, DbError }
     fn run_statement(elapsed_ms: u64) -> () fails { DbError }
+    /// Run one real live statement on the configured live lane
+    /// (file `path` for SQLite, `url` for Postgres), measuring
+    /// elapsed time with `std.sys.Clock` around the live call.
+    /// Exceeding `statement_ms` (or a forced deadline) fails
+    /// with typed `DbError` kind `statement_timeout`, never a
+    /// hang. Unlike `run_statement`, no synthetic `elapsed_ms`
+    /// parameter is taken.
+    fn run_live_statement() -> () fails { DbError }
     fn set_forced_deadline_ms(deadline: u64) -> ()
     fn clear_forced_deadline() -> ()
     fn statement_timeout_ms() -> u64

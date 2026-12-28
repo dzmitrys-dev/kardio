@@ -647,6 +647,10 @@ pub layer Db.Postgres(config: DbConfig): Db, DbBridge, DbPaged, DbModel needs { 
     let state: std.sync.Mutex<BridgeState> = new_pg_bridge_state(config)?
 
     fn insert_user(body: NewUser) -> User fails { ValidationErrors, DbError } {
+        match bridge_check_deadline(state, std.sys.Clock.now()) {
+            .Some(deadline_kind) => fail deadline_db_error(deadline_kind),
+            .None => (),
+        }
         validate_new_user(body)?
         let cfg: DbConfig = state.with { mut s => s.config.clone() }
         let in_tx: bool = state.with { mut s => bridge_live_tx_active(s) }
@@ -677,6 +681,10 @@ pub layer Db.Postgres(config: DbConfig): Db, DbBridge, DbPaged, DbModel needs { 
     }
 
     fn get_user(id: u64) -> User fails { DbError } {
+        match bridge_check_deadline(state, std.sys.Clock.now()) {
+            .Some(deadline_kind) => fail deadline_db_error(deadline_kind),
+            .None => (),
+        }
         let cfg: DbConfig = state.with { mut s => s.config.clone() }
         let in_tx: bool = state.with { mut s => bridge_live_tx_active(s) }
         let live_url: Option<str> = if in_tx { .None } else { cfg.url }
@@ -706,6 +714,10 @@ pub layer Db.Postgres(config: DbConfig): Db, DbBridge, DbPaged, DbModel needs { 
     }
 
     fn update_user(id: u64, body: NewUser) -> User fails { ValidationErrors, DbError } {
+        match bridge_check_deadline(state, std.sys.Clock.now()) {
+            .Some(deadline_kind) => fail deadline_db_error(deadline_kind),
+            .None => (),
+        }
         validate_new_user(body)?
         let cfg: DbConfig = state.with { mut s => s.config.clone() }
         let in_tx: bool = state.with { mut s => bridge_live_tx_active(s) }
@@ -743,6 +755,10 @@ pub layer Db.Postgres(config: DbConfig): Db, DbBridge, DbPaged, DbModel needs { 
     }
 
     fn delete_user(id: u64) -> () fails { DbError } {
+        match bridge_check_deadline(state, std.sys.Clock.now()) {
+            .Some(deadline_kind) => fail deadline_db_error(deadline_kind),
+            .None => (),
+        }
         let cfg: DbConfig = state.with { mut s => s.config.clone() }
         let in_tx: bool = state.with { mut s => bridge_live_tx_active(s) }
         let live_url: Option<str> = if in_tx { .None } else { cfg.url }
@@ -774,6 +790,10 @@ pub layer Db.Postgres(config: DbConfig): Db, DbBridge, DbPaged, DbModel needs { 
     }
 
     fn query_user(q: QueryUser) -> Vec<User> fails { DbError } {
+        match bridge_check_deadline(state, std.sys.Clock.now()) {
+            .Some(deadline_kind) => fail deadline_db_error(deadline_kind),
+            .None => (),
+        }
         let cfg: DbConfig = state.with { mut s => s.config.clone() }
         let in_tx: bool = state.with { mut s => bridge_live_tx_active(s) }
         let live_url: Option<str> = if in_tx { .None } else { cfg.url }
@@ -800,6 +820,10 @@ pub layer Db.Postgres(config: DbConfig): Db, DbBridge, DbPaged, DbModel needs { 
     }
 
     fn query_user_page(q: QueryUser, params: PageParams) -> Page<User> fails { ValidationErrors, DbError } {
+        match bridge_check_deadline(state, std.sys.Clock.now()) {
+            .Some(deadline_kind) => fail deadline_db_error(deadline_kind),
+            .None => (),
+        }
         let cfg: DbConfig = state.with { mut s => s.config.clone() }
         let in_tx: bool = state.with { mut s => bridge_live_tx_active(s) }
         let live_url: Option<str> = if in_tx { .None } else { cfg.url }
@@ -834,6 +858,10 @@ pub layer Db.Postgres(config: DbConfig): Db, DbBridge, DbPaged, DbModel needs { 
     }
 
     fn user_count() -> u64 fails { DbError } {
+        match bridge_check_deadline(state, std.sys.Clock.now()) {
+            .Some(deadline_kind) => fail deadline_db_error(deadline_kind),
+            .None => (),
+        }
         let cfg: DbConfig = state.with { mut s => s.config.clone() }
         let in_tx: bool = state.with { mut s => bridge_live_tx_active(s) }
         let live_url: Option<str> = if in_tx { .None } else { cfg.url }
@@ -1284,6 +1312,11 @@ pub layer Db.Postgres(config: DbConfig): Db, DbBridge, DbPaged, DbModel needs { 
     }
 
     fn begin_transaction() -> () fails { DbError } {
+        let start_ns: u64 = std.sys.Clock.now()
+        match bridge_check_deadline(state, start_ns) {
+            .Some(deadline_kind) => fail deadline_db_error(deadline_kind),
+            .None => (),
+        }
         let already: bool = state.with { mut s => !s.frames.is_empty() }
         if already {
             state.with { mut s => bridge_begin(mut s) }
@@ -1291,7 +1324,7 @@ pub layer Db.Postgres(config: DbConfig): Db, DbBridge, DbPaged, DbModel needs { 
         }
         let cfg: DbConfig = state.with { mut s => s.config.clone() }
         match cfg.url {
-            .None => state.with { mut s => bridge_begin(mut s) },
+            .None => state.with { mut s => { bridge_start_tx(mut s, start_ns); bridge_begin(mut s) } },
             .Some(url) => {
                 let loaded: Result<Vec<User>, sql.Error> = try {
                     let pool: sql.pg.Pool = postgres_open_pool(url)?
@@ -1308,6 +1341,7 @@ pub layer Db.Postgres(config: DbConfig): Db, DbBridge, DbPaged, DbModel needs { 
                             s.users = users.clone()
                             s.next_id = next_v
                             s.users_loaded = true
+                            bridge_start_tx(mut s, start_ns)
                             bridge_begin(mut s)
                         } }
                         ()
@@ -1319,6 +1353,10 @@ pub layer Db.Postgres(config: DbConfig): Db, DbBridge, DbPaged, DbModel needs { 
     }
 
     fn commit_transaction() -> Vec<OutboxRecord> fails { DbError } {
+        match bridge_check_deadline(state, std.sys.Clock.now()) {
+            .Some(deadline_kind) => fail deadline_db_error(deadline_kind),
+            .None => (),
+        }
         let outermost_live: bool = state.with { mut s => !s.frames.is_empty() && s.frames.len() == 1 && s.users_loaded }
         if outermost_live {
             let cfg: DbConfig = state.with { mut s => s.config.clone() }
@@ -1352,22 +1390,42 @@ pub layer Db.Postgres(config: DbConfig): Db, DbBridge, DbPaged, DbModel needs { 
     }
 
     fn rollback_transaction() -> () fails { DbError } {
+        match bridge_check_deadline(state, std.sys.Clock.now()) {
+            .Some(deadline_kind) => fail deadline_db_error(deadline_kind),
+            .None => (),
+        }
         state.with { mut s => bridge_rollback(mut s) }
     }
 
     fn savepoint() -> () fails { DbError } {
+        match bridge_check_deadline(state, std.sys.Clock.now()) {
+            .Some(deadline_kind) => fail deadline_db_error(deadline_kind),
+            .None => (),
+        }
         state.with { mut s => bridge_begin(mut s) }
     }
 
     fn release_savepoint() -> () fails { DbError } {
+        match bridge_check_deadline(state, std.sys.Clock.now()) {
+            .Some(deadline_kind) => fail deadline_db_error(deadline_kind),
+            .None => (),
+        }
         state.with { mut s => bridge_release_savepoint(mut s) }
     }
 
     fn rollback_savepoint() -> () fails { DbError } {
+        match bridge_check_deadline(state, std.sys.Clock.now()) {
+            .Some(deadline_kind) => fail deadline_db_error(deadline_kind),
+            .None => (),
+        }
         state.with { mut s => bridge_rollback(mut s) }
     }
 
     fn enqueue_outbox(record: OutboxRecord) -> () fails { DbError } {
+        match bridge_check_deadline(state, std.sys.Clock.now()) {
+            .Some(deadline_kind) => fail deadline_db_error(deadline_kind),
+            .None => (),
+        }
         state.with { mut s => bridge_enqueue_outbox(mut s, record.clone()) }
     }
 
@@ -1380,6 +1438,10 @@ pub layer Db.Postgres(config: DbConfig): Db, DbBridge, DbPaged, DbModel needs { 
     }
 
     fn lock_update_user(id: u64, update: (User) -> NewUser) -> User fails { ValidationErrors, DbError } {
+        match bridge_check_deadline(state, std.sys.Clock.now()) {
+            .Some(deadline_kind) => fail deadline_db_error(deadline_kind),
+            .None => (),
+        }
         let cfg: DbConfig = state.with { mut s => s.config.clone() }
         match cfg.url {
             .None => lock_update_with_state(state, id, update)?,
@@ -1427,6 +1489,28 @@ pub layer Db.Postgres(config: DbConfig): Db, DbBridge, DbPaged, DbModel needs { 
         if !ok {
             fail DbError { message: "statement timeout", kind: "statement_timeout" }
         }
+        ()
+    }
+
+    fn run_live_statement() -> () fails { DbError } {
+        let cfg: DbConfig = state.with { mut s => s.config.clone() }
+        let forced: Option<u64> = state.with { mut s => s.forced_deadline_ms }
+        let start_ns: u64 = std.sys.Clock.now()
+        match cfg.url {
+            .Some(url) => {
+                let live: Result<(), sql.Error> = try {
+                    let pool: sql.pg.Pool = postgres_open_pool(url)?
+                    defer sql.pg.Pool.close(move pool)
+                    provide { sql.pg.Pooled(pool) } { sql.exec_script(postgres_session_sql(cfg))?; sql.exec_script("SELECT 1")?; () }
+                }
+                match live {
+                    .Ok(_) => (),
+                    .Err(err) => fail DbError { message: "postgres live statement failed", kind: postgres_live_error_kind(err) },
+                }
+            },
+            .None => fail DbError { message: "live statement requires a configured postgres url", kind: "statement_timeout" },
+        }
+        check_live_statement(start_ns, std.sys.Clock.now(), cfg, forced)?
         ()
     }
 

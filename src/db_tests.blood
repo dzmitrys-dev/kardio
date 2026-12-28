@@ -662,3 +662,111 @@ test "db config rejects unknown driver and malformed url/path with typed error n
     }
     assert cli_err == "error"
 }
+
+test "db live slow query expires with statement_timeout measured on the real clock" {
+    provide { std.sys.Host } {
+        let t: std.r#test.TempDir = std.r#test.TempDir.with_prefix("kardio-live-statement")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let db_path: str = std.r#test.TempDir.join(t, "statement.db")?
+        provide { std.sys.Clock.Test, std.sys.SystemFs, Db.Sqlite(DbConfig { path: .Some(db_path.clone()), statement_ms: 10 }) } {
+            std.sys.Clock.Test.reset()
+            std.sys.Clock.Test.set_step(std.time.nanos(0u64))
+            DbBridge.run_live_statement()?
+            std.sys.Clock.Test.reset()
+            std.sys.Clock.Test.set_step(std.time.millis(20i64))
+            let slow: str = try {
+                DbBridge.run_live_statement()?
+                "ok"
+            } catch {
+                DbError { kind } => kind,
+            }
+            assert slow == "statement_timeout"
+            assert DbBridge.tx_depth() == 0
+            std.sys.Clock.Test.reset()
+            std.sys.Clock.Test.set_step(std.time.nanos(0u64))
+            DbBridge.run_live_statement()?
+        }
+    }
+}
+
+test "db live forgotten transaction expires with transaction_timeout and releases the handle" {
+    provide { std.sys.Host } {
+        let t: std.r#test.TempDir = std.r#test.TempDir.with_prefix("kardio-live-tx-expiry")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let db_path: str = std.r#test.TempDir.join(t, "tx-expiry.db")?
+        provide { std.sys.Clock.Test, std.sys.SystemFs, Db.Sqlite(DbConfig { path: .Some(db_path.clone()), statement_ms: 30_000, lock_ms: 10_000, idle_ms: 60_000, transaction_ms: 10 }) } {
+            std.sys.Clock.Test.reset()
+            DbBridge.begin_transaction()?
+            let user: User = Db.insert_user(NewUser { email: "forgotten@example.com", name: .Some("Forgotten") })?
+            assert Db.get_user(user.id)? == user
+            std.sys.Clock.Test.advance(std.time.millis(10i64))
+            let expired: str = try {
+                DbBridge.commit_transaction()?
+                "ok"
+            } catch {
+                DbError { kind } => kind,
+            }
+            assert expired == "transaction_timeout"
+            assert DbBridge.tx_depth() == 0
+            let missing: Result<User, DbError> = try Db.get_user(user.id)
+            assert missing.is_err()
+            DbBridge.begin_transaction()?
+            let next: User = Db.insert_user(NewUser { email: "next@example.com", name: .Some("Next") })?
+            DbBridge.commit_transaction()?
+            assert Db.get_user(next.id)? == next
+        }
+    }
+}
+
+test "db live idle connection expires with idle_timeout and releases the handle" {
+    provide { std.sys.Host } {
+        let t: std.r#test.TempDir = std.r#test.TempDir.with_prefix("kardio-live-idle")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let db_path: str = std.r#test.TempDir.join(t, "idle.db")?
+        provide { std.sys.Clock.Test, std.sys.SystemFs, Db.Sqlite(DbConfig { path: .Some(db_path.clone()), statement_ms: 30_000, lock_ms: 10_000, idle_ms: 5, transaction_ms: 60_000 }) } {
+            std.sys.Clock.Test.reset()
+            DbBridge.begin_transaction()?
+            let _user: User = Db.insert_user(NewUser { email: "idle@example.com", name: .Some("Idle") })?
+            std.sys.Clock.Test.advance(std.time.millis(5i64))
+            let expired: str = try {
+                DbBridge.commit_transaction()?
+                "ok"
+            } catch {
+                DbError { kind } => kind,
+            }
+            assert expired == "idle_timeout"
+            assert DbBridge.tx_depth() == 0
+            DbBridge.begin_transaction()?
+            DbBridge.rollback_transaction()?
+            assert DbBridge.tx_depth() == 0
+        }
+    }
+}
+
+priv fn prod_rejects_zero(cfg: DbConfig) -> bool {
+    let result: str = try {
+        validate_db_config_prod(cfg, "prod")?
+        "ok"
+    } catch {
+        DbConfigError { .. } => "error",
+    }
+    result == "error"
+}
+
+test "db prod profile rejects zero for all five timeouts and keeps parsed values in non-prod" {
+    assert prod_rejects_zero(DbConfig { statement_ms: 0 })
+    assert prod_rejects_zero(DbConfig { lock_ms: 0 })
+    assert prod_rejects_zero(DbConfig { idle_ms: 0 })
+    assert prod_rejects_zero(DbConfig { transaction_ms: 0 })
+    assert prod_rejects_zero(DbConfig { busy_timeout_ms: 0 })
+    assert !prod_rejects_zero(DbConfig { statement_ms: 10, lock_ms: 10, idle_ms: 10, transaction_ms: 10, busy_timeout_ms: 10 })
+    validate_db_config_prod(DbConfig { statement_ms: 0, lock_ms: 0, idle_ms: 0, transaction_ms: 0, busy_timeout_ms: 0 }, "dev")?
+    let parsed: DbConfig = parse_db_config_text("[db]\nstatement_timeout_ms = 10\nlock_timeout_ms = 10\nidle_timeout_ms = 10\ntransaction_timeout_ms = 10\nbusy_timeout_ms = 10\n")?
+    assert parsed.statement_ms == 10
+    assert parsed.lock_ms == 10
+    assert parsed.idle_ms == 10
+    assert parsed.transaction_ms == 10
+    assert parsed.busy_timeout_ms == 10
+    validate_db_config_prod(parsed, "prod")?
+}
+
