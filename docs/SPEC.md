@@ -644,6 +644,8 @@ and row/member/bulk actions (including two-step danger actions), server-rendered
 same Blood components as app pages and no Node.js build step. Admin is fullstack-only; API-mode apps reject admin
 artifacts with a `kardio check` diagnostic.
 
+Phase 3 exposes only the shared admin metadata (AdminResource derivation from ModelDecl, surfaced via `kardio map --json`); full admin panel rendering, actions, dashboards, widgets, and audit UI are planned for Phase 10, with the template comment `auto-discovery from kardio.Table/migrations/schema` in `templates/kardio.toml` as the placeholder.
+
 Admin works under a strict CSP (no `unsafe-eval`) and uses no Alpine.js. It has lists with stable
 IDs, touched-field validation UX, loading/disabled submits, and never re-renders passwords. Security
 is default-deny: authentication/authorization hooks, CSRF on every mutation, schema-allowlisted
