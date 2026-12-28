@@ -1,0 +1,664 @@
+namespace kardio
+
+// The kardio.Db -> sql.Db bridge (D-17 / DB-03).
+//
+// The bridge semantics, probed against the 0.0.25 `pkg.sig` and
+// locked here as a deterministic state machine:
+//
+//   - nested transactions map to savepoints: `begin_transaction`
+//     pushes a snapshot frame; the innermost frame is a savepoint.
+//     Inner rollback restores only the inner snapshot; the outer
+//     commit is the only point where outbox delivery is allowed.
+//   - the bridge serialises access to the underlying store through
+//     one `Mutex<BridgeState>` per layer (Db.Sqlite / Db.Postgres),
+//     so handlers declare only `needs { kardio.Db }`.
+//   - timeouts are enforced by `enforce_timeout`, ending in a typed
+//     `DbError` kind, never a hang (D-19 / DB-06).
+//   - `lock_update_user` locks, loads, applies a typed update
+//     function, saves and unlocks in one call (D-20 / DX-02).
+//
+// The dialect layers in db_sqlite.blood / db_postgres.blood share
+// the bridge helpers below and differ only in dialect and timeout
+// setup. The bridge is the hermetic lane when no path/url is
+// configured (`DbConfig {}`); live lanes in the dialect layers
+// open `sql.sqlite.Open` / `sql.pg.Pooled` when a path/url is
+// present (see docs/IMPLEMENTATION-NOTES.md, Plan 03-11).
+
+/// Database dialect the bridge is running against.
+@derive(Copy, Show, Eq)
+pub enum DbDialect {
+    Sqlite,
+    Postgres,
+}
+
+/// Timeout configuration for `[db]` keys (D-19). Defaults are safe
+/// and positive; a `0` (disabled) value is rejected for the `prod`
+/// profile by `validate_db_config_prod`. `path` selects the live
+/// `sql.sqlite.Open` lane for `Db.Sqlite` and `url` selects the live
+/// `sql.pg.Pooled` lane for `Db.Postgres`; both absent (`DbConfig {}`)
+/// keeps the deterministic hermetic bridge lane.
+@derive(Show, Eq)
+pub struct DbConfig {
+    pub statement_ms: u64 = 30_000,
+    pub lock_ms: u64 = 10_000,
+    pub idle_ms: u64 = 60_000,
+    pub transaction_ms: u64 = 120_000,
+    pub busy_timeout_ms: u64 = 5_000,
+    pub path: Option<str> = .None,
+    pub url: Option<str> = .None,
+}
+
+pub fn default_db_config() -> DbConfig {
+    DbConfig {}
+}
+
+/// A `[db]` timeout key could not be parsed or is invalid.
+@derive(Show, Eq)
+pub struct DbConfigError {
+    pub key: str,
+    pub message: str,
+}
+
+/// The four timeout kinds that end in a typed `DbError` (DB-06).
+@derive(Copy, Show, Eq)
+pub enum DbTimeoutKind {
+    Statement,
+    Lock,
+    Idle,
+    Transaction,
+}
+
+pub fn timeout_kind_name(kind: DbTimeoutKind) -> str {
+    match kind {
+        .Statement => "statement_timeout",
+        .Lock => "lock_timeout",
+        .Idle => "idle_timeout",
+        .Transaction => "transaction_timeout",
+    }
+}
+
+pub fn timeout_limit(config: DbConfig, kind: DbTimeoutKind) -> u64 {
+    match kind {
+        .Statement => config.statement_ms,
+        .Lock => config.lock_ms,
+        .Idle => config.idle_ms,
+        .Transaction => config.transaction_ms,
+    }
+}
+
+/// Enforce a timeout boundary: an operation running at or past its
+/// limit fails with a typed `DbError` (kind `statement_timeout`,
+/// `lock_timeout`, `idle_timeout` or `transaction_timeout`), never
+/// a hang. Exactly at the boundary fails (flagged assumption
+/// DB-06: one millisecond under the limit completes).
+pub fn enforce_timeout(kind: DbTimeoutKind, elapsed_ms: u64, config: DbConfig) -> () fails { DbError } {
+    let limit: u64 = timeout_limit(config, kind)
+    if elapsed_ms >= limit {
+        let m: str = "exceeded "
+        m.push(timeout_kind_name(kind))
+        m.push(" limit of ")
+        std.text.push_u64(mut m, limit)
+        m.push(" ms")
+        fail DbError { message: m, kind: timeout_kind_name(kind) }
+    }
+    ()
+}
+
+/// Read one `[db]` integer key from a parsed `toml.Value` table.
+/// Absent keys keep the default; non-integer or negative values
+/// fail with a `DbConfigError` naming the key.
+priv fn db_config_int(table: Option<toml.Value>, key: str, fallback: u64) -> u64 fails { DbConfigError } {
+    match table {
+        .Some(v) => match v.get(key) {
+            .Some(toml.Value.Int { v: raw }) => {
+                if raw < 0i64 {
+                    fail DbConfigError { key: key.clone(), message: "must be a non-negative integer" }
+                }
+                raw.to_u64()
+            },
+            .Some(_) => fail DbConfigError { key: key.clone(), message: "must be an integer" },
+            .None => fallback,
+        },
+        .None => fallback,
+    }
+}
+
+/// Parse the `[db]` timeout keys from `kardio.toml` text:
+/// `statement_timeout_ms`, `lock_timeout_ms`, `idle_timeout_ms`,
+/// `transaction_timeout_ms` (and `busy_timeout_ms`). Absent keys
+/// take the safe defaults; malformed values fail typed.
+pub fn parse_db_config_text(text: str) -> DbConfig fails { DbConfigError } {
+    let parsed: toml.Value = try {
+        toml.parse(text)?
+    } catch {
+        toml.Error { .. } => fail DbConfigError { key: "db", message: "kardio.toml is not valid TOML" },
+    }
+    let db_table: Option<toml.Value> = parsed.get_table("db")
+    let d: DbConfig = DbConfig {}
+    DbConfig {
+        statement_ms: db_config_int(db_table, "statement_timeout_ms", d.statement_ms)?,
+        lock_ms: db_config_int(db_table, "lock_timeout_ms", d.lock_ms)?,
+        idle_ms: db_config_int(db_table, "idle_timeout_ms", d.idle_ms)?,
+        transaction_ms: db_config_int(db_table, "transaction_timeout_ms", d.transaction_ms)?,
+        busy_timeout_ms: db_config_int(db_table, "busy_timeout_ms", d.busy_timeout_ms)?,
+    }
+}
+
+/// Reject `0` (disabled) timeouts for the `prod` profile: a
+/// production profile must have a positive statement, lock, idle,
+/// transaction and busy timeout. Other profiles keep the parsed values.
+pub fn validate_db_config_prod(config: DbConfig, profile: str) -> () fails { DbConfigError } {
+    if profile != "prod" {
+        return ()
+    }
+    if config.statement_ms == 0u64 {
+        fail DbConfigError { key: "statement_timeout_ms", message: "0 (disabled) is not accepted for the prod profile" }
+    }
+    if config.lock_ms == 0u64 {
+        fail DbConfigError { key: "lock_timeout_ms", message: "0 (disabled) is not accepted for the prod profile" }
+    }
+    if config.idle_ms == 0u64 {
+        fail DbConfigError { key: "idle_timeout_ms", message: "0 (disabled) is not accepted for the prod profile" }
+    }
+    if config.transaction_ms == 0u64 {
+        fail DbConfigError { key: "transaction_timeout_ms", message: "0 (disabled) is not accepted for the prod profile" }
+    }
+    if config.busy_timeout_ms == 0u64 {
+        fail DbConfigError { key: "busy_timeout_ms", message: "0 (disabled) is not accepted for the prod profile" }
+    }
+    ()
+}
+
+/// One transaction frame: a snapshot of the store and the
+/// transaction-local outbox taken at `begin` / `savepoint`.
+priv struct TxFrame {
+    users: Vec<User>,
+    next_id: u64,
+    models: Vec<ModelRow>,
+    next_model_id: u64,
+    pending_outbox: Vec<OutboxRecord>,
+}
+
+/// Bridge state, held behind one `Mutex` per layer. The frame
+/// stack makes nested transactions savepoints: pushing a frame
+/// captures the inner scope; popping restores or discards it.
+priv struct BridgeState {
+    dialect: DbDialect,
+    config: DbConfig,
+    users: Vec<User>,
+    next_id: u64,
+    models: Vec<ModelRow>,
+    next_model_id: u64,
+    frames: Vec<TxFrame>,
+    pending_outbox: Vec<OutboxRecord>,
+    delivered: Vec<OutboxRecord>,
+    locked: Vec<u64>,
+    next_outbox_id: u64,
+    forced_deadline_ms: Option<u64>,
+    write_lock_held: bool,
+}
+
+/// Insert a generic model row into the bridge row store (hermetic
+/// lane only). Assigns and returns the next model id.
+pub fn bridge_model_insert(mut s: BridgeState, table: str, values: Vec<sql.Val>) -> u64 {
+    let id: u64 = s.next_model_id
+    s.next_model_id += 1
+    s.models.push(ModelRow { table: table.clone(), id, values: values.clone() })
+    id
+}
+
+pub fn bridge_model_get(s: BridgeState, table: str, id: u64) -> Option<Vec<sql.Val>> {
+    for row in s.models {
+        if row.table == table && row.id == id {
+            return .Some(row.values.clone())
+        }
+    }
+    .None
+}
+
+pub fn bridge_model_update(mut s: BridgeState, table: str, id: u64, values: Vec<sql.Val>) -> bool {
+    for i in 0..s.models.len() {
+        if s.models[i].table == table && s.models[i].id == id {
+            s.models[i].values = values.clone()
+            return true
+        }
+    }
+    false
+}
+
+pub fn bridge_model_delete(mut s: BridgeState, table: str, id: u64) -> bool {
+    let kept: Vec<ModelRow> = []
+    let deleted: bool = false
+    for row in s.models {
+        if row.table == table && row.id == id {
+            deleted = true
+        } else {
+            kept.push(row.clone())
+        }
+    }
+    s.models = kept
+    deleted
+}
+
+pub fn bridge_model_rows(s: BridgeState, table: str) -> Vec<ModelRow> {
+    let out: Vec<ModelRow> = []
+    for row in s.models {
+        if row.table == table {
+            out.push(row.clone())
+        }
+    }
+    out
+}
+
+/// Index of `col` in `columns`, or `.None`.
+pub fn model_column_index(columns: Vec<str>, col: str) -> Option<u64> {
+    for i in 0..columns.len() {
+        if columns[i] == col {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Filter `rows` by fragment equality: every `(column, value)`
+/// pair must match the stored value at that column's position.
+/// Shared by the bridge DbModel implementations.
+pub fn bridge_model_filter(rows: Vec<ModelRow>, columns: Vec<str>, fragment: Vec<(str, sql.Val)>) -> Vec<ModelRow> {
+    let out: Vec<ModelRow> = []
+    for row in rows {
+        let ok: bool = for (col, want) in fragment {
+            match model_column_index(columns, col) {
+                .Some(idx) => {
+                    if idx >= row.values.len() || row.values[idx] != want {
+                        break false
+                    }
+                },
+                .None => break false,
+            }
+        } else {
+            true
+        }
+        if ok {
+            out.push(row.clone())
+        }
+    }
+    out
+}
+
+// Layer `let` steps must call a non-generic helper in the same
+// file, so each dialect layer defines its own `new_bridge_state`
+// (see db_sqlite.blood / db_postgres.blood).
+
+/// Insert a validated `NewUser` into the bridge store. Callers
+/// must validate refinements first (`validate_new_user`) — this
+/// helper is the persistence boundary only.
+pub fn bridge_insert_user(mut s: BridgeState, body: NewUser) -> User {
+    let id: u64 = s.next_id
+    s.next_id += 1
+    let user: User = User { id, email: Email(body.email.clone()), name: body.name.clone() }
+    s.users.push(user.clone())
+    user
+}
+
+/// Whether `email` is already taken by a stored user other than
+/// `exclude` (the record being updated). Shared by Db.Postgres,
+/// Db.Sqlite and `lock_update_with_state` so every bridge layer
+/// reports the same `kardio::db::unique_violation` as Db.Memory.
+pub fn bridge_email_taken(users: Vec<User>, email: str, exclude: Option<u64>) -> bool {
+    for user in users {
+        if user.email == email {
+            match exclude {
+                .Some(id) => {
+                    if user.id != id {
+                        return true
+                    }
+                },
+                .None => return true,
+            }
+        }
+    }
+    false
+}
+
+/// Insert after a unique-email check, in one call on one
+/// `BridgeState`: the check and the write are a single operation
+/// under one lock acquisition, never a separate read-then-write.
+pub fn bridge_insert_user_checked(mut s: BridgeState, body: NewUser) -> Result<User, ValidationErrors> {
+    if bridge_email_taken(s.users, body.email, .None) {
+        return .Err(ValidationErrors { errors: [ValidationError { field: "email", code: "kardio::db::unique_violation", message: "must be unique" }] })
+    }
+    .Ok(bridge_insert_user(mut s, body))
+}
+
+/// Update after a unique-email check excluding `id`, in one call
+/// on one `BridgeState`: the check and the write are a single
+/// operation under one lock acquisition. Returns `.Ok(.None)`
+/// when the id is absent (callers fail `DbError` not_found).
+pub fn bridge_update_user_checked(mut s: BridgeState, id: u64, body: NewUser) -> Result<Option<User>, ValidationErrors> {
+    if bridge_email_taken(s.users, body.email, .Some(id)) {
+        return .Err(ValidationErrors { errors: [ValidationError { field: "email", code: "kardio::db::unique_violation", message: "must be unique" }] })
+    }
+    .Ok(bridge_update_user(mut s, id, body))
+}
+
+pub fn bridge_get_user(s: BridgeState, id: u64) -> Option<User> {
+    for i in 0..s.users.len() {
+        if s.users[i].id == id {
+            return .Some(s.users[i].clone())
+        }
+    }
+    .None
+}
+
+/// Update a validated `NewUser` in place; returns `None` when the
+/// id is absent (callers fail `DbError` not_found).
+pub fn bridge_update_user(mut s: BridgeState, id: u64, body: NewUser) -> Option<User> {
+    for i in 0..s.users.len() {
+        if s.users[i].id == id {
+            let user: User = User { id, email: Email(body.email.clone()), name: body.name.clone() }
+            s.users[i] = user.clone()
+            return .Some(user)
+        }
+    }
+    .None
+}
+
+pub fn bridge_delete_user(mut s: BridgeState, id: u64) -> bool {
+    for i in 0..s.users.len() {
+        if s.users[i].id == id {
+            let kept: Vec<User> = []
+            for j in 0..s.users.len() {
+                if j != i {
+                    kept.push(s.users[j].clone())
+                }
+            }
+            s.users = kept
+            return true
+        }
+    }
+    false
+}
+
+pub fn bridge_query_user(s: BridgeState, q: QueryUser) -> Vec<User> {
+    let out: Vec<User> = []
+    for user in s.users {
+        let email_ok: bool = match q.email {
+            .Some(want) => user.email == want,
+            .None => true,
+        }
+        let name_ok: bool = match q.name {
+            .Some(want) => match user.name { .Some(n) => n == want, .None => false },
+            .None => true,
+        }
+        if email_ok && name_ok {
+            out.push(user.clone())
+        }
+    }
+    if q.order_by == "name" {
+        let sorted: Vec<User> = out.clone()
+        sorted.sort_by { a, b =>
+            let an: str = match a.name { .Some(n) => n, .None => "" }
+            let bn: str = match b.name { .Some(n) => n, .None => "" }
+            an.cmp(bn)
+        }
+        sorted
+    } else {
+        out
+    }
+}
+
+/// Push a transaction frame (nested transactions are savepoints
+/// with deterministic naming `tx_<depth>` — the depth is the
+/// frame index). Inner scope sees outer writes.
+pub fn bridge_begin(mut s: BridgeState) -> () {
+    s.frames.push(TxFrame {
+        users: s.users.clone(),
+        next_id: s.next_id,
+        models: s.models.clone(),
+        next_model_id: s.next_model_id,
+        pending_outbox: s.pending_outbox.clone(),
+    })
+    ()
+}
+
+/// Commit the innermost frame. Only the outermost commit (the
+/// frame stack becoming empty) delivers the transaction-local
+/// outbox; inner commits keep the records pending.
+pub fn bridge_commit(mut s: BridgeState) -> Vec<OutboxRecord> {
+    if s.frames.is_empty() {
+        return []
+    }
+    let _popped: TxFrame = s.frames.pop() ?? TxFrame { users: [], next_id: 1, models: [], next_model_id: 1, pending_outbox: [] }
+    if s.frames.is_empty() {
+        let delivered: Vec<OutboxRecord> = outbox_deliver(s.pending_outbox, s.delivered)
+        s.pending_outbox = []
+        for r in delivered {
+            s.delivered.push(r.clone())
+        }
+        delivered
+    } else {
+        []
+    }
+}
+
+/// Roll back the innermost frame, restoring only its snapshot:
+/// outer writes survive, inner writes and outbox records are
+/// discarded.
+pub fn bridge_rollback(mut s: BridgeState) -> () {
+    if s.frames.is_empty() {
+        return ()
+    }
+    let popped: TxFrame = s.frames.pop() ?? TxFrame { users: [], next_id: 1, models: [], next_model_id: 1, pending_outbox: [] }
+    s.users = popped.users
+    s.next_id = popped.next_id
+    s.models = popped.models
+    s.next_model_id = popped.next_model_id
+    s.pending_outbox = popped.pending_outbox
+    ()
+}
+
+/// Release the innermost savepoint frame without restoring —
+/// the same as an inner commit.
+pub fn bridge_release_savepoint(mut s: BridgeState) -> () {
+    if !s.frames.is_empty() {
+        let _popped: TxFrame = s.frames.pop() ?? TxFrame { users: [], next_id: 1, models: [], next_model_id: 1, pending_outbox: [] }
+    }
+    ()
+}
+
+/// Record a side effect in the transaction-local outbox.
+/// Inside a transaction it stays pending until the outermost
+/// commit; outside a transaction it is delivered at once.
+/// Enqueueing a dedupe key already in `pending` or already
+/// `delivered` keeps one record and never delivers it a second
+/// time, so a key is delivered at most once per layer lifetime.
+pub fn bridge_enqueue_outbox(mut s: BridgeState, record: OutboxRecord) -> () {
+    if outbox_has_key(s.delivered, record.dedupe_key) || outbox_has_key(s.pending_outbox, record.dedupe_key) {
+        return ()
+    }
+    let with_id: OutboxRecord = OutboxRecord {
+        id: if record.id == 0u64 { s.next_outbox_id } else { record.id },
+        dedupe_key: record.dedupe_key.clone(),
+        payload: record.payload.clone(),
+        state: .Pending,
+    }
+    if record.id == 0u64 {
+        s.next_outbox_id += 1
+    }
+    if s.frames.is_empty() {
+        let delivered: Vec<OutboxRecord> = outbox_deliver([with_id.clone()], s.delivered)
+        for r in delivered {
+            s.delivered.push(r.clone())
+        }
+    } else {
+        s.pending_outbox = outbox_enqueue(mut s.pending_outbox, with_id, s.delivered)
+    }
+    ()
+}
+
+/// One-call lock-update (D-20 / DX-02): lock the row, load it,
+/// apply the typed update function, validate, save and unlock.
+/// On the PostgreSQL dialect this is the `SELECT ... FOR UPDATE`
+/// (or advisory-lock fallback) shape; on SQLite the write lock
+/// is taken first (`TxMode.Immediate` / `tx_write` semantics,
+/// bounded by `busy_timeout_ms`). A validation failure leaves
+/// no partial write. Retryable lock contention retries only at
+/// acquisition; a validation failure fails immediately.
+/// One-call lock-update (D-20 / DX-02), split for `state.with`:
+/// the layer locks and loads, applies the typed update function
+/// and validates (pure, outside the lock), then saves and
+/// unlocks. On the PostgreSQL dialect this is the
+/// `SELECT ... FOR UPDATE` (or advisory-lock fallback) shape;
+/// on SQLite the write lock is taken first (`TxMode.Immediate`
+/// / `tx_write` semantics, bounded by `busy_timeout_ms`). A
+/// validation failure leaves no partial write. Retryable lock
+/// contention retries only at acquisition; a validation failure
+/// fails immediately.
+///
+/// Lock and load the row, marking it locked. Returns `None`
+/// when the id is absent (the layer unlocks and fails
+/// `not_found`) or when the row is already locked (the layer
+/// retries acquisition, up to 3 attempts, then fails
+/// `lock_timeout`).
+pub fn bridge_lock_and_load(mut s: BridgeState, id: u64) -> Option<User> {
+    if bridge_is_locked(s, id) {
+        return .None
+    }
+    bridge_lock(mut s, id)
+    bridge_get_user(s, id)
+}
+
+/// Release a row lock acquired by `bridge_lock_and_load`.
+pub fn bridge_unlock_user(mut s: BridgeState, id: u64) -> () {
+    bridge_unlock(mut s, id)
+    ()
+}
+
+/// One-call lock-update over a layer's `Mutex<BridgeState>`:
+/// lock, load, apply the typed update function, validate, check
+/// unique email excluding the row, save and unlock, retrying only
+/// lock acquisition (up to 3 attempts). The row lock is released
+/// on every exit path — success, validation failure, unique
+/// failure and not_found — so a failed update never poisons the
+/// row. Shared by Db.Sqlite and Db.Postgres, so both dialects
+/// run the same code path; they differ only in dialect and
+/// timeout setup.
+pub fn lock_update_with_state(state: std.sync.Mutex<BridgeState>, id: u64, update: (User) -> NewUser) -> User fails { ValidationErrors, DbError } {
+    let attempts: u64 = 0
+    let loaded: Option<User> = loop {
+        if attempts >= 3u64 {
+            fail DbError { message: "lock acquisition timed out for user $id", kind: "lock_timeout" }
+        }
+        let got: Option<User> = state.with { mut s => bridge_lock_and_load(mut s, id) }
+        if got is .Some(u) {
+            break .Some(u)
+        }
+        let exists: bool = state.with { mut s => bridge_get_user(s, id).is_some() }
+        if !exists {
+            break .None
+        }
+        attempts += 1
+        continue
+    }
+    match loaded {
+        .None => {
+            state.with { mut s => bridge_unlock_user(mut s, id) }
+            fail DbError { message: "user $id not found", kind: "not_found" }
+        },
+        .Some(current) => {
+            let new_body: NewUser = update(current)
+            let _validated: () = try {
+                validate_new_user(new_body)?
+                let taken: bool = state.with { mut s => bridge_email_taken(s.users, new_body.email, .Some(id)) }
+                if taken {
+                    fail ValidationErrors { errors: [ValidationError { field: "email", code: "kardio::db::unique_violation", message: "must be unique" }] }
+                }
+                ()
+            } catch {
+                ValidationErrors { errors } => {
+                    state.with { mut s => bridge_unlock_user(mut s, id) }
+                    fail ValidationErrors { errors }
+                },
+            }
+            let updated: Option<User> = state.with { mut s => bridge_update_user(mut s, id, new_body) }
+            state.with { mut s => bridge_unlock_user(mut s, id) }
+            match updated {
+                .Some(u) => u,
+                .None => fail DbError { message: "user $id not found", kind: "not_found" },
+            }
+        },
+    }
+}
+
+priv fn bridge_is_locked(s: BridgeState, id: u64) -> bool {
+    for locked_id in s.locked {
+        if locked_id == id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn bridge_lock(mut s: BridgeState, id: u64) -> () {
+    if !bridge_is_locked(s, id) {
+        s.locked.push(id)
+    }
+    ()
+}
+
+priv fn bridge_unlock(mut s: BridgeState, id: u64) -> () {
+    let kept: Vec<u64> = []
+    for locked_id in s.locked {
+        if locked_id != id {
+            kept.push(locked_id)
+        }
+    }
+    s.locked = kept
+    ()
+}
+
+/// Run a statement against the configured statement timeout
+/// (and a forced deadline when the caller set one, for tests).
+/// Expiry fails with the typed `DbError`, never a hang.
+/// True when a statement of `elapsed_ms` is within the statement
+/// timeout (and any forced deadline). Layers fail with the typed
+/// `DbError` outside `state.with` when this returns false.
+pub fn bridge_statement_ok(s: BridgeState, elapsed_ms: u64) -> bool {
+    match s.forced_deadline_ms {
+        .Some(deadline) => {
+            if elapsed_ms >= deadline {
+                return false
+            }
+        },
+        .None => {},
+    }
+    elapsed_ms < timeout_limit(s.config, .Statement)
+}
+
+/// The bridge service: nested transactions / savepoints, outbox,
+/// timeouts and lock-update over the underlying store. Handlers
+/// declare only `needs { kardio.Db }`; `DbBridge` is the internal
+/// bridge face the dialect layers implement alongside `Db`.
+pub shareable service DbBridge {
+    fn dialect() -> str
+    fn config() -> DbConfig
+    fn tx_depth() -> u64
+    fn begin_transaction() -> () fails { DbError }
+    fn commit_transaction() -> Vec<OutboxRecord> fails { DbError }
+    fn rollback_transaction() -> () fails { DbError }
+    fn savepoint() -> () fails { DbError }
+    fn release_savepoint() -> () fails { DbError }
+    fn rollback_savepoint() -> () fails { DbError }
+    fn enqueue_outbox(record: OutboxRecord) -> () fails { DbError }
+    fn pending_outbox() -> Vec<OutboxRecord>
+    fn delivered_outbox() -> Vec<OutboxRecord>
+    fn lock_update_user(id: u64, update: (User) -> NewUser) -> User fails { ValidationErrors, DbError }
+    fn run_statement(elapsed_ms: u64) -> () fails { DbError }
+    fn set_forced_deadline_ms(deadline: u64) -> ()
+    fn clear_forced_deadline() -> ()
+    fn statement_timeout_ms() -> u64
+    fn lock_timeout_ms() -> u64
+    fn idle_timeout_ms() -> u64
+    fn transaction_timeout_ms() -> u64
+    fn busy_timeout_ms() -> u64
+}

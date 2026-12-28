@@ -1,0 +1,400 @@
+namespace kardio
+
+/// Persistence boundary. Swap with `Db.Memory` in tests or a SQL layer in production.
+/// Worker-reachable (`shareable`): layers keep thread-safe state and reach only
+/// shareable services.
+/// Typed query fragment for `Db.Memory.query_user`: optional `email` and
+/// `name` exact-match filters plus an `order_by` key (`id` or `name`).
+/// No-match returns an empty result, never an error.
+@derive(Show, Eq)
+pub struct QueryUser {
+    pub email: Option<str>,
+    pub name: Option<str>,
+    pub order_by: str = "id",
+}
+
+pub shareable service Db {
+    fn insert_user(body: NewUser) -> User fails { ValidationErrors, DbError }
+    fn get_user(id: u64) -> User fails { DbError }
+    fn update_user(id: u64, body: NewUser) -> User fails { ValidationErrors, DbError }
+    fn delete_user(id: u64) -> () fails { DbError }
+    fn query_user(q: QueryUser) -> Vec<User>
+    fn user_count() -> u64
+}
+
+/// Paginated query face (DB-04 / D-20): generated `query_<model>`
+/// operations return `Page<Model>` over the same typed fragments.
+/// `Db.Memory` and `Db.Sqlite` implement it; the `Db` service
+/// itself keeps the unpaginated `query_user` for Phase 2 callers.
+/// Layers sort filtered results by (sort_key, id) before
+/// paginating, so insertion order is never the page order.
+pub shareable service DbPaged {
+    fn query_user_page(q: QueryUser, params: PageParams) -> Page<User> fails { ValidationErrors, DbError }
+}
+
+/// One stored model row: the table name, the assigned `id` and the
+/// field values in the caller's `columns` order (excluding `id`).
+/// Values are bound `sql.Val`s, never a JSON text column or a
+/// `Vec<(str, str)>` field store; the row store in the hermetic
+/// lanes is the only place rows are kept as `ModelRow`s.
+@derive(Show, Eq)
+pub struct ModelRow {
+    pub table: str,
+    pub id: u64,
+    pub values: Vec<sql.Val>,
+}
+
+/// Generic per-model persistence (MOD-03 / DB-02): generated
+/// `Db.insert_<model>` / `get_` / `update_` / `delete_` / `query_`
+/// operations delegate to `DbModel`. Refinement validation runs in
+/// the generated caller before any `DbModel` call. The hermetic
+/// lanes (`Db.Memory`, `DbConfig {}`) use the in-memory row store;
+/// live lanes (`Db.Sqlite` with a path, `Db.Postgres` with a URL)
+/// run per-model `sql.Template` / `sql.Query` templates.
+pub shareable service DbModel {
+    fn insert_model(table: str, columns: Vec<str>, values: Vec<sql.Val>) -> u64 fails { ValidationErrors, DbError }
+    fn get_model(table: str, columns: Vec<str>, id: u64) -> Vec<sql.Val> fails { DbError }
+    fn update_model(table: str, columns: Vec<str>, id: u64, values: Vec<sql.Val>) -> () fails { ValidationErrors, DbError }
+    fn delete_model(table: str, id: u64) -> () fails { DbError }
+    fn query_model_page(table: str, columns: Vec<str>, fragment: Vec<(str, sql.Val)>, params: PageParams, signing_key: [u8]) -> Page<ModelRow> fails { ValidationErrors, DbError }
+}
+
+priv struct DbState {
+    next_id: u64,
+    next_model_id: u64,
+    users: Vec<User>,
+    models: Vec<ModelRow>,
+}
+
+priv fn new_db_state() -> std.sync.Mutex<DbState> {
+    std.sync.Mutex.new(DbState { next_id: 1, next_model_id: 1, users: [], models: [] })
+}
+
+priv fn find_model_row(rows: [ModelRow], table: str, id: u64) -> Option<ModelRow> {
+    for row in rows {
+        if row.table == table && row.id == id {
+            return .Some(row.clone())
+        }
+    }
+    .None
+}
+
+priv fn find_user(users: [User], id: u64) -> Option<User> {
+    for i in 0..users.len() {
+        if users[i].id == id { return .Some(users[i].clone()) }
+    }
+    .None
+}
+
+/// Validate a `NewUser` before any side effect, collecting every field
+/// error in declared field order into one `ValidationErrors` aggregate
+/// (email first, then a present-but-empty `name`). Absent `name` is not
+/// an error; the caller persists only on success.
+priv fn validate_new_user(body: NewUser) -> () fails { ValidationErrors } {
+    let errors: Vec<ValidationError> = []
+    if !(has_at(body.email) && body.email.len() >= 5) {
+        errors.push(ValidationError {
+            field: "email",
+            code: "kardio::validation::invalid_email",
+            message: "must contain @ and be at least 5 bytes",
+        })
+    }
+    match body.name {
+        .Some(n) => {
+            if n.is_empty() {
+                errors.push(ValidationError {
+                    field: "name",
+                    code: "kardio::validation::required",
+                    message: "must not be empty",
+                })
+            }
+        },
+        .None => {},
+    }
+    fail_if_errors(move errors)?
+}
+
+/// Whether `email` is already taken by a stored user other than
+/// `exclude` (the record being updated). Email is the unique
+/// field of the seed User model; a duplicate fails with the same
+/// `kardio::db::unique_violation` ValidationError on every layer.
+priv fn email_taken(users: [User], email: str, exclude: Option<u64>) -> bool {
+    for user in users {
+        if user.email == email {
+            match exclude {
+                .Some(id) => {
+                    if user.id != id {
+                        return true
+                    }
+                },
+                .None => return true,
+            }
+        }
+    }
+    false
+}
+
+/// In-memory `Db` layer for deterministic tests and local prototypes.
+pub layer Db.Memory: Db, DbPaged, DbModel {
+    let state: std.sync.Mutex<DbState> = new_db_state()
+
+    fn insert_user(body: NewUser) -> User fails { ValidationErrors, DbError } {
+        validate_new_user(body)?
+        // Check and write in one lock acquisition: no separate
+        // read-then-write, so concurrent inserts cannot both pass
+        // the unique check.
+        let result: Result<User, ValidationErrors> = state.with { mut s =>
+            if email_taken(s.users, body.email, .None) {
+                return .Err(ValidationErrors { errors: [ValidationError { field: "email", code: "kardio::db::unique_violation", message: "must be unique" }] })
+            }
+            let id = s.next_id
+            s.next_id += 1
+            let user = User { id, email: Email(body.email.clone()), name: body.name.clone() }
+            s.users.push(user.clone())
+            .Ok(user)
+        }
+        match result {
+            .Ok(user) => user,
+            .Err(err) => fail err,
+        }
+    }
+
+    fn get_user(id: u64) -> User fails { DbError } {
+        let found = state.with { mut s => find_user(s.users, id) }
+        if found is .Some(user) {
+            user
+        } else {
+            fail DbError { message: "user $id not found", kind: "not_found" }
+        }
+    }
+
+    fn update_user(id: u64, body: NewUser) -> User fails { ValidationErrors, DbError } {
+        validate_new_user(body)?
+        // Unique check, index lookup and write in one lock
+        // acquisition: no stale-index second lock, so a concurrent
+        // delete cannot shift the row under the update.
+        let result: Result<Option<User>, ValidationErrors> = state.with { mut s =>
+            if email_taken(s.users, body.email, .Some(id)) {
+                return .Err(ValidationErrors { errors: [ValidationError { field: "email", code: "kardio::db::unique_violation", message: "must be unique" }] })
+            }
+            for i in 0..s.users.len() {
+                if s.users[i].id == id {
+                    let user = User { id, email: Email(body.email.clone()), name: body.name.clone() }
+                    s.users[i] = user.clone()
+                    return .Ok(.Some(user))
+                }
+            }
+            .Ok(.None)
+        }
+        let updated: Option<User> = match result {
+            .Ok(v) => v,
+            .Err(err) => fail err,
+        }
+        match updated {
+            .Some(user) => user,
+            .None => fail DbError { message: "user $id not found", kind: "not_found" },
+        }
+    }
+
+    fn delete_user(id: u64) -> () fails { DbError } {
+        // Index lookup and removal in one lock acquisition: no
+        // stale-index second lock, so a concurrent insert/delete
+        // cannot shift the row under the removal.
+        let deleted: bool = state.with { mut s =>
+            for i in 0..s.users.len() {
+                if s.users[i].id == id {
+                    let kept: Vec<User> = []
+                    for j in 0..s.users.len() {
+                        if j != i {
+                            kept.push(s.users[j].clone())
+                        }
+                    }
+                    s.users = kept
+                    return true
+                }
+            }
+            false
+        }
+        if !deleted {
+            fail DbError { message: "user $id not found", kind: "not_found" }
+        }
+        ()
+    }
+
+    fn query_user(q: QueryUser) -> Vec<User> {
+        let snapshot: Vec<User> = state.with { mut s => s.users.clone() }
+        let out: Vec<User> = []
+        for user in snapshot {
+            let email_ok = match q.email {
+                .Some(want) => user.email == want,
+                .None => true,
+            }
+            let name_ok = match q.name {
+                .Some(want) => match user.name { .Some(n) => n == want, .None => false },
+                .None => true,
+            }
+            if email_ok && name_ok {
+                out.push(user.clone())
+            }
+        }
+        if q.order_by == "name" {
+            let sorted = out.clone()
+            sorted.sort_by { a, b =>
+                let an = match a.name { .Some(n) => n, .None => "" }
+                let bn = match b.name { .Some(n) => n, .None => "" }
+                an.cmp(bn)
+            }
+            sorted
+        } else {
+            out
+        }
+    }
+
+    fn user_count() -> u64 {
+        state.with { mut s => s.users.len() }
+    }
+
+    fn query_user_page(q: QueryUser, params: PageParams) -> Page<User> fails { ValidationErrors, DbError } {
+        let snapshot: Vec<User> = state.with { mut s => s.users.clone() }
+        let filtered: Vec<User> = []
+        for user in snapshot {
+            let email_ok = match q.email {
+                .Some(want) => user.email == want,
+                .None => true,
+            }
+            let name_ok = match q.name {
+                .Some(want) => match user.name { .Some(n) => n == want, .None => false },
+                .None => true,
+            }
+            if email_ok && name_ok {
+                filtered.push(user.clone())
+            }
+        }
+        // Sort by (sort_key, id) before paginating (never insertion
+        // order); paginate_users validates PageParams (max limit)
+        // before producing a page.
+        let result: Result<Page<User>, ValidationError> = try paginate_users(pagination_signing_key(), filtered, params)
+        match result {
+            .Ok(page) => page,
+            .Err(err) => fail ValidationErrors { errors: [err] },
+        }
+    }
+
+    fn insert_model(table: str, columns: Vec<str>, values: Vec<sql.Val>) -> u64 fails { ValidationErrors, DbError } {
+        state.with { mut s =>
+            let id: u64 = s.next_model_id
+            s.next_model_id += 1
+            s.models.push(ModelRow { table: table.clone(), id, values: values.clone() })
+            id
+        }
+    }
+
+    fn get_model(table: str, columns: Vec<str>, id: u64) -> Vec<sql.Val> fails { DbError } {
+        let found: Option<ModelRow> = state.with { mut s => find_model_row(s.models, table, id) }
+        match found {
+            .Some(row) => row.values,
+            .None => fail DbError { message: "$table row $id not found", kind: "not_found" },
+        }
+    }
+
+    fn update_model(table: str, columns: Vec<str>, id: u64, values: Vec<sql.Val>) -> () fails { ValidationErrors, DbError } {
+        let found: bool = state.with { mut s =>
+            for i in 0..s.models.len() {
+                if s.models[i].table == table && s.models[i].id == id {
+                    s.models[i].values = values.clone()
+                    return true
+                }
+            }
+            false
+        }
+        if !found {
+            fail DbError { message: "$table row $id not found", kind: "not_found" }
+        }
+        ()
+    }
+
+    fn delete_model(table: str, id: u64) -> () fails { DbError } {
+        let deleted: bool = state.with { mut s =>
+            let kept: Vec<ModelRow> = []
+            let deleted_flag: bool = false
+            for row in s.models {
+                if row.table == table && row.id == id {
+                    deleted_flag = true
+                } else {
+                    kept.push(row.clone())
+                }
+            }
+            s.models = kept
+            deleted_flag
+        }
+        if !deleted {
+            fail DbError { message: "$table row $id not found", kind: "not_found" }
+        }
+        ()
+    }
+
+    fn query_model_page(table: str, columns: Vec<str>, fragment: Vec<(str, sql.Val)>, params: PageParams, signing_key: [u8]) -> Page<ModelRow> fails { ValidationErrors, DbError } {
+        // Validate PageParams before any filtering or side effect.
+        validate_page_params_errors(signing_key, params)?
+        let snapshot: Vec<ModelRow> = state.with { mut s => s.models.clone() }
+        let filtered: Vec<ModelRow> = []
+        for row in snapshot {
+            if row.table != table {
+                continue
+            }
+            let ok: bool = for (col, want) in fragment {
+                match model_column_index(columns, col) {
+                    .Some(idx) => {
+                        if idx >= row.values.len() || row.values[idx] != want {
+                            break false
+                        }
+                    },
+                    .None => break false,
+                }
+            } else {
+                true
+            }
+            if ok {
+                filtered.push(row.clone())
+            }
+        }
+        let result: Result<Page<ModelRow>, ValidationError> = try paginate_model_rows(signing_key, filtered, columns, params)
+        match result {
+            .Ok(page) => page,
+            .Err(err) => fail ValidationErrors { errors: [err] },
+        }
+    }
+}
+
+/// Background work boundary. `Queue.Inline` runs jobs in-process for tests.
+/// Worker-reachable (`shareable`) with thread-safe state.
+pub shareable service Queue {
+    fn push(task: Task) fails { QueueError }
+    fn pending() -> u64
+}
+
+@derive(Copy)
+priv struct QueueState {
+    pending: u64,
+}
+
+priv fn new_queue_state() -> std.sync.Mutex<QueueState> {
+    std.sync.Mutex.new(QueueState { pending: 0 })
+}
+
+/// Inline queue layer: counts pushed jobs without external infrastructure.
+pub layer Queue.Inline: Queue {
+    let state: std.sync.Mutex<QueueState> = new_queue_state()
+
+    fn push(task: Task) fails { QueueError } {
+        match task {
+            .SendWelcome { .. } => {
+                state.with { mut s => s.pending += 1 }
+            }
+        }
+    }
+
+    fn pending() -> u64 {
+        state.with { mut s => s.pending }
+    }
+}
