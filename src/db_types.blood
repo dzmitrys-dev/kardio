@@ -84,7 +84,10 @@ priv fn is_timestamp_format(s: str) -> bool {
 
 /// Decimal syntax: optional `-`, digits, optional `.` with digits.
 /// Rejects exponents, `+`, spaces, `1.`, `.` alone and `-` alone.
-priv fn is_decimal_format(s: str) -> bool {
+/// This is the loose parse-boundary check: `parse_decimal`
+/// normalizes a syntactically valid value (leading zeros, trailing
+/// fraction zeros, negative zero) before constructing `Decimal`.
+priv fn is_decimal_syntax(s: str) -> bool {
     if s.is_empty() {
         return false
     }
@@ -109,6 +112,52 @@ priv fn is_decimal_format(s: str) -> bool {
         }
     }
     seen_digit && (!seen_dot || after_dot_digit)
+}
+
+/// Canonical Decimal form only: the integer part has no leading
+/// zero unless it is a lone `0`, the fraction has no trailing
+/// zero, and negative zero (`-0`, `-0.0`) is rejected. This is
+/// the `where` predicate for direct `Decimal` construction, so
+/// `Decimal("001.20")`, `Decimal("1.0")` and `Decimal("-0")` trap.
+priv fn is_decimal_format(s: str) -> bool {
+    if !is_decimal_syntax(s) {
+        return false
+    }
+    let negative: bool = s.byte(0) == 45u8
+    let start: u64 = if negative { 1u64 } else { 0u64 }
+    let int_len: u64 = 0
+    let frac_len: u64 = 0
+    let first_int_zero: bool = false
+    let frac_all_zero: bool = true
+    let last_is_zero: bool = false
+    let seen_dot: bool = false
+    for i in start..s.len() {
+        let b: u8 = s.byte(i)
+        if b == 46u8 {
+            seen_dot = true
+        } else if !seen_dot {
+            if int_len == 0u64 {
+                first_int_zero = b == 48u8
+            }
+            int_len += 1
+        } else {
+            frac_len += 1
+            if b != 48u8 {
+                frac_all_zero = false
+            }
+            last_is_zero = b == 48u8
+        }
+    }
+    if int_len > 1u64 && first_int_zero {
+        return false
+    }
+    if seen_dot && frac_len > 0u64 && last_is_zero {
+        return false
+    }
+    if negative && int_len == 1u64 && first_int_zero && (!seen_dot || frac_all_zero) {
+        return false
+    }
+    true
 }
 
 priv fn normalize_decimal(s: str) -> str {
@@ -171,9 +220,10 @@ pub type Uuid = str where is_uuid_format(self)
 /// Direct construction traps on an invalid value.
 pub type Timestamp = str where is_timestamp_format(self)
 
-/// A decimal number in canonical form (no leading zeros, no
-/// trailing fraction zeros; `1.0` and `1.00` both encode as `1`).
-/// Direct construction traps on invalid syntax.
+/// A decimal number in canonical form only (no leading zeros,
+/// no trailing fraction zeros, no negative zero; `1.0` and
+/// `1.00` both encode as `1` via `parse_decimal`).
+/// Direct construction traps on non-canonical input.
 pub type Decimal = str where is_decimal_format(self)
 
 pub fn parse_uuid(move raw: str) -> Uuid fails { ValidationError } {
@@ -201,7 +251,10 @@ pub fn parse_timestamp(move raw: str) -> Timestamp fails { ValidationError } {
 }
 
 pub fn parse_decimal(move raw: str) -> Decimal fails { ValidationError } {
-    if !is_decimal_format(raw) {
+    // Syntax only here: normalize_decimal strips leading zeros,
+    // trailing fraction zeros and negative zero, so "1.0"/"1.00"
+    // become "1" and the canonical `Decimal` construction succeeds.
+    if !is_decimal_syntax(raw) {
         fail ValidationError {
             field: "decimal",
             code: "kardio::validation::invalid_decimal",
