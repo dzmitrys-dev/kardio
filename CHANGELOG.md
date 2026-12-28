@@ -12,8 +12,8 @@ What changed for people who use Kardio. There is no release yet, and anything ca
   HTTP requests and stops it.
 - `kardio new` creates a fullstack or API app with a JSON create example (`POST /users`,
   `kardio.Json` → `kardio.Created`) and `Http.Memory` smoke tests.
-- `kardio gen` writes actions, models, jobs, channels and resources, and previews them with `--dry-run`. `gen model`/`resource` also write dialect migrations with `.down.sql` files and generated `app/generated/db.blood` typed operations, plus `Db.Memory` round-trip tests.
-- Phase 3 database: `kardio db migrate|rollback|status|seed|validate|diff|squash` with checksum verification, dialect-aware migrations, schema-drift checks in `kardio check`, multi-error validation, `Page<T>`/`PageParams` pagination, and a shared `Db.Memory` + SQLite conformance suite. `map --json` and `sync` report migration checksums and applied/pending status. Live PostgreSQL `sql.*` wiring is still deferred (planned).
+- `kardio gen` writes actions, models, jobs, channels and resources, and previews them with `--dry-run`. `gen model`/`resource` also write dialect migrations with `.down.sql` files and generated `app/generated/db.blood` typed operations, plus `Db.Memory` round-trip tests. **The generated `Db.*` operations are currently stubs** (insert clones, get always fails `not_found`, query returns an empty `Page`) — Phase 3 verification: `gaps_found`, 2/9 success criteria.
+- Phase 3 database library code exists (multi-error validation, dialect migration generator, `Page<T>`/`PageParams`, deterministic `Db.Memory`/SQLite/Postgres bridge stores) and `blood test` passes. **It is not working end-to-end:** `kardio db` has no dispatch arm in the built binary and falls through to "not implemented yet"; `db_status` reports `ok: true` on drift; the migration parser truncates at the first `)`; corrupt ledger/non-UTF-8 files are silently treated as empty; `Db.Postgres` does not enforce unique email; `lock_update` leaks the row lock on validation failure. SQLite/PostgreSQL layers are deterministic bridge stores, **not** live `sql`/`bsqlite`/`pg` — no such dependency in `package.blood`. Gap closure is planned, not deferred.
 - `kardio check` finds undeclared `needs` and `fails`, wrong routes and unsafe production TLS settings,
   and offers patches.
 - `kardio check --deploy` runs the production security preflight (secrets, crypto layer,
@@ -70,8 +70,9 @@ What changed for people who use Kardio. There is no release yet, and anything ca
 
 - The generated server cannot use services that you write yourself, such as `app.Orders`. They work in tests. The
   fix is planned for Phase 2.2.
-- `kardio dev`, `kardio build`, the database commands, login/access rules, full production `kardio.Hub`
-  adapters and the admin panel are still planned. The HTTP server is pre-alpha, was not tested behind a
-  real proxy, and `std.crypto` is unaudited.
+- `kardio dev`, `kardio build`, working database commands (`kardio db` in the built binary, real
+  `sql`/`bsqlite`/`pg` for SQLite/PostgreSQL, generated `Db.*` persistence, all-backend conformance),
+  login/access rules, full production `kardio.Hub` adapters and the admin panel are still planned.
+  The HTTP server is pre-alpha, was not tested behind a real proxy, and `std.crypto` is unaudited.
 - The start page of a new fullstack app is sent as `text/plain`, so a browser shows its HTML source. The
   fix is planned for Phase 2.1.

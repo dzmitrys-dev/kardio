@@ -60,12 +60,18 @@ Phase 2 is implemented and accepted on Blood 0.0.25: repo, verify fixture and ge
 
 ## Phase 3 — Models, migrations, database, transactions
 
-- [x] `kardio.Table` codegen: SQL mapping, relations/FK/indexes/enums/JSON/composite keys, typed ops.
-- [x] Multi-error validation + DB constraint mapping; migration DSL/checksums/`db validate|diff|squash`.
-- [x] `kardio.Db.transaction` in both styles, enqueue-after-commit/outbox, `Page<T>`/`PageParams` pagination.
-- [x] One call that locks a row, applies a function and saves it.
-- [x] `kardio db migrate|rollback|status|seed`; SQLite/PostgreSQL layers; `Db.Memory` parity; schema drift. (Live PostgreSQL `sql.*` wiring deferred: `sql` is still unbound in this package.)
-- [ ] Safe default timeouts for queries, locks and transactions.
+> **Not done — verification `gaps_found`, 2/9 success criteria verified** (`.planning/phases/03-models-migrations-and-database/03-VERIFICATION.md`).
+> Generated `Db.*` operations are stubs, `kardio db` is not dispatched in the built binary, and
+> SQLite/PostgreSQL layers are deterministic bridge stores, not live `sql`/`bsqlite`/`pg`. The remaining
+> items below are planned gap closure, not done work. Scope is not reduced: SQLite and PostgreSQL must
+> work through real `sql`/`bsqlite`/`pg`; if Blood 0.0.25 cannot do that, proof is required before any rescope.
+
+- [ ] `kardio.Table` codegen: SQL mapping, relations/FK/indexes/enums/JSON/composite keys, typed ops. (Generated `Db.*` bodies are stubs.)
+- [ ] Multi-error validation + DB constraint mapping; migration DSL/checksums/`db validate|diff|squash`. (Library only; `kardio db` not wired, parser/`db_status` defects open.)
+- [ ] `kardio.Db.transaction` in both styles, enqueue-after-commit/outbox, `Page<T>`/`PageParams` pagination. (Bridge stores only; generated `query_` returns empty `Page`.)
+- [ ] One call that locks a row, applies a function and saves it. (`lock_update` leaks the lock on validation failure.)
+- [ ] `kardio db migrate|rollback|status|seed`; SQLite/PostgreSQL layers; `Db.Memory` parity; schema drift. (No live `sql`/`bsqlite`/`pg` dependency; PG unique-email not enforced.)
+- [x] Safe default timeouts for queries, locks and transactions. (Verified: SC9; `busy_timeout_ms` prod check is a warning only.)
 
 ## Phase 3.1 — Local development
 
