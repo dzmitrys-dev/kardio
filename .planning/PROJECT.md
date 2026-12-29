@@ -145,7 +145,6 @@ A developer or coding agent can scaffold, check, test, and ship a full-stack Blo
 | Pages are HTML written in Blood over `pkg/html`; the admin uses the same components and no Alpine.js | Blood's own UI toolkit paints on a canvas, so search engines and screen readers get no text (`docs/research/views-and-interactivity.md`) | No Alpine.js: requested by the owner 2026-12-27; Phases 5, 5.1, 10 |
 | Interactivity comes from fetching the same routes again and replacing a region; no view state on the server in v1 | Works without JavaScript, survives deploys, needs no sticky sessions; at 250 KB a tab, 10,000 tabs would need 2.5 GB | Proposed 2026-12-27; Phase 5.1, LIVE-01 later |
 | The CLI uses `pkg/tui` for printed blocks, questions and `kardio dev --tui`; pipes, CI and `--json` get plain output | Agents and scripts must never meet a question or an escape code (`docs/research/cli-tui.md`) | `pkg/tui` requested and the line log as default approved by the owner 2026-12-27; Phases 2.1, 3.1 |
-| Orleans analogue (`Entity`) is a prototype after Phase 3, decided after Phase 7, without a cluster | Its value over a row lock helper plus jobs is unproven | Approved 2026-12-27 |
 
 ---
 

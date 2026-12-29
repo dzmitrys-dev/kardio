@@ -278,8 +278,6 @@ Plans:
 
 **UI hint**: no
 
-**After this phase**: prototype `Entity` (`ACT-01`), a record with behaviour that handles one request at a time. Go/no-go after Phase 7; see `docs/research/virtual-actors.md`.
-
 ### Phase 3.1: Local Development (INSERTED)
 **Goal**: After cloning an app, one command gives a running app with its database. The author writes no container files, and nothing of this can reach production.
 **Depends on**: Phase 2, Phase 3

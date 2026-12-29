@@ -323,7 +323,6 @@ Deferred to future release. Tracked but not in current roadmap.
 - **ECO-03**: Admin UI for feature flags and a tenant product feature matrix (the core moved to FLAG-01)
 - **ECO-04**: Enterprise identity beyond AUTH-07: per-customer SSO connections managed inside the app, SCIM, acting as an OAuth2/OIDC server, passkey attestation; SAML stays with an external broker
 - **LIVE-01**: View state held on the server, as in Phoenix LiveView: decide after Phase 10, only if real screens cannot be built with regions (`docs/research/views-and-interactivity.md`)
-- **ACT-01**: `Entity`, a record with behaviour that handles one request at a time (an analogue of Microsoft Orleans without a cluster): prototype after Phase 3, decide after Phase 7 by the criteria in `docs/research/virtual-actors.md`
 - **ECO-05**: Media pipeline (image/video variants), job batches/DAG UI, retention pruning, precompressed assets/CDN integration
 
 ## Out of Scope
@@ -340,7 +339,7 @@ Explicitly excluded. Documented to prevent scope creep.
 | Dynamic SQL in handlers | Typed per-model generated methods only (SPEC §4.3) |
 | Active Record magic (lazy loading, implicit callbacks/observers, dynamic finders) | The optional `active_record` style stays explicit: preloads, joins, transactions, and effects are declared (SPEC §4.6) |
 | SAML inside Kardio | XML signature handling keeps producing login bypasses; an external OIDC broker covers it (`docs/research/authentication.md`) |
-| Cluster membership and in-memory state shared between servers | No workload needs it yet; PostgreSQL gives per-record ordering (`docs/research/virtual-actors.md`) |
+| Actor model, cluster membership and in-memory state shared between servers | Not needed in the framework (owner, 2026-12-29); PostgreSQL row locks give per-record ordering |
 | A separate HTML template DSL | Fullstack views are typed Blood functions over `pkg/html` (SPEC §4.7) |
 | Multiple route/model DSLs or alternative project layouts | One canonical style enforced by `kardio check` (SPEC §2.3) |
 | Docker, ports, or network in tests | Deterministic in-memory prelude with substituted effects (SPEC §6.2) |

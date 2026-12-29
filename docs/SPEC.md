@@ -826,8 +826,6 @@ Not yet in Blood, therefore provided by codegen or deferred (see `IMPLEMENTATION
   format for `pkg/verify`.
 - Whether SQL can be generated from the body of an access rule in a package derive; prototype before
   Phase 6. The same question applies to deriving a remote client from a service, before Phase 11.
-- Whether `Entity`, a record that handles one request at a time, is worth adding over a row lock
-  helper plus jobs: prototype after Phase 3, decision after Phase 7.
 - WASM target packaging for pure routes and how much of `kardio.Http` compiles on `wasm32`.
 - Passkeys/WebAuthn conformance vectors and OAuth/OIDC PKCE client scope implemented over
   `kardio.Crypto` (built on Blood cryptography, which is unaudited).

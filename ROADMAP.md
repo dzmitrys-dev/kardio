@@ -156,7 +156,6 @@ Phase 2 is implemented and accepted on Blood 0.0.25: repo, verify fixture and ge
 
 ## v2 / deferred
 
-- [ ] `Entity`, a record that handles one request at a time (Orleans analogue): prototype after Phase 3, decision after Phase 7.
 - [ ] Process-per-core `[server] processes` mode (`PROC-01`).
 - [ ] Optional ecosystem packages (`ECO-01`..`ECO-05`): AI/vector/search, enterprise identity, media pipeline/job DAG UI.
 - [ ] Production direct TLS without proxy (`SEC-01`), additional DB drivers (`DBX-01`), native `@kardio.*` attributes (`GEN-01`).
