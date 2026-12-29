@@ -1,0 +1,111 @@
+namespace kardio.cli
+
+// Once-per-user star request after the first passing human `kardio test`
+// (CLI-17). Marker-first under $XDG_STATE_HOME/kardio (default
+// ~/.local/state/kardio/), stderr only, terminal only, never in CI,
+// --json, --dry-run or with non-empty KARDIO_NO_HINTS; a save failure is
+// silent forever.
+
+pub const STAR_HINT_LINE: str = "Your Kardio app passes its checks. If you like where Kardio is going, a star helps others find it: https://github.com/dzmitrys-dev/kardio"
+
+@derive(Copy, Show, Eq)
+pub struct StarFacts {
+    pub passed: bool,
+    pub stdout_tty: bool,
+    pub stderr_tty: bool,
+    pub ci: bool,
+    pub no_hints: bool,
+    pub json: bool,
+    pub dry_run: bool,
+    pub marker_exists: bool,
+    pub state_path_ok: bool,
+}
+
+/// Pure eligibility rule: first passing human test in a terminal, not CI,
+/// not silenced, and the marker is not there yet.
+pub fn star_eligible(f: StarFacts) -> bool {
+    f.passed
+        && f.stdout_tty
+        && f.stderr_tty
+        && !f.ci
+        && !f.no_hints
+        && !f.json
+        && !f.dry_run
+        && !f.marker_exists
+        && f.state_path_ok
+}
+
+/// Per-user marker path: $XDG_STATE_HOME/kardio/star-hint, falling back to
+/// $HOME/.local/state/kardio/star-hint when XDG_STATE_HOME is empty/unset.
+pub fn star_state_path() -> Option<str> needs { std.sys.Env } {
+    let xdg = std.sys.Env.var("XDG_STATE_HOME")
+    match xdg {
+        .Some(v) => if !v.is_empty() {
+            return .Some(std.path.join(v, "kardio/star-hint"))
+        },
+        .None => {},
+    }
+    let home = std.sys.Env.var("HOME")
+    match home {
+        .Some(h) => if !h.is_empty() {
+            return .Some(std.path.join(h, ".local/state/kardio/star-hint"))
+        },
+        .None => {},
+    }
+    .None
+}
+
+/// After a test result: marker-first, then one stderr line only on write
+/// success. Returns whether the line was printed. Silent on every
+/// suppressor and on a failed marker write.
+pub fn star_hint_after_test(passed: bool, json: bool, dry_run: bool) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let stdout_tty = std.sys.Stdio.is_tty(1)
+    let stderr_tty = std.sys.Stdio.is_tty(2)
+    let ci = env_nonempty(std.sys.Env.var("CI"))
+    let no_hints = env_nonempty(std.sys.Env.var("KARDIO_NO_HINTS"))
+    if !passed || json || dry_run || !stdout_tty || !stderr_tty || ci || no_hints {
+        return false
+    }
+    let path: str = match star_state_path() {
+        .Some(p) => p,
+        .None => return false,
+    }
+    let exists_opt: Option<bool> = try {
+        Option.Some(std.sys.Fs.exists(path)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    let marker_exists: bool = match exists_opt {
+        Option.Some(v) => v,
+        Option.None => return false,
+    }
+    let eligible = star_eligible(StarFacts {
+        passed,
+        stdout_tty,
+        stderr_tty,
+        ci,
+        no_hints,
+        json,
+        dry_run,
+        marker_exists,
+        state_path_ok: true,
+    })
+    if !eligible {
+        return false
+    }
+    // Marker first: write it, then print only when the write succeeded.
+    let written: bool = try {
+        let dir: str = std.path.parent(path)?
+        std.sys.Fs.make_dir_all(dir)?
+        write_atomic_text(path, "1\n")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.NotFound { .. } => false,
+    }
+    if !written {
+        return false
+    }
+    std.sys.Stdio.eprintln(STAR_HINT_LINE)
+    true
+}

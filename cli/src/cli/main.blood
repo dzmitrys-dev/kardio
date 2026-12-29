@@ -51,8 +51,11 @@ priv fn emit_failure(args: Vec<str>, command: str, err: CliError) -> u8 needs { 
     emit_failure_json(facts.json, command, err, facts)?
 }
 
-priv fn run_new_command(pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.Stdio, std.sys.Fs, ToolRunner } fails { std.sys.IoError } {
-    if pc.app_name.is_none() {
+priv fn run_new_command(pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.Stdio, std.sys.Fs, ToolRunner, std.sys.Env, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } fails { std.sys.IoError } {
+    let app_name_opt: Option<str> = pc.app_name.clone()
+    let mode_opt: Option<str> = pc.mode.clone()
+    let db_opt: Option<str> = pc.db.clone()
+    if app_name_opt.is_none() {
         if pc.json {
             let err = CliError {
                 kind: .Usage,
@@ -62,23 +65,41 @@ priv fn run_new_command(pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.S
             }
             return emit_failure_json(true, "new", err, facts)?
         }
-        let err = CliError {
-            kind: .Usage,
-            code: CODE_NEW_INPUT_REQUIRED.clone(),
-            message: "kardio new needs an app name (<name>), --mode and --db without a terminal",
-            hint: "pass the app name plus --mode fullstack|api and --db sqlite|postgres, for example kardio new myapp --mode fullstack --db sqlite",
+        if should_open_new_dialog(facts, true, pc.dry_run, pc.json) {
+            let answers = try { run_new_dialog(mode_opt, db_opt)? } catch {
+                CliError { kind, code, message, hint } => {
+                    let err = CliError { kind, code, message, hint }
+                    if err.code == CODE_NEW_CANCELLED {
+                        std.sys.Stdio.eprintln(new_dialog_cancel_line())
+                        return exit_code(err.kind)
+                    }
+                    return emit_failure_json(false, "new", err, facts)?
+                },
+            }
+            let echo = "kardio new ${answers.name} --mode ${answers.mode} --db ${answers.db}"
+            std.sys.Stdio.write_out("${echo}\n")?
+            app_name_opt = .Some(answers.name.clone())
+            mode_opt = .Some(answers.mode.clone())
+            db_opt = .Some(answers.db.clone())
+        } else {
+            let err = CliError {
+                kind: .Usage,
+                code: CODE_NEW_INPUT_REQUIRED.clone(),
+                message: "kardio new needs an app name (<name>), --mode and --db without a terminal",
+                hint: "pass the app name plus --mode fullstack|api and --db sqlite|postgres, for example kardio new myapp --mode fullstack --db sqlite",
+            }
+            return emit_failure_json(false, "new", err, facts)?
         }
-        return emit_failure_json(false, "new", err, facts)?
     }
-    let app_name = match pc.app_name {
+    let app_name = match app_name_opt {
         .Some(s) => s.clone(),
         .None => "",
     }
-    let mode: AppMode = match pc.mode {
+    let mode: AppMode = match mode_opt.clone() {
         .Some(m) => if m == "api" { .Api } else { .Fullstack },
         .None => .Fullstack,
     }
-    let db = match pc.db {
+    let db = match db_opt.clone() {
         .Some(d) => d.clone(),
         .None => "sqlite",
     }
@@ -349,7 +370,7 @@ priv fn run_check_command(pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys
     if ok { 0 } else { 1 }
 }
 
-priv fn run_test_command(pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.Stdio, std.sys.Fs, ToolRunner } fails { std.sys.IoError } {
+priv fn run_test_command(pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, ToolRunner } fails { std.sys.IoError } {
     let root = try { find_project_root("")? } catch {
         CliError { kind, code, message, hint } => {
             let err = CliError { kind, code, message, hint }
@@ -373,6 +394,9 @@ priv fn run_test_command(pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.
     let out = render_test_human(result, style)
     out.push("\n")
     std.sys.Stdio.write_out(out)?
+    if ok {
+        let _ = star_hint_after_test(true, pc.json, pc.dry_run)
+    }
     if ok { 0 } else { 1 }
 }
 
@@ -443,7 +467,7 @@ priv fn run_db_command(pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.St
     db_report_exit_code(report)
 }
 
-priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, ToolRunner, std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { std.sys.IoError } {
+priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, ToolRunner, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { std.sys.IoError } {
     let parsed = try parse_args(args)
     match parsed {
         .Ok(pc) => {
@@ -481,9 +505,9 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.s
 }
 
 /// Process entrypoint. Returns the exit status; never calls `std.os.exit`.
-pub fn run_main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+pub fn run_main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
     let args = std.os.args()
-    let code = provide { ToolRunner.Live, std.os.Libc } {
+    let code = provide { ToolRunner.Live } {
         try {
             dispatch(args)?
         } catch {

@@ -1,0 +1,194 @@
+namespace kardio.cli
+
+priv fn dlg_key(code: u32, mods: u8) -> terminal.Event {
+    terminal.Event.Key { code, mods, kind: terminal.KEY_PRESS }
+}
+
+priv fn dlg_type(mut s: DialogState, text: str) -> tui.Action {
+    let act = tui.Action.None
+    for i in 0..text.len() {
+        let ch = text[i..i + 1].clone()
+        act = dialog_handle_event(mut s, dlg_key(ch.byte(0).to_u32(), 0u8), false)
+    }
+    act
+}
+
+priv fn dlg_render(s: DialogState) -> str {
+    let app: tui.TestApp<u8> = tui.TestApp.new<u8>(80u16, 5u16)
+    let _ = app.draw { mut v => dialog_draw(s, mut v) }
+    app.text()
+}
+
+test "dialog happy path: name only then defaults, echo and scaffold" {
+    let state = new_dialog_state(.None, .None)
+    assert state.step == DLG_STEP_NAME
+    assert dlg_render(state).contains("App name:")
+    let act = dlg_type(mut state, "shop")
+    assert act is .Redraw
+    assert state.name == "shop"
+    let act = dialog_handle_event(mut state, dlg_key(terminal.KEY_ENTER, 0u8), false)
+    assert act is .Redraw
+    assert state.step == DLG_STEP_MODE
+    let frame = dlg_render(state)
+    assert frame.contains("App mode:")
+    assert frame.contains("> fullstack")
+    assert frame.contains("  api")
+    let act = dialog_handle_event(mut state, dlg_key(terminal.KEY_ENTER, 0u8), false)
+    assert act is .Redraw
+    assert state.step == DLG_STEP_DB
+    let frame = dlg_render(state)
+    assert frame.contains("Database:")
+    assert frame.contains("> sqlite")
+    let act = dialog_handle_event(mut state, dlg_key(terminal.KEY_ENTER, 0u8), false)
+    assert act is .Quit
+    assert state.step == DLG_STEP_DONE
+    assert state.echo == "kardio new shop --mode fullstack --db sqlite"
+    let frame = dlg_render(state)
+    assert frame.contains("kardio new shop --mode fullstack --db sqlite")
+    assert !frame.contains("\x1b[?1049")
+
+    // Config is inline (no alternate screen) and five rows.
+    let config = new_dialog_config()
+    assert !config.alt_screen
+    assert config.inline_rows == 5u16
+
+    // Completion feeds the existing run_new path unchanged (MemFs scaffold).
+    provide { std.sys.MemFs } {
+        let res = run_new(state.name, state.name, .Fullstack, dialog_db_str(state.db_idx), false)?
+        assert res.files.len() > 0u64
+        assert std.sys.Fs.exists(std.path.join(state.name, "kardio.toml"))?
+    }
+}
+
+test "dialog skips flags already given and never re-asks them" {
+    let state = new_dialog_state(.Some("api"), .None)
+    let _ = dlg_type(mut state, "shop")
+    let _ = dialog_handle_event(mut state, dlg_key(terminal.KEY_ENTER, 0u8), false)
+    // Mode given: straight to database, never the mode question.
+    assert state.step == DLG_STEP_DB
+    assert !dlg_render(state).contains("App mode:")
+    let _ = dialog_handle_event(mut state, dlg_key(terminal.KEY_ENTER, 0u8), false)
+    assert state.step == DLG_STEP_DONE
+    assert state.echo == "kardio new shop --mode api --db sqlite"
+
+    let state2 = new_dialog_state(.None, .Some("postgres"))
+    let _ = dlg_type(mut state2, "shop")
+    let _ = dialog_handle_event(mut state2, dlg_key(terminal.KEY_ENTER, 0u8), false)
+    assert state2.step == DLG_STEP_MODE
+    let _ = dialog_handle_event(mut state2, dlg_key(terminal.KEY_ENTER, 0u8), false)
+    assert state2.step == DLG_STEP_DONE
+    assert state2.echo == "kardio new shop --mode fullstack --db postgres"
+
+    let state3 = new_dialog_state(.Some("api"), .Some("postgres"))
+    let _ = dlg_type(mut state3, "shop")
+    let act = dialog_handle_event(mut state3, dlg_key(terminal.KEY_ENTER, 0u8), false)
+    assert act is .Quit
+    assert state3.step == DLG_STEP_DONE
+    assert state3.echo == "kardio new shop --mode api --db postgres"
+}
+
+test "dialog selects non-defaults and echoes all three values" {
+    let state = new_dialog_state(.None, .None)
+    let _ = dlg_type(mut state, "shop")
+    let _ = dialog_handle_event(mut state, dlg_key(terminal.KEY_ENTER, 0u8), false)
+    assert state.step == DLG_STEP_MODE
+    let _ = dialog_handle_event(mut state, dlg_key(terminal.KEY_DOWN, 0u8), false)
+    assert state.mode_idx == 1u64
+    assert dlg_render(state).contains("> api")
+    let _ = dialog_handle_event(mut state, dlg_key(terminal.KEY_ENTER, 0u8), false)
+    assert state.step == DLG_STEP_DB
+    let _ = dialog_handle_event(mut state, dlg_key(terminal.KEY_DOWN, 0u8), false)
+    assert state.db_idx == 1u64
+    assert dlg_render(state).contains("> postgres")
+    let act = dialog_handle_event(mut state, dlg_key(terminal.KEY_ENTER, 0u8), false)
+    assert act is .Quit
+    assert state.echo == "kardio new shop --mode api --db postgres"
+    // Pinned echo: defaults are spelled out too.
+    let default_state = new_dialog_state(.None, .None)
+    assert new_dialog_echo("shop", 0u64, 0u64) == "kardio new shop --mode fullstack --db sqlite"
+    assert default_state.mode_idx == 0u64 && default_state.db_idx == 0u64
+}
+
+test "dialog invalid or empty names and taken targets re-ask inline" {
+    let state = new_dialog_state(.None, .None)
+    let act = dialog_handle_event(mut state, dlg_key(terminal.KEY_ENTER, 0u8), false)
+    assert act is .Redraw
+    assert state.step == DLG_STEP_NAME
+    assert state.error.contains("enter an app name")
+    assert dlg_render(state).contains("enter an app name")
+
+    let _ = dlg_type(mut state, "Bad Name/")
+    let _ = dialog_handle_event(mut state, dlg_key(terminal.KEY_ENTER, 0u8), false)
+    assert state.step == DLG_STEP_NAME
+    assert state.name == "Bad Name/"
+    assert state.error.contains("invalid app name")
+    assert dlg_render(state).contains("invalid app name")
+
+    // Clear with backspace and try a valid name whose target directory is taken.
+    for _i in 0..9u64 {
+        let _ = dialog_handle_event(mut state, dlg_key(terminal.KEY_BACKSPACE, 0u8), false)
+    }
+    assert state.name == ""
+    let _ = dlg_type(mut state, "shop")
+    let act = dialog_handle_event(mut state, dlg_key(terminal.KEY_ENTER, 0u8), true)
+    assert act is .Redraw
+    assert state.step == DLG_STEP_NAME
+    assert state.error.contains("already exists")
+    let act = dialog_handle_event(mut state, dlg_key(terminal.KEY_ENTER, 0u8), false)
+    assert act is .Redraw
+    assert state.step == DLG_STEP_MODE
+}
+
+test "dialog Esc and Ctrl-C cancel exit 2 with zero writes and a plain line" {
+    let state = new_dialog_state(.None, .None)
+    let _ = dlg_type(mut state, "shop")
+    let act = dialog_handle_event(mut state, dlg_key(terminal.KEY_ESCAPE, 0u8), false)
+    assert act is .Quit
+    assert state.step == DLG_STEP_CANCELLED
+    assert dlg_render(state).contains(new_dialog_cancel_line())
+    let err = new_dialog_cancelled_error()
+    assert err.code == CODE_NEW_CANCELLED
+    assert err.kind == .Usage
+    assert exit_code(err.kind) == 2u8
+    provide { std.sys.MemFs } {
+        assert !std.sys.Fs.exists("shop")?
+    }
+
+    let state2 = new_dialog_state(.None, .None)
+    let _ = dlg_type(mut state2, "shop")
+    let _ = dialog_handle_event(mut state2, dlg_key(terminal.KEY_ENTER, 0u8), false)
+    // Ctrl-C at the mode question cancels the same way.
+    let act = dialog_handle_event(mut state2, dlg_key('c', terminal.MOD_CTRL), false)
+    assert act is .Quit
+    assert state2.step == DLG_STEP_CANCELLED
+    assert dlg_render(state2).contains(new_dialog_cancel_line())
+}
+
+test "dialog opens only for missing name on an interactive non-dry-run non-json path" {
+    let interactive = Facts {
+        json: false,
+        plain: false,
+        no_input: false,
+        stdout_tty: true,
+        stdin_tty: true,
+        ci: false,
+        dumb: false,
+        no_color_nonempty: false,
+        force_color: false,
+        color: true,
+        cols: 80u64,
+    }
+    assert should_open_new_dialog(interactive, true, false, false)
+    // Given name never opens the dialog.
+    assert !should_open_new_dialog(interactive, false, false, false)
+    // --dry-run and --json never open it.
+    assert !should_open_new_dialog(interactive, true, true, false)
+    assert !should_open_new_dialog(interactive, true, false, true)
+    // Pipe/plain/no-input/CI/TERM=dumb never reach the dialog.
+    assert !should_open_new_dialog(Facts { stdout_tty: false, ..interactive }, true, false, false)
+    assert !should_open_new_dialog(Facts { plain: true, ..interactive }, true, false, false)
+    assert !should_open_new_dialog(Facts { no_input: true, ..interactive }, true, false, false)
+    assert !should_open_new_dialog(Facts { ci: true, ..interactive }, true, false, false)
+    assert !should_open_new_dialog(Facts { dumb: true, ..interactive }, true, false, false)
+    assert !should_open_new_dialog(Facts { stdin_tty: false, ..interactive }, true, false, false)
+}
