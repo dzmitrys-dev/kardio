@@ -4,16 +4,16 @@ milestone: v0.4.1
 current_phase: "02.1"
 current_phase_name: CLI Output and Questions
 status: executing
-stopped_at: Plan 07 complete (inline new dialog + star hint + pty proof); ready for Plan 02.1-08
+stopped_at: Phase 2.1 plans 01-08 complete; ready for /gsd-verify-work
 last_updated: "2026-12-29T11:00:00Z"
 last_activity: 2026-12-29
-last_activity_desc: Plan 02.1-07 complete — inline new dialog, cancel exit 2 pty proof, once-per-user star hint, opt-in pty CI lane
-state_head: a4167c9
+last_activity_desc: Plan 02.1-08 complete — recordings, docs/upgrade disclosure, Phase Gate evidence; presentation/record/blood/budget/smoke/site gates green
+state_head: 88c4b3c
 progress:
   total_phases: 17
   completed_phases: 3
   total_plans: 67
-  completed_plans: 66
+  completed_plans: 67
   percent: 18
 ---
 
@@ -28,10 +28,10 @@ See: .planning/PROJECT.md (updated 2026-12-27)
 
 ## Current Position
 
-Phase: 2.1 — CLI Output and Questions — EXECUTING (Plan 07 complete, ready for Plan 08)
-Plan: 8 of 8 — Plans 01-07 complete; Plan 08 next
-Status: Executing — Plan 07 landed; dialog/star tests green, pty cancel proof exit 2, lint 0
-Last activity: 2026-12-29 — Plan 02.1-07 complete: inline new dialog, star hint, pty lane
+Phase: 2.1 — CLI Output and Questions — EXECUTING (Plans 01-08 complete; ready for /gsd-verify-work)
+Plan: 8 of 8 — Plans 01-08 complete
+Status: Executing — Phase 2.1 code/docs/evidence complete; 757 tests passed, check ok, lint 0, recordings/site/presentation/budget/smoke green
+Last activity: 2026-12-29 — Plan 02.1-08 complete: recordings, docs, Phase Gate evidence
 
 Progress: [██░░░░░░░░] 18%
 Also planned: Phase 3 (Models, Migrations, and Database) — 6 plans
@@ -49,7 +49,7 @@ Also planned: Phase 3 (Models, Migrations, and Database) — 6 plans
 |-------|-------|-------|----------|
 | 01 | 7 | - | - |
 | 2 | 30 | - | - |
-| 2.1 | 7 | - | - |
+| 2.1 | 8 | - | - |
 | 03 | 22 | - | - |
 
 **Recent Trend:**
@@ -216,6 +216,7 @@ Recent decisions affecting current work:
 - [Phase 02.1]: Owner signal 2026-12-29: local main merged into phase-02.1-cli-output (Blood 0.0.26; db/migrations/drift logic from main, CLI output/questions from branch, one shared ct_detach_kardio helper, actor model stays removed); restart Plan 05 from Task 1 after all presentation verify commands pass
 - [Phase 02.1]: Owner-added phase scope 2026-12-29: `schema_version` and `command` in `db validate --json` and `db diff --json`; a test comparing `--json` output with files in `schemas/`; clear `kardio db status` output instead of "drift: 1"
 - [Phase 02.1]: KARDIO_GIT_REV remains main's de7d0e2 pin (never downgrade to the old pin after merge)
+- [Phase 02.1]: Plan 08 complete: recordings regenerated from real binary (help.json + db.json), CLI/README/SKILLS mirror/CHANGELOG/upgrade/status docs true, two silent breaks disclosed, Phase Gate evidence appended without verdict; presentation/record/site/smoke/budget/full-test green
 - [Phase 02.1]: Plan 07 complete (CLI-15/17): inline pkg/tui new dialog missing-only asks, equal-command echo, cancel Esc/Ctrl-C exit 2 no writes plain line; star hint marker-first once per user stderr; pty proof exit 2/terminal sane; new_dialog_tests 6 + star_hint_tests 5 passed
 - [Phase 02.1]: Plan 06 complete (CLI-13/14): Facts/Mode/mode_of pure decision; --plain/--no-input everywhere; print.blood pkg/tui C16 blocks with raw patches, sanitize, real width, check excerpt; contract matrix + full suite 746 passed, lint 0
 - [Phase 02.1]: Plan 05 complete (CLI-12): workspace.blood members [".","cli"], cli/package.blood kardio_cli entry kardio_cli.cli.main with tui/terminal/ffi only; root library keeps shared kardio.cli modules and no tui/terminal; single 20-dep root lock, 14-dep app fixture lock; CI builds both, named CLI test lane, budget gate, extended smoke green

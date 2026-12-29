@@ -95,7 +95,7 @@ The [quickstart](https://dzmitrys-dev.github.io/kardio/docs/quickstart/) install
 
 | Command | What it does |
 |---|---|
-| `kardio new` | Creates a fullstack app, or a JSON API with `--mode api`; both include a JSON create example and `Http.Memory` smoke tests |
+| `kardio new` | Creates a fullstack app, or a JSON API with `--mode api`; on a terminal, bare `kardio new` asks for the missing name, mode and database; both modes include a JSON create example and `Http.Memory` smoke tests |
 | `kardio gen` | Writes an action, model, job, channel or resource; `--dry-run` shows the files first. `kardio gen model` also writes a migration, typed database operations and a test |
 | `kardio db` | `migrate`, `rollback`, `status`, `validate`, `diff` and `squash` for SQLite and PostgreSQL |
 | `kardio check` | Checks routes, layout, `needs`, `fails`, route/middleware/channel/security/limits rules, and production TLS settings, and offers patches |
@@ -115,6 +115,14 @@ measured its speed yet, and the start page of a new app is still sent as plain t
 
 With `--json` each command prints one object that follows a schema in [`schemas/`](schemas). All flags
 and exit codes are in [`docs/CLI.md`](docs/CLI.md).
+
+Human output is readable on a terminal and plain in pipes, CI and `--json`. Every command accepts
+`--plain` (no colour or questions) and `--no-input` (never ask; exit `2` when a value is missing).
+On a terminal, bare `kardio new` asks for the missing app name, mode and database, with
+`fullstack`/`sqlite` pre-selected. It prints the equal command with all three values
+(`kardio new shop --mode fullstack --db sqlite`) and creates the app; Esc cancels with exit `2`
+and writes nothing. After the first passing human `kardio test`, stderr carries one star request
+per user; set `KARDIO_NO_HINTS=1` to turn it off.
 
 **Planned, in this order:** `kardio dev`, HTML pages, login, a job
 queue and `kardio build`, full realtime hub (PostgreSQL adapter, presence, browser client), admin panel.

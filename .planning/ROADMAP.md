@@ -213,7 +213,7 @@ Plans:
 - [x] 02.1-07-PLAN.md — CLI-15/17 dialog + star hint, executed pty lane (Crit. 6/8)
 
 **Wave 8** *(blocked on Wave 7 completion)*
-- [ ] 02.1-08-PLAN.md — Docs/recordings/presentation sweep + Phase Gate evidence (same-push close-out for Plans 06-07)
+- [x] 02.1-08-PLAN.md — Docs/recordings/presentation sweep + Phase Gate evidence (same-push close-out for Plans 06-07)
 **UI hint**: no
 
 ### Phase 2.2: Releases and Upgrades (INSERTED)

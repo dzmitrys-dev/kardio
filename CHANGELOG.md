@@ -7,6 +7,12 @@ What changed for people who use Kardio. There is no release yet, and anything ca
 
 ### Breaking
 
+- **Breaking:** an empty `NO_COLOR` no longer disables colour; only a non-empty value does. Use
+  `NO_COLOR=1` or `--plain` to keep plain output.
+  [kardio-cli-empty-no-color](docs/upgrade/cli-output-env.md#kardio-cli-empty-no-color)
+- **Breaking:** human output uses the real terminal width, then `COLUMNS`, then 80; the old
+  32..100 clamp is gone. Narrow terminals wrap and wide ones use their width. Scripts that parse
+  human output should use `--json`. [kardio-cli-width-clamp-removed](docs/upgrade/cli-output-env.md#kardio-cli-width-clamp-removed)
 - **Breaking:** `request_trace_key(meta)` now takes the executing shard id and
   `RequestTraceKey` gains `pub shard_id` — pass your reactor shard id.
   [kardio-cli-shard-trace-key](docs/upgrade/cli-output-env.md#kardio-cli-shard-trace-key)
@@ -34,6 +40,14 @@ What changed for people who use Kardio. There is no release yet, and anything ca
 
 ### Works
 
+- Human output is printed in readable terminal blocks with styled text, wrapped messages, a source
+  excerpt in `kardio check` and cleaned file names; pipes, CI and `--json` stay plain. Every command
+  accepts `--plain` and `--no-input`.
+- On a terminal, bare `kardio new` asks for the missing app name, mode and database (defaults
+  `fullstack`/`sqlite` pre-selected); Esc cancels with exit `2` and writes nothing. Completion prints
+  the equal command with all three values and creates the app.
+- After the first passing human `kardio test`, the CLI prints one star request on stderr per user;
+  `KARDIO_NO_HINTS=1` turns it off. It never appears in CI, pipes or `--json`.
 - A new app serves requests: `blood build -o ./shop-server`, then `./shop-server`. It answers over HTTP, SSE
   and WebSocket, and finishes open requests when it gets SIGTERM. On every push CI builds a new app, sends it
   HTTP requests and stops it.

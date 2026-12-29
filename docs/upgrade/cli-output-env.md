@@ -1,11 +1,13 @@
-# Upgrade Kardio: CLI output environment hardening (Phase 2.1 batch A)
+# Upgrade Kardio: CLI output environment hardening (Phase 2.1)
 
-Needs Blood 0.0.26. 7 breaks, 6 of them silent. Tested on this repository
+Needs Blood 0.0.26. 9 breaks, 8 of them silent. Tested on this repository
 (`blood check`, `blood test`, `blood lint` green; see the Phase 2.1 Plan 02
-summary for the recorded runs). Later Phase 2.1 plans extend this guide.
+and Plan 06 summaries for the recorded runs). Later Phase 2.1 plans extend this guide.
 
 | Entry | Affects you if you use | Impact | Silent | Fix |
 |---|---|---|---|---|
+| [kardio-cli-empty-no-color](#kardio-cli-empty-no-color) | `NO_COLOR=` exported empty in shell or CI setup, expecting plain output | medium | yes | env or flag |
+| [kardio-cli-width-clamp-removed](#kardio-cli-width-clamp-removed) | scripts or tests relying on the old 32..100 column clamp or `COLUMNS` cap | low | yes | `--json` or `COLUMNS=80` |
 | [kardio-cli-shard-trace-key](#kardio-cli-shard-trace-key) | `request_trace_key(...)` or `RequestTraceKey { ... }` literals | high | no | manual |
 | [kardio-cli-fail-closed-profiles](#kardio-cli-fail-closed-profiles) | a profile name outside `dev`/`test`/`prod` (for example `staging` or `production`) | high | yes | manual |
 | [kardio-cli-placeholder-secret](#kardio-cli-placeholder-secret) | a `secret_refs` entry resolving to a padded or repeated placeholder of 32+ bytes | high | yes | manual |
@@ -242,6 +244,57 @@ stage again; the new upgrade is accepted.
 **Decision:** 1. Correctness fix — yes. 2. No addition frees dead entries —
 yes. 3. No edit needed — yes. 4. Tried on this repository's realtime tests
 — yes.
+
+## kardio-cli-empty-no-color
+
+**Changed:** `NO_COLOR` now disables colour only when it is present and non-empty, as
+no-color.org says. `NO_COLOR=` (empty) leaves colour enabled on a terminal; previously any
+presence disabled it.
+
+**Search:** shell profiles, CI or scripts that export `NO_COLOR=` with an empty value.
+
+**Before:** `NO_COLOR=` produced plain output.
+
+**After:** `NO_COLOR=` produces styled output on a terminal; off a terminal output is plain anyway.
+
+**Keep the old behavior:** set a non-empty value (`NO_COLOR=1`) or pass `--plain`.
+
+**Verify:** with `NO_COLOR=` and a terminal, `kardio check` emits ANSI styling; with `NO_COLOR=1`
+or `--plain` it emits no escape bytes. Pipes never emit escapes.
+
+**Why:** an empty variable was treated as set, contradicting the NO_COLOR convention and D-07.
+
+**Decision:** 1. Correctness fix — yes. 2. No addition makes empty mean disabled while
+non-empty disables — yes. 3. Set one variable or flag — minutes — yes. 4. Tried on this
+repository's tests and a real pty — yes.
+
+## kardio-cli-width-clamp-removed
+
+**Changed:** human output width is the terminal's real size first, then a positive `COLUMNS`,
+then 80 columns; the 32..100 clamp is gone. `COLUMNS=500` now uses 500 columns and a narrow
+terminal wraps at its real width (for example 40, or 10) instead of being clamped to 32.
+
+**Search:** scripts and tests that assert clamped human output width, or pass `COLUMNS` above
+100 or below 32 expecting a clamp. Human layout is not a public contract; use `--json` when
+parsing.
+
+**Before:** `COLUMNS=500` laid out at 100 columns and `COLUMNS=10` at 32 columns.
+
+**After:** the real width is used with no cap; wrapping still never truncates messages or hints,
+and patches and source lines print whole outside the block. For a fixed width set `COLUMNS=80`
+and pipe output.
+
+**Keep the old behavior:** not possible — the clamp ignored the terminal's real width. Use
+`--json` for machine parsing or `COLUMNS=80` for the old 80-column default.
+
+**Verify:** at 40 columns messages and hints keep every character and a printed patch still
+applies; `COLUMNS=500` lays out at 500 columns.
+
+**Why:** shells often do not export `COLUMNS`, and the clamp hid the real terminal width (D-07).
+
+**Decision:** 1. Correctness fix — yes. 2. No addition reaches the real width while keeping a
+hard clamp — yes. 3. Use `--json` or set `COLUMNS` — minutes — yes. 4. Tried on this
+repository's tests and a real pty — yes.
 
 ## Changed without a break
 

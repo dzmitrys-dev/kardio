@@ -16,11 +16,26 @@ Binary name: `kardio`.
 - `--json` is accepted by every command except `kardio dev` (dev is interactive; `kardio check --json`
   can be called separately). JSON goes to stdout; human logs go to stderr.
 - `--json` output is a single JSON object on stdout, no banner, no ANSI escapes, stable key names.
+- `--plain` and `--no-input` are accepted by every command; `--json` beats both.
+- Output-mode precedence: `--json`; then plain text when `--plain`, stdout is not a TTY, or `TERM=dumb`;
+  then an interactive terminal (stdin and stdout are TTYs, no `--no-input`, `CI` unset or empty);
+  otherwise styled output when colour is enabled, else plain. Pipes, CI and `--json` never get escape
+  bytes or questions, even with `FORCE_COLOR=1`.
+- Colour follows the terminal: non-empty `NO_COLOR` disables it (an empty `NO_COLOR=""` does not);
+  `FORCE_COLOR` adds colour on a terminal only; an empty `CI=""` counts as unset; `TERM=dumb` forces
+  plain output. Styled output with escapes removed equals plain output for the same result.
+- Human output is printed in blocks using the real terminal width: terminal winsize first, then a
+  positive `COLUMNS` value, then 80 columns; there is no upper or lower clamp. Messages and hints
+  wrap without truncation; patches and source lines print whole outside the block. Untrusted file
+  names, messages and hints have terminal control bytes removed. `kardio check` prints a source
+  excerpt (`--> file:line:column`, numbered source line, caret row).
 - Commands that write files accept `--dry-run` where noted; with `--json` the dry run prints diffs.
 - Exit codes:
   - `0` — success;
   - `1` — command ran and reported findings (check errors, failing tests, drift);
-  - `2` — usage/config error (unknown flag, missing manifest, bad path);
+  - `2` — usage/config error (unknown flag, missing manifest, bad path), including
+    `kardio::new::input_required` (a missing value with no terminal to ask) and
+    `kardio::new::cancelled` (a cancelled dialog);
   - `3` — internal error (unexpected I/O or compiler failure).
 - Ordering is deterministic: files by path, diagnostics by `(file, line, column, code)`.
 - Versioned output objects include `"schema_version": "1"`.
@@ -58,6 +73,16 @@ capabilities (the generated fullstack-only capability flags render `false`). Bot
 same route/action/model/job layout, effects, tests, and CLI. Refuses to overwrite a non-empty
 directory. With `--dry-run --json` returns the planned files (shape:
 [`../schemas/gen.schema.json`](../schemas/gen.schema.json) with `generator: "new"`).
+
+On a terminal, bare `kardio new` opens an inline dialog asking only for missing values in fixed
+name -> mode -> database order; flags already given are not asked again, and defaults are `fullstack`
+and `sqlite` pre-selected. Empty, invalid or non-empty-target names are rejected inline and re-asked.
+Esc or Ctrl-C cancels: exit `2` (`kardio::new::cancelled`), no files written, one plain cancelled
+line. Completion prints the equal command with all three values spelled out — `kardio new <name>
+--mode <mode> --db <db>`, including defaults — and creates the app. `--json`, `--dry-run`, pipes,
+CI, `TERM=dumb` and `--no-input` never open the dialog: bare `new --json` keeps the missing-argument
+error envelope, and other non-interactive missing-name runs exit `2` with
+`kardio::new::input_required` naming `<name>`, `--mode` and `--db`.
 
 ### `kardio check [PATH] [--deploy] [--json]`
 
@@ -253,6 +278,13 @@ empty), `replay` (optional token, omitted when empty). Failures are sorted by
 detail are mapped back to the user test declaration's file/line via the test-location index, with
 a `.blood:<line>` fallback. Human mode prints one diagnostic block per failure and ends with
 `Summary: N selected, N passed, N failed, N skipped (N ms).`
+
+After the first passing human `kardio test`, the CLI prints one star request to stderr (the link
+text from [`star.md`](star.md)). It appears only on a terminal with stdout and stderr TTYs, never
+in CI, pipes, `--json` or a passing dry-run, and is consumed once per user by a marker at
+`$XDG_STATE_HOME/kardio/star-hint` (default `~/.local/state/kardio/star-hint`). The marker is
+written first; if it cannot be saved nothing is printed. A non-empty `KARDIO_NO_HINTS` disables
+the line (an empty value does not).
 
 Zero-match error envelope (exit `2`, still a single JSON object on stdout):
 
@@ -642,6 +674,10 @@ full-coverage `--changed` run inside a git repository.
   "fingerprint": "<64-hex>"
 }
 ```
+
+`$XDG_STATE_HOME/kardio/star-hint` (default `~/.local/state/kardio/star-hint`) — the per-user
+marker that records the one-time star line after the first passing human `kardio test`. It is
+never written inside a project or generated app.
 
 ## Error output for agents
 

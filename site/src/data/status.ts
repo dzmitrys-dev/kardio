@@ -4,7 +4,8 @@ export const summary =
 
 export const works = [
   '`blood build` turns an app into a server that answers over HTTP, SSE and WebSocket and finishes open requests on SIGTERM',
-  '`kardio new` creates a fullstack or API app with a JSON create example and `Http.Memory` smoke tests',
+  '`kardio new` creates a fullstack or API app with a JSON create example and `Http.Memory` smoke tests; on a terminal, bare `kardio new` asks for missing values and prints the equal command',
+  'CLI output is readable on a terminal and plain in pipes, CI and `--json`; every command accepts `--plain` and `--no-input`, `kardio check` prints a source excerpt, and after the first passing human `kardio test` a one-time star hint goes to stderr (`KARDIO_NO_HINTS` turns it off)',
   '`kardio gen` writes actions, models, jobs, channels and resources',
   '`kardio check` verifies routes, layout, `needs`, `fails`, route/middleware/channel/security/limits rules and production TLS settings, and offers patches',
   '`kardio check --deploy` runs the production security preflight (secrets, crypto layer, cookies/CSP/CSRF, allowlists, proxy CIDRs and limits)',
@@ -16,7 +17,6 @@ export const works = [
 ];
 
 export const planned = [
-  { name: 'CLI output and questions (Phase 2.1)', what: 'Readable terminal output and a short dialog in kardio new. Pipes, CI and --json stay plain.' },
   { name: 'Your own services on the server (Phase 2.2)', what: 'Today a service you write works in tests. The generated server cannot use it yet.' },
   { name: 'Upgrades (Phase 2.2)', what: 'kardio upgrade changes an app to the next version and keeps your edits. New defaults wait until you accept them.' },
   { name: 'Local development (Phase 3.1)', what: 'One command checks on save, rebuilds, and starts the databases an app needs. Refused in production.' },
