@@ -36,8 +36,8 @@ The ideology in `PROJECT.md`, as testable requirements. Research: `docs/research
 - [x] **CLI-12**: The CLI is a package of its own; the `kardio` library does not depend on `tui` or `terminal`
 - [x] **CLI-13**: One function picks the output mode; `--plain` and `--no-input` work on every command, and pipes, CI and `--json` never get escape codes or questions
 - [x] **CLI-14**: Human output uses shared printed blocks over `pkg/tui` with the real terminal width and cleaned text; `check` shows a source excerpt
-- [ ] **CLI-15**: `kardio new` without arguments asks for name, mode and database on a terminal; every question has an equal flag
-- [ ] **CLI-17**: After the first passing `kardio test` the CLI prints one line that asks for a star, once for each user: only in a terminal, never in CI, with `--json` or `--dry-run`, and never again if the state cannot be saved; `KARDIO_NO_HINTS` turns it off and is documented
+- [x] **CLI-15**: `kardio new` without arguments asks for name, mode and database on a terminal; every question has an equal flag
+- [x] **CLI-17**: After the first passing `kardio test` the CLI prints one line that asks for a star, once for each user: only in a terminal, never in CI, with `--json` or `--dry-run`, and never again if the state cannot be saved; `KARDIO_NO_HINTS` turns it off and is documented
 - [ ] **CLI-16**: `kardio dev --tui` shows check, server, database, worker and log; the line log stays the default and uses the same events
 
 ### Releases and Upgrades
@@ -527,8 +527,8 @@ Which phases cover which requirements. Updated during roadmap creation.
 | CLI-12 | Phase 2.1 | Complete |
 | CLI-13 | Phase 2.1 | Complete |
 | CLI-14 | Phase 2.1 | Complete |
-| CLI-15 | Phase 2.1 | Pending |
-| CLI-17 | Phase 2.1 | Pending |
+| CLI-15 | Phase 2.1 | Complete |
+| CLI-17 | Phase 2.1 | Complete |
 | CLI-16 | Phase 3.1 | Pending |
 | WEB-04 | Phase 5 | Pending |
 | WEB-05 | Phase 5 | Pending |
