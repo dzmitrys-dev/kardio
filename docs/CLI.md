@@ -301,7 +301,9 @@ confirms the driver: another one than in `kardio.toml` exits `2`.
   database file.
 - `rollback [--to VERSION]` — undo the newest migration, or every one above `VERSION`, with its `.down.sql`.
 - `status` — list applied and pending migrations and the drift between models, migration files and the
-  database. A model that has neither a migration nor a table misses all of its columns. Drift exits `1`.
+  database. A model that has neither a migration nor a table misses all of its columns. Human output
+  prints `drift: none` when clean, or a `drift:` block naming each table, its model and its missing/extra
+  columns. Drift exits `1`.
 - `validate` — compare each applied migration with its file. A changed or missing file, or a pending file that is
   older than an applied one, exits `1`. `migrate` refuses to run in these cases too. An edit of a `.down.sql` file is not noticed.
 - `diff` — list added, removed and changed columns. A difference exits `1`.
@@ -327,8 +329,14 @@ Which migrations are applied is recorded only in the database, in the table `sch
 }
 ```
 
-`validate --json` prints `ok` and `errors`. `diff --json` prints `added`, `removed`, `changed`, `destructive` and
-`destructive_changes`.
+`status --json` follows [`../schemas/db-status.schema.json`](../schemas/db-status.schema.json).
+
+`validate --json` prints `schema_version`, `command` (`"db.validate"`), `ok` and `errors`; schema:
+[`../schemas/db-validate.schema.json`](../schemas/db-validate.schema.json). `diff --json` prints
+`schema_version`, `command` (`"db.diff"`), `added`, `removed`, `changed`, `destructive` and
+`destructive_changes`; schema:
+[`../schemas/db-diff.schema.json`](../schemas/db-diff.schema.json). A test compares each of these
+outputs with its schema file.
 
 ### `kardio map [--json]`
 

@@ -65,6 +65,10 @@ What changed for people who use Kardio. There is no release yet, and anything ca
 
 ### Changed
 
+- `kardio db validate --json` and `kardio db diff --json` now carry `schema_version` and `command` like the other
+  JSON commands. Their output and `db status --json` follow `schemas/db-validate.schema.json`,
+  `schemas/db-diff.schema.json` and `schemas/db-status.schema.json`, checked by a test. Human `kardio db status`
+  prints each drifting table and its missing/extra columns instead of a count.
 - **Breaking:** Kardio needs Blood 0.0.26. Blood 0.0.25 cannot build it. Run `blood pkg lock` in your app after the update.
 - **Breaking:** a model field of type `Email` is now `kardio.Email` in the generated struct, not a type of the
   app. Write `kardio.Email("ann@example.com")` in your code and tests. The compiler names each place.
