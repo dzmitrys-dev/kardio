@@ -10,6 +10,14 @@ cd "$work"
 "$bin" new shop > new.log
 cd shop
 [ -z "${KARDIO_URL:-}" ] || sed -i "s#https://github.com/dzmitrys-dev/kardio.git#$KARDIO_URL#" package.blood package.lock
+# Criterion 7: a scaffolded app depends on the kardio library only, never tui/terminal.
+if grep -Eq '(^|[^A-Za-z])(tui|terminal)([^A-Za-z]|$)' package.blood package.lock; then
+  echo "scaffolded app names tui or terminal" >&2; exit 1
+fi
+blood pkg lock
+if grep -Eq '"tui"|"terminal"' package.lock; then
+  echo "scaffolded lock includes tui or terminal" >&2; exit 1
+fi
 blood pkg fetch
 "$bin" gen model Product --fields "title:str,price:Decimal,code:Uuid,sold_at:Timestamp,extra:JsonValue" > gen.log
 "$bin" db migrate

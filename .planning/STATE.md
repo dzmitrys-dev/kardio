@@ -4,16 +4,16 @@ milestone: v0.4.1
 current_phase: "02.1"
 current_phase_name: CLI Output and Questions
 status: executing
-stopped_at: Owner signal received; main merged into phase-02.1-cli-output; merge resolved, checks running before restarted Plan 02.1-05 Task 1
-last_updated: "2026-12-29T07:20:04Z"
+stopped_at: Plan 05 complete (CLI split to cli/ package); ready for Plan 02.1-06
+last_updated: "2026-12-29T11:00:00Z"
 last_activity: 2026-12-29
-last_activity_desc: Main (Blood 0.0.26, Phase 3 complete) merged into phase-02.1-cli-output; resolving merge and preparing Plan 02.1-05 restart
-state_head: 3a2bcdac179a361402eb8e2f8693280c018562a7
+last_activity_desc: Plan 02.1-05 complete — CLI split into cli/ package, CI budget + CLI test lane + grant-clean smoke green
+state_head: da0a17fa449fb084d608ac54f4ce80d011d52386
 progress:
   total_phases: 17
   completed_phases: 3
   total_plans: 67
-  completed_plans: 63
+  completed_plans: 64
   percent: 18
 ---
 
@@ -28,10 +28,10 @@ See: .planning/PROJECT.md (updated 2026-12-27)
 
 ## Current Position
 
-Phase: 2.1 — CLI Output and Questions — EXECUTING (restarting Plan 05 after main merge)
-Plan: 5 of 8 — Plans 01-04 complete; Plan 05 halted at Task 1 then restarted from Task 1 after merging main
-Status: Executing — local main merged (Blood 0.0.26, Phase 3 complete), conflicts resolved, verify commands run before restart
-Last activity: 2026-12-29 — local main merged into phase-02.1-cli-output; restarted Plan 02.1-05 from Task 1
+Phase: 2.1 — CLI Output and Questions — EXECUTING (Plan 05 complete, ready for Plan 06)
+Plan: 6 of 8 — Plans 01-05 complete; Plan 06 next
+Status: Executing — Plan 05 split landed; all lanes green (734 tests, lint 0, budget, smoke, recordings, site, presentation)
+Last activity: 2026-12-29 — Plan 02.1-05 complete: CLI split to cli/ package
 
 Progress: [██░░░░░░░░] 18%
 Also planned: Phase 3 (Models, Migrations, and Database) — 6 plans
@@ -49,7 +49,7 @@ Also planned: Phase 3 (Models, Migrations, and Database) — 6 plans
 |-------|-------|-------|----------|
 | 01 | 7 | - | - |
 | 2 | 30 | - | - |
-| 2.1 | 4 | - | - |
+| 2.1 | 5 | - | - |
 | 03 | 22 | - | - |
 
 **Recent Trend:**
@@ -216,6 +216,7 @@ Recent decisions affecting current work:
 - [Phase 02.1]: Owner signal 2026-12-29: local main merged into phase-02.1-cli-output (Blood 0.0.26; db/migrations/drift logic from main, CLI output/questions from branch, one shared ct_detach_kardio helper, actor model stays removed); restart Plan 05 from Task 1 after all presentation verify commands pass
 - [Phase 02.1]: Owner-added phase scope 2026-12-29: `schema_version` and `command` in `db validate --json` and `db diff --json`; a test comparing `--json` output with files in `schemas/`; clear `kardio db status` output instead of "drift: 1"
 - [Phase 02.1]: KARDIO_GIT_REV remains main's de7d0e2 pin (never downgrade to the old pin after merge)
+- [Phase 02.1]: Plan 05 complete (CLI-12): workspace.blood members [".","cli"], cli/package.blood kardio_cli entry kardio_cli.cli.main with tui/terminal/ffi only; root library keeps shared kardio.cli modules and no tui/terminal; single 20-dep root lock, 14-dep app fixture lock; CI builds both, named CLI test lane, budget gate, extended smoke green
 
 ### Roadmap Evolution
 
@@ -249,9 +250,9 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-29T07:20:04Z
-Stopped at: Local main merged into phase-02.1-cli-output; conflicts resolved; verify commands and Plan 05 Task 1 restart next
-Resume file: .planning/phases/02.1-cli-output-and-questions/02.1-05-PLAN.md
+Last session: 2026-12-29T11:00:00Z
+Stopped at: Plan 05 complete; Plan 06 next (CLI-13/14 mode decision, flags, printed blocks)
+Resume file: .planning/phases/02.1-cli-output-and-questions/02.1-06-PLAN.md
 
 ## Rebuild Log
 

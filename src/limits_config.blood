@@ -1,0 +1,114 @@
+namespace kardio.cli
+
+/// Optional D-19 per-route/group body, timeout and plan overrides parsed
+/// from `app/routes.blood`. Absent fields keep the `[server.limits]`
+/// defaults; a numeric `0` is passed through as explicitly disabled.
+@derive(Show, Eq, std.Json)
+pub struct LimitOverrides {
+    pub max_body: Option<u64>,
+    pub max_chunked_wire: Option<u64>,
+    pub body_buffer_bytes: Option<u64>,
+    pub body_spool_bytes: Option<u64>,
+    pub body_plan: Option<str>,
+    pub read_progress_ms: Option<u64>,
+    pub write_ms: Option<u64>,
+}
+
+/// An empty `LimitOverrides` (no routing limits set).
+pub fn empty_limit_overrides() -> LimitOverrides {
+    LimitOverrides {
+        max_body: .None,
+        max_chunked_wire: .None,
+        body_buffer_bytes: .None,
+        body_spool_bytes: .None,
+        body_plan: .None,
+        read_progress_ms: .None,
+        write_ms: .None,
+    }
+}
+
+/// One validation issue found while parsing a `limits` override block.
+@derive(Show, Eq)
+pub struct LimitIssue {
+    pub line: u64,
+    pub message: str,
+}
+
+/// One parsed `limits` override block (group-scoped or targeted at a
+/// method+path declaration). Group-scoped blocks apply to declarations
+/// whose file line falls strictly inside `(scope_start, scope_end)`;
+/// root-scope blocks carry `(0, 0)` and apply to every declaration.
+@derive(Show, Eq)
+pub struct LimitBlock {
+    pub line: u64,
+    pub targeted: bool,
+    pub target_method: str,
+    pub target_path: str,
+    pub scope_start: u64,
+    pub scope_end: u64,
+    pub scope_depth: u64,
+    pub values: LimitOverrides,
+    pub issues: Vec<LimitIssue>,
+}
+
+/// Merge two override sets; fields present in `over` replace those in `base`.
+pub fn limit_overrides_merge(base: LimitOverrides, over: LimitOverrides) -> LimitOverrides {
+    LimitOverrides {
+        max_body: if over.max_body.is_some() { over.max_body } else { base.max_body },
+        max_chunked_wire: if over.max_chunked_wire.is_some() { over.max_chunked_wire } else { base.max_chunked_wire },
+        body_buffer_bytes: if over.body_buffer_bytes.is_some() { over.body_buffer_bytes } else { base.body_buffer_bytes },
+        body_spool_bytes: if over.body_spool_bytes.is_some() { over.body_spool_bytes } else { base.body_spool_bytes },
+        body_plan: match over.body_plan.clone() {
+            .Some(v) => .Some(v),
+            .None => base.body_plan.clone(),
+        },
+        read_progress_ms: if over.read_progress_ms.is_some() { over.read_progress_ms } else { base.read_progress_ms },
+        write_ms: if over.write_ms.is_some() { over.write_ms } else { base.write_ms },
+    }
+}
+
+/// Effective limit overrides for a declaration at `line`: top-level limits
+/// apply everywhere, group/middleware scope limits apply to declarations
+/// strictly inside their block (outer→inner, inner wins per key), and
+/// targeted `limits <method> "<path>"` blocks matching the declaration win
+/// last in file order.
+pub fn resolve_limits(blocks: Vec<LimitBlock>, line: u64, method: str, path: str) -> LimitOverrides {
+    let out = empty_limit_overrides()
+    let max_depth = blocks.len() + 1
+    let depth: u64 = 0
+    while depth <= max_depth {
+        let bi: u64 = 0
+        while bi < blocks.len() {
+            match blocks.get_cloned(bi) {
+                .Some(b) => {
+                    if !b.targeted && b.scope_depth == depth {
+                        let applies = if b.scope_start == 0 && b.scope_end == 0 {
+                            true
+                        } else {
+                            line > b.scope_start && line < b.scope_end
+                        }
+                        if applies {
+                            out = limit_overrides_merge(out, b.values)
+                        }
+                    }
+                },
+                .None => {},
+            }
+            bi += 1
+        }
+        depth += 1
+    }
+    let ti: u64 = 0
+    while ti < blocks.len() {
+        match blocks.get_cloned(ti) {
+            .Some(b) => {
+                if b.targeted && b.target_method == method && b.target_path == path {
+                    out = limit_overrides_merge(out, b.values)
+                }
+            },
+            .None => {},
+        }
+        ti += 1
+    }
+    out
+}

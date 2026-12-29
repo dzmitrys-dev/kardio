@@ -231,7 +231,7 @@ when there is no drift. `sync` builds its data from Kardio's static analysis and
 
 `kardio test --json` output shape (versioned; there is no `schemas/test.schema.json` — this
 documented shape is the contract and is pinned by a strict mirror test in
-`src/cli/testcmd_tests.blood`):
+`cli/src/cli/testcmd_tests.blood`):
 
 ```json
 {

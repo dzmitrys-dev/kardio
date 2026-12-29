@@ -188,7 +188,7 @@ Plans:
   12. The set of 12 seeded defects for `verify.breaks` exists and runs in CI, because the gate of every later phase needs it.
 **Debt from Phase 2**: criteria 10-12. The owner put it here on 2026-12-27. Do it before the CLI work: the defects are in code that is already public. Two other items go to the phases that need them: middleware with its own `needs` to Phase 6, a check behind a real Caddy and nginx to Phase 7.
 **Prototype first**: move the CLI to its own package and check `blood build` and CI.
-**Plans:** 4/8 plans executed
+**Plans:** 5/8 plans executed
 
 Plans:
 **Wave 1**
@@ -204,7 +204,7 @@ Plans:
 - [x] 02.1-04-PLAN.md — Crit. 11: 37-assumption proof-or-strike ledger (37/37)
 
 **Wave 5** *(blocked on Wave 4 completion)*
-- [ ] 02.1-05-PLAN.md — CLI-12 split to cli/ package, Phase-3-gated checkpoint, CI budget gate (Crit. 7/9)
+- [x] 02.1-05-PLAN.md — CLI-12 split to cli/ package, Phase-3-gated checkpoint, CI budget gate (Crit. 7/9)
 
 **Wave 6** *(blocked on Wave 5 completion)*
 - [ ] 02.1-06-PLAN.md — CLI-13/14 mode decision, flags, printed blocks, sanitize/width (Crit. 1-5)

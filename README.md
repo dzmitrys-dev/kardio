@@ -70,7 +70,7 @@ with LLD.
 git clone https://github.com/dzmitrys-dev/kardio
 cd kardio
 blood pkg fetch
-blood build kardio.cli.main -o ./kardio-bin
+blood build kardio_cli.cli.main -o ./kardio-bin
 ./kardio-bin new shop
 cd shop
 blood pkg fetch

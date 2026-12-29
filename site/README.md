@@ -16,5 +16,5 @@ Nothing on the site is typed in by hand if it can be recorded:
 - `src/recorded/` holds real output of `kardio` for that app. CI fails if it is stale.
 - `src/data/status.ts` is the one list of what works and what is planned.
 
-After a change to the CLI, run `blood build kardio.cli.main -o ./kardio-bin` in the repository root,
+After a change to the CLI, run `blood build kardio_cli.cli.main -o ./kardio-bin` in the repository root,
 then `npm run record` here, and commit both.
