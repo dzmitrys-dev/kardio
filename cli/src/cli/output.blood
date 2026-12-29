@@ -8,42 +8,110 @@ pub struct OutputStyle {
     pub use_ansi: bool,
 }
 
+/// The output mode chosen once at the dispatch edge (D-05, CLI-13).
+@derive(Copy, Show, Eq)
+pub enum Mode {
+    Json,
+    Plain,
+    Styled,
+    Interactive,
+}
+
+/// Everything the output decision depends on; probed once from argv and
+/// the environment so `mode_of` stays pure and deterministic.
+@derive(Copy, Show, Eq)
+pub struct Facts {
+    pub json: bool,
+    pub plain: bool,
+    pub no_input: bool,
+    pub stdout_tty: bool,
+    pub stdin_tty: bool,
+    pub ci: bool,
+    pub dumb: bool,
+    pub no_color_nonempty: bool,
+    pub force_color: bool,
+    pub color: bool,
+    pub cols: u64,
+}
+
+/// One pure decision for every command (D-05): `--json` beats `--plain`,
+/// plain or a piped stdout or `TERM=dumb` beats interactive/styled, a
+/// terminal with an open stdin is interactive unless `--no-input`/`CI`,
+/// and colour turns a terminal into styled output.
+pub fn mode_of(f: Facts) -> Mode {
+    if f.json {
+        return .Json
+    }
+    if f.plain || !f.stdout_tty || f.dumb {
+        return .Plain
+    }
+    if f.stdin_tty && !f.no_input && !f.ci {
+        return .Interactive
+    }
+    if f.color {
+        .Styled
+    } else {
+        .Plain
+    }
+}
+
 /// Width used for non-TTY streams.
 pub fn non_tty_width() -> u64 {
     80
 }
 
-/// Resolve the effective width: 80 for non-TTY streams; otherwise the
-/// `COLUMNS` value clamped to 32..100, or 80 when unset or invalid.
-pub fn resolve_width(stream_is_tty: bool, columns: Option<str>) -> u64 {
-    if !stream_is_tty {
-        return 80
+/// Resolve the layout width (D-07): the terminal's real winsize when it
+/// reports one, then a parseable positive `COLUMNS`, then 80. No upper cap.
+pub fn resolve_width(winsize_cols: u64, columns: Option<str>) -> u64 {
+    if winsize_cols > 0u64 {
+        return winsize_cols
     }
     match columns {
         .Some(v) => {
             let trimmed = v.trim()
-            let pair = try {
+            if trimmed.is_empty() {
+                return 80
+            }
+            let parsed = try {
                 (std.num.parse_u64(trimmed)?, true)
             } catch {
                 std.Malformed { .. } => (0u64, false),
                 std.Overflow { .. } => (0u64, false),
             }
-            if !pair.1 {
-                return 80
+            if parsed.1 && parsed.0 > 0u64 {
+                parsed.0
+            } else {
+                80
             }
-            let n = pair.0
-            if n < 32 { 32 } else if n > 100 { 100 } else { n }
         },
         .None => 80,
     }
 }
 
-/// Style for one stream. ANSI is enabled only when the stream is a TTY,
-/// `NO_COLOR` is unset, `TERM` is not `dumb`, and `--json` is absent.
-pub fn style_for(stream_is_tty: bool, no_color: bool, term_is_dumb: bool, json: bool, columns: Option<str>) -> OutputStyle {
+/// Environment variable presence rule used by `Facts`: a variable counts
+/// only when it is present and non-empty (`NO_COLOR=""`, `CI=""` unset).
+pub fn env_nonempty(value: Option<str>) -> bool {
+    match value {
+        .Some(v) => !v.is_empty(),
+        .None => false,
+    }
+}
+
+/// Style for one stream derived from the single mode decision. ANSI is
+/// enabled only when colour is eligible and the mode is a terminal mode.
+pub fn style_of(f: Facts) -> OutputStyle {
+    let mode = mode_of(f)
+    let ansi = f.color && (mode is .Styled || mode is .Interactive)
+    OutputStyle { width: f.cols, use_ansi: ansi }
+}
+
+/// Legacy stream-shape helper kept for direct renderer tests: width is the
+/// real winsize/COLUMNS rule with no cap, 80 off a terminal; ANSI follows
+/// the stream TTY, `NO_COLOR` non-empty, `TERM=dumb` and `--json` rules.
+pub fn style_for(stream_is_tty: bool, no_color_nonempty: bool, term_is_dumb: bool, json: bool, columns: Option<str>) -> OutputStyle {
     OutputStyle {
-        width: resolve_width(stream_is_tty, columns),
-        use_ansi: stream_is_tty && !no_color && !term_is_dumb && !json,
+        width: if stream_is_tty { resolve_width(0u64, columns) } else { 80 },
+        use_ansi: stream_is_tty && !no_color_nonempty && !term_is_dumb && !json,
     }
 }
 

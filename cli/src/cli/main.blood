@@ -16,30 +16,60 @@ priv fn envelope_command(args: Vec<str>) -> str {
     ""
 }
 
-priv fn make_style(is_tty: bool, json: bool) -> OutputStyle needs { std.sys.Env } {
-    style_for(
-        is_tty,
-        std.sys.Env.var("NO_COLOR").is_some(),
-        std.sys.Env.var("TERM") == .Some("dumb"),
-        json,
-        std.sys.Env.var("COLUMNS"),
-    )
+/// Probe the environment once at the dispatch edge into `Facts` (D-05/D-07).
+priv fn probe_facts(json: bool, plain: bool, no_input: bool) -> Facts needs { std.sys.Env, std.sys.Stdio, std.os.Libc } {
+    let stdout_tty = std.sys.Stdio.is_tty(1)
+    let stdin_tty = std.sys.Stdio.is_tty(0)
+    let ci = env_nonempty(std.sys.Env.var("CI"))
+    let dumb = match std.sys.Env.var("TERM") {
+        .Some(t) => t == "dumb",
+        .None => false,
+    }
+    let no_color_nonempty = env_nonempty(std.sys.Env.var("NO_COLOR"))
+    let force_color = env_nonempty(std.sys.Env.var("FORCE_COLOR"))
+    let color = stdout_tty && std.sys.ColorMode.Auto.is_enabled(1i32)
+    let winsize_cols: u64 = try {
+        std.os.term_winsize(1i32)?.cols.to_u64()
+    } catch {
+        std.os.Errno { .. } => 0u64,
+    }
+    let cols = if stdout_tty { resolve_width(winsize_cols, std.sys.Env.var("COLUMNS")) } else { non_tty_width() }
+    Facts { json, plain, no_input, stdout_tty, stdin_tty, ci, dumb, no_color_nonempty, force_color, color, cols }
 }
 
-priv fn emit_failure_json(json: bool, command: str, err: CliError) -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+priv fn emit_failure_json(json: bool, command: str, err: CliError, facts: Facts) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     if json {
         write_error_envelope_json(command, err)?
     } else {
-        std.sys.Stdio.eprintln(error_block(err, make_style(std.sys.Stdio.is_tty(2), false)))
+        std.sys.Stdio.eprintln(error_block(err, style_of(facts)))
     }
     exit_code(err.kind)
 }
 
-priv fn emit_failure(args: Vec<str>, command: str, err: CliError) -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
-    emit_failure_json(args_contain(args, "--json"), command, err)?
+priv fn emit_failure(args: Vec<str>, command: str, err: CliError) -> u8 needs { std.sys.Stdio, std.sys.Env, std.os.Libc } fails { std.sys.IoError } {
+    let facts = probe_facts(args_contain(args, "--json"), args_contain(args, "--plain"), args_contain(args, "--no-input"))
+    emit_failure_json(facts.json, command, err, facts)?
 }
 
-priv fn run_new_command(pc: ParsedCommand) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, ToolRunner } fails { std.sys.IoError } {
+priv fn run_new_command(pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.Stdio, std.sys.Fs, ToolRunner } fails { std.sys.IoError } {
+    if pc.app_name.is_none() {
+        if pc.json {
+            let err = CliError {
+                kind: .Usage,
+                code: CODE_USAGE_MISSING_ARGUMENT.clone(),
+                message: "command \"new\" requires an app name",
+                hint: "pass an app name, for example kardio new myapp",
+            }
+            return emit_failure_json(true, "new", err, facts)?
+        }
+        let err = CliError {
+            kind: .Usage,
+            code: CODE_NEW_INPUT_REQUIRED.clone(),
+            message: "kardio new needs an app name (<name>), --mode and --db without a terminal",
+            hint: "pass the app name plus --mode fullstack|api and --db sqlite|postgres, for example kardio new myapp --mode fullstack --db sqlite",
+        }
+        return emit_failure_json(false, "new", err, facts)?
+    }
     let app_name = match pc.app_name {
         .Some(s) => s.clone(),
         .None => "",
@@ -56,7 +86,7 @@ priv fn run_new_command(pc: ParsedCommand) -> u8 needs { std.sys.Stdio, std.sys.
     let result = try { run_new(target_root, app_name, mode, db, pc.dry_run)? } catch {
         CliError { kind, code, message, hint } => {
             let err = CliError { kind, code, message, hint }
-            return emit_failure_json(pc.json, "new", err)?
+            return emit_failure_json(pc.json, "new", err, facts)?
         },
         _ => ?,
     }
@@ -67,7 +97,7 @@ priv fn run_new_command(pc: ParsedCommand) -> u8 needs { std.sys.Stdio, std.sys.
         emit_json(result)?
         return 0
     }
-    let style = make_style(std.sys.Stdio.is_tty(1), false)
+    let style = style_of(facts)
     let out = ""
     let first = true
     for f in result.files {
@@ -93,18 +123,18 @@ priv fn run_new_command(pc: ParsedCommand) -> u8 needs { std.sys.Stdio, std.sys.
     0
 }
 
-priv fn run_gen_command(pc: ParsedCommand) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+priv fn run_gen_command(pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
     let root = try { find_project_root("")? } catch {
         CliError { kind, code, message, hint } => {
             let err = CliError { kind, code, message, hint }
-            return emit_failure_json(pc.json, "gen", err)?
+            return emit_failure_json(pc.json, "gen", err, facts)?
         },
         _ => ?,
     }
     let config = try { load_config(root)? } catch {
         CliError { kind, code, message, hint } => {
             let err = CliError { kind, code, message, hint }
-            return emit_failure_json(pc.json, "gen", err)?
+            return emit_failure_json(pc.json, "gen", err, facts)?
         },
         _ => ?,
     }
@@ -128,13 +158,13 @@ priv fn run_gen_command(pc: ParsedCommand) -> u8 needs { std.sys.Stdio, std.sys.
                 message: m,
                 hint: "use one of action, model, job, channel, resource",
             }
-            return emit_failure_json(pc.json, "gen", err)?
+            return emit_failure_json(pc.json, "gen", err, facts)?
         },
     }
     let result = try { run_gen(root, config, kind, name, pc.fields, pc.dry_run, pc.force)? } catch {
         CliError { kind, code, message, hint } => {
             let err = CliError { kind, code, message, hint }
-            return emit_failure_json(pc.json, "gen", err)?
+            return emit_failure_json(pc.json, "gen", err, facts)?
         },
         _ => ?,
     }
@@ -142,7 +172,7 @@ priv fn run_gen_command(pc: ParsedCommand) -> u8 needs { std.sys.Stdio, std.sys.
         emit_json(result)?
         return 0
     }
-    let style = make_style(std.sys.Stdio.is_tty(1), false)
+    let style = style_of(facts)
     let out = ""
     let first = true
     for f in result.files {
@@ -168,25 +198,25 @@ priv fn run_gen_command(pc: ParsedCommand) -> u8 needs { std.sys.Stdio, std.sys.
     0
 }
 
-priv fn run_map_command(pc: ParsedCommand) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, ToolRunner } fails { std.sys.IoError } {
+priv fn run_map_command(pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.Stdio, std.sys.Fs, ToolRunner } fails { std.sys.IoError } {
     let root = try { find_project_root("")? } catch {
         CliError { kind, code, message, hint } => {
             let err = CliError { kind, code, message, hint }
-            return emit_failure_json(pc.json, "map", err)?
+            return emit_failure_json(pc.json, "map", err, facts)?
         },
         _ => ?,
     }
     let config = try { load_config(root)? } catch {
         CliError { kind, code, message, hint } => {
             let err = CliError { kind, code, message, hint }
-            return emit_failure_json(pc.json, "map", err)?
+            return emit_failure_json(pc.json, "map", err, facts)?
         },
         _ => ?,
     }
     let graph = try { analyze_project(root, config)? } catch {
         CliError { kind, code, message, hint } => {
             let err = CliError { kind, code, message, hint }
-            return emit_failure_json(pc.json, "map", err)?
+            return emit_failure_json(pc.json, "map", err, facts)?
         },
         _ => ?,
     }
@@ -196,32 +226,32 @@ priv fn run_map_command(pc: ParsedCommand) -> u8 needs { std.sys.Stdio, std.sys.
         emit_json(result)?
         return 0
     }
-    let style = make_style(std.sys.Stdio.is_tty(1), false)
+    let style = style_of(facts)
     let out = render_map_human(result, style)
     out.push("\n")
     std.sys.Stdio.write_out(out)?
     0
 }
 
-priv fn run_routes_command(pc: ParsedCommand) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, ToolRunner } fails { std.sys.IoError } {
+priv fn run_routes_command(pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.Stdio, std.sys.Fs, ToolRunner } fails { std.sys.IoError } {
     let root = try { find_project_root("")? } catch {
         CliError { kind, code, message, hint } => {
             let err = CliError { kind, code, message, hint }
-            return emit_failure_json(pc.json, "routes", err)?
+            return emit_failure_json(pc.json, "routes", err, facts)?
         },
         _ => ?,
     }
     let config = try { load_config(root)? } catch {
         CliError { kind, code, message, hint } => {
             let err = CliError { kind, code, message, hint }
-            return emit_failure_json(pc.json, "routes", err)?
+            return emit_failure_json(pc.json, "routes", err, facts)?
         },
         _ => ?,
     }
     let graph = try { analyze_project(root, config)? } catch {
         CliError { kind, code, message, hint } => {
             let err = CliError { kind, code, message, hint }
-            return emit_failure_json(pc.json, "routes", err)?
+            return emit_failure_json(pc.json, "routes", err, facts)?
         },
         _ => ?,
     }
@@ -231,32 +261,32 @@ priv fn run_routes_command(pc: ParsedCommand) -> u8 needs { std.sys.Stdio, std.s
         emit_json(result)?
         return 0
     }
-    let style = make_style(std.sys.Stdio.is_tty(1), false)
+    let style = style_of(facts)
     let out = render_routes_human(result, style)
     out.push("\n")
     std.sys.Stdio.write_out(out)?
     0
 }
 
-priv fn run_sync_command(pc: ParsedCommand) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, ToolRunner } fails { std.sys.IoError } {
+priv fn run_sync_command(pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.Stdio, std.sys.Fs, ToolRunner } fails { std.sys.IoError } {
     let root = try { find_project_root("")? } catch {
         CliError { kind, code, message, hint } => {
             let err = CliError { kind, code, message, hint }
-            return emit_failure_json(pc.json, "sync", err)?
+            return emit_failure_json(pc.json, "sync", err, facts)?
         },
         _ => ?,
     }
     let config = try { load_config(root)? } catch {
         CliError { kind, code, message, hint } => {
             let err = CliError { kind, code, message, hint }
-            return emit_failure_json(pc.json, "sync", err)?
+            return emit_failure_json(pc.json, "sync", err, facts)?
         },
         _ => ?,
     }
     let graph = try { analyze_project(root, config)? } catch {
         CliError { kind, code, message, hint } => {
             let err = CliError { kind, code, message, hint }
-            return emit_failure_json(pc.json, "sync", err)?
+            return emit_failure_json(pc.json, "sync", err, facts)?
         },
         _ => ?,
     }
@@ -264,7 +294,7 @@ priv fn run_sync_command(pc: ParsedCommand) -> u8 needs { std.sys.Stdio, std.sys
     let result = try { run_sync(root, config, supplemented, pc.check_flag)? } catch {
         CliError { kind, code, message, hint } => {
             let err = CliError { kind, code, message, hint }
-            return emit_failure_json(pc.json, "sync", err)?
+            return emit_failure_json(pc.json, "sync", err, facts)?
         },
         _ => ?,
     }
@@ -272,14 +302,14 @@ priv fn run_sync_command(pc: ParsedCommand) -> u8 needs { std.sys.Stdio, std.sys
         emit_json(result.clone())?
         return if result.ok { 0 } else { 1 }
     }
-    let style = make_style(std.sys.Stdio.is_tty(1), false)
+    let style = style_of(facts)
     let out = render_sync_human(result, style)
     out.push("\n")
     std.sys.Stdio.write_out(out)?
     if result.ok { 0 } else { 1 }
 }
 
-priv fn run_check_command(pc: ParsedCommand) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, ToolRunner } fails { std.sys.IoError } {
+priv fn run_check_command(pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, ToolRunner } fails { std.sys.IoError } {
     let root = try {
         match pc.path.clone() {
             .Some(p) => check_root_for(p)?,
@@ -288,21 +318,21 @@ priv fn run_check_command(pc: ParsedCommand) -> u8 needs { std.sys.Stdio, std.sy
     } catch {
         CliError { kind, code, message, hint } => {
             let err = CliError { kind, code, message, hint }
-            return emit_failure_json(pc.json, "check", err)?
+            return emit_failure_json(pc.json, "check", err, facts)?
         },
         _ => ?,
     }
     let config = try { load_config(root)? } catch {
         CliError { kind, code, message, hint } => {
             let err = CliError { kind, code, message, hint }
-            return emit_failure_json(pc.json, "check", err)?
+            return emit_failure_json(pc.json, "check", err, facts)?
         },
         _ => ?,
     }
     let result = try { run_check(root, config, pc.path, pc.deploy)? } catch {
         CliError { kind, code, message, hint } => {
             let err = CliError { kind, code, message, hint }
-            return emit_failure_json(pc.json, "check", err)?
+            return emit_failure_json(pc.json, "check", err, facts)?
         },
         _ => ?,
     }
@@ -311,25 +341,25 @@ priv fn run_check_command(pc: ParsedCommand) -> u8 needs { std.sys.Stdio, std.sy
         emit_json(result)?
         return if ok { 0 } else { 1 }
     }
-    let style = make_style(std.sys.Stdio.is_tty(1), false)
+    let style = style_of(facts)
     let out = render_check_human(result, style)
     out.push("\n")
     std.sys.Stdio.write_out(out)?
     if ok { 0 } else { 1 }
 }
 
-priv fn run_test_command(pc: ParsedCommand) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, ToolRunner } fails { std.sys.IoError } {
+priv fn run_test_command(pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.Stdio, std.sys.Fs, ToolRunner } fails { std.sys.IoError } {
     let root = try { find_project_root("")? } catch {
         CliError { kind, code, message, hint } => {
             let err = CliError { kind, code, message, hint }
-            return emit_failure_json(pc.json, "test", err)?
+            return emit_failure_json(pc.json, "test", err, facts)?
         },
         _ => ?,
     }
     let result = try { run_test(root, pc.targets, pc.changed)? } catch {
         CliError { kind, code, message, hint } => {
             let err = CliError { kind, code, message, hint }
-            return emit_failure_json(pc.json, "test", err)?
+            return emit_failure_json(pc.json, "test", err, facts)?
         },
         _ => ?,
     }
@@ -338,7 +368,7 @@ priv fn run_test_command(pc: ParsedCommand) -> u8 needs { std.sys.Stdio, std.sys
         emit_json(result)?
         return if ok { 0 } else { 1 }
     }
-    let style = make_style(std.sys.Stdio.is_tty(1), false)
+    let style = style_of(facts)
     let out = render_test_human(result, style)
     out.push("\n")
     std.sys.Stdio.write_out(out)?
@@ -377,7 +407,7 @@ priv fn run_db_action(pc: ParsedCommand, action: DbAction) -> DbReport needs { s
     db_run_configured(root, config, action)?
 }
 
-priv fn run_db_command(pc: ParsedCommand) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { std.sys.IoError } {
+priv fn run_db_command(pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { std.sys.IoError } {
     let action = match db_action(pc) {
         .Some(a) => a,
         .None => {
@@ -387,13 +417,13 @@ priv fn run_db_command(pc: ParsedCommand) -> u8 needs { std.sys.Stdio, std.sys.E
                 message: "db requires a subcommand: migrate, rollback, status, validate, diff, or squash",
                 hint: "run kardio db --help for usage",
             }
-            return emit_failure_json(pc.json, "db", err)?
+            return emit_failure_json(pc.json, "db", err, facts)?
         },
     }
     let report = try { run_db_action(pc, action)? } catch {
         CliError { kind, code, message, hint } => {
             let err = CliError { kind, code, message, hint }
-            return emit_failure_json(pc.json, "db", err)?
+            return emit_failure_json(pc.json, "db", err, facts)?
         },
         _ => ?,
     }
@@ -412,24 +442,24 @@ priv fn run_db_command(pc: ParsedCommand) -> u8 needs { std.sys.Stdio, std.sys.E
     db_report_exit_code(report)
 }
 
-priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, ToolRunner, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { std.sys.IoError } {
+priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, ToolRunner, std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { std.sys.IoError } {
     let parsed = try parse_args(args)
     match parsed {
         .Ok(pc) => {
+            let facts = probe_facts(pc.json, pc.plain, pc.no_input)
             if pc.help {
-                let style = make_style(std.sys.Stdio.is_tty(1), pc.json)
-                std.sys.Stdio.write_out(render_help(pc.help_topic, style.width))?
+                std.sys.Stdio.write_out(render_help(pc.help_topic, facts.cols))?
                 0
             } else {
                 match pc.command {
-                    .New => run_new_command(pc)?,
-                    .Check => run_check_command(pc)?,
-                    .Gen => run_gen_command(pc)?,
-                    .Map => run_map_command(pc)?,
-                    .Routes => run_routes_command(pc)?,
-                    .Sync => run_sync_command(pc)?,
-                    .Test => run_test_command(pc)?,
-                    .Db => run_db_command(pc)?,
+                    .New => run_new_command(pc, facts)?,
+                    .Check => run_check_command(pc, facts)?,
+                    .Gen => run_gen_command(pc, facts)?,
+                    .Map => run_map_command(pc, facts)?,
+                    .Routes => run_routes_command(pc, facts)?,
+                    .Sync => run_sync_command(pc, facts)?,
+                    .Test => run_test_command(pc, facts)?,
+                    .Db => run_db_command(pc, facts)?,
                     _ => {
                         let message = "command \""
                         message.push(command_name(pc.command))
@@ -440,7 +470,7 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.s
                             message,
                             hint: "run kardio --help to see available commands",
                         }
-                        emit_failure(args, command_name(pc.command), err)?
+                        emit_failure_json(pc.json, command_name(pc.command), err, facts)?
                     },
                 }
             }
@@ -450,9 +480,9 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.s
 }
 
 /// Process entrypoint. Returns the exit status; never calls `std.os.exit`.
-pub fn run_main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+pub fn run_main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
     let args = std.os.args()
-    let code = provide { ToolRunner.Live } {
+    let code = provide { ToolRunner.Live, std.os.Libc } {
         try {
             dispatch(args)?
         } catch {

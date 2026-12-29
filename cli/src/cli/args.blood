@@ -19,6 +19,8 @@ pub enum Command {
 pub struct ParsedCommand {
     pub command: Command,
     pub json: bool,
+    pub plain: bool,
+    pub no_input: bool,
     pub dry_run: bool,
     pub check_flag: bool,
     pub changed: bool,
@@ -72,6 +74,8 @@ priv fn blank_parsed(command: Command, json: bool, help: bool, help_topic: Optio
     ParsedCommand {
         command,
         json,
+        plain: false,
+        no_input: false,
         dry_run: false,
         check_flag: false,
         changed: false,
@@ -240,6 +244,8 @@ pub fn parse_args(args: Vec<str>) -> ParsedCommand fails { CliError } {
             }
         },
     }
+    let plain = false
+    let no_input = false
     let dry_run = false
     let check_flag = false
     let changed = false
@@ -275,6 +281,18 @@ pub fn parse_args(args: Vec<str>) -> ParsedCommand fails { CliError } {
                         fail unknown_flag_error(tok, usage_hint(cmd))
                     }
                     json = true
+                },
+                "--plain" => {
+                    if has_eq {
+                        fail unknown_flag_error(tok, usage_hint(cmd))
+                    }
+                    plain = true
+                },
+                "--no-input" => {
+                    if has_eq {
+                        fail unknown_flag_error(tok, usage_hint(cmd))
+                    }
+                    no_input = true
                 },
                 "--help" => {
                     if has_eq {
@@ -426,16 +444,10 @@ pub fn parse_args(args: Vec<str>) -> ParsedCommand fails { CliError } {
     }
     if !help {
         match cmd {
-            .New => {
-                if app_name.is_none() {
-                    fail CliError {
-                        kind: .Usage,
-                        code: CODE_USAGE_MISSING_ARGUMENT.clone(),
-                        message: "command \"new\" requires an app name",
-                        hint: "pass an app name, for example kardio new myapp",
-                    }
-                }
-            },
+            // A bare `new` is decided by dispatch: dialog on an interactive
+            // terminal, exit 2 `kardio::new::input_required` otherwise, and
+            // the existing envelope for `new --json`.
+            .New => {},
             .Gen => {
                 if kind.is_none() {
                     fail CliError {
@@ -518,6 +530,8 @@ pub fn parse_args(args: Vec<str>) -> ParsedCommand fails { CliError } {
     ParsedCommand {
         command: cmd,
         json,
+        plain,
+        no_input,
         dry_run,
         check_flag,
         changed,
@@ -582,6 +596,8 @@ priv fn global_commands() -> Vec<HelpEntry> {
 priv fn global_options() -> Vec<HelpEntry> {
     [
         HelpEntry { label: "--json", desc: "Emit one schema-versioned JSON object on stdout; human logs go to stderr." },
+        HelpEntry { label: "--plain", desc: "Plain text without colour; never asks questions" },
+        HelpEntry { label: "--no-input", desc: "Never ask questions; fail with exit 2 when a value is missing" },
         HelpEntry { label: "--dry-run", desc: "Preview generated files and diffs without writing" },
         HelpEntry { label: "--mode fullstack|api", desc: "Select app mode for new (default fullstack)" },
         HelpEntry { label: "--db sqlite|postgres", desc: "Select database driver for new (default sqlite)" },
@@ -661,15 +677,15 @@ priv fn command_signature(cmd: Command) -> str {
 
 priv fn allowed_option_labels(cmd: Command) -> Vec<str> {
     match cmd {
-        .New => ["--json", "--dry-run", "--mode fullstack|api", "--db sqlite|postgres", "--help"],
-        .Check => ["--json", "--deploy", "--help"],
-        .Gen => ["--json", "--dry-run", "--fields \"...\"", "--force", "--help"],
-        .Map => ["--json", "--help"],
-        .Routes => ["--json", "--help"],
-        .Sync => ["--json", "--check", "--help"],
-        .Test => ["--json", "--changed", "--help"],
-        .Db => ["--json", "--db sqlite|postgres", "--force", "--to VERSION", "--help"],
-        .Help => ["--json", "--help"],
+        .New => ["--json", "--plain", "--no-input", "--dry-run", "--mode fullstack|api", "--db sqlite|postgres", "--help"],
+        .Check => ["--json", "--plain", "--no-input", "--deploy", "--help"],
+        .Gen => ["--json", "--plain", "--no-input", "--dry-run", "--fields \"...\"", "--force", "--help"],
+        .Map => ["--json", "--plain", "--no-input", "--help"],
+        .Routes => ["--json", "--plain", "--no-input", "--help"],
+        .Sync => ["--json", "--plain", "--no-input", "--check", "--help"],
+        .Test => ["--json", "--plain", "--no-input", "--changed", "--help"],
+        .Db => ["--json", "--plain", "--no-input", "--db sqlite|postgres", "--force", "--to VERSION", "--help"],
+        .Help => ["--json", "--plain", "--no-input", "--help"],
     }
 }
 
@@ -794,10 +810,10 @@ priv fn command_help(cmd: Command, width: u64) -> str {
 
 /// Render the UI-SPEC help surface. `topic` selects the per-command help
 /// when it names a command; anything else renders the global help.
-/// Width is clamped to 32..100. The result ends with exactly one newline
-/// and contains no ANSI escapes.
+/// Width is used as given (no upper cap, minimum 1). The result ends with
+/// exactly one newline and contains no ANSI escapes.
 pub fn render_help(topic: Option<str>, width: u64) -> str {
-    let w = if width < 32 { 32 } else if width > 100 { 100 } else { width }
+    let w = if width < 1 { 1 } else { width }
     match topic {
         .Some(t) => {
             match command_from_name(t) {
