@@ -240,63 +240,41 @@ pub fn wrap_words(text: str, width: u64, first_indent: u64, hanging_indent: u64)
     std.text.join(wrap_lines(text, width, first_indent, hanging_indent), "\n")
 }
 
-priv fn esc(code: str) -> str {
-    let s = "\x1b["
-    s.push(code)
-    s.push("m")
-    s
-}
-
-priv fn styled(style: OutputStyle, code: str, text: str) -> str {
-    if !style.use_ansi {
-        return text.clone()
-    }
-    let out = esc(code)
-    out.push(text)
-    out.push(esc("0"))
-    out
-}
-
-priv fn bold_text(style: OutputStyle, text: str) -> str {
-    styled(style, "1", text)
-}
-
-priv fn bold_color(style: OutputStyle, code: str, text: str) -> str {
-    if !style.use_ansi {
-        return text.clone()
-    }
-    let out = esc("1")
-    out.push(esc(code))
-    out.push(text)
-    out.push(esc("0"))
-    out
-}
-
-/// The 4-space-indented `hint:` line with an 8-space hanging indent
-/// (4 below 40 columns), wrapped without truncation.
-pub fn hint_block(hint: str, style: OutputStyle) -> str {
+/// Marked form of the `hint:` line: 4-space indent, bold label, 8-space
+/// hanging indent (4 below 40 columns), wrapped without truncation.
+pub fn hint_block_marked(hint: str, width: u64) -> str {
     let out = "    "
-    out.push(bold_text(style, "hint:"))
+    out.push(print_bold("hint:"))
     out.push(" ")
     if hint.is_empty() {
         return out
     }
-    let wrapped = wrap_words(hint, style.width, 10, 8)
+    let wrapped = wrap_words(hint, width, 10, 8)
     out.push(wrapped[10..].clone())
     out
 }
 
-/// Human pre-result error block: `<severity> [<code>]` headline, the
+/// The 4-space-indented `hint:` line rendered as a printed block.
+pub fn hint_block(hint: str, style: OutputStyle) -> str {
+    print_document(hint_block_marked(hint, style.width), style)
+}
+
+/// Marked pre-result error block: `<severity> [<code>]` headline, the
 /// 4-space message, then the hint block.
-pub fn error_block(err: CliError, style: OutputStyle) -> str {
-    let out = bold_color(style, "31", "error")
+pub fn error_block_marked(err: CliError, width: u64) -> str {
+    let out = print_color("31", "error")
     out.push(" [")
     out.push(err.code)
     out.push("]\n")
-    out.push(wrap_words(err.message, style.width, 4, 4))
+    out.push(wrap_words(err.message, width, 4, 4))
     out.push("\n")
-    out.push(hint_block(err.hint, style))
+    out.push(hint_block_marked(err.hint, width))
     out
+}
+
+/// Human pre-result error block rendered as a printed block.
+pub fn error_block(err: CliError, style: OutputStyle) -> str {
+    print_document(error_block_marked(err, style.width), style)
 }
 
 /// `0 errors` / `1 error` / `N errors` with the matching label.
@@ -327,23 +305,25 @@ pub fn summary_line(files: u64, errors: u64, warnings: u64, contracts: u64) -> s
     out
 }
 
-priv fn style_diff_line(line: str, style: OutputStyle) -> str {
+/// Mark one unified-diff line (bold file headers, bold blue/cyan hunks,
+/// green additions, red deletions).
+pub fn diff_line_marked(line: str) -> str {
     if line.starts_with("---") || line.starts_with("+++") {
-        bold_text(style, line)
+        print_bold(line)
     } else if line.starts_with("@@") {
-        bold_color(style, "36", line)
+        print_color("36", line)
     } else if line.starts_with("+") {
-        styled(style, "32", line)
+        print_color("32", line)
     } else if line.starts_with("-") {
-        styled(style, "31", line)
+        print_color("31", line)
     } else {
         line.clone()
     }
 }
 
-/// Style unified-diff lines (bold file headers, bold cyan hunks, green
-/// additions, red deletions). Lines are emitted in full, never wrapped.
-pub fn render_diff(diff: str, style: OutputStyle) -> str {
+/// Marked unified diff: every line is marked raw so it prints outside the
+/// grid in full and stays copyable/applyable.
+pub fn render_diff_marked(diff: str) -> str {
     let raw_lines = diff.lines()
     let has_trailing = diff.ends_with("\n")
     let out = ""
@@ -353,7 +333,7 @@ pub fn render_diff(diff: str, style: OutputStyle) -> str {
             out.push("\n")
         }
         first = false
-        out.push(style_diff_line(line, style))
+        out.push(print_raw(diff_line_marked(line)))
     }
     if has_trailing && !raw_lines.is_empty() {
         out.push("\n")
@@ -361,15 +341,20 @@ pub fn render_diff(diff: str, style: OutputStyle) -> str {
     out
 }
 
+/// Style unified-diff lines. Lines are emitted in full, never wrapped.
+pub fn render_diff(diff: str, style: OutputStyle) -> str {
+    print_document(render_diff_marked(diff), style)
+}
+
 /// One dry-run file block: the `action` word padded to 6 columns plus
 /// 4 spaces and the path, then `diff:` at 4 spaces with styled diff
 /// lines at 8 spaces (4 below 40 columns) when the diff is non-empty.
 pub fn render_file_block(action: str, path: str, diff: str, style: OutputStyle) -> str {
     let styled_action = match action {
-        "create" => bold_color(style, "32", action),
-        "update" => bold_color(style, "33", action),
-        "skip" => bold_text(style, action),
-        _ => bold_text(style, action),
+        "create" => print_color("32", action),
+        "update" => print_color("33", action),
+        "skip" => print_bold(action),
+        _ => print_bold(action),
     }
     let out = styled_action
     let pad = if action.len() >= 6 { 0 } else { 6 - action.len() }
@@ -378,16 +363,16 @@ pub fn render_file_block(action: str, path: str, diff: str, style: OutputStyle) 
     out.push(path)
     if !diff.is_empty() {
         out.push("\n    ")
-        out.push(bold_text(style, "diff:"))
+        out.push(print_bold("diff:"))
         let nested = if style.width < 40 { 4 } else { 8 }
-        let styled_diff = render_diff(diff, style)
-        for line in styled_diff.lines() {
+        for line in diff.lines() {
             out.push("\n")
-            out.push(indent_str(nested))
-            out.push(line)
+            let raw_line = indent_str(nested)
+            raw_line.push(diff_line_marked(line))
+            out.push(print_raw(raw_line))
         }
     }
-    out
+    print_document(out, style)
 }
 
 /// A planned file entry for deterministic ordering by path.

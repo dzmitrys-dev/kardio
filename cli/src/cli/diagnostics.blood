@@ -1155,36 +1155,50 @@ priv fn dg_indent(n: u64) -> str {
     out
 }
 
-priv fn dg_bold(style: OutputStyle, text: str) -> str {
-    if !style.use_ansi {
-        return text.clone()
+/// One source line for the check excerpt (threaded from the run_check layer).
+@derive(Show, Eq)
+pub struct DiagExcerpt {
+    pub source: str,
+}
+
+/// Read the source line of each diagnostic from `root` (relative file),
+/// sanitized so no control bytes reach the terminal. Missing files and
+/// out-of-range lines yield `.None` and the block simply has no excerpt.
+pub fn collect_check_excerpts(root: str, diagnostics: Vec<Diagnostic>) -> Vec<Option<DiagExcerpt>> needs { std.sys.Fs } {
+    let out: Vec<Option<DiagExcerpt>> = []
+    for d in diagnostics {
+        if d.file.is_empty() || d.line == 0u64 {
+            out.push(.None)
+            continue
+        }
+        let path: str = std.path.join(root, d.file)
+        let text_opt: Option<str> = try {
+            .Some(std.sys.Fs.read_text(path)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+            std.Malformed { .. } => .None,
+        }
+        match text_opt {
+            .None => out.push(.None),
+            .Some(text) => {
+                let lines = text.lines()
+                match lines.get_cloned(d.line - 1u64) {
+                    .Some(src) => out.push(.Some(DiagExcerpt { source: print_clean(src) })),
+                    .None => out.push(.None),
+                }
+            },
+        }
     }
-    let out = "\x1b[1m"
-    out.push(text)
-    out.push("\x1b[0m")
     out
 }
 
-priv fn dg_bold_color(style: OutputStyle, code: str, text: str) -> str {
-    if !style.use_ansi {
-        return text.clone()
-    }
-    let out = "\x1b[1m"
-    out.push("\x1b[")
-    out.push(code)
-    out.push("m")
-    out.push(text)
-    out.push("\x1b[0m")
-    out
-}
-
-priv fn dg_styled_severity(style: OutputStyle, severity: Severity) -> str {
+priv fn dg_styled_severity(severity: Severity) -> str {
     let code = match severity {
         .Error => "31",
         .Warning => "33",
         .Note => "36",
     }
-    dg_bold_color(style, code, dg_severity_word(severity))
+    print_color(code, dg_severity_word(severity))
 }
 
 priv fn dg_array_text(items: Vec<str>) -> str {
@@ -1206,32 +1220,36 @@ priv fn dg_contract_text(contract: Contract) -> str {
     out
 }
 
-priv fn dg_summary_styled(summary: CheckSummary, style: OutputStyle) -> str {
+priv fn dg_summary_marked(summary: CheckSummary) -> str {
     let line = summary_line(summary.files, summary.errors, summary.warnings, summary.checked_contracts)
-    if !style.use_ansi {
-        return line
-    }
-    let out = dg_bold(style, "Summary:")
+    let out = print_bold("Summary:")
     out.push(line[8..].clone())
     out
 }
 
-/// Human `kardio check` rendering per the UI-SPEC: the exact success
-/// block when there are no diagnostics (headline immediately followed by
-/// the 4-space body, one blank line, then the summary), otherwise one
-/// diagnostic block each (headline, wrapped message, hint, contract,
-/// patch) separated by blank lines and finished with the summary line.
-/// ANSI only when the style enables it; nothing is ever truncated.
-pub fn render_check_human(result: CheckResult, style: OutputStyle) -> str {
-    let summary = dg_summary_styled(result.summary, style)
+priv fn dg_carets(count: u64) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < count {
+        out.push("^")
+        i += 1
+    }
+    out
+}
+
+/// Marked check document: diagnostics as printed blocks; patch lines
+/// (and source excerpt lines) are raw lines outside the grid.
+priv fn render_check_marked(result: CheckResult, excerpts: Vec<Option<DiagExcerpt>>, width: u64) -> str {
+    let summary = dg_summary_marked(result.summary)
     if result.diagnostics.is_empty() {
-        let out = dg_bold_color(style, "32", "No diagnostics")
+        let out = print_color("32", "No diagnostics")
         out.push("\n    The app satisfies the checked Kardio contracts.\n\n")
         out.push(summary)
         return out
     }
     let out = ""
     let first = true
+    let idx: u64 = 0
     for d in result.diagnostics.clone() {
         if !first {
             out.push("\n\n")
@@ -1247,27 +1265,49 @@ pub fn render_check_human(result: CheckResult, style: OutputStyle) -> str {
         std.text.push_u64(mut col_text, d.column)
         out.push(col_text)
         out.push(": ")
-        out.push(dg_styled_severity(style, d.severity))
+        out.push(dg_styled_severity(d.severity))
         out.push(" [")
         out.push(d.code)
         out.push("]")
         if !d.message.is_empty() {
             out.push("\n")
-            out.push(wrap_words(d.message, style.width, 4, 4))
+            out.push(wrap_words(d.message, width, 4, 4))
+        }
+        if idx < excerpts.len() {
+            match excerpts.get_cloned(idx) ?? .None {
+                .Some(e) => {
+                    let safe_file = print_clean(d.file)
+                    let safe_source = print_clean(e.source)
+                    let ln = "${d.line}"
+                    out.push("\n")
+                    out.push(print_raw("  --> ${safe_file}:${d.line}:${d.column}"))
+                    out.push("\n")
+                    out.push(print_raw("${ln} | ${safe_source}"))
+                    let carets = match d.symbol.clone() {
+                        .Some(s) => if s.len() > 0u64 { s.len() } else { 1u64 },
+                        .None => 1u64,
+                    }
+                    let col_before: u64 = if d.column > 1u64 { d.column - 1u64 } else { 0u64 }
+                    let caret_prefix = dg_indent(ln.len() + 3u64 + col_before)
+                    out.push("\n")
+                    out.push(print_raw("${caret_prefix}${dg_carets(carets)}"))
+                },
+                .None => {},
+            }
         }
         match d.hint.clone() {
             .Some(h) => {
                 out.push("\n")
-                out.push(hint_block(h, style))
+                out.push(hint_block_marked(h, width))
             },
             .None => {},
         }
         match d.contract.clone() {
             .Some(c) => {
                 out.push("\n    ")
-                out.push(dg_bold(style, "contract:"))
+                out.push(print_bold("contract:"))
                 out.push(" ")
-                let wrapped = wrap_words(dg_contract_text(c), style.width, 13, 8)
+                let wrapped = wrap_words(dg_contract_text(c), width, 13, 8)
                 out.push(wrapped[13..].clone())
             },
             .None => {},
@@ -1275,21 +1315,36 @@ pub fn render_check_human(result: CheckResult, style: OutputStyle) -> str {
         match d.patch.clone() {
             .Some(p) => {
                 out.push("\n    ")
-                out.push(dg_bold(style, "patch:"))
-                let nested = if style.width < 40 { 4 } else { 8 }
-                let styled_diff = render_diff(p.diff, style)
-                for line in styled_diff.lines() {
+                out.push(print_bold("patch:"))
+                let nested = if width < 40 { 4 } else { 8 }
+                for line in p.diff.lines() {
                     out.push("\n")
-                    out.push(dg_indent(nested))
-                    out.push(line)
+                    let raw_line = dg_indent(nested)
+                    raw_line.push(diff_line_marked(line))
+                    out.push(print_raw(raw_line))
                 }
             },
             .None => {},
         }
+        idx += 1
     }
     out.push("\n\n")
     out.push(summary)
     out
+}
+
+/// Human `kardio check` rendering: exact success block when there are no
+/// diagnostics, otherwise one diagnostic block each (headline, wrapped
+/// message, source excerpt when available, hint, contract, patch)
+/// separated by blank lines and finished with the summary line. Printed
+/// blocks via `pkg/tui`; nothing is ever truncated.
+pub fn render_check_human_with_excerpts(result: CheckResult, excerpts: Vec<Option<DiagExcerpt>>, style: OutputStyle) -> str {
+    print_document(render_check_marked(result, excerpts, style.width), style)
+}
+
+pub fn render_check_human(result: CheckResult, style: OutputStyle) -> str {
+    let none: Vec<Option<DiagExcerpt>> = []
+    render_check_human_with_excerpts(result, none, style)
 }
 
 /// Run `kardio check`: resolve the optional path argument against the cwd,

@@ -17,7 +17,7 @@ priv fn sgr_only_allowed(s: str) -> bool {
                 j += 1
             }
             if j >= n { return false }
-            if digits != "0" && digits != "1" && digits != "31" && digits != "32" && digits != "33" && digits != "36" {
+            if digits != "0" && digits != "1" && digits != "31" && digits != "32" && digits != "33" && digits != "34" && digits != "36" {
                 return false
             }
             i = j + 1
@@ -148,7 +148,7 @@ test "render_diff is identity without ANSI and styles lines on TTY" {
 
     let styled = render_diff(diff, ansi_style(80))
     assert styled.contains("\x1b[1m--- a/app/actions/create_user.blood")
-    assert styled.contains("\x1b[1m\x1b[36m@@ -2,7 +2,7 @@")
+    assert styled.contains("\x1b[1m\x1b[34m@@ -2,7 +2,7 @@")
     assert styled.contains("\x1b[32m+    needs { kardio.Db, kardio.Queue }")
     assert styled.contains("\x1b[31m-    needs { kardio.Db }")
     assert styled.contains("needs { kardio.Db, kardio.Queue }")
@@ -403,5 +403,292 @@ test "deploy check JSON stays one schema v1 object without ANSI or banner" {
         assert decoded.diagnostics[0].code == "kardio::security::crypto_memory_in_prod"
         assert decoded.diagnostics[0].severity == .Error
         assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+priv fn ct_strip_sgr(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        if s.byte(i) == 27 && i + 1 < n && s.byte(i + 1) == 91 {
+            i += 2
+            while i < n && s.byte(i) != 109 {
+                i += 1
+            }
+            if i < n { i += 1 }
+            continue
+        }
+        out.push(s[i..i + 1].clone())
+        i += 1
+    }
+    out
+}
+
+priv fn ct_pipe_facts() -> Facts {
+    Facts {
+        json: false,
+        plain: false,
+        no_input: false,
+        stdout_tty: false,
+        stdin_tty: false,
+        ci: false,
+        dumb: false,
+        no_color_nonempty: false,
+        force_color: true,
+        color: true,
+        cols: 80u64,
+    }
+}
+
+priv fn ct_check_result() -> CheckResult {
+    let diag = Diagnostic {
+        code: CODE_NEEDS_UNDECLARED.clone(),
+        severity: .Error,
+        message: "handler uses kardio.Queue but does not declare it in needs and keeps using helpers that also fail later on",
+        file: "app/actions/create_user.blood",
+        line: 3u64,
+        column: 1u64,
+        symbol: .Some("app.actions.create_user"),
+        contract: .Some(Contract {
+            kind: .Needs,
+            expected: ["kardio.Db", "kardio.Queue"],
+            found: ["kardio.Db"],
+            missing: ["kardio.Queue"],
+            unexpected: [],
+        }),
+        hint: .Some("Add kardio.Queue to the needs row, then run kardio check again."),
+        patch: .None,
+    }
+    CheckResult {
+        schema_version: "1",
+        command: "check",
+        ok: false,
+        duration_ms: 0u64,
+        summary: CheckSummary { files: 12u64, errors: 1u64, warnings: 0u64, checked_contracts: 8u64 },
+        diagnostics: [diag],
+    }
+}
+
+priv fn ct_test_result() -> TestResult {
+    TestResult {
+        schema_version: "1",
+        command: "test",
+        ok: false,
+        selected: 2u64,
+        passed: 1u64,
+        failed: 1u64,
+        skipped: 0u64,
+        duration_ms: 12u64,
+        failures: [Failure {
+            r#test: "app.tests.seeded tape fails",
+            file: "tests/tape_tests.blood",
+            line: 3u64,
+            message: "assertion_failed: 35 >= 10",
+            minimized: .Some("bt1_red"),
+            replay: .Some("bt1_red"),
+        }],
+    }
+}
+
+priv fn ct_sync_result() -> SyncResult {
+    SyncResult {
+        schema_version: "1",
+        command: "sync",
+        ok: false,
+        updated: false,
+        path: "SKILLS.md",
+        message: .Some("SKILLS.md is out of date"),
+        hint: .Some("Run kardio sync to regenerate the managed sections."),
+    }
+}
+
+priv fn ct_map_result() -> MapResult {
+    MapResult {
+        schema_version: "1",
+        command: "map",
+        app: MapApp { name: "shop", profile: "dev", mode: "fullstack" },
+        routes: [],
+        channels: [],
+        models: [],
+        jobs: [],
+        migrations: [],
+        graph: MapGraph { nodes: [], edges: [] },
+        summary: MapSummary { routes: 0u64, channels: 0u64, models: 0u64, jobs: 0u64, migrations: 0u64 },
+        admin_resources: [],
+    }
+}
+
+priv fn ct_routes_result() -> RoutesResult {
+    RoutesResult {
+        schema_version: "1",
+        command: "routes",
+        ok: true,
+        app: RoutesApp { name: "shop", profile: "dev", mode: "fullstack" },
+        routes: [],
+        channels: [],
+        streams: [],
+    }
+}
+
+test "pipe with FORCE_COLOR writes plain text for every command shape" {
+    let style = style_of(ct_pipe_facts())
+    assert !style.use_ansi
+    let outputs: Vec<str> = [
+        error_block(blood_missing_err(), style),
+        render_check_human(ct_check_result(), style),
+        render_test_human(ct_test_result(), style),
+        render_sync_human(ct_sync_result(), style),
+        render_map_human(ct_map_result(), style),
+        render_routes_human(ct_routes_result(), style),
+        render_diff("--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n", style),
+        render_file_block("create", "app/x.blood", "--- /dev/null\n+++ b/app/x.blood\n@@ -0,0 +1 @@\n+one\n", style),
+        render_help_human(.Some("check"), 80u64, style),
+    ]
+    for out in outputs {
+        assert !contains_esc(out)
+    }
+}
+
+test "empty NO_COLOR stays colour eligible, non-empty disables; CI and dumb never ask" {
+    assert style_for(true, env_nonempty(.Some("")), false, false, .None).use_ansi
+    assert style_for(true, env_nonempty(.Some("1")), false, false, .None).use_ansi == false
+    let base = Facts {
+        json: false,
+        plain: false,
+        no_input: false,
+        stdout_tty: true,
+        stdin_tty: true,
+        ci: false,
+        dumb: false,
+        no_color_nonempty: false,
+        force_color: false,
+        color: true,
+        cols: 80u64,
+    }
+    assert mode_of(Facts { ci: true, ..base }) == .Styled
+    assert mode_of(Facts { dumb: true, ..base }) == .Plain
+    assert mode_of(Facts { no_input: true, ..base }) == .Styled
+    assert mode_of(Facts { ci: false, no_input: false, ..base }) == .Interactive
+    assert mode_of(Facts { color: false, no_color_nonempty: true, ..base }) == .Interactive
+    assert !style_of(Facts { color: false, no_color_nonempty: true, ..base }).use_ansi
+    assert style_of(Facts { ci: true, ..base }).use_ansi
+}
+
+test "styled output stripped of escapes equals plain for every renderer" {
+    let plain = plain_style(80u64)
+    let styled = ansi_style(80u64)
+    let pairs: Vec<(str, str)> = [
+        (error_block(blood_missing_err(), plain), error_block(blood_missing_err(), styled)),
+        (render_check_human(ct_check_result(), plain), render_check_human(ct_check_result(), styled)),
+        (render_test_human(ct_test_result(), plain), render_test_human(ct_test_result(), styled)),
+        (render_sync_human(ct_sync_result(), plain), render_sync_human(ct_sync_result(), styled)),
+        (render_map_human(ct_map_result(), plain), render_map_human(ct_map_result(), styled)),
+        (render_routes_human(ct_routes_result(), plain), render_routes_human(ct_routes_result(), styled)),
+        (render_diff("--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n", plain), render_diff("--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n", styled)),
+        (render_file_block("update", "app/x.blood", "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n", plain), render_file_block("update", "app/x.blood", "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n", styled)),
+        (render_help_human(.Some("check"), 80u64, plain), render_help_human(.Some("check"), 80u64, styled)),
+    ]
+    for pair in pairs {
+        assert ct_strip_sgr(pair.1) == pair.0
+    }
+}
+
+test "escape-bearing filename prints harmless visible text with no ESC" {
+    let diag = Diagnostic {
+        code: CODE_NEEDS_UNDECLARED.clone(),
+        severity: .Error,
+        message: "bad file",
+        file: "evil\x1b[31m.blood",
+        line: 1u64,
+        column: 1u64,
+        symbol: .None,
+        contract: .None,
+        hint: .Some("fix \x1b[31m it"),
+        patch: .None,
+    }
+    let result = CheckResult {
+        schema_version: "1",
+        command: "check",
+        ok: false,
+        duration_ms: 0u64,
+        summary: CheckSummary { files: 1u64, errors: 1u64, warnings: 0u64, checked_contracts: 8u64 },
+        diagnostics: [diag],
+    }
+    let text = render_check_human(result, plain_style(80u64))
+    assert !contains_esc(text)
+    assert text.contains("evil.blood")
+    assert text.contains("fix  it")
+    assert text.contains("error [kardio::needs::undeclared]")
+}
+
+test "40-column hint and message are whole and the printed patch applies" {
+    let original = "line one\nneeds { kardio.Db }\nline three\nline four\nline five\nline six\nline seven\n"
+    let edited = "line one\nneeds { kardio.Db, kardio.Queue }\nline three\nline four\nline five\nline six\nline seven\n"
+    let patch = match make_verified_patch(original, edited, "app/actions/create_user.blood") {
+        .Some(p) => p,
+        .None => Patch { format: "unified_diff", diff: "" },
+    }
+    assert !patch.diff.is_empty()
+    let diag = Diagnostic {
+        code: CODE_NEEDS_UNDECLARED.clone(),
+        severity: .Error,
+        message: "handler uses kardio.Queue but does not declare it in its needs row and keeps using helpers that also fail later on",
+        file: "app/actions/create_user.blood",
+        line: 2u64,
+        column: 1u64,
+        symbol: .Some("kardio.Db"),
+        contract: .None,
+        hint: .Some("Add kardio.Queue to the needs row, then run kardio check again."),
+        patch: .Some(patch.clone()),
+    }
+    let result = CheckResult {
+        schema_version: "1",
+        command: "check",
+        ok: false,
+        duration_ms: 0u64,
+        summary: CheckSummary { files: 1u64, errors: 1u64, warnings: 0u64, checked_contracts: 8u64 },
+        diagnostics: [diag],
+    }
+    let plain = plain_style(40u64)
+    let narrow = render_check_human(result, plain)
+    assert squash(narrow).contains(squash("handler uses kardio.Queue but does not declare it in its needs row and keeps using helpers that also fail later on").clone())
+    assert squash(narrow).contains(squash("Add kardio.Queue to the needs row, then run kardio check again.").clone())
+    let rendered_patch = render_diff(patch.diff, plain)
+    assert rendered_patch == patch.diff
+    let applied = diff.apply_unified(std.bytes.of_str(original), std.bytes.of_str(rendered_patch))?
+    let applied_text = applied.to_str()?
+    assert applied_text == edited
+}
+
+test "bare new without a terminal exits 2 with input_required and no writes" {
+    provide { std.sys.Host, ToolRunner.Fake, std.os.Libc } {
+        provide { std.sys.Stdio.Capture } {
+            provide { std.sys.Env.Empty } {
+                std.sys.Stdio.Capture.set_tty(false)
+                let code = dispatch(["new", "--no-input"])?
+                assert code == 2
+                let err = std.sys.Stdio.Capture.stderr_text()?
+                assert err.contains("kardio::new::input_required")
+                assert err.contains("--mode")
+                assert err.contains("--db")
+                assert !contains_esc(err)
+                assert std.sys.Stdio.Capture.stdout_text()? == ""
+
+                std.sys.Stdio.Capture.clear_stdout()
+                std.sys.Stdio.Capture.clear_stderr()
+                let code2 = dispatch(["new", "--json"])?
+                assert code2 == 2
+                let out = std.sys.Stdio.Capture.stdout_text()?
+                assert !contains_esc(out)
+                let decoded: ErrorEnvelope = std.json.decode(out)?
+                assert decoded.command == "new"
+                assert !decoded.ok
+                assert decoded.error.code == "kardio::usage::missing_argument"
+                assert decoded.error.message == "command \"new\" requires an app name"
+                assert decoded.error.hint == "pass an app name, for example kardio new myapp"
+                assert std.sys.Stdio.Capture.stderr_text()? == ""
+            }
+        }
     }
 }
