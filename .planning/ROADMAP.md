@@ -207,7 +207,7 @@ Plans:
 - [x] 02.1-05-PLAN.md — CLI-12 split to cli/ package, Phase-3-gated checkpoint, CI budget gate (Crit. 7/9)
 
 **Wave 6** *(blocked on Wave 5 completion)*
-- [ ] 02.1-06-PLAN.md — CLI-13/14 mode decision, flags, printed blocks, sanitize/width (Crit. 1-5)
+- [x] 02.1-06-PLAN.md — CLI-13/14 mode decision, flags, printed blocks, sanitize/width (Crit. 1-5)
 
 **Wave 7** *(blocked on Wave 6 completion)*
 - [ ] 02.1-07-PLAN.md — CLI-15/17 dialog + star hint, executed pty lane (Crit. 6/8)

@@ -4,16 +4,16 @@ milestone: v0.4.1
 current_phase: "02.1"
 current_phase_name: CLI Output and Questions
 status: executing
-stopped_at: Plan 05 complete (CLI split to cli/ package); ready for Plan 02.1-06
+stopped_at: Plan 06 complete (CLI output mode + printed blocks); ready for Plan 02.1-07
 last_updated: "2026-12-29T11:00:00Z"
 last_activity: 2026-12-29
-last_activity_desc: Plan 02.1-05 complete — CLI split into cli/ package, CI budget + CLI test lane + grant-clean smoke green
-state_head: da0a17fa449fb084d608ac54f4ce80d011d52386
+last_activity_desc: Plan 02.1-06 complete — output mode decision, --plain/--no-input, pkg/tui printed blocks, check excerpt, contract matrix green
+state_head: 05115c1
 progress:
   total_phases: 17
   completed_phases: 3
   total_plans: 67
-  completed_plans: 64
+  completed_plans: 65
   percent: 18
 ---
 
@@ -28,10 +28,10 @@ See: .planning/PROJECT.md (updated 2026-12-27)
 
 ## Current Position
 
-Phase: 2.1 — CLI Output and Questions — EXECUTING (Plan 05 complete, ready for Plan 06)
-Plan: 6 of 8 — Plans 01-05 complete; Plan 06 next
-Status: Executing — Plan 05 split landed; all lanes green (734 tests, lint 0, budget, smoke, recordings, site, presentation)
-Last activity: 2026-12-29 — Plan 02.1-05 complete: CLI split to cli/ package
+Phase: 2.1 — CLI Output and Questions — EXECUTING (Plan 06 complete, ready for Plan 07)
+Plan: 7 of 8 — Plans 01-06 complete; Plan 07 next
+Status: Executing — Plan 06 landed; full test 746 passed, check ok, lint 0, binary spot proofs green
+Last activity: 2026-12-29 — Plan 02.1-06 complete: output mode, printed blocks, check excerpt
 
 Progress: [██░░░░░░░░] 18%
 Also planned: Phase 3 (Models, Migrations, and Database) — 6 plans
@@ -49,7 +49,7 @@ Also planned: Phase 3 (Models, Migrations, and Database) — 6 plans
 |-------|-------|-------|----------|
 | 01 | 7 | - | - |
 | 2 | 30 | - | - |
-| 2.1 | 5 | - | - |
+| 2.1 | 6 | - | - |
 | 03 | 22 | - | - |
 
 **Recent Trend:**
@@ -216,6 +216,7 @@ Recent decisions affecting current work:
 - [Phase 02.1]: Owner signal 2026-12-29: local main merged into phase-02.1-cli-output (Blood 0.0.26; db/migrations/drift logic from main, CLI output/questions from branch, one shared ct_detach_kardio helper, actor model stays removed); restart Plan 05 from Task 1 after all presentation verify commands pass
 - [Phase 02.1]: Owner-added phase scope 2026-12-29: `schema_version` and `command` in `db validate --json` and `db diff --json`; a test comparing `--json` output with files in `schemas/`; clear `kardio db status` output instead of "drift: 1"
 - [Phase 02.1]: KARDIO_GIT_REV remains main's de7d0e2 pin (never downgrade to the old pin after merge)
+- [Phase 02.1]: Plan 06 complete (CLI-13/14): Facts/Mode/mode_of pure decision; --plain/--no-input everywhere; print.blood pkg/tui C16 blocks with raw patches, sanitize, real width, check excerpt; contract matrix + full suite 746 passed, lint 0
 - [Phase 02.1]: Plan 05 complete (CLI-12): workspace.blood members [".","cli"], cli/package.blood kardio_cli entry kardio_cli.cli.main with tui/terminal/ffi only; root library keeps shared kardio.cli modules and no tui/terminal; single 20-dep root lock, 14-dep app fixture lock; CI builds both, named CLI test lane, budget gate, extended smoke green
 
 ### Roadmap Evolution
