@@ -277,6 +277,10 @@ environment error envelope with exit `2`.
   view/SEO scaffolds, and TLS warnings. Full model/typed-operation analysis and SQL/schema-vs-
   migrations checks land with Phases 3/5. `map`/`routes`/`sync` use Kardio's static analysis as
   the primary source and `blood map --json` only as optional supplementary compiler data.
+- **Tests run without a network.** Kardio's tests check, build and test generated apps, and those use `verify`. `blood pkg fetch`
+  gets only what `package.blood` declares, so `verify` is a `test_deps` entry of Kardio itself. Before 2026-12-29 it was
+  missing: CI fetched it in a separate step, and 5 tests failed for anyone who builds Kardio offline. CI now runs
+  `blood test` without a network.
 - **Verify fixture.** `tests/fixtures/verify_app/` is a minimal offline Blood package with a
   pinned first-party `verify` test_dep (`package.lock` at the v0.0.26 commit above) and one
   deterministic `verify.property` invariant spec; it runs through both `blood test --json` and
