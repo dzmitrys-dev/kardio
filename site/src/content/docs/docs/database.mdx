@@ -1,0 +1,83 @@
+---
+title: Save data in SQLite or PostgreSQL from Blood
+description: Write a Blood struct, get its SQL migration and typed insert, get, update, delete and query functions, and change the table later.
+sidebar:
+  label: Database
+---
+import Show from '../../../components/Show.astro';
+
+A model is a struct. Kardio writes the SQL and the functions that read and save it.
+
+```sh
+kardio gen model Product --fields "title:str,price:Decimal,sold_at:Option<Timestamp>"
+kardio db migrate
+```
+
+`gen model` writes the model, a migration with a `.down.sql` that undoes it, a test, and the functions in
+`app/generated/db.blood`. A handler calls them:
+
+```blood
+namespace app.actions
+
+pub fn get_product(id: u64) -> app.Product
+    needs { kardio.DbModel }
+    fails { kardio.DbError }
+{
+    app.generated.Db.get_product(id)?
+}
+```
+
+A missing product answers 404, a refused value 409, and a database that is away 503. You write no mapping for them.
+For the model `User` the service is `kardio.Db`; `app/generated/db.blood` shows it for each function.
+
+Field types are `str`, `u64`, `i64`, `f64`, `bool`, `Email`, `Uuid`, `Decimal`, `Timestamp`, `JsonValue`, an enum of
+the app, and `Option<T>` and `Vec<T>` of them. They work on both databases and in memory.
+
+## Choose the database
+
+A new app uses a SQLite file. `kardio new shop --db postgres` makes one for PostgreSQL. Set its address in the variable
+`KARDIO_PG_URL`, so that the password stays out of `kardio.toml`. The server and `kardio db` both read it.
+
+## Change a table
+
+Add a field to the model, here `note: Option<str>` to `Order`. `kardio db status` now reports drift, and
+`kardio check` offers the migration as a patch:
+
+<Show db="patch" />
+
+It is a new file each time. Do not edit a migration that a database already has: `kardio db migrate` then stops.
+A new column that is not `Option` gets a placeholder in the rows that exist, such as `0`, an empty text or
+`1970-01-01T00:00:00Z`. Write the right value into the patch.
+
+## Save two things or none
+
+```blood
+pub fn add_both(product: app.Product, order: app.Order) -> app.Order
+    needs { kardio.DbStore, kardio.DbModel }
+    fails { kardio.ValidationErrors, kardio.DbError }
+{
+    kardio.Db.transaction({ tx =>
+        provide { kardio.Db.InTx(tx) } {
+            app.generated.Db.insert_product(product)?
+            app.generated.Db.insert_order(order)?
+        }
+    })?
+}
+```
+
+The inner `provide` puts the calls into the transaction. Without it each call saves on its own.
+
+## Test without a database
+
+The generated `tests/prelude.blood` uses `kardio.Db.Memory`. One test suite of Kardio runs on memory, SQLite and
+PostgreSQL. What still differs, such as the order of empty values, is in the
+[implementation notes](https://github.com/dzmitrys-dev/kardio/blob/main/docs/IMPLEMENTATION-NOTES.md).
+
+## Limits
+
+- Queries filter and sort one table. Relations and joins are planned.
+- `kardio db seed` is planned.
+- When a handler answers 500, the server does not log the reason yet.
+- `kardio db status` compares the names of columns, not their types.
+
+All subcommands are on the [commands page](/kardio/docs/commands/#kardio-db).

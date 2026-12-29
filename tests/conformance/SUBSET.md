@@ -1,46 +1,24 @@
-# Conformance subset (MOD-07 / D-13 / D-15 / D-16)
+# What the three database layers guarantee
 
-The shared conformance suite in `conformance_tests.blood` runs the
-same typed operations against `Db.Memory` and `Db.Sqlite` (over the
-deterministic `SqliteMemory` migration application in
-`src/db_sqlite.blood`, mirroring `sql.sqlite.MemoryWith` with the
-generated migrations applied). `pg_conformance_tests.blood` is the
-opt-in PostgreSQL lane, run only explicitly when a Docker
-PostgreSQL container is up. Divergence **inside** this subset is a
-conformance failure, not a warning. Behavior outside the subset is
-explicitly out of scope, not a failure.
+`conformance_tests.blood` runs the same checks on `Db.Memory`, on `Db.Sqlite` with a file, and on `Db.Postgres`. The PostgreSQL
+part runs only when `KARDIO_TEST_PG_URL` is set. It works in a schema of its own and drops it at the end.
 
-## Guaranteed for all backends (`Db.Memory`, `Db.Sqlite`, `Db.Postgres`)
+A layer that differs in one of these points fails the suite:
 
-- CRUD: `insert`, `get`, `update`, `delete`, `query` per model.
-- Constraints and validation: refinement failures and DB constraint
-  violations (unique, foreign key, not-null, check, primary key)
-  map to the same `ValidationError` / `ValidationErrors` shape
-  with stable `kardio::db::*` codes, collecting multiple errors,
-  with no side effect on failure.
-- Pagination: `Page<T>` / `PageParams` limit/offset and cursor
-  modes, mandatory max limit, deterministic `(sort_key, id)`
-  ordering, `limit+1` `has_more` detection, and cursor invalidation
-  on filter or sort change.
+- insert, get, update, delete and query, for a table with an `id` and for one with a composite key;
+- a taken email names its field, and a refused input changes nothing;
+- a transaction keeps all of its writes or none, and an inner transaction can fail alone;
+- outbox records follow their transaction, and a repeated key is stored once;
+- `lock_update` loses no update of parallel writers;
+- pages in both modes: a fixed order, no row twice and none left out, also with equal or missing sort values, and a cursor
+  is refused when the filter or the sort changed.
 
-## Guaranteed for SQL layers only (`Db.Sqlite`, `Db.Postgres`)
+These points differ. [`docs/IMPLEMENTATION-NOTES.md`](../../docs/IMPLEMENTATION-NOTES.md) says how:
 
-- Transaction / outbox primitives, including nested savepoints:
-  rollback discards transaction-local outbox records; only the
-  outermost commit delivers them.
-- Lock-update (`SELECT ... FOR UPDATE` shape on PostgreSQL,
-  `BEGIN IMMEDIATE` on SQLite) in one call.
+- limits on a running statement (not on SQLite);
+- the place of rows with a missing value;
+- a transaction after a failed statement;
+- unique fields of models other than `User` (not checked in memory);
+- the sort order of a `Decimal`.
 
-## Not guaranteed
-
-- Joins and aggregates.
-- Full SQL semantics.
-- Full transaction semantics beyond nested savepoints.
-- Any transaction / outbox behavior on `Db.Memory` (D-13 excludes
-  full transactions from the Memory subset; `Db.Memory` guarantees
-  only CRUD + constraints + validation + pagination).
-- Live `sql.*` wiring (`sql.sqlite.MemoryWith`, `sql.migrate`,
-  `sql.pg.Pooled`): `sql` is not a dependency of this package yet,
-  so the SQL layers run the deterministic bridge store with the
-  dialect semantics of each backend. The conformance suite asserts
-  the behavior, not the wire protocol.
+Joins, aggregates and full SQL are not part of `kardio.Db`.

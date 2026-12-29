@@ -1,19 +1,19 @@
-# Implementation notes: Blood 0.0.25
+# Implementation notes: Blood 0.0.26
 
 Kardio's spec is the target. This file records what the installed Blood toolchain
-(`blood 0.0.25`, skill snapshot in `~/.blood/toolchains/v0.0.25/share/skill/`) supports today and
-how the seed works around gaps. Kardio, its templates, CI and fixtures target Blood 0.0.25.
+(`blood 0.0.26`, skill snapshot in `~/.blood/toolchains/v0.0.26/share/skill/`) supports today and
+how the seed works around gaps. Kardio, its templates, CI and fixtures target Blood 0.0.26.
 
-## Blood 0.0.25 target
+## Blood 0.0.26 target
 
 - **Single target version:** `SUPPORTED_BLOOD_VERSION` in `src/cli/tools.blood` is the one
-  `"0.0.25"` constant behind the Blood-missing hint; `package.lock` and the verify fixture pin
-  v0.0.25 at commit `427981f4d5a53da52eaa1f70b75170bd23c2de46`, and CI's
-  `.github/actions/setup-blood/action.yml` installs `VERSION: 0.0.25` with the verified release
-  archive SHA-256 `0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84`. No generated
-  `package.blood` gets `toolchain: "0.0.25"` by default: Blood refuses silent auto-downloads in
-  CI/agents, so apps document requiring 0.0.25 instead.
-- **Compiler JSON on 0.0.25:** `blood check --json` (`ok`/`diagnostics`), `blood map --json`
+  `"0.0.26"` constant behind the Blood-missing hint; `package.lock` and the verify fixture pin
+  v0.0.26 at commit `5e39bf1df33b6f948a10ad29dc8060682bf0233d`, and CI's
+  `.github/actions/setup-blood/action.yml` installs `VERSION: 0.0.26` with the verified release
+  archive SHA-256 `48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6`. No generated
+  `package.blood` gets `toolchain: "0.0.26"` by default: Blood refuses silent auto-downloads in
+  CI/agents, so apps document requiring 0.0.26 instead.
+- **Compiler JSON on 0.0.26:** `blood check --json` (`ok`/`diagnostics`), `blood map --json`
   (outline/deps/module fields) and `blood test --json` (`ok`, `exit_code`, `picked`, `passed`,
   `failed`, `skipped`, `choices`, `refusals`) remain compatible with the Phase 1 normalizers.
   `blood lint --json` changed shape to
@@ -49,96 +49,61 @@ how the seed works around gaps. Kardio, its templates, CI and fixtures target Bl
   `applied:false`, `files:[]`. `blood --frozen` now means `--locked` + `--offline` with caching;
   use `--read-only-store` for a read-only store.
 
-## Phase 3 Wave 0: multi-error validation and wrapper types (Plan 03-01)
+- **New in 0.0.26:** a package declares every package that it names, also one that a dependency brings
+  (`undeclared_dep`), and the rights of a direct dependency stay on its own `Dep`. A value of a type parameter
+  that moves into a callback needs `std.Storable`. A statement on a missing SQLite table gives `sql.Error.Usage`.
 
-- **Decision (Task 1, `aggregate-struct`):** `ValidationError { field, code, message }`
-  stays the one-field error unit; `ValidationErrors { errors: Vec<ValidationError> }`
-  aggregates in declared field order. Parse boundaries return a single
-  `ValidationError`; generated operations fail with `ValidationErrors`;
-  Phase 2 catch arms iterate `errors` for the 422 problem body.
-  `ValidationError.code` defaults to `kardio::validation::unknown` and
-  `DbError.kind` defaults to `db_error` so existing literals keep compiling;
-  parse boundaries and constraint mapping set the exact code/kind.
-- **`ToVal`/`FromVal` probe (2026-12-27, `blood 0.0.25`):** not permitted
-  for Kardio wrappers in this package. `package.blood` has no `sql`
-  dependency, so `sql.Val`/`sql.ToVal`/`sql.FromVal` are unbound
-  (`blood check` rejects `sql.Val` as unbound). No custom `ToVal`/`FromVal`
-  impls are therefore possible here; `src/db_types.blood` implements the
-  fallback: encode/decode helpers producing and consuming the `Text`
-  payload (`str`) and the `Ext` payload (`Vec<u8>`, JSON) that a `sql.Val`
-  would carry, via the local `DbVal` mirror. `Uuid`, `Timestamp`,
-  `Decimal` and `JsonValue` are dialect-neutral; dialect mapping is
-  encode/decode behaviour only. Adding a `sql` dependency (and `ToVal`/
-  `FromVal` impls on top of it) is a later-plan decision, not done here.
-  **Corrected 2026-12-28 (Plan 03-07, decision: feasible):** the
-  "unbound" result was a missing-dependency result, not impossibility.
-  With `sql` added to `package.blood`, proof-local `Uuid` / `Decimal` /
-  `Timestamp` / `JsonValue` `ToVal`/`FromVal` impls compile via the
-  `Val::Text` / `Val::Ext` fallback (evidence in
-  `.planning/gate-evidence/03/proof-sql-2026-12-28.md`, `blood test` 5
-  passed). The `DbVal` fallback remains the encode/decode basis; live
-  wiring is unblocked for plans 03-08 through 03-15.
-- **Wrapper parse boundaries:** `parse_uuid`/`parse_timestamp`/
-  `parse_decimal`/`parse_json` return the wrapper or fail `ValidationError`
-  with the exact field and a stable `kardio::validation::*` code.
-  `Uuid` is the canonical 36-character hyphenated form; `Timestamp` is
-  `YYYY-MM-DDTHH:MM:SSZ` (lexical order equals instant order); `Decimal`
-  canonicalises (`1.0` and `1.00` encode as `1`); `JsonValue` validates
-  through `std.json.decode_value_bytes`. Direct construction of the
-  refined wrappers traps on invalid input.
+## Models, migrations and the database (Phase 3)
 
-## Phase 3 Wave 1: Db bridge prototype (Plan 03-03, Task 1)
+Checked on Blood 0.0.26 with `Db.Memory`, a SQLite file and PostgreSQL 17.12. The tests are
+`tests/conformance/conformance_tests.blood` (one suite for the three layers) and the tests
+"models of every field type work in a new app" in `src/cli/new_tests.blood`, which create an app, migrate its
+database and run its own tests. The PostgreSQL part runs only when `KARDIO_TEST_PG_URL` is set. CI does not set it.
 
-- **Bridge probe (2026-12-28, `blood 0.0.25`, `pkg.sig`):** `sql.sqlite.Memory`,
-  `sql.sqlite.Open`, `sql.pg.Pooled`, `sql.tx` / `sql.savepoint` / `sql.frag` /
-  `sql.Template` were initially unbound in this package — `package.blood` had
-  no `sql` dependency, so `blood check` rejected them, `blood map --sig 'sql.*'`
-  found no match and `blood show sql.Db` was not found (same root cause as the
-  `ToVal`/`FromVal` probe in Plan 03-01). The bridge in `src/db.blood` is
-  therefore a deterministic manual-savepoint state machine (`BridgeState`
-  behind one `Mutex` per layer), not a call into `sql.*`. The bridge remains
-  the hermetic lane when no path/url is configured (`DbConfig {}`).
-  **Corrected 2026-12-28 (Plan 03-07, decision: feasible):** the
-  "unbound" result was a missing-dependency result, not impossibility.
-  `sql` alone does not expose `sql.sqlite.*`; the separate `sql.sqlite`
-  package (deps `["bsqlite", "sql"]`) is required. With `sql`, `bsqlite`,
-  `sql.sqlite` and `sql.pg` added (caps/grants in `package.blood`),
-  `sql.sqlite.Memory` + `sql.migrate` insert/select passed (`blood check`
-  ok, `blood test` 2 passed) and `sql.pg` compiled compile-only with
-  `Dialect.caps` and wrapper `ToVal`/`FromVal` passing (`blood test` 5
-  passed). Live `sql.*` wiring is therefore unblocked for plans 03-08
-  through 03-15; the bridge is the deterministic hermetic lane, not proof
-  of impossibility.
-  **Live wiring implemented (Plan 03-11):** `Db.Sqlite` opens
-  `sql.sqlite.Open` with `busy_ms` from `DbConfig.busy_timeout_ms` and
-  applies `sql.migrate` when a path is configured; `Db.Postgres` opens
-  `sql.pg.Pooled` from a `sql.pg.PoolConfig` built from the URL and issues
-  per-session `SET` timeouts from `DbConfig` when a URL is configured.
-  Live lanes use bound `sql.Query` / `sql.Template` fragments only; the
-  bridge store is used only for the hermetic `DbConfig {}` lane, not as
-  proof of a live run.
-- **Savepoint probe:** `sql.savepoint`'s body signature in the 0.0.25 sig is
-  `() -> T` with no `Tx` argument (`sql.Tx` is linear), so nested `sql.tx`
-  inside `sql.savepoint` is unproven and was not relied on. Nested
-  transactions map to a manual frame stack: `begin` pushes a snapshot,
-  inner rollback restores only the inner snapshot, and the outermost
-  commit is the only point where the transaction-local outbox is delivered.
-- **`sql.migrate` probe:** `sql.migrate(migrations) -> u64` is up-only
-  (`sql.Migration { version, name, up }` has no `down`); the `u64` return is
-  not relied on. The applied ledger and `down` SQL stay Kardio-owned
-  (Plan 03-04).
-- **`Dialect.caps` probe:** the sig declares `DialectCaps` fields
-  (`has_returning`, `has_any_array`, `has_on_conflict`, ...) but not
-  per-dialect values, so no DDL assumes them; the bridge uses only the
-  `DbDialect` enum. **Corrected 2026-12-28 (Plan 03-07):** per-dialect
-  `Dialect.caps` values are now proven and recorded in
-  `.planning/gate-evidence/03/proof-sql-2026-12-28.md` (Sqlite:
-  `dollar_params: false`, `has_any_array: false`; Postgres:
-  `dollar_params: true`, `has_any_array: true`, `has_set_default: true`;
-  both `has_returning: true`, `has_on_conflict: true`).
-- **Outbox (D-18):** `src/db_outbox.blood` — records are transaction-local,
-  deduplicated by `dedupe_key` on enqueue, delivered only at the outermost
-  commit, discarded on rollback; no publish inside a transaction body.
+- **One store, three layers.** `Db.Memory`, `Db.Sqlite` and `Db.Postgres` give the same services:
+  `kardio.Db` (users, transactions, row locks), `DbPaged`, `DbModel` (generated models) and `DbStore`. The shared code is
+  in `src/db_ops.blood`; a layer only runs one typed operation (`src/db_store.blood`). A write touches the
+  rows it names and nothing else.
+- **Configuration.** `[db]` in `kardio.toml` names the driver. `KARDIO_PG_URL` replaces the PostgreSQL `url`, for the
+  server and for `kardio db`, so a password stays out of the file. A PostgreSQL pool opens its connections on first
+  use: a server starts while the database is away, and answers 503 until it is back. `/health/ready` does not ask
+  the database yet.
+- **Timeouts.** PostgreSQL gets the statement, lock, idle and transaction limits with the first message of a session.
+  SQLite cannot stop a running statement, so there only the wait for locks and the whole transaction are limited.
+  `kardio db migrate` runs without a statement limit, because building an index may take long.
+- **Transactions.** `kardio.Db.transaction({ tx => provide { kardio.Db.InTx(tx) } { ... } })?`. The inner `provide` is needed:
+  Blood does not rebind a service for a closure that the caller wrote. After a failed statement PostgreSQL
+  refuses every further statement of that transaction; SQLite and memory do not.
+- **Outbox.** `kardio db migrate` creates the table `kardio_outbox`. Records are written in the transaction of the data. Nothing
+  sends them yet: the worker is planned for Phase 7.
+- **Applied migrations** are recorded in the database only (`schema_migrations`, by `sql.migrate`). `validate` compares the
+  checksum of each applied `.sql` file. A `.down.sql` file has no recorded checksum, so an edit of it is not noticed.
+- **Drift.** `kardio check` reads `CREATE TABLE`, `ALTER TABLE` and `DROP TABLE` of all migration files
+  (`src/cli/dbschema.blood`); `kardio db status` also reads the live database. Both compare column names. Types are compared by
+  `kardio db diff` against the files. A table without a model is not drift, but `diff` lists it.
+- **Field types.** `kardio.DbField` says how a type becomes a database value:
+
+  | Field | PostgreSQL | SQLite |
+  |---|---|---|
+  | `u64` as `id` | `BIGINT` identity | `INTEGER PRIMARY KEY` |
+  | `u64`, `i64` | `BIGINT` | `INTEGER` |
+  | `f64` | `DOUBLE PRECISION` | `REAL` |
+  | `bool` | `BOOLEAN` | `INTEGER` |
+  | `Decimal` | `NUMERIC` | `TEXT` |
+  | `Timestamp` | `TIMESTAMPTZ` | `TEXT` |
+  | `Uuid` | `UUID` | `TEXT` |
+  | `JsonValue`, `Vec<T>` | `JSONB` | `TEXT` |
+  | `str`, `Email`, an enum | `TEXT` | `TEXT` |
+
+  `Option<T>` is a nullable column. SQLite sorts a `Decimal` as text. A `Timestamp` has whole seconds, so a fraction
+  that another program wrote is dropped. `created_at` and `updated_at` of `timestamps` are columns, but a model sees
+  them only if it declares them as fields.
+- **Differences that stay.** Rows with a missing value come first in SQLite and memory and last in PostgreSQL.
+  `Db.Memory` checks unique values for users only, not for other models. Table names must be plain identifiers.
+- **`sql` in the app.** Generated model code writes `sql.Val`. Blood has no name for the type of another package, so
+  `kardio new` declares `sql` in `package.blood` of the app. Handlers still use `kardio.Db`; `kardio check` refuses `sql.*` in them.
+- **Not there yet:** relations in queries, joins and aggregates (Phase 4), seeds (Phase 7), typed
+  migrations, and the reason of a `500` in the server log.
 
 ## Supported today (used by the seed)
 
@@ -167,11 +132,11 @@ how the seed works around gaps. Kardio, its templates, CI and fixtures target Bl
 
 ## Gaps versus the target surface
 
-| Target | Gap in Blood 0.0.25 | Current approach |
+| Target | Gap in Blood 0.0.26 | Current approach |
 |---|---|---|
-| Package-defined attributes on plain functions | A package cannot add its own attributes to a plain function, but it can offer a derive for one: `@derive(http.Route)` on functions is tested in Blood 0.0.25 (`pkg/http/route_derive_tests.blood`). Not tried in Kardio | `kardio` parsers read the DX-01 arrow route/channel/stream entries from `app/routes.blood` and `@kardio.job` declarations from `app/jobs/`, lowering them to plain Blood wrappers under `app/generated/`; seed uses plain functions |
+| Package-defined attributes on plain functions | A package cannot add its own attributes to a plain function, but it can offer a derive for one: `@derive(http.Route)` on functions is tested in Blood 0.0.26 (`pkg/http/route_derive_tests.blood`). Not tried in Kardio | `kardio` parsers read the DX-01 arrow route/channel/stream entries from `app/routes.blood` and `@kardio.job` declarations from `app/jobs/`, lowering them to plain Blood wrappers under `app/generated/`; seed uses plain functions |
 | `@derive(kardio.Table)` | `@derive(sql.Table)` refuses fields with a refinement (`email: Email`): "refined fields are not supported by sql.Table". A package derive itself works; relations and row decoding are untested | Generate typed SQL wrappers from model declarations in `kardio gen` / `kardio check`; derive versus codegen is an open decision (SPEC §9) |
-| Generic `kardio.Db.insert<T>` | Generic CRUD ops are not expressible as a simple service op | Seed uses concrete typed ops (`insert_user`, `get_user`); per-model generated layers planned |
+| Generic `kardio.Db.insert<T>` | Generic CRUD ops are not expressible as a simple service op | `kardio gen` writes typed operations for each model (`app.generated.Db.insert_product`) |
 | `std.sys.MemFs` in tests | Supported (`provide { std.sys.MemFs }`) | Used directly |
 | `where` email rule with `str.contains` | `contains` is not accepted by the totality checker for `where` | `has_at` pure loop helper in `src/types.blood`; untrusted input goes through `parse_email` returning `ValidationError` |
 | `where` `.check()` on `str` | `Email.check(s)` is refused for `str` (`unsupported_type`) | `parse_email` validates with the same rule before constructing `Email` |
@@ -196,8 +161,8 @@ how the seed works around gaps. Kardio, its templates, CI and fixtures target Bl
 
 The `kardio` binary is Blood code in this package: entrypoint `kardio.cli.main`
 (`bin/kardio.blood`), implementation in `src/cli/`. `package.lock` pins the first-party
-dependencies `toml`, `diff` and `http` (with its grants and transitive packages) to the v0.0.25 tag commit
-`427981f4d5a53da52eaa1f70b75170bd23c2de46`; `blood-lint.json` carries the repo lint allow-list.
+dependencies `toml`, `diff` and `http` (with its grants and transitive packages) to the v0.0.26 tag commit
+`5e39bf1df33b6f948a10ad29dc8060682bf0233d`; `blood-lint.json` carries the repo lint allow-list.
 There is no version check on the external `blood` binary in `PATH`; a missing `blood` is an
 environment error envelope with exit `2`.
 
@@ -216,7 +181,7 @@ environment error envelope with exit `2`.
 - **Lowering layout.** Generated apps keep target-surface declarations `unloaded` in
   `package.blood` (`app/routes.blood`, `app/models`, `app/jobs`); `kardio gen`/`kardio check`
   lower them to plain Blood under `app/generated/{models,routes,jobs}.blood` so the app passes
-  `blood check`/`blood test`/`blood lint` on Blood 0.0.25. Generated apps are stdlib-only and do
+  `blood check`/`blood test`/`blood lint` on Blood 0.0.26. Generated apps are stdlib-only and do
   not depend on the `kardio` package yet (D-05; the dependency arrives with Phase 2+ handlers or
   package publication). Whether `kardio.Table` becomes a package derive (`@deriver`) or stays
   codegen remains an open decision (SPEC §9) — neither is settled.
@@ -233,7 +198,7 @@ environment error envelope with exit `2`.
   suite; zero-change `--changed` returns `selected: 0` without invoking `blood`. Dirty files are
   collected with `git status --porcelain --untracked-files=all` so new files in brand-new
   directories are fingerprinted instead of collapsing to a `dir/` entry; `app/jobs/**` edits
-  widen to a full run because job declarations lower into generated code. Observed Blood 0.0.25
+  widen to a full run because job declarations lower into generated code. Observed Blood 0.0.26
   `blood test --json` shapes handled by the mapper: `observation: null` on refused choices,
   `[check]` refusals duplicated in both `choices` and `refusals` (deduplicated), and
   seeded-tape/`verify.property` failures whose detail carries no path (locations come from the
@@ -313,7 +278,7 @@ environment error envelope with exit `2`.
   migrations checks land with Phases 3/5. `map`/`routes`/`sync` use Kardio's static analysis as
   the primary source and `blood map --json` only as optional supplementary compiler data.
 - **Verify fixture.** `tests/fixtures/verify_app/` is a minimal offline Blood package with a
-  pinned first-party `verify` test_dep (`package.lock` at the v0.0.25 commit above) and one
+  pinned first-party `verify` test_dep (`package.lock` at the v0.0.26 commit above) and one
   deterministic `verify.property` invariant spec; it runs through both `blood test --json` and
   the built `kardio test --json` with no Docker, ports, or network.
 
@@ -324,7 +289,7 @@ environment error envelope with exit `2`.
     `std.Json` derive) and map it to `ValidationError { field, message }` with
     `field = bad.field` (or `"body"` when absent/empty) and
     `message = "invalid value for <field>: expected <expected>"`. Raw request bytes are never
-    echoed. Validated refined fields never call `.check()` (unsupported for `str` in 0.0.25).
+    echoed. Validated refined fields never call `.check()` (unsupported for `str` in 0.0.26).
     `validation_problem` renders that error as a `422 application/problem+json` RFC 9457 body
     with `code: "validation_error"` and optional `field`.
   - **Path params:** `extract_path_str/u64/i64/f64/bool/enum` percent-decode with
@@ -345,7 +310,7 @@ environment error envelope with exit `2`.
     `pkg/http` rejects malformed `%` escapes in the request target with `400` before dispatch.
   - **Raw views:** `extract_raw_body/path/query` return borrowed `view [u8]` slices valid only for
     the handler call; handlers that keep values clone/own them before returning. `view [u8]` body
-    opt-in is the true zero-copy path. `pkg/http` 0.0.25 has no public zero-copy `view str`
+    opt-in is the true zero-copy path. `pkg/http` 0.0.26 has no public zero-copy `view str`
     accessor for headers or path params (they return owned `str`), so raw `view str` header/param
     views are not offered.
   - **Route lowering (Plan 02-05):** `lower_routes` emits `app/generated/routes.blood` with the
@@ -465,7 +430,7 @@ environment error envelope with exit `2`.
     ignores malformed entries; `X-Forwarded-For` is parsed bounded and, when
     the immediate peer is trusted, selects the right-most untrusted hop (or
     left-most when all hops are trusted); a malformed chain or proto is
-    ignored safely, falling back to the peer/base scheme. `pkg/http` 0.0.25
+    ignored safely, falling back to the peer/base scheme. `pkg/http` 0.0.26
     `Exchange.check_head` does not surface the socket peer address, so the
     Exchange passes `peer_ip = None` today (all peers untrusted, fail closed);
     Plan 02-10 uses the same helpers for trusted `X-Request-ID`/`traceparent`
@@ -554,7 +519,7 @@ environment error envelope with exit `2`.
     clock and the check yields `pass`/`fail`. Evaluation uses
     `std.sys.Clock.sleep`/`now` (`Clock.Test` advances virtual time instantly;
     `Clock.Fixed` is a no-op; no wall-clock sleeps in tests). `std.tasks.with_timeout`
-    was checked in 0.0.25: it needs `std.tasks.Tasks` and native deterministic
+    was checked in 0.0.26: it needs `std.tasks.Tasks` and native deterministic
     forks run inline, so a timer task cannot preempt a sleeping check; the
     explicit deadline bound plus injected clock is deterministic on both VM and
     native engines.
@@ -615,13 +580,13 @@ environment error envelope with exit `2`.
   - One shared effective-config resolver (`resolve_effective_config`/`parse_effective_config`/`load_effective_config`; `parse_prod_effective_config`/`load_prod_effective_config` force the merged `prod` profile for `check --deploy`) implements the documented rule: base tables plus the selected `[profiles.<profile>]` tables with nested overrides (deepest wins, untouched base keys retained). It parses `[server]` (`bind`, `tls`, `runtime` generated|custom, `workers` `"auto"`|N>0, `max_conns`, `max_in_flight`, `drain_ms`, `allowed_hosts`, `allowed_origins`, `trusted_proxy_cidrs`, optional `health_details_token`), all 19 `[server.limits]` keys, `[channels]` (`adapter`, `mode` basic|realtime), `[security]` (`cookie_secure`, optional `cookie_same_site`, `csp` nonce|off, `csrf` token_origin|off, optional `csrf_allow_same_site`, `crypto` live|memory, `secret_refs`, optional `trust_inbound_ids`/`trace_response_header`), `[app] name/profile/base_url`. Negative numbers, wrong types, `max_conns`/`max_in_flight` `0`, invalid `workers`, unknown `crypto`/`csp`/`csrf`/mode/runtime/`cookie_same_site` values fail `kardio::config::invalid`. Profiles are isolated: unselected profile tables never leak. `EffectiveConfig` exposes `zero_flags` (all `[server.limits]` keys set to explicit `0`) for Plan 02-18 deploy checks and helpers `effective_server_settings`/`effective_security_settings` for runtime/security wiring.
   - Zero meaning (Plan 02-28): `0` for any byte/count cap is explicit disabled/unbounded, translated at the mapping layer (`None` in `Option` policies, `std.u64.MAX` in plain-u64 `pkg/http` fields, `cap > 0` guards in upload/SSE/WS) — never passed literally into a literal-cap target and never replaced by a hidden default. Zero timeouts are rejected by name at effective-config parse (the deploy-only prod parse stays lenient so `check --deploy` flags them with patches), and spool requires a positive cap at both registration and dispatch. The 19-field disposition table above `zero_limit_flags` in `src/http/limits.blood` is the field-by-field contract. Template defaults stay positive and safe: `max_head 8192`, `max_headers 32`, `max_body 1048576`, `max_chunked_wire 16384`, `idle_ms 60000`, `read_progress_ms 30000`, `write_ms 30000`, `linger_ms 2000`, `body_buffer_bytes 65536`, `body_spool_bytes 1048576`, `compress_max_ratio 100`, `ws_max_frame_bytes 1048576`, `ws_max_message_bytes 4194304`, `ws_max_queue_bytes 262144`, `sse_max_queue_bytes 262144`, `sse_heartbeat_ms 15000`, `h2_max_streams 256`, `h2_max_body 1048576`, `h2_max_buffered 8388608`.
   - `src/cli/tls.blood` now consumes the shared resolver (legacy flatter `[profiles.prod] tls/bind` and nested `[profiles.prod.server]` overrides both work); warning codes/severity/copy/patch text and exit-0 normal-check behavior are unchanged.
-  - `src/http/limits.blood` owns the `pkg/http` 0.0.25 mappings: `to_http_config`/`apply_server_limits` -> `http.Config` (all 8 connection fields), `to_server_config`/`to_offload_options` -> `http.ServerConfig`/`http.OffloadOptions`, `to_h2_config` -> `http.H2Config` (streams clamped to `u32.MAX`, body, buffered), `to_sse_config` -> `http.SseConfig` (`max_queue_bytes`, positive default `heartbeat_ms`, `write_timeout_ms = write_ms`), `to_sse_hub_config` -> bounded fixed hub caps (pending/conn 1024, topics 4096, topics/conn 64), `to_ws_limits` (`WsLimits` frame/message/queue), `slow_client_config` (idle/read-progress/write/linger), and `compression_limits` (`compress_max_ratio`, `max_body` output ceiling). `runtime.blood` `ServerSettings.limits: ServerLimits` and `http_config`/`offload_options`/`server_config` delegate to these helpers (no duplicate defaults); `HttpExchange.ShardConfigured(shard_id, limits)` registers routes using `merge_route_limits` + `route_policy_for`.
+  - `src/http/limits.blood` owns the `pkg/http` 0.0.26 mappings: `to_http_config`/`apply_server_limits` -> `http.Config` (all 8 connection fields), `to_server_config`/`to_offload_options` -> `http.ServerConfig`/`http.OffloadOptions`, `to_h2_config` -> `http.H2Config` (streams clamped to `u32.MAX`, body, buffered), `to_sse_config` -> `http.SseConfig` (`max_queue_bytes`, positive default `heartbeat_ms`, `write_timeout_ms = write_ms`), `to_sse_hub_config` -> bounded fixed hub caps (pending/conn 1024, topics 4096, topics/conn 64), `to_ws_limits` (`WsLimits` frame/message/queue), `slow_client_config` (idle/read-progress/write/linger), and `compression_limits` (`compress_max_ratio`, `max_body` output ceiling). `runtime.blood` `ServerSettings.limits: ServerLimits` and `http_config`/`offload_options`/`server_config` delegate to these helpers (no duplicate defaults); `HttpExchange.ShardConfigured(shard_id, limits)` registers routes using `merge_route_limits` + `route_policy_for`.
   - Bounded compression helpers use only `std.compress` + `http.decode_content`: `bounded_decode_content` enforces decoded bytes `<= input * compress_max_ratio` (when nonzero) and `<= max_output_bytes`, mapping bombs to `CompressError.RatioExceeded`/`OutputTooLarge` (413) and malformed/supported errors to `DecodeFailed` (400); `bounded_gzip_encode`/`bounded_deflate_encode`/`bounded_zstd_encode`/`bounded_encode_content` enforce the output cap. `negotiate_compression` picks a deterministic `zstd` > `gzip` > `deflate` preference honoring q-values/`q=0`/`identity` for compressible content `>= 1024` bytes and expects callers to emit `Vary: Accept-Encoding`. Design expectation (no fabricated throughput number): idle/read-progress/write timeouts bound stalled clients, ratio/output caps bound decompression work, and H2/SSE/WS caps bound queues.
   - Route limits: `merge_route_limits(server, RouteLimits)` validates `body_plan` names (`buffer`/`spool`/`pipe`/`worker`); `select_body_plan` uses inclusive thresholds `<= body_buffer_bytes` -> `buffer`, `buffer < n <= body_spool_bytes` -> `spool` with explicit positive `max_bytes`, larger `<= max_body` -> `worker`, streaming/chunked -> `pipe`, and rejects `spool` without positive `max_bytes` and bodies over `max_body`; `route_policy_for` maps the merged result to `http.RoutePolicy`/`http.BodyPlan` for Reply registration.
 
 - **Phase 2 uploads and bounded body transport (Plan 02-13, HTTP-10/HTTP-13).** `src/http/upload.blood`:
   - `BodyPlan { Buffer, Spool { max_bytes }, Pipe, Worker }`; `Spool` requires a positive `max_bytes` (`validate_body_plan` false and creation fails typed for unbounded spool). `BodyStore` is `Memory { bytes }` or `Spooled { path, len }`; `create_body_store_memory` enforces `max_body` (0 = unbounded) and spool max; `create_body_store_spooling` writes Spool plans to deterministic safe temp names `kardio-<shard>-<conn>-<request>.part` under the configured spool root (`BODY_SPOOL_ROOT_DEFAULT = "var/spool"`; `..` roots rejected), and `BodyStore.cleanup`/`cleanup_spool_for_request` remove files idempotently. `BodyStore.read_bytes` reads either form and fails typed when a spool file is missing or truncated.
-  - pkg/http 0.0.25 gap respected: `http.CompletedBody.Spooled` is not produced by `pkg/http` and there is no multipart parser. Kardio builds `BodyStore`/spool above the buffered completed body, selecting the plan from resolved server+route limits (`select_body_plan`) and spilling only when a spooling exchange layer is in use.
+  - pkg/http 0.0.26 gap respected: `http.CompletedBody.Spooled` is not produced by `pkg/http` and there is no multipart parser. Kardio builds `BodyStore`/spool above the buffered completed body, selecting the plan from resolved server+route limits (`select_body_plan`) and spilling only when a spooling exchange layer is in use.
   - `src/http/exchange.blood` wires body-plan selection and caps before handlers: `exchange_route_limits` merges the matched `RouteSpec.limits` with the layer's `ServerLimits`; bodies over `max_body` (or a spool cap) return a 413 problem response without invoking handlers; oversize/aborted paths write no temp file. The default in-memory exchange (`HttpExchange`, `HttpExchange.Shard`, `HttpExchange.ShardConfigured`, `HttpExchange.Configured`) uses in-memory `BodyStore` (no `std.sys.Fs` requirement); the `HttpExchange.ShardSpooling`/`ConfiguredSpooling` layers (used by `Http.run` and `Http.Memory.Spooling`) declare `std.sys.Fs`, spill Spool plans, and always clean the file after dispatch on success, validation/handler error and `Abort`; `on_close` also cancels the request scope and removes the deterministic request spool file (disconnect cleanup). `HttpWorkerHandler.Spooling` provides the same cleanup on worker dispatch. `Http.run`/`runtime_start_server` now need `std.sys.Fs`.
   - `BodyStore`/`BodyState`: `BodyStore.state()` maps memory/spooled to `BodyState`; `Request` carries Copy `UploadLimits { max_body, max_parts, max_part_bytes, max_header_bytes }` bound at the exchange boundary (`Request.with_upload_limits`/`upload_limits`, defaults safe positive), so multipart extraction inside handlers sees the configured `[server.limits]` caps without adding services. `Http.Memory` passes the same `Routes`/Exchange pipeline; `Http.Memory.Spooling(limits, root)` exercises configured spooling/cleanup with no ports or network.
   - Multipart parser (`parse_multipart(content_type, body, options)`): requires `multipart/form-data` with a validated boundary (1..=70 allowed chars, quoted or bare), parses boundary at start/end with preamble skipped and strict CRLF line endings; treats closing-boundary-only as a valid empty form and rejects missing/malformed boundaries. Enforces exact-at-cap vs one-over: total `max_body`, `max_parts` (413 `multipart_too_many_parts`), per-part `max_part_bytes` (413 `upload_part_too_large`), per-part header bytes (413 `multipart_headers_too_large`) and header count (413). Parses `Content-Disposition` `form-data` with `name`/`filename` and optional `Content-Type`; rejects duplicate/folded/malformed headers and missing disposition with 422. Enforces MIME allowlist (default safe list: `text/plain`, `text/csv`, `application/json`, `application/pdf`, `image/png`, `image/jpeg`, `image/gif`, `image/webp`; executable/HTML/binary types rejected 422 `upload_unsupported_media_type`) plus magic/content checks (`check_magic`: PNG/JPEG/GIF/WEBP/PDF signatures, JSON object/array + UTF-8, text UTF-8 without NUL and not HTML/script/PHP, MZ/ELF disguised as text rejected; 422 `upload_magic_mismatch`). Filenames are sanitized to basename (`/`/`\` stripped, NUL/control bytes, empty, `.` and `..` rejected; 422 `upload_invalid_filename`): `../evil.txt` -> `evil.txt`, `/etc/passwd` -> `passwd`. Duplicate file field names and duplicate dangerous field names (`_csrf`, `csrf`, `password`, `token`, `secret`, `action`, `method`, `redirect`, `next`) are rejected 422 `upload_duplicate_field`; ordinary duplicate fields are preserved in order. Invalid UTF-8 fields reject 422 `upload_invalid_utf8`. Parsed `MultipartForm { fields, files }` owns values and preserves part order.
@@ -711,7 +676,7 @@ environment error envelope with exit `2`.
   generated constructors take path parameters typed from the resolved stream handler
   signature (fallback `str` for channels/unknown types). `kardio routes --json` exposes
   `route_kind` (`upgrade`/`sse`) and the topic constructor per channel/stream.
-- **Blood 0.0.25 limits found.** Function pointers/closures are not `Portable`, so a
+- **Blood 0.0.26 limits found.** Function pointers/closures are not `Portable`, so a
   `shareable service` layer `Mutex` state cannot store a `fn` predicate. `kardio.SseFilter`
   is therefore a typed declarative predicate (`SseFilterKind` + value: `All`, `Event`,
   `Id`, `Topic`, `DataContains`) evaluated by pure `SseFilter.accepts` over
@@ -823,13 +788,13 @@ All three must pass before a commit.
   in-flight work, flushes disconnect cleanup) before exit. `on_close`/telemetry for
   the 101 exchange path come from the normal `Exchange.on_send` request events and
   security headers.
-- **TLS / direct-dev WebSocket boundary.** `pkg/http` 0.0.25 `Outcome.Upgrade`
+- **TLS / direct-dev WebSocket boundary.** `pkg/http` 0.0.26 `Outcome.Upgrade`
   detaches a raw fd via `DetachedConn` without TLS session keys; TLS-session
   upgrades are rejected by `pkg/http` itself. Kardio's supported boundary is a
   reverse proxy terminating TLS and forwarding plaintext HTTP/1.1 to the app, so
   the handshake stays on the reactor Exchange. `tls = "direct-dev"` handshakes are
   explicitly rejected with 501 `websocket_tls_unsupported` (no silent upgrade);
-  direct-dev TLS WebSockets are documented unsupported in 0.0.25.
+  direct-dev TLS WebSockets are documented unsupported in 0.0.26.
 
 - **Phase 2 check and introspection scope (Plan 02-17, HTTP-02/HTTP-05/HTTP-08/
   HEALTH-01/RT-01; D-17, D-21).** `kardio check` now enforces the complete
@@ -1176,10 +1141,10 @@ All three must pass before a commit.
 
 - **Phase 2 generated-app workspace fixture, scaffold sync and acceptance gate (Plan 02-20,
   HTTP-01/HTTP-07/DX-01/RT-01/TOOL-01/DOCS-01).**
-  - **Committed workspace fixture (`tests/fixtures/app_workspace/`).** Blood 0.0.25 workspaces use
+  - **Committed workspace fixture (`tests/fixtures/app_workspace/`).** Blood 0.0.26 workspaces use
     a `workspace.blood` root manifest (not `package.blood`) plus one root `package.lock`; the
     fixture therefore commits `workspace.blood` (members `kardio`, `app`; `http` grants) and a
-    generated v0.0.25 root `package.lock` (8 locked deps including `verify`). `app/` is a fullstack
+    generated v0.0.26 root `package.lock` (8 locked deps including `verify`). `app/` is a fullstack
     generated app with DX-01 arrow routes (`GET /health`, `GET /`, `POST /users`,
     group `/api` + `middleware "auth"` + `GET /profile`, `channel "/rooms/:room_id" => room`,
     `stream "/events" => events`), `app/actions/{health,index,create_user,profile,events}.blood`,
@@ -1213,9 +1178,9 @@ All three must pass before a commit.
     `tests/smoke_tests.blood` exercises `Http.Memory` 201/422 in both modes (25 fullstack / 22 API
     scaffold files).
   - **Known limitations (honest status).**
-    - `std.crypto` / TLS are unaudited in Blood 0.0.25; production TLS terminates at the proxy,
+    - `std.crypto` / TLS are unaudited in Blood 0.0.26; production TLS terminates at the proxy,
       and direct-dev TLS WebSockets are refused (501 `websocket_tls_unsupported`).
-    - `pkg/http` 0.0.25 produces no `CompletedBody.Spooled` and has no multipart parser; Kardio
+    - `pkg/http` 0.0.26 produces no `CompletedBody.Spooled` and has no multipart parser; Kardio
       implements `BodyStore` spool/cleanup and multipart parsing above buffered bodies.
     - OTel export/trace propagation is deferred to Phase 7 (Phase 2 ships deterministic
       `Telemetry.Memory`/JSON/pretty sinks); full production `kardio.Hub` (PostgreSQL
@@ -1229,7 +1194,7 @@ All three must pass before a commit.
       `kardio::security::crypto_memory_in_prod` (`Crypto.Memory` is test-only). `check --deploy`
       is a static config/security/limits preflight (no network, ports or DB).
     - Middleware modules must declare both `needs { ... }` and `fails { ... }`. Because Blood
-      0.0.25 stored `fn` pointers (`kardio.Next`) cannot carry `needs`, generated middleware
+      0.0.26 stored `fn` pointers (`kardio.Next`) cannot carry `needs`, generated middleware
       continuation chains currently compile only with an empty `needs { }` row for middleware
       (the fixture auth middleware declares `needs { }` + `fails { kardio.Unauthorized }`);
       non-empty middleware needs require a continuation redesign and remain a disclosed gap.
@@ -1255,8 +1220,3 @@ All three must pass before a commit.
     `OBS-01` telemetry_tests; `RT-01` channel_tests; `RT-02` realtime_scope_tests; `RT-03`
     sse_tests (+ realtime_tests); `DOCS-01` templates_tests; `DX-01` parse_tests (+ check/routes/
     gen_tests); `TOOL-01` toolchain_tests.
-
-## Phase 3 (Plan 03-06): `sql`/`pg`/`bsqlite` are kardio-internal first-party deps
-
-- `package.blood` declares `toml`, `diff`, `http` plus the kardio-internal first-party `sql`, `bsqlite`, `sql.sqlite` and `sql.pg` deps (added by Plan 03-07 Tasks 1–2; `pg` is transitive via `sql.pg`). `sql`/`bsqlite`/`sql.sqlite`/`sql.pg` are used only inside the kardio package's `Db` layers; generated apps depend only on `kardio` and never declare them. Live `sql.*` wiring is unblocked by the Plan 03-07 feasible proof (2026-12-28, `.planning/gate-evidence/03/proof-sql-2026-12-28.md`): SQLite `sql.sqlite.Memory` + `sql.migrate` insert/select passed; `sql.pg` is compile-only proven, so live PostgreSQL is still not proven.
-- `gen model`/`resource` now emit `app/generated/db.blood` via `lower_db_ops`; generated fragments qualify `Email` as `app.Email` and omit `Show`/`Eq`/`Json` derives on fragments over refined types, so the generated file compiles in real apps. `map --json` migrations carry `checksum` and real `applied`; `sync` reports `checksum=`/`status=applied|pending`. `kardio check` rejects dynamic SQL string building and `sql.*` usage.

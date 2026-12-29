@@ -1,538 +1,313 @@
 namespace kardio
 
-// Shared conformance suite (MOD-07 / D-13 / D-15 / D-16): the same
-// typed operations run against Db.Memory, Db.Sqlite (hermetic and
-// file-backed via sql.sqlite.Open in a temporary directory) and
-// Db.Postgres (deterministic bridge), and any divergence inside
-// the documented subset (see SUBSET.md) fails the suite. The
-// duplicate-unique and missing-record error shapes are asserted
-// identically on every lane. Transaction/outbox and lock-update
-// are asserted only where DbBridge exists (Db.Sqlite and the
-// Db.Postgres bridge): Db.Memory has no transaction/outbox in the
-// documented subset, and the file-backed Db.Sqlite lane's
-// lock_update uses the bridge state, not the live file, so it is
-// not asserted there. Hermetic except the file-backed lane's
-// temporary directory: no Docker, ports, network or wall-clock.
+// One suite for the three `Db` layers (MOD-07 / D-13 / D-15 / D-16):
+// `Db.Memory`, `Db.Sqlite` on a file, and `Db.Postgres`. `SUBSET.md`
+// says what it guarantees.
+//
+// The PostgreSQL lane runs only when `KARDIO_TEST_PG_URL` is set. It is
+// not `KARDIO_PG_URL`, the variable of a real application, and the lane
+// works in a schema of its own, which it drops at the end.
 
-priv fn conformance_rename_user(_user: User) -> NewUser {
-    NewUser { email: "ada2@example.com", name: .Some("Ada Lovelace") }
+bundle Store = { Db, DbPaged, DbModel, DbStore }
+
+@derive(Show, Eq)
+struct Stop { reason: str }
+
+const USERS_SQLITE: str = "CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL UNIQUE, name TEXT, feeling TEXT NOT NULL DEFAULT 'calm');"
+const USERS_PG: str = "CREATE TABLE users (id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, email TEXT NOT NULL UNIQUE, name TEXT, feeling TEXT NOT NULL DEFAULT 'calm');"
+const OUTBOX_SQLITE: str = "CREATE TABLE kardio_outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, dedupe_key TEXT NOT NULL UNIQUE, payload TEXT NOT NULL, delivered BIGINT NOT NULL DEFAULT 0);"
+const OUTBOX_PG: str = "CREATE TABLE kardio_outbox (id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, dedupe_key TEXT NOT NULL UNIQUE, payload TEXT NOT NULL, delivered BIGINT NOT NULL DEFAULT 0);"
+const ITEMS_SQLITE: str = "CREATE TABLE items (id INTEGER PRIMARY KEY AUTOINCREMENT, amount INTEGER NOT NULL, ratio REAL, note TEXT);"
+const ITEMS_PG: str = "CREATE TABLE items (id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, amount BIGINT NOT NULL, ratio DOUBLE PRECISION, note TEXT);"
+const LINES: str = "CREATE TABLE lines (order_id BIGINT NOT NULL, line_no BIGINT NOT NULL, title TEXT NOT NULL, PRIMARY KEY (order_id, line_no));"
+
+fn person(email: str, name: str) -> NewUser {
+    NewUser { email: email.clone(), name: .Some(name.clone()) }
 }
 
-priv fn conformance_invalid_user(_user: User) -> NewUser {
-    NewUser { email: "bad", name: .Some("") }
+fn all_users() -> QueryUser {
+    QueryUser { email: .None, name: .None, order_by: "id" }
 }
 
-priv fn conformance_duplicate_code(email: str) -> str needs { Db } {
-    try {
-        Db.insert_user(NewUser { email: email.clone(), name: .Some("Dup") })?
+fn page_of(limit: u64, sort_key: str, cursor: Option<str>) -> PageParams {
+    PageParams { limit, offset: 0, cursor: cursor.clone(), sort_key: sort_key.clone(), max_limit: 100, filter: "" }
+}
+
+/// The kind of a failed call, or `ok`.
+fn insert_kind(body: NewUser) -> str needs { Db } {
+    try { let _ = Db.insert_user(body)?; "ok" } catch {
+        ValidationErrors { errors } => "${errors[0].field} ${errors[0].code}",
+        DbError { kind, .. } => kind.clone(),
+    }
+}
+
+fn check_crud() -> () needs { Store } fails { ValidationErrors, DbError } {
+    let ada: User = Db.insert_user(person("ada@example.com", "Ada"))?
+    assert Db.get_user(ada.id)? == ada
+    let renamed: User = Db.update_user(ada.id, NewUser { email: "ada2@example.com", name: .None })?
+    assert renamed.name is .None
+    assert Db.get_user(ada.id)? == renamed
+    assert Db.query_user(QueryUser { email: .Some("ada2@example.com"), name: .None, order_by: "id" })? == [renamed.clone()]
+    assert insert_kind(person("ada2@example.com", "Other")) == "email kardio::db::unique_violation"
+    assert insert_kind(person("not an email", "")).starts_with("email ")
+    assert Db.user_count()? == 1
+
+    let missing: u64 = ada.id + 1000
+    let get: Result<User, DbError> = try Db.get_user(missing)
+    assert get.is_err()
+    let removed: str = try { Db.delete_user(missing)?; "ok" } catch { DbError { kind, .. } => kind.clone() }
+    assert removed == "not_found"
+    let changed: str = try { let _ = Db.update_user(missing, person("x@example.com", "X"))?; "ok" } catch { DbError { kind, .. } => kind.clone(), ValidationErrors { .. } => "errors" }
+    assert changed == "not_found"
+    Db.delete_user(ada.id)?
+    assert Db.user_count()? == 0
+}
+
+/// Insert two users in one transaction, then fail when `stop` says so.
+fn add_pair(prefix: str, stop: bool) -> u64 needs { Store } fails { ValidationErrors, DbError, Stop } {
+    Db.transaction({ tx =>
+        provide { Db.InTx(tx) } {
+            let _ = Db.insert_user(person("$prefix-1@example.com", "One"))?
+            let _ = Db.insert_user(person("$prefix-2@example.com", "Two"))?
+            let _ = Db.enqueue_outbox("$prefix-mail", "hello")?
+            if stop { fail Stop { reason: prefix.clone() } }
+            Db.user_count()?
+        }
+    })?
+}
+
+fn check_transactions() -> () needs { Store } fails { ValidationErrors, DbError, Stop } {
+    let start: u64 = Db.user_count()?
+    assert add_pair("kept", false)? == start + 2
+    let stopped: str = try { let _ = add_pair("undone", true)?; "ok" } catch { Stop { reason } => reason.clone(), ValidationErrors { .. } => "errors", DbError { kind, .. } => kind.clone() }
+    assert stopped == "undone"
+    assert Db.user_count()? == start + 2
+    let waiting: Vec<OutboxRecord> = Db.pending_outbox(10)?
+    assert waiting.len() == 1
+    assert waiting[0].dedupe_key == "kept-mail"
+    // A second record with the same key is not stored.
+    assert !Db.enqueue_outbox("kept-mail", "again")?
+    Db.mark_outbox_delivered(waiting[0])?
+    assert Db.pending_outbox(10)?.is_empty()
+
+    // A nested transaction undoes only its own work.
+    let seen: u64 = Db.transaction({ tx =>
+        provide { Db.InTx(tx) } {
+            let _ = Db.insert_user(person("outer@example.com", "Outer"))?
+            let inner: Option<u64> = try add_pair("inner", true)
+            assert inner is .None
+            let _ = add_pair("second", false)?
+            Db.user_count()?
+        }
+    })?
+    assert seen == start + 5
+    assert Db.user_count()? == start + 5
+    let emails: Vec<str> = []
+    for user in Db.query_user(all_users())? {
+        let email: str = user.email
+        emails.push(email.clone())
+    }
+    assert emails.contains("second-2@example.com")
+    assert !emails.contains("inner-1@example.com")
+
+    // A finished transaction cannot be used again.
+    let leaked: DbTx = Db.transaction({ tx => tx })?
+    let late: str = try { provide { Db.InTx(leaked) } { let _ = Db.user_count()? }; "ok" } catch { DbError { kind, .. } => kind.clone() }
+    assert late == "transaction_closed"
+}
+
+/// Walk every page and return the ids in the order they came.
+fn walk(sort_key: str, limit: u64) -> Vec<u64> needs { Store } fails { ValidationErrors, DbError } {
+    let ids: Vec<u64> = []
+    let cursor: Option<str> = .None
+    for _ in 0..50 {
+        let page: Page<ModelRow> = DbModel.query_model_page("items", ["amount", "ratio", "note"], [], page_of(limit, sort_key, cursor))?
+        for row in page.items { ids.push(row.id) }
+        assert page.has_more == page.next_cursor.is_some()
+        cursor = page.next_cursor.clone()
+        if cursor is .None { break }
+    }
+    ids
+}
+
+fn sorted_ids(ids: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = ids.clone()
+    out.sort_by { a, b => a.cmp(b) }
+    out
+}
+
+fn check_pages() -> () needs { Store } fails { ValidationErrors, DbError } {
+    let amounts: Vec<i64> = [10, 9, -3, 100, 9, 0, -20]
+    let ids: Vec<u64> = []
+    for i in 0..amounts.len() {
+        let ratio: sql.Val = if i % 3 == 0 { sql.null() } else { sql.Val.Real(amounts[i].to_f64() / 4.0) }
+        let note: sql.Val = if i % 2 == 0 { sql.null() } else { sql.text("note") }
+        ids.push(DbModel.insert_model("items", ["amount", "ratio", "note"], [sql.int(amounts[i]), ratio, note])?)
+    }
+    // Numbers sort as numbers, equal ones by id.
+    assert walk("amount", 2)? == [ids[6], ids[2], ids[5], ids[1], ids[4], ids[0], ids[3]]
+    assert walk("id", 3)? == ids
+    // Columns with NULL values and equal values: every row comes once.
+    for limit in [1u64, 2, 3, 7, 8] {
+        assert sorted_ids(walk("ratio", limit)?) == ids
+        assert sorted_ids(walk("note", limit)?) == ids
+        assert walk("note", limit)? == walk("note", 100)?
+    }
+
+    // A composite key: rows with the same first column stay on the pages.
+    for order_id in 1i64..4 {
+        for line_no in 1i64..5 {
+            DbModel.insert_model_by_key("lines", ["order_id", "line_no", "title"], ["order_id", "line_no"], [sql.int(order_id), sql.int(line_no), sql.text("t$line_no")])?
+        }
+    }
+    let lines: u64 = 0
+    let cursor: Option<str> = .None
+    for _ in 0..20 {
+        let page: Page<ModelRow> = DbModel.query_model_page_by_key("lines", ["order_id", "line_no", "title"], ["order_id", "line_no"], [], page_of(3, "order_id", cursor))?
+        for row in page.items {
+            assert row.values[0] == sql.int((lines / 4 + 1).to_i64())
+            assert row.values[1] == sql.int((lines % 4 + 1).to_i64())
+            lines += 1
+        }
+        cursor = page.next_cursor.clone()
+        if cursor is .None { break }
+    }
+    assert lines == 12
+    let twice: str = try { DbModel.insert_model_by_key("lines", ["order_id", "line_no", "title"], ["order_id", "line_no"], [sql.int(1), sql.int(1), sql.text("again")])?; "ok" } catch { ValidationErrors { errors } => errors[0].code.clone(), DbError { kind, .. } => kind.clone() }
+    assert twice == "kardio::db::unique_violation"
+}
+
+fn count_up(user: User) -> NewUser {
+    let seen: i64 = try { std.json.decode<i64>(user.name ?? "0")? } catch { std.json.Bad { .. } => -100 }
+    NewUser { email: user.email.clone(), name: .Some("${seen + 1}") }
+}
+
+/// Requests at the same time: a rollback must not touch the rows of the
+/// others, and no update may be lost.
+fn check_parallel() -> () needs { Store, std.tasks.Tasks } fails { ValidationErrors, DbError } {
+    let start: u64 = Db.user_count()?
+    let counter: User = Db.insert_user(person("counter@example.com", "0"))?
+    let results: Vec<str> = std.tasks.par_map([0u64, 1, 2, 3, 4, 5, 6, 7], { n =>
+        try {
+            let _ = add_pair("task$n", n % 2 == 1)?
+            let _ = Db.lock_update_user(counter.id, count_up)?
+            "kept"
+        } catch {
+            Stop { .. } => {
+                try { let _ = Db.lock_update_user(counter.id, count_up)?; "undone" } catch { ValidationErrors { .. } => "errors", DbError { message, kind } => "$kind $message" }
+            },
+            ValidationErrors { .. } => "errors",
+            DbError { message, kind } => "$kind $message",
+        }
+    })
+    assert results == ["kept", "undone", "kept", "undone", "kept", "undone", "kept", "undone"]
+    assert Db.user_count()? == start + 1 + 8
+    assert Db.get_user(counter.id)?.name == .Some("8")
+}
+
+/// Limits of a transaction: it ends with an error, and its writes are gone.
+fn check_transaction_limit() -> () needs { Store, std.sys.Clock } fails { ValidationErrors, DbError } {
+    let start: u64 = Db.user_count()?
+    let ended: str = try {
+        let _ = Db.transaction({ tx =>
+            provide { Db.InTx(tx) } {
+                let _ = Db.insert_user(person("slow@example.com", "Slow"))?
+                std.time.sleep(std.time.millis(400))
+                Db.user_count()?
+            }
+        })?
         "ok"
-    } catch {
-        ValidationErrors { errors } => {
-            if errors.is_empty() { "empty" } else { errors[0].code.clone() }
-        },
-        DbError { .. } => "db",
+    } catch { DbError { kind, .. } => kind.clone(), ValidationErrors { .. } => "errors" }
+    assert ended == "transaction_timeout"
+    assert Db.user_count()? == start
+}
+
+test "conformance Db.Memory" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Db.Memory } {
+        check_crud()?
+        check_transactions()?
+        check_pages()?
+        check_parallel()?
     }
 }
 
-priv fn conformance_missing_get_kind(id: u64) -> str needs { Db } {
-    let result: Result<User, DbError> = try Db.get_user(id)
-    match result {
-        .Ok(_) => "ok",
-        .Err(e) => e.kind,
+priv fn sqlite_schema(path: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, busy_ms: 5000) } { sql.exec_script("$USERS_SQLITE$OUTBOX_SQLITE$ITEMS_SQLITE$LINES")? }
+}
+
+test "conformance Db.Sqlite on a file" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("kardio-conformance")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path: str = std.r#test.TempDir.join(dir, "app.db")?
+        sqlite_schema(path)?
+        provide { sql.sqlite.Open(path, busy_ms: 5000) } { let _ = sql.exec("INSERT INTO users (email, name, feeling) VALUES ('old@example.com', 'Old', 'happy')", [])? }
+        provide { Db.Sqlite(DbConfig { path: .Some(path.clone()) }) } {
+            let old: Vec<User> = Db.query_user(all_users())?
+            assert old.len() == 1
+            Db.delete_user(old[0].id)?
+            check_crud()?
+        }
+        provide { sql.sqlite.Open(path, busy_ms: 5000) } { let _ = sql.exec("INSERT INTO users (email, name, feeling) VALUES ('old@example.com', 'Old', 'happy')", [])? }
+        provide { Db.Sqlite(DbConfig { path: .Some(path.clone()) }) } {
+            check_transactions()?
+            check_pages()?
+            check_parallel()?
+        }
+        // Rows and columns that Kardio did not write are as they were.
+        provide { sql.sqlite.Open(path, busy_ms: 5000) } {
+            let feeling: Option<str> = sql.scalar_opt<str>("SELECT feeling FROM users WHERE email = 'old@example.com'", [])?
+            assert feeling == .Some("happy")
+        }
+        provide { Db.Sqlite(DbConfig { path: .Some(path.clone()), transaction_ms: 200 }) } { check_transaction_limit()? }
     }
 }
 
-priv fn conformance_missing_update_kind(id: u64) -> str needs { Db } {
-    try {
-        Db.update_user(id, NewUser { email: "x@example.com", name: .Some("X") })?
-        "ok"
-    } catch {
-        DbError { kind } => kind,
-        ValidationErrors { .. } => "errors",
-    }
-}
-
-priv fn conformance_missing_delete_kind(id: u64) -> str needs { Db } {
-    try {
-        Db.delete_user(id)?
-        "ok"
-    } catch {
-        DbError { kind } => kind,
-    }
-}
-
-test "conformance memory and sqlite CRUD query and error shapes agree" {
-    provide { Db.Memory } {
-        let bad = try {
-            Db.insert_user(NewUser { email: "bad", name: .Some("") })?
-            "ok"
-        } catch {
-            ValidationErrors { errors } => {
-                assert errors.len() == 2
-                assert errors[0].field == "email"
-                "errors"
+test "conformance Db.Postgres (KARDIO_TEST_PG_URL)" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        match std.sys.Env.var("KARDIO_TEST_PG_URL") {
+            .None => std.r#test.skip("KARDIO_TEST_PG_URL is not set"),
+            .Some(url) => {
+                let schema: str = "kardio_test_${std.sys.Clock.wall().ns}"
+                let config: DbConfig = DbConfig { url: .Some("$url?options=-c%20search_path%3D$schema") }
+                let admin: sql.pg.Pool = sql.pg.Pool.open(sql.pg.PoolConfig.from_pg(pg.Config.from_url(url)?))?
+                defer sql.pg.Pool.close(move admin)
+                provide { sql.pg.Pooled(admin) } {
+                    sql.exec_script("CREATE SCHEMA $schema; SET search_path = $schema; $USERS_PG$OUTBOX_PG$ITEMS_PG$LINES RESET search_path;")?
+                }
+                defer { provide { sql.pg.Pooled(admin) } { let _ = (try sql.exec_script("DROP SCHEMA $schema CASCADE")).ok() } }
+                provide { Db.Postgres(config) } {
+                    check_crud()?
+                    let _ = Db.insert_user(person("old@example.com", "Old"))?
+                }
+                provide { sql.pg.Pooled(admin) } { let _ = sql.exec("UPDATE $schema.users SET feeling = 'happy'", [])? }
+                provide { Db.Postgres(config) } {
+                    check_transactions()?
+                    check_pages()?
+                    check_parallel()?
+                    // PostgreSQL ends a transaction at its first failed
+                    // statement: nothing of it may look committed.
+                    let start: u64 = Db.user_count()?
+                    let broken: str = try {
+                        Db.transaction({ tx =>
+                            provide { Db.InTx(tx) } {
+                                let _ = Db.insert_user(person("half@example.com", "Half"))?
+                                assert insert_kind(person("old@example.com", "Again")) == "email kardio::db::unique_violation"
+                            }
+                        })?
+                        "ok"
+                    } catch { DbError { kind, .. } => kind.clone(), ValidationErrors { .. } => "errors" }
+                    assert broken == "transaction"
+                    assert Db.user_count()? == start
+                }
+                provide { sql.pg.Pooled(admin) } {
+                    let feeling: Option<str> = sql.scalar_opt<str>("SELECT feeling FROM $schema.users WHERE email = 'old@example.com'", [])?
+                    assert feeling == .Some("happy")
+                }
+                let limited: DbConfig = config.clone()
+                limited.transaction_ms = 200
+                provide { Db.Postgres(limited) } { check_transaction_limit()? }
             },
-            DbError { .. } => "db",
         }
-        assert bad == "errors"
-        assert Db.user_count()? == 0
-        let user = Db.insert_user(NewUser { email: "ada@example.com", name: .Some("Ada") })?
-        assert Db.get_user(user.id)? == user
-        let updated = Db.update_user(user.id, NewUser { email: "ada2@example.com", name: .Some("Ada Lovelace") })?
-        assert updated.email == "ada2@example.com"
-        let found = Db.query_user(QueryUser { email: .Some("ada2@example.com"), name: .None, order_by: "id" })?
-        assert found.len() == 1
-        assert found[0] == updated
-        assert Db.query_user(QueryUser { email: .Some("missing@example.com"), name: .None, order_by: "id" })? .is_empty()
-        Db.delete_user(user.id)?
-        assert Db.user_count()? == 0
-        assert (try Db.get_user(user.id)).is_err()
-        assert (try Db.delete_user(user.id)).is_err()
-    }
-    provide { std.sys.Clock.Fixed, std.sys.SystemFs, Db.Sqlite(DbConfig {}) } {
-        let bad = try {
-            Db.insert_user(NewUser { email: "bad", name: .Some("") })?
-            "ok"
-        } catch {
-            ValidationErrors { errors } => {
-                assert errors.len() == 2
-                assert errors[0].field == "email"
-                "errors"
-            },
-            DbError { .. } => "db",
-        }
-        assert bad == "errors"
-        assert Db.user_count()? == 0
-        let user = Db.insert_user(NewUser { email: "ada@example.com", name: .Some("Ada") })?
-        assert Db.get_user(user.id)? == user
-        let updated = Db.update_user(user.id, NewUser { email: "ada2@example.com", name: .Some("Ada Lovelace") })?
-        assert updated.email == "ada2@example.com"
-        let found = Db.query_user(QueryUser { email: .Some("ada2@example.com"), name: .None, order_by: "id" })?
-        assert found.len() == 1
-        assert found[0] == updated
-        assert Db.query_user(QueryUser { email: .Some("missing@example.com"), name: .None, order_by: "id" })? .is_empty()
-        Db.delete_user(user.id)?
-        assert Db.user_count()? == 0
-        assert (try Db.get_user(user.id)).is_err()
-        assert (try Db.delete_user(user.id)).is_err()
-    }
-}
-
-test "conformance duplicate unique and missing record failures match on every backend" {
-    provide { Db.Memory } {
-        let _ = Db.insert_user(NewUser { email: "ada@example.com", name: .Some("Ada") })?
-        let dup = try {
-            Db.insert_user(NewUser { email: "ada@example.com", name: .Some("Other") })?
-            "ok"
-        } catch {
-            ValidationErrors { errors } => {
-                assert errors[0].field == "email"
-                assert errors[0].code == "kardio::db::unique_violation"
-                "errors"
-            },
-            DbError { .. } => "db",
-        }
-        assert dup == "errors"
-        assert Db.user_count()? == 1
-        let missing_update = try {
-            Db.update_user(99, NewUser { email: "x@example.com", name: .Some("X") })?
-            "ok"
-        } catch {
-            DbError { kind } => kind,
-            ValidationErrors { .. } => "errors",
-        }
-        assert missing_update == "not_found"
-    }
-    provide { std.sys.Clock.Fixed, std.sys.SystemFs, Db.Sqlite(DbConfig {}) } {
-        let _ = Db.insert_user(NewUser { email: "ada@example.com", name: .Some("Ada") })?
-        let dup = try {
-            Db.insert_user(NewUser { email: "ada@example.com", name: .Some("Other") })?
-            "ok"
-        } catch {
-            ValidationErrors { errors } => {
-                assert errors[0].field == "email"
-                assert errors[0].code == "kardio::db::unique_violation"
-                "errors"
-            },
-            DbError { .. } => "db",
-        }
-        assert dup == "errors"
-        assert Db.user_count()? == 1
-        let missing_update = try {
-            Db.update_user(99, NewUser { email: "x@example.com", name: .Some("X") })?
-            "ok"
-        } catch {
-            DbError { kind } => kind,
-            ValidationErrors { .. } => "errors",
-        }
-        assert missing_update == "not_found"
-    }
-    provide { std.sys.Host, Db.Postgres(DbConfig {}) } {
-        let _ = Db.insert_user(NewUser { email: "ada@example.com", name: .Some("Ada") })?
-        let dup = try {
-            Db.insert_user(NewUser { email: "ada@example.com", name: .Some("Other") })?
-            "ok"
-        } catch {
-            ValidationErrors { errors } => {
-                assert errors[0].field == "email"
-                assert errors[0].code == "kardio::db::unique_violation"
-                "errors"
-            },
-            DbError { .. } => "db",
-        }
-        assert dup == "errors"
-        assert Db.user_count()? == 1
-        let missing_update = try {
-            Db.update_user(99, NewUser { email: "x@example.com", name: .Some("X") })?
-            "ok"
-        } catch {
-            DbError { kind } => kind,
-            ValidationErrors { .. } => "errors",
-        }
-        assert missing_update == "not_found"
-    }
-}
-
-test "conformance fresh layers return empty results with no state leak" {
-    provide { Db.Memory } {
-        assert Db.user_count()? == 0
-        assert Db.query_user(QueryUser { email: .None, name: .None, order_by: "id" })? .is_empty()
-        let page: Page<User> = DbPaged.query_user_page(QueryUser { email: .None, name: .None, order_by: "id" }, PageParams { limit: 2, offset: 0, cursor: .None, sort_key: "id", max_limit: 100, filter: "" })?
-        assert page.items.is_empty()
-        assert page.next_cursor.is_none()
-        assert !page.has_more
-    }
-    provide { std.sys.Clock.Fixed, std.sys.SystemFs, Db.Sqlite(DbConfig {}) } {
-        assert Db.user_count()? == 0
-        assert Db.query_user(QueryUser { email: .None, name: .None, order_by: "id" })? .is_empty()
-        let page: Page<User> = DbPaged.query_user_page(QueryUser { email: .None, name: .None, order_by: "id" }, PageParams { limit: 2, offset: 0, cursor: .None, sort_key: "id", max_limit: 100, filter: "" })?
-        assert page.items.is_empty()
-        assert page.next_cursor.is_none()
-        assert !page.has_more
-    }
-}
-
-test "conformance page walks agree on memory and sqlite for out-of-order inserts" {
-    provide { Db.Memory } {
-        let _ = Db.insert_user(NewUser { email: "z@example.com", name: .Some("Zoe") })?
-        let _ = Db.insert_user(NewUser { email: "a@example.com", name: .Some("Amy") })?
-        let _ = Db.insert_user(NewUser { email: "m@example.com", name: .Some("Max") })?
-        let _ = Db.insert_user(NewUser { email: "b@example.com", name: .Some("Ben") })?
-        let first: Page<User> = DbPaged.query_user_page(QueryUser { email: .None, name: .None, order_by: "id" }, PageParams { limit: 2, offset: 0, cursor: .None, sort_key: "name", max_limit: 100, filter: "" })?
-        assert first.items.len() == 2
-        assert first.items[0].name == .Some("Amy")
-        assert first.items[1].name == .Some("Ben")
-        assert first.has_more
-        let cursor1: str = first.next_cursor ?? ""
-        let second: Page<User> = DbPaged.query_user_page(QueryUser { email: .None, name: .None, order_by: "id" }, PageParams { limit: 2, offset: 0, cursor: .Some(cursor1), sort_key: "name", max_limit: 100, filter: "" })?
-        assert second.items.len() == 2
-        assert second.items[0].name == .Some("Max")
-        assert second.items[1].name == .Some("Zoe")
-        assert !second.has_more
-        assert second.next_cursor.is_none()
-    }
-    provide { std.sys.Clock.Fixed, std.sys.SystemFs, Db.Sqlite(DbConfig {}) } {
-        let _ = Db.insert_user(NewUser { email: "z@example.com", name: .Some("Zoe") })?
-        let _ = Db.insert_user(NewUser { email: "a@example.com", name: .Some("Amy") })?
-        let _ = Db.insert_user(NewUser { email: "m@example.com", name: .Some("Max") })?
-        let _ = Db.insert_user(NewUser { email: "b@example.com", name: .Some("Ben") })?
-        let first: Page<User> = DbPaged.query_user_page(QueryUser { email: .None, name: .None, order_by: "id" }, PageParams { limit: 2, offset: 0, cursor: .None, sort_key: "name", max_limit: 100, filter: "" })?
-        assert first.items.len() == 2
-        assert first.items[0].name == .Some("Amy")
-        assert first.items[1].name == .Some("Ben")
-        assert first.has_more
-        let cursor1: str = first.next_cursor ?? ""
-        let second: Page<User> = DbPaged.query_user_page(QueryUser { email: .None, name: .None, order_by: "id" }, PageParams { limit: 2, offset: 0, cursor: .Some(cursor1), sort_key: "name", max_limit: 100, filter: "" })?
-        assert second.items.len() == 2
-        assert second.items[0].name == .Some("Max")
-        assert second.items[1].name == .Some("Zoe")
-        assert !second.has_more
-        assert second.next_cursor.is_none()
-    }
-}
-
-test "conformance sqlite transaction rollback discards outbox records" {
-    provide { std.sys.Clock.Fixed, std.sys.SystemFs, Db.Sqlite(DbConfig {}) } {
-        DbBridge.begin_transaction()?
-        let user = Db.insert_user(NewUser { email: "ada@example.com", name: .Some("Ada") })?
-        DbBridge.enqueue_outbox(OutboxRecord { id: 0, dedupe_key: "welcome-${user.id}", payload: "welcome", state: .Pending })?
-        assert Db.user_count()? == 1
-        assert DbBridge.pending_outbox().len() == 1
-        DbBridge.rollback_transaction()?
-        assert Db.user_count()? == 0
-        assert DbBridge.pending_outbox().is_empty()
-        assert DbBridge.delivered_outbox().is_empty()
-        DbBridge.begin_transaction()?
-        Db.insert_user(NewUser { email: "ada@example.com", name: .Some("Ada") })?
-        DbBridge.enqueue_outbox(OutboxRecord { id: 0, dedupe_key: "welcome-1", payload: "welcome", state: .Pending })?
-        let delivered = DbBridge.commit_transaction()?
-        assert delivered.len() == 1
-        assert Db.user_count()? == 1
-    }
-}
-
-test "conformance sqlite MemoryWith applies generated migrations in order" {
-    let memory: SqliteMemory = sqlite_memory_with_migrations([
-        SqliteMigration { version: 1, name: "create_users", up: "CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT NOT NULL, name TEXT);\n" },
-        SqliteMigration { version: 2, name: "create_posts", up: "CREATE TABLE posts (id INTEGER PRIMARY KEY, title TEXT NOT NULL);\n" },
-    ])
-    assert memory.tables == ["users", "posts"]
-    assert memory.applied == [1, 2]
-    assert sqlite_table_from_up("DROP TABLE users;") == .None
-    assert sqlite_table_from_up("CREATE TABLE users (id INTEGER PRIMARY KEY);") == .Some("users")
-    let empty: SqliteMemory = sqlite_memory_with_migrations([])
-    assert empty.tables.is_empty()
-    assert empty.applied.is_empty()
-}
-
-test "conformance all backends numeric id page duplicate and missing agree" {
-    provide { Db.Memory } {
-        for i in 1..=20 {
-            let email: str = "user-"
-            std.text.push_u64(mut email, i)
-            email.push("@example.com")
-            Db.insert_user(NewUser { email: email.clone(), name: .Some("User") })?
-        }
-        let page: Page<User> = DbPaged.query_user_page(QueryUser { email: .None, name: .None, order_by: "id" }, PageParams { limit: 20, offset: 0, cursor: .None, sort_key: "id", max_limit: 100, filter: "" })?
-        assert page.items.len() == 20
-        assert page.items[1].id == 2
-        assert page.items[9].id == 10
-        assert page.items[19].id == 20
-        for i in 0..page.items.len() {
-            assert page.items[i].id == i + 1
-        }
-        assert !page.has_more
-        assert page.next_cursor.is_none()
-        assert conformance_duplicate_code("user-1@example.com") == "kardio::db::unique_violation"
-        assert Db.user_count()? == 20
-        assert conformance_missing_get_kind(99) == "not_found"
-        assert conformance_missing_update_kind(99) == "not_found"
-        assert conformance_missing_delete_kind(99) == "not_found"
-        Db.delete_user(1)?
-        assert Db.user_count()? == 19
-        assert conformance_missing_get_kind(1) == "not_found"
-    }
-    provide { std.sys.Clock.Fixed, std.sys.SystemFs, Db.Sqlite(DbConfig {}) } {
-        for i in 1..=20 {
-            let email: str = "user-"
-            std.text.push_u64(mut email, i)
-            email.push("@example.com")
-            Db.insert_user(NewUser { email: email.clone(), name: .Some("User") })?
-        }
-        let page: Page<User> = DbPaged.query_user_page(QueryUser { email: .None, name: .None, order_by: "id" }, PageParams { limit: 20, offset: 0, cursor: .None, sort_key: "id", max_limit: 100, filter: "" })?
-        assert page.items.len() == 20
-        assert page.items[1].id == 2
-        assert page.items[9].id == 10
-        assert page.items[19].id == 20
-        for i in 0..page.items.len() {
-            assert page.items[i].id == i + 1
-        }
-        assert !page.has_more
-        assert page.next_cursor.is_none()
-        assert conformance_duplicate_code("user-1@example.com") == "kardio::db::unique_violation"
-        assert Db.user_count()? == 20
-        assert conformance_missing_get_kind(99) == "not_found"
-        assert conformance_missing_update_kind(99) == "not_found"
-        assert conformance_missing_delete_kind(99) == "not_found"
-        Db.delete_user(1)?
-        assert Db.user_count()? == 19
-        assert conformance_missing_get_kind(1) == "not_found"
-    }
-    provide { std.sys.Host, Db.Postgres(DbConfig {}) } {
-        for i in 1..=20 {
-            let email: str = "user-"
-            std.text.push_u64(mut email, i)
-            email.push("@example.com")
-            Db.insert_user(NewUser { email: email.clone(), name: .Some("User") })?
-        }
-        let page: Page<User> = DbPaged.query_user_page(QueryUser { email: .None, name: .None, order_by: "id" }, PageParams { limit: 20, offset: 0, cursor: .None, sort_key: "id", max_limit: 100, filter: "" })?
-        assert page.items.len() == 20
-        assert page.items[1].id == 2
-        assert page.items[9].id == 10
-        assert page.items[19].id == 20
-        for i in 0..page.items.len() {
-            assert page.items[i].id == i + 1
-        }
-        assert !page.has_more
-        assert page.next_cursor.is_none()
-        assert conformance_duplicate_code("user-1@example.com") == "kardio::db::unique_violation"
-        assert Db.user_count()? == 20
-        assert conformance_missing_get_kind(99) == "not_found"
-        assert conformance_missing_update_kind(99) == "not_found"
-        assert conformance_missing_delete_kind(99) == "not_found"
-        Db.delete_user(1)?
-        assert Db.user_count()? == 19
-        assert conformance_missing_get_kind(1) == "not_found"
-    }
-    provide { std.sys.Host } {
-        let t: std.r#test.TempDir = std.r#test.TempDir.with_prefix("kardio-conformance-file")?
-        defer std.r#test.TempDir.close_quiet(move t)
-        let db_path: str = std.r#test.TempDir.join(t, "conformance.db")?
-        provide { std.sys.Clock.Fixed, std.sys.SystemFs, Db.Sqlite(DbConfig { path: .Some(db_path.clone()) }) } {
-            for i in 1..=20 {
-                let email: str = "user-"
-                std.text.push_u64(mut email, i)
-                email.push("@example.com")
-                Db.insert_user(NewUser { email: email.clone(), name: .Some("User") })?
-            }
-            let page: Page<User> = DbPaged.query_user_page(QueryUser { email: .None, name: .None, order_by: "id" }, PageParams { limit: 20, offset: 0, cursor: .None, sort_key: "id", max_limit: 100, filter: "" })?
-            assert page.items.len() == 20
-            assert page.items[1].id == 2
-            assert page.items[9].id == 10
-            assert page.items[19].id == 20
-            for i in 0..page.items.len() {
-                assert page.items[i].id == i + 1
-            }
-            assert !page.has_more
-            assert page.next_cursor.is_none()
-            assert conformance_duplicate_code("user-1@example.com") == "kardio::db::unique_violation"
-            assert Db.user_count()? == 20
-            assert conformance_missing_get_kind(99) == "not_found"
-            assert conformance_missing_update_kind(99) == "not_found"
-            assert conformance_missing_delete_kind(99) == "not_found"
-            Db.delete_user(1)?
-            assert Db.user_count()? == 19
-            assert conformance_missing_get_kind(1) == "not_found"
-        }
-        assert std.sys.Fs.exists(db_path)?
-    }
-}
-
-test "conformance lock_update after failed validation succeeds on sqlite and postgres bridge" {
-    provide { std.sys.Clock.Fixed, std.sys.SystemFs, Db.Sqlite(DbConfig {}) } {
-        let user = Db.insert_user(NewUser { email: "ada@example.com", name: .Some("Ada") })?
-        let bad = try {
-            DbBridge.lock_update_user(user.id, conformance_invalid_user)?
-            "ok"
-        } catch {
-            ValidationErrors { .. } => "errors",
-            DbError { .. } => "db",
-        }
-        assert bad == "errors"
-        assert Db.get_user(user.id)?.email == "ada@example.com"
-        let updated = DbBridge.lock_update_user(user.id, conformance_rename_user)?
-        assert updated.email == "ada2@example.com"
-        assert Db.get_user(user.id)? == updated
-        let missing = try {
-            DbBridge.lock_update_user(99, conformance_rename_user)?
-            "ok"
-        } catch {
-            DbError { kind } => kind,
-            ValidationErrors { .. } => "errors",
-        }
-        assert missing == "not_found"
-    }
-    provide { std.sys.Host, Db.Postgres(DbConfig {}) } {
-        let user = Db.insert_user(NewUser { email: "ada@example.com", name: .Some("Ada") })?
-        let bad = try {
-            DbBridge.lock_update_user(user.id, conformance_invalid_user)?
-            "ok"
-        } catch {
-            ValidationErrors { .. } => "errors",
-            DbError { .. } => "db",
-        }
-        assert bad == "errors"
-        assert Db.get_user(user.id)?.email == "ada@example.com"
-        let updated = DbBridge.lock_update_user(user.id, conformance_rename_user)?
-        assert updated.email == "ada2@example.com"
-        assert Db.get_user(user.id)? == updated
-        let missing = try {
-            DbBridge.lock_update_user(99, conformance_rename_user)?
-            "ok"
-        } catch {
-            DbError { kind } => kind,
-            ValidationErrors { .. } => "errors",
-        }
-        assert missing == "not_found"
-    }
-}
-
-test "conformance file-backed sqlite via parsed [db] config with live rollback and outbox dedupe" {
-    provide { std.sys.Host } {
-        let t: std.r#test.TempDir = std.r#test.TempDir.with_prefix("kardio-conformance-parsed")?
-        defer std.r#test.TempDir.close_quiet(move t)
-        let db_path: str = std.r#test.TempDir.join(t, "parsed.db")?
-        // CR-05 reachability: the file-backed lane is selected from
-        // a [db] text through parse_db_config_text, not a hand-built
-        // DbConfig literal.
-        let cfg_text: str = "[db]\ndriver = \"sqlite\"\npath = \"${db_path}\"\n"
-        let parsed: DbConfig = parse_db_config_text(cfg_text)?
-        assert parsed.path == .Some(db_path.clone())
-        assert parsed.url.is_none()
-        assert select_db_layer(parsed) == .Sqlite
-        provide { std.sys.Clock.Fixed, std.sys.SystemFs, Db.Sqlite(parsed) } {
-            for i in 1..=20 {
-                let email: str = "user-"
-                std.text.push_u64(mut email, i)
-                email.push("@example.com")
-                Db.insert_user(NewUser { email: email.clone(), name: .Some("User") })?
-            }
-            let page: Page<User> = DbPaged.query_user_page(QueryUser { email: .None, name: .None, order_by: "id" }, PageParams { limit: 20, offset: 0, cursor: .None, sort_key: "id", max_limit: 100, filter: "" })?
-            assert page.items.len() == 20
-            assert page.items[1].id == 2
-            assert page.items[9].id == 10
-            assert page.items[19].id == 20
-            for i in 0..page.items.len() {
-                assert page.items[i].id == i + 1
-            }
-            assert conformance_duplicate_code("user-1@example.com") == "kardio::db::unique_violation"
-            assert Db.user_count()? == 20
-            assert conformance_missing_get_kind(99) == "not_found"
-            assert conformance_missing_update_kind(99) == "not_found"
-            assert conformance_missing_delete_kind(99) == "not_found"
-            Db.delete_user(1)?
-            assert Db.user_count()? == 19
-            // Live-transaction rollback on the file-backed lane:
-            // insert inside a transaction, rollback, row is gone.
-            DbBridge.begin_transaction()?
-            let rolled: User = Db.insert_user(NewUser { email: "rolled@example.com", name: .Some("Rolled") })?
-            assert Db.get_user(rolled.id)? == rolled
-            assert Db.user_count()? == 20
-            DbBridge.rollback_transaction()?
-            let missing: Result<User, DbError> = try Db.get_user(rolled.id)
-            assert missing.is_err()
-            assert Db.user_count()? == 19
-            // Outbox dedupe on the file-backed lane.
-            DbBridge.begin_transaction()?
-            DbBridge.enqueue_outbox(OutboxRecord { id: 0, dedupe_key: "welcome-1", payload: "welcome", state: .Pending })?
-            DbBridge.enqueue_outbox(OutboxRecord { id: 0, dedupe_key: "welcome-1", payload: "welcome again", state: .Pending })?
-            let delivered = DbBridge.commit_transaction()?
-            assert delivered.len() == 1
-            assert DbBridge.delivered_outbox().len() == 1
-            DbBridge.enqueue_outbox(OutboxRecord { id: 0, dedupe_key: "welcome-1", payload: "welcome third", state: .Pending })?
-            assert DbBridge.delivered_outbox().len() == 1
-            DbBridge.enqueue_outbox(OutboxRecord { id: 0, dedupe_key: "other-1", payload: "other", state: .Pending })?
-            assert DbBridge.delivered_outbox().len() == 2
-        }
-        assert std.sys.Fs.exists(db_path)?
-    }
-}
-
-test "conformance outbox dedupe after delivery on sqlite and postgres bridge" {
-    provide { std.sys.Clock.Fixed, std.sys.SystemFs, Db.Sqlite(DbConfig {}) } {
-        DbBridge.begin_transaction()?
-        DbBridge.enqueue_outbox(OutboxRecord { id: 0, dedupe_key: "welcome-1", payload: "welcome", state: .Pending })?
-        DbBridge.enqueue_outbox(OutboxRecord { id: 0, dedupe_key: "welcome-1", payload: "welcome again", state: .Pending })?
-        let delivered = DbBridge.commit_transaction()?
-        assert delivered.len() == 1
-        assert DbBridge.delivered_outbox().len() == 1
-        assert DbBridge.pending_outbox().is_empty()
-        DbBridge.enqueue_outbox(OutboxRecord { id: 0, dedupe_key: "welcome-1", payload: "welcome third", state: .Pending })?
-        assert DbBridge.delivered_outbox().len() == 1
-        DbBridge.enqueue_outbox(OutboxRecord { id: 0, dedupe_key: "other-1", payload: "other", state: .Pending })?
-        assert DbBridge.delivered_outbox().len() == 2
-    }
-    provide { std.sys.Host, Db.Postgres(DbConfig {}) } {
-        DbBridge.begin_transaction()?
-        DbBridge.enqueue_outbox(OutboxRecord { id: 0, dedupe_key: "welcome-1", payload: "welcome", state: .Pending })?
-        DbBridge.enqueue_outbox(OutboxRecord { id: 0, dedupe_key: "welcome-1", payload: "welcome again", state: .Pending })?
-        let delivered = DbBridge.commit_transaction()?
-        assert delivered.len() == 1
-        assert DbBridge.delivered_outbox().len() == 1
-        assert DbBridge.pending_outbox().is_empty()
-        DbBridge.enqueue_outbox(OutboxRecord { id: 0, dedupe_key: "welcome-1", payload: "welcome third", state: .Pending })?
-        assert DbBridge.delivered_outbox().len() == 1
-        DbBridge.enqueue_outbox(OutboxRecord { id: 0, dedupe_key: "other-1", payload: "other", state: .Pending })?
-        assert DbBridge.delivered_outbox().len() == 2
     }
 }

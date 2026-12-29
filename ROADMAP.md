@@ -34,7 +34,7 @@ code as possible. See [Principles](README.md#principles).
 - [x] `kardio.Http` service and `kardio.Http.Memory` test adapter over `pkg/http`.
 - [x] Compiled route tree from `app/routes.blood`; zero-copy `view` request slices.
 - [x] A handler signature written once (`DX-01`): `get "/users/:id" => get_user`, `post "/users" => create_user`, `channel "/rooms/:room_id" => room`, `stream "/orders/:id/events" => order_events`; `app/routes.blood` names only method/kind, path and handler; legacy `@kardio.<verb>`/`@kardio.channel`/`@kardio.stream` declarations error with a verified patch.
-- [x] Blood 0.0.25 before Phase 3 (`TOOL-01`).
+- [x] Blood 0.0.25 before Phase 3 (`TOOL-01`), 0.0.26 after it.
 - [x] Middleware groups (`app/middleware/`, declaration order), `kardio.Json<T>` / `kardio.Created<T>` wrappers, SSE/WebSocket route kinds (`app/channels/`), `kardio.Startup`/`app/startup.blood`, generated runtime under `app/generated/`.
 - [x] Phase 2 config keys: `[app] base_url`, `[server] runtime = "generated" | "custom"`, `allowed_hosts`/`allowed_origins`/`trusted_proxy_cidrs`, `[server.limits]` safe defaults, `[security] crypto = "live"` and `secret_refs` (`env:VAR`/`file:/path`; prod `KARDIO_SECRET_KEY`), `[channels] mode = "basic" | "realtime"` with production `channels.adapter = "postgres"`, `[admin]`, `[capabilities]`, `[profiles.<profile>]` overrides.
 - [x] Sessions/flash/CSRF, HTTP hardening limits, security headers/CSP/CORS/trusted proxy/Host/Origin, deterministic `fails` → HTTP/problem+json, scope-aware `kardio check` (warnings exit 0; `--deploy` fails closed on insecure prod defaults).
@@ -60,14 +60,17 @@ Phase 2 is implemented and accepted on Blood 0.0.25: repo, verify fixture and ge
 
 ## Phase 3 — Models, migrations, database, transactions
 
-> **Done — verification `verified`, 9/9 success criteria verified** (`.planning/phases/03-models-migrations-and-database/03-VERIFICATION.md`, re-verified in plan 03-22 against gap plans 03-16..03-21 with live evidence; the earlier 03-15 9/9 claim was withdrawn as bridge-only). Generated `Db.*` operations delegate to `kardio.Db`/`DbModel`/`DbPaged`, `kardio db` is dispatched in the built binary through the live `sql.migrate` lane, and the SQLite/PostgreSQL layers use `sql`/`bsqlite`/`pg` (live lanes when a path/URL is configured, deterministic bridge otherwise). Deferrals, recorded not as failures: the typed `Page` view component (Phase 5) and full admin panel rendering (Phase 10, metadata only in Phase 3); seeds are Phase 7. No scope was reduced.
+> Done. A review after the phase found defects in the layers and the generator; they are fixed and tested on
+> memory, SQLite and PostgreSQL. What differs between the databases is in
+> [`docs/IMPLEMENTATION-NOTES.md`](docs/IMPLEMENTATION-NOTES.md).
 
-- [x] `kardio.Table` codegen: SQL mapping, relations/FK/indexes/enums/JSON/composite keys, typed ops.
-- [x] Multi-error validation + DB constraint mapping; migration checksums/`db validate|diff|squash`. (Typed migration DSL deferred; generated SQL + checksums per D-10.)
-- [x] `kardio.Db.transaction` in both styles, enqueue-after-commit/outbox, `Page<T>`/`PageParams` pagination. (Typed view component deferred to Phase 5.)
-- [x] One call that locks a row, applies a function and saves it. (Two-connection PostgreSQL lock proven live; `lock_update` unlocks on all paths.)
-- [x] `kardio db migrate|rollback|status`; SQLite/PostgreSQL layers; `Db.Memory` parity; schema drift. (Seeds deferred to Phase 7.)
-- [x] Safe default timeouts for queries, locks and transactions. (Verified: SC9; `busy_timeout_ms` is also rejected in prod.)
+- [x] Models: columns, indexes, foreign keys, enums, JSON, lists and composite keys; typed insert, get, update, delete and query.
+- [x] All errors of an input at once; a unique value that is taken names its field.
+- [x] `kardio.Db.transaction`, an outbox table written with the data, `Page<T>` with signed cursors.
+- [x] One call that locks a row, applies a function and saves it.
+- [x] `kardio db migrate|rollback|status|validate|diff|squash` for SQLite and PostgreSQL; schema drift.
+- [x] Time limits for statements, locks and transactions.
+- [ ] Later: relations in queries (Phase 4), the page component (Phase 5), the outbox worker and seeds (Phase 7).
 
 ## Phase 3.1 — Local development
 

@@ -105,7 +105,6 @@ secret_refs = [] # entries are "env:VAR" or "file:/path"; literal secrets are re
 [admin]
 enabled = {{admin}} # fullstack only; auto-discovery from kardio.Table/migrations/schema
 path = "/admin"
-alpine = "csp" # CSP-safe @alpinejs/csp build, no unsafe-eval
 audit = true # before/after audit in the same transaction
 
 [capabilities]
@@ -203,7 +202,9 @@ Available now:
 - `kardio gen <action|model|job|channel|resource> <Name> --dry-run --json` — preview codegen.
 - `kardio sync` — refresh the GENERATED blocks of this file.
 - `kardio test [--changed] --json` — run tests (targets forwarded to `blood test`; `--changed` runs only affected tests from the green baseline, plus invariant checks).
-- `kardio db status --json` — migrations and schema drift; `db seed|validate|diff|squash` for seeding/integrity. `gen model`/`resource` also write generated `app/generated/db.blood` typed operations.
+- `kardio db migrate`, `kardio db status --json` — apply migrations; list applied, pending and drift. Also
+  `rollback [--to VERSION]`, `validate`, `diff`, `squash`. `seed` is planned. After you change a model, add the
+  migration that `kardio check` proposes; never edit an applied one.
 
 Planned, not implemented yet. Do not call these:
 
@@ -222,8 +223,8 @@ security headers/Host/Origin/CORS, HTTP limits, `problem+json` and content negot
 SSE and WebSocket channel modules, and upload/static primitives. The generated
 `app/generated/server.blood` entry starts `kardio.Http.run`. Still planned: the Auth, Mail, Storage,
 Cache, RateLimit, full production Hub, jobs and admin batteries mentioned below, plus `kardio dev`,
-`kardio build` and the database commands. `std.crypto` remains unaudited; TLS stays at the proxy,
-and direct-dev TLS WebSockets are unsupported in Blood 0.0.25.
+`kardio build` and `kardio db seed`. `std.crypto` remains unaudited; TLS stays at the proxy,
+and direct-dev TLS WebSockets are unsupported in Blood 0.0.26.
 
 ## Layout
 
@@ -333,8 +334,11 @@ stream "/orders/:id/events" => order_events
 - Mail uses `kardio.Mail` + typed HTML/text views; uploads use `kardio.Storage` with signed URLs,
   MIME/magic/size validation and traversal-safe local storage; cache/limits use `kardio.Cache` and
   `kardio.RateLimit` (`429 + Retry-After`).
-- DB: use `kardio.Db.transaction` and enqueue-after-commit/outbox for atomic side effects; use
-  `Page<T>`/`PageParams` for pagination; no dynamic SQL in handlers.
+- DB: call `app.generated.Db.insert_product(...)` and the other operations of `app/generated/db.blood` with
+  the `needs` that the file shows for them. `kardio.DbError` answers 404, 409,
+  503 or 500 by its kind without a mapping. Use `Page<T>`/`PageParams` for lists; no SQL in handlers.
+- Transaction: `kardio.Db.transaction({ tx => provide { kardio.Db.InTx(tx) } { ... } })?` with
+  `needs { kardio.DbStore }`. Without the inner `provide` the operations run outside of the transaction.
 - Broadcast only through explicit `needs { kardio.Hub }`; no ambient hub/server handles. Realtime
   clients handle reconnect/heartbeat; critical events use outbox/catch-up cursors; respect limits.
 - Fullstack HTML routes return typed `kardio.Html` views from `app/views/` over `pkg/html` (no
@@ -386,35 +390,41 @@ pub const KARDIO_GIT_REV: str = "ff30f4554b631cbbf5ca9bb0738147a4a8b4412e"
 /// the thin generated server entry is `app.generated.main` and the
 /// app depends on the `kardio` package through a pinned `.Git` source
 /// (caps/grants cover the runtime's transitive host access and kardio's
-/// own `diff`/`http` dependencies).
+/// own dependencies). `sql` is there for the values in the generated
+/// `app/generated/db.blood`.
 pub const PKG_BLOOD: str = r##"Package {
     name: "{{app_name}}"
     version: "0.1.0"
     entry: "app.generated.main"
     unloaded: ["app/routes.blood", "app/models", "app/jobs"]
     deps: [
-        Dep { name: "kardio", source: .Git { url: "https://github.com/dzmitrys-dev/kardio.git", rev: "ff30f4554b631cbbf5ca9bb0738147a4a8b4412e" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env, .Stdio, .Tty] }
+        Dep { name: "kardio", source: .Git { url: "https://github.com/dzmitrys-dev/kardio.git", rev: "ff30f4554b631cbbf5ca9bb0738147a4a8b4412e" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env, .Stdio, .Tty] },
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
     ]
     grants: [
         Grant { via: ["kardio", "diff"], allow_ffi: true, allow_callbacks: ["blood_diff_abi_version", "blood_diff_lines", "blood_diff_patch", "blood_diff_unified", "blood_differ_free", "blood_differ_lines", "blood_differ_new", "blood_differ_unified", "blood_edit_find", "blood_edit_replace"] },
         Grant { via: ["kardio", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
         Grant { via: ["kardio", "http", "schedule"], caps: [.Clock] },
         Grant { via: ["kardio", "http", "tls"], caps: [.Fs] },
-        Grant { via: ["kardio", "http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["kardio", "http", "tls.io"], caps: [.Fs, .Net] },
+        Grant { via: ["kardio", "bsqlite"], caps: [.Clock, .Fs, .Stdio] },
+        Grant { via: ["kardio", "sql.sqlite"], caps: [.Clock, .Fs, .Stdio] },
+        Grant { via: ["kardio", "sql.pg"], caps: [.Clock, .Fs, .Net, .Random] },
+        Grant { via: ["kardio", "pg"], caps: [.Clock, .Fs, .Net, .Random] }
     ]
 }
 "##
 
 /// Generated `package.lock` matching `PKG_BLOOD`'s pinned Kardio `Git` source
-/// and the Blood 0.0.25 package deps.
+/// and the Blood 0.0.26 package deps.
 pub const PKG_LOCK: str = r##"Lock {
   deps: [
     LockedDep {
       name: "diff"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.25"
-      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
+      ref: "refs/tags/v0.0.26"
+      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
       hash: "blake3:78f42f11e17cc5a738bf775d8b764e3f5320401738c934917e6a644f53b5e74d"
       path: "pkg/diff"
       allow_ffi: true
@@ -424,7 +434,7 @@ pub const PKG_LOCK: str = r##"Lock {
       name: "html"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
+      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
       hash: "blake3:e81883eccacc6e33d32738ae484c0ca77c5849687976d7fe8bc678f8ce5fa0f7"
       path: "pkg/html"
     }
@@ -432,8 +442,8 @@ pub const PKG_LOCK: str = r##"Lock {
       name: "http"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.25"
-      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
+      ref: "refs/tags/v0.0.26"
+      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
       hash: "blake3:3b9ff866b1360c009a7e267d965ff1ec76434ab76fa3a07d026cbb3b4ef9ee95"
       path: "pkg/http"
       deps: ["html", "schedule", "tls", "tls.io"]
@@ -452,7 +462,7 @@ pub const PKG_LOCK: str = r##"Lock {
       name: "schedule"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
+      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
       hash: "blake3:71475867d16c16313a0f1c44bb218c9dc122c06cdbe75127ba80346b8b6c7c6b"
       path: "pkg/schedule"
       caps: [.Clock]
@@ -461,7 +471,7 @@ pub const PKG_LOCK: str = r##"Lock {
       name: "tls"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
+      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
       hash: "blake3:d93e44a6d2fa149207fed7d2b40b3f12e86bec681b75b3934ff607aa8d1a4136"
       path: "pkg/tls"
       caps: [.Fs]
@@ -470,7 +480,7 @@ pub const PKG_LOCK: str = r##"Lock {
       name: "tls.io"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
+      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
       hash: "blake3:3fcfe5968dffca7ee721e4322cd84e04cbe50f74a805190272bb7936d453d69c"
       path: "pkg/tls/io"
       deps: ["tls"]
@@ -480,8 +490,8 @@ pub const PKG_LOCK: str = r##"Lock {
       name: "toml"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.25"
-      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
+      ref: "refs/tags/v0.0.26"
+      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
       hash: "blake3:8544f6e7adf1b4ea304352f605ac062907ce7dd3cbe77fc09ad2acaf732c179c"
       path: "pkg/toml"
     }
@@ -565,26 +575,6 @@ pub fn create_user(body: kardio.Json<app.User>) -> kardio.Created<app.User>
         fail kardio.ValidationError { field: "name", code: "kardio::validation::required", message: "required" }
     }
     kardio.Created { value: app.User { id: 1u64, email: body.value.email.clone(), name: body.value.name.clone() } }
-}
-"##
-
-/// Lowered plain-Blood health model (loaded).
-pub const GENERATED_MODELS: str = r##"namespace app
-
-// kardio:generated generated_by=kardio kardio_version=0.1.0 template_version=1
-// Generated by `kardio gen`. Do not edit; re-run `kardio gen` to refresh.
-
-@derive(Show, Eq, std.Json)
-pub struct Health {
-    pub id: u64,
-    pub status: str,
-}
-
-@derive(Show, Eq, std.Json)
-pub struct User {
-    pub id: u64,
-    pub email: str,
-    pub name: str,
 }
 "##
 
@@ -790,10 +780,6 @@ pub const JOBS_PLACEHOLDER: str = r##"namespace app.jobs
 // Job declarations live in this directory; add one with `kardio gen job <Name>`.
 "##
 
-/// Initial health migration.
-pub const MIGRATION_0001_INIT_SQL: str = r##"CREATE TABLE health_reports (id INTEGER PRIMARY KEY, status TEXT NOT NULL);
-"##
-
 /// Deterministic test prelude: in-memory kardio layers and host services so
 /// tests exercise the real `kardio.Http.Memory` pipeline with no Docker,
 /// ports, network or wall clock.
@@ -920,6 +906,11 @@ pub layer Layers: kardio.Startup {
 }
 "##
 
+/// `blood-lint.json` of a new app. `kardio gen` writes every operation of a
+/// model and a test of them, so the lint would name each one that no action
+/// calls yet.
+pub const BLOOD_LINT_JSON: str = "{\n    \"allow\": [\"unwired_export\"]\n}\n"
+
 /// Generated `app/generated/server.blood` template (manifest-tracked, D-31):
 /// thin entry that loads the selected profile/config once, resolves startup
 /// secrets into `Crypto.Live` key material through `src/http/bootstrap.blood`,
@@ -1025,123 +1016,38 @@ priv fn startup_main() -> u8
         std.sys.Stdio.eprintln(warning.code)
     }
     let security_settings: kardio.SecuritySettings = kardio.cli.effective_security_settings(eff)
-    // Select the Db layer from the parsed [db] config (CR-05):
-    // parse_db_config + select_db_layer, unconditionally. A bad
-    // driver/url/path fails here with the typed CliError (exit 2),
-    // never a silent Db.Memory fallback.
-    let db_text_result: (str, bool) = try {
-        (std.sys.Fs.read_text("kardio.toml")?, true)
-    } catch {
-        std.sys.IoError { .. } => ("", false),
-        std.Malformed { .. } => ("", false),
-    }
-    if !db_text_result.1 {
-        std.sys.Stdio.eprintln("kardio::config::invalid")
-        return 2u8
-    }
-    let db_parsed: (kardio.DbConfig, Option<str>) = try {
-        (kardio.cli.parse_db_config(db_text_result.0, eff.profile)?, Option.None)
-    } catch {
-        kardio.cli.CliError { message } => (kardio.DbConfig {}, .Some(message.clone()))
-    }
-    match db_parsed.1 {
-        .Some(msg) => {
-            std.sys.Stdio.eprintln(msg)
+    let db_config: kardio.DbConfig = match kardio.startup_db_config(".", eff.profile, crypto_boot.material) {
+        .Ok(v) => v,
+        .Err(err) => {
+            std.sys.Stdio.eprintln(err.message)
             return 2u8
         },
-        .None => {},
     }
-    let mut_db_config: kardio.DbConfig = db_parsed.0
-    mut_db_config.profile = eff.profile.clone()
-    // Resolve the pagination signing key once at startup from
-    // KARDIO_SECRET_KEY (HKDF-derived; never read in handlers).
-    // Non-test profiles fail closed (exit 2) when the secret is
-    // missing or too short; the test profile keeps the gated
-    // deterministic test key.
-    let signing_key_result: (Option<[u8; 32]>, Option<str>) = try {
-        match std.sys.Env.var("KARDIO_SECRET_KEY") {
-            .Some(secret) => (.Some(kardio.derive_signing_key(secret)?), Option.None),
-            .None => if eff.profile == "test" { (.None, Option.None) } else { (.None, .Some("KARDIO_SECRET_KEY is required for the ${eff.profile} profile")) },
+    // A database that cannot be opened stops the start with exit code 2.
+    let stopped: (u8, str) = provide {
+        kardio.Crypto.Live(crypto_boot.material),
+        kardio.Security.Custom(security_settings),
+        kardio.Telemetry.Pretty,
+        kardio.Health.Custom(kardio.HealthSettings { details_token: health_details_token }),
+        kardio.SessionStore.Memory,
+        kardio.Hub.Memory,
+        kardio.Queue.Inline,
+    } {
+        try {
+            match kardio.select_db_layer(db_config) {
+                .Sqlite => provide { app.Routes, kardio.Db.Sqlite(db_config) } { (kardio.Http.run(configured.settings), "") },
+                .Postgres => provide { app.Routes, kardio.Db.Postgres(db_config) } { (kardio.Http.run(configured.settings), "") },
+                .Memory => provide { app.Routes, kardio.Db.Memory } { (kardio.Http.run(configured.settings), "") },
+            }
+        } catch {
+            kardio.PaginationKeyError { message } => (2u8, message.clone()),
+            kardio.DbError { message, .. } => (2u8, message.clone()),
         }
-    } catch {
-        kardio.PaginationKeyError { message } => (.None, .Some(message.clone())),
     }
-    match signing_key_result.1 {
-        .Some(msg) => {
-            std.sys.Stdio.eprintln(msg)
-            return 2u8
-        },
-        .None => {},
+    if !stopped.1.is_empty() {
+        std.sys.Stdio.eprintln(stopped.1)
     }
-    match signing_key_result.0 {
-        .Some(key) => mut_db_config.signing_key = .Some(key),
-        .None => {},
-    }
-    let db_kind: kardio.DbLayerKind = kardio.select_db_layer(mut_db_config)
-    match db_kind {
-        .Sqlite => {
-            // Db.Sqlite fails { PaginationKeyError } at construction
-            // (03-20 fail-closed signing key); handle it like the
-            // other startup failures above: exit 2, never trap.
-            try {
-                provide {
-                    app.Routes,
-                    kardio.Crypto.Live(crypto_boot.material),
-                    kardio.Security.Custom(security_settings),
-                    kardio.Telemetry.Pretty,
-                    kardio.Health.Custom(kardio.HealthSettings { details_token: health_details_token }),
-                    kardio.SessionStore.Memory,
-                    kardio.Hub.Memory,
-                    kardio.Db.Sqlite(mut_db_config.clone()),
-                    kardio.Queue.Inline,
-                } {
-                    kardio.Http.run(configured.settings)
-                }
-            } catch {
-                kardio.PaginationKeyError { message } => {
-                    std.sys.Stdio.eprintln(message)
-                    return 2u8
-                },
-            }
-        },
-        .Postgres => {
-            try {
-                provide {
-                    app.Routes,
-                    kardio.Crypto.Live(crypto_boot.material),
-                    kardio.Security.Custom(security_settings),
-                    kardio.Telemetry.Pretty,
-                    kardio.Health.Custom(kardio.HealthSettings { details_token: health_details_token }),
-                    kardio.SessionStore.Memory,
-                    kardio.Hub.Memory,
-                    kardio.Db.Postgres(mut_db_config.clone()),
-                    kardio.Queue.Inline,
-                } {
-                    kardio.Http.run(configured.settings)
-                }
-            } catch {
-                kardio.PaginationKeyError { message } => {
-                    std.sys.Stdio.eprintln(message)
-                    return 2u8
-                },
-            }
-        },
-        .Memory => {
-            provide {
-                app.Routes,
-                kardio.Crypto.Live(crypto_boot.material),
-                kardio.Security.Custom(security_settings),
-                kardio.Telemetry.Pretty,
-                kardio.Health.Custom(kardio.HealthSettings { details_token: health_details_token }),
-                kardio.SessionStore.Memory,
-                kardio.Hub.Memory,
-                kardio.Db.Memory,
-                kardio.Queue.Inline,
-            } {
-                kardio.Http.run(configured.settings)
-            }
-        },
-    }
+    stopped.0
 }
 
 /// Generated server entrypoint (`package.blood` entry in generated mode).

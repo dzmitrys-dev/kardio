@@ -1,0 +1,214 @@
+namespace kardio
+
+// The typed `Db` operations, written once over `DbStore`.
+
+priv const USERS: str = "users"
+
+priv fn user_columns() -> Vec<str> {
+    ["email", "name"]
+}
+
+priv fn user_values(body: NewUser) -> Vec<sql.Val> {
+    [sql.text(body.email), match body.name { .Some(n) => sql.text(n), .None => sql.null() }]
+}
+
+priv fn user_from_values(id: u64, values: [sql.Val]) -> User fails { DbError } {
+    if values.len() != 2u64 { fail decode_error(USERS) }
+    let email: str = match values[0] { .Text(s) => s.clone(), _ => fail decode_error(USERS) }
+    let name: Option<str> = match values[1] { .Text(s) => .Some(s.clone()), .Null => .None, _ => fail decode_error(USERS) }
+    User { id, email: Email(email), name }
+}
+
+priv fn decode_error(table: str) -> DbError {
+    DbError { message: "a $table row has an unexpected column type", kind: "decode_error" }
+}
+
+priv fn not_found_error(what: str) -> DbError {
+    DbError { message: "$what not found", kind: "not_found" }
+}
+
+priv fn unexpected_output() -> DbError {
+    DbError { message: "the store returned the wrong kind of result", kind: "internal" }
+}
+
+/// Primary key of a table with a database-assigned `id`.
+priv fn id_key(id: u64) -> Vec<(str, sql.Val)> {
+    [("id", sql.int(id.to_i64()))]
+}
+
+priv fn key_pairs(key_columns: Vec<str>, key_values: Vec<sql.Val>) -> Vec<(str, sql.Val)> fails { DbError } {
+    if key_columns.is_empty() || key_columns.len() != key_values.len() {
+        fail DbError { message: "every primary key column needs one value", kind: "usage" }
+    }
+    let out: Vec<(str, sql.Val)> = []
+    for i in 0..key_columns.len() {
+        out.push((key_columns[i].clone(), key_values[i].clone()))
+    }
+    out
+}
+
+/// Turn a unique violation into the `ValidationErrors` shape that
+/// refinement failures use; pass every other error on. `field` is the
+/// unique column, or `base` when the operation does not know which of
+/// several unique rules failed.
+priv fn write_result(move result: Result<StoreOut, DbError>, field: str) -> StoreOut fails { ValidationErrors, DbError } {
+    match move result {
+        .Ok(out) => out,
+        .Err(err) => {
+            if err.kind == "unique_violation" {
+                fail ValidationErrors { errors: [ValidationError { field: field.clone(), code: "kardio::db::unique_violation", message: "must be unique" }] }
+            }
+            fail err
+        },
+    }
+}
+
+priv fn check_values(table: str, columns: Vec<str>, values: Vec<sql.Val>) -> () fails { DbError } {
+    if columns.is_empty() || columns.len() != values.len() {
+        fail DbError { message: "$table: every column needs one value", kind: "usage" }
+    }
+}
+
+priv fn user_insert(body: NewUser) -> User needs { DbStore } fails { ValidationErrors, DbError } {
+    validate_new_user(body)?
+    let values: Vec<sql.Val> = user_values(body)
+    let out: Result<StoreOut, DbError> = try DbStore.run(.None, .Insert { table: USERS, columns: user_columns(), key_columns: [], values: values.clone(), unique: ["email"], skip_existing: false })
+    match write_result(move out, "email")? {
+        .Inserted { id, .. } => user_from_values(id, values)?,
+        _ => fail unexpected_output(),
+    }
+}
+
+priv fn user_get(id: u64) -> User needs { DbStore } fails { DbError } {
+    match DbStore.run(.None, .Get { table: USERS, columns: user_columns(), key: id_key(id), lock: false })? {
+        .Row { values } => match values {
+            .Some(found) => user_from_values(id, found)?,
+            .None => fail not_found_error("user $id"),
+        },
+        _ => fail unexpected_output(),
+    }
+}
+
+priv fn user_update(id: u64, body: NewUser) -> User needs { DbStore } fails { ValidationErrors, DbError } {
+    validate_new_user(body)?
+    let values: Vec<sql.Val> = user_values(body)
+    let out: Result<StoreOut, DbError> = try DbStore.run(.None, .Update { table: USERS, columns: user_columns(), values: values.clone(), key: id_key(id), unique: ["email"] })
+    match write_result(move out, "email")? {
+        .Changed { rows } => if rows == 0u64 { fail not_found_error("user $id") } else { user_from_values(id, values)? },
+        _ => fail unexpected_output(),
+    }
+}
+
+priv fn user_delete(id: u64) -> () needs { DbStore } fails { DbError } {
+    match DbStore.run(.None, .Delete { table: USERS, columns: user_columns(), key: id_key(id) })? {
+        .Changed { rows } => if rows == 0u64 { fail not_found_error("user $id") },
+        _ => fail unexpected_output(),
+    }
+}
+
+priv fn user_filter(q: QueryUser) -> Vec<(str, sql.Val)> {
+    let filter: Vec<(str, sql.Val)> = []
+    match q.email { .Some(v) => filter.push(("email", sql.text(v))), .None => {} }
+    match q.name { .Some(v) => filter.push(("name", sql.text(v))), .None => {} }
+    filter
+}
+
+priv fn user_query(q: QueryUser) -> Vec<User> needs { DbStore } fails { DbError } {
+    let order: Vec<str> = if q.order_by == "name" || q.order_by == "email" { [q.order_by.clone(), "id"] } else { ["id"] }
+    match DbStore.run(.None, .Select { table: USERS, columns: user_columns(), key_columns: [], filter: user_filter(q), window: RowWindow { order } })? {
+        .Rows { rows } => {
+            let out: Vec<User> = []
+            for row in rows { out.push(user_from_values(row.id, row.values)?) }
+            out
+        },
+        _ => fail unexpected_output(),
+    }
+}
+
+priv fn user_count() -> u64 needs { DbStore } fails { DbError } {
+    match DbStore.run(.None, .Count { table: USERS })? {
+        .Count { rows } => rows,
+        _ => fail unexpected_output(),
+    }
+}
+
+priv fn user_page(q: QueryUser, params: PageParams) -> Page<User> needs { DbStore } fails { ValidationErrors, DbError } {
+    let page: Page<ModelRow> = model_page(USERS, user_columns(), [], user_filter(q), params)?
+    let items: Vec<User> = []
+    for row in page.items { items.push(user_from_values(row.id, row.values)?) }
+    Page { items, next_cursor: page.next_cursor.clone(), has_more: page.has_more, limit: page.limit, effective_limit: page.effective_limit }
+}
+
+priv fn model_insert(table: str, columns: Vec<str>, values: Vec<sql.Val>) -> u64 needs { DbStore } fails { ValidationErrors, DbError } {
+    check_values(table, columns, values)?
+    let out: Result<StoreOut, DbError> = try DbStore.run(.None, .Insert { table: table.clone(), columns: columns.clone(), key_columns: [], values: values.clone(), unique: [], skip_existing: false })
+    match write_result(move out, "base")? {
+        .Inserted { id, .. } => id,
+        _ => fail unexpected_output(),
+    }
+}
+
+priv fn model_insert_keyed(table: str, columns: Vec<str>, key_columns: Vec<str>, values: Vec<sql.Val>) -> () needs { DbStore } fails { ValidationErrors, DbError } {
+    check_values(table, columns, values)?
+    if key_columns.is_empty() { fail DbError { message: "$table: a keyed table needs key columns", kind: "usage" } }
+    let out: Result<StoreOut, DbError> = try DbStore.run(.None, .Insert { table: table.clone(), columns: columns.clone(), key_columns: key_columns.clone(), values: values.clone(), unique: [], skip_existing: false })
+    match write_result(move out, key_columns[0])? {
+        .Inserted { .. } => (),
+        _ => fail unexpected_output(),
+    }
+}
+
+priv fn model_get(table: str, columns: Vec<str>, key: Vec<(str, sql.Val)>) -> Vec<sql.Val> needs { DbStore } fails { DbError } {
+    match DbStore.run(.None, .Get { table: table.clone(), columns: columns.clone(), key: key.clone(), lock: false })? {
+        .Row { values } => match values {
+            .Some(found) => found,
+            .None => fail not_found_error("$table row"),
+        },
+        _ => fail unexpected_output(),
+    }
+}
+
+priv fn model_update(table: str, columns: Vec<str>, key: Vec<(str, sql.Val)>, values: Vec<sql.Val>) -> () needs { DbStore } fails { ValidationErrors, DbError } {
+    check_values(table, columns, values)?
+    let out: Result<StoreOut, DbError> = try DbStore.run(.None, .Update { table: table.clone(), columns: columns.clone(), values: values.clone(), key: key.clone(), unique: [] })
+    match write_result(move out, "base")? {
+        .Changed { rows } => if rows == 0u64 { fail not_found_error("$table row") },
+        _ => fail unexpected_output(),
+    }
+}
+
+priv fn model_delete(table: str, columns: Vec<str>, key: Vec<(str, sql.Val)>) -> () needs { DbStore } fails { DbError } {
+    match DbStore.run(.None, .Delete { table: table.clone(), columns: columns.clone(), key: key.clone() })? {
+        .Changed { rows } => if rows == 0u64 { fail not_found_error("$table row") },
+        _ => fail unexpected_output(),
+    }
+}
+
+/// One page of rows. The store reads `limit + 1` rows from the cursor
+/// position, so a page costs the same at any size of the table.
+priv fn model_page(table: str, columns: Vec<str>, key_columns: Vec<str>, filter: Vec<(str, sql.Val)>, params: PageParams) -> Page<ModelRow> needs { DbStore } fails { ValidationErrors, DbError } {
+    let signing_key: [u8; 32] = DbStore.signing_key()
+    let window: RowWindow = page_window(signing_key, columns, key_columns, params)?
+    let order: Vec<str> = window.order.clone()
+    match DbStore.run(.None, .Select { table: table.clone(), columns: columns.clone(), key_columns: key_columns.clone(), filter: filter.clone(), window })? {
+        .Rows { rows } => page_from_rows(signing_key, rows, columns, order, params),
+        _ => fail unexpected_output(),
+    }
+}
+
+/// Load the user row, lock it, apply `update`, validate and save, all
+/// in one transaction. Another `lock_update_user` for the same row
+/// waits until this one ends.
+pub fn Db.lock_update_user(id: u64, update: (User) -> NewUser) -> User needs { DbStore } fails { ValidationErrors, DbError } {
+    Db.transaction({ tx =>
+        let current: User = match DbStore.run(.Some(tx), .Get { table: USERS, columns: user_columns(), key: id_key(id), lock: true })? {
+            .Row { values } => match values {
+                .Some(found) => user_from_values(id, found)?,
+                .None => fail not_found_error("user $id"),
+            },
+            _ => fail unexpected_output(),
+        }
+        let body: NewUser = update(current)
+        provide { DbStore.In(tx) } { user_update(id, body)? }
+    })?
+}

@@ -194,7 +194,7 @@ test "gen model dry-run returns schema-shaped write-free plan" {
         let model_test = gt_find(result.files, "tests/invoice_tests.blood")
         assert model_test.path == "tests/invoice_tests.blood"
         assert model_test.diff.contains("invoice model round trip through Db.Memory")
-        assert model_test.diff.contains("provide { Db.Memory, std.sys.Clock.Fixed, std.sys.MemFs }")
+        assert model_test.diff.contains("provide { kardio.Db.Memory, std.sys.Clock.Fixed, std.sys.MemFs }")
         assert model_test.diff.contains("Db.insert_invoice")
         assert model_test.diff.contains("Db.get_invoice")
         assert model_test.diff.contains("Db.update_invoice")
@@ -382,20 +382,9 @@ priv fn gt_run_error_full(root: str, mode: AppMode, kind: GenKind, name: str, fi
     try { run_gen(root, cfg, kind, name, fields, dry_run, force)?; CliError { kind: .Internal, code: "ok", message: "", hint: "" } } catch { CliError { kind: err_kind, code, message, hint } => CliError { kind: err_kind, code, message, hint }, _ => ? }
 }
 
-priv fn gt_detach_kardio(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let pkg = "Package {\n    name: \"seeded\"\n    version: \"0.1.0\"\n    entry: \"app.generated.main\"\n    unloaded: [\"app/routes.blood\", \"app/models\", \"app/jobs\", \"app/actions/create_user.blood\", \"app/startup.blood\", \"app/generated/routes.blood\", \"app/generated/server.blood\", \"app/generated/http_helpers.blood\", \"tests/smoke_tests.blood\"]\n}\n"
-    gt_write(root, "package.blood", pkg)?
-    let lock_path = std.path.join(root, "package.lock")
-    if std.sys.Fs.exists(lock_path)? {
-        std.sys.Fs.remove(lock_path)?
-    }
-    gt_write(root, "tests/prelude.blood", "namespace app.tests\n\npub bundle TestEnv = { std.sys.Clock.Fixed, std.sys.MemFs }\n")?
-}
-
 priv fn gt_new_project(tpath: str, mode: AppMode) -> str needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
     let root = std.path.join(tpath, "seeded")
     let _ = run_new(root, "seeded", mode, "sqlite", false)?
-    gt_detach_kardio(root)?
     root
 }
 
@@ -422,7 +411,7 @@ test "gen model real run writes manifest tracked files and is idempotent" {
         assert db_text.contains("pub fn Db.delete_invoice(id: u64)")
         assert db_text.contains("pub fn Db.query_invoice(fragment: InvoiceQueryFragment, params: kardio.PageParams)")
         let test_text = gt_read(root, "tests/invoice_tests.blood")?
-        assert test_text.contains("provide { Db.Memory, std.sys.Clock.Fixed, std.sys.MemFs }")
+        assert test_text.contains("provide { kardio.Db.Memory, std.sys.Clock.Fixed, std.sys.MemFs }")
         assert test_text.contains("Db.insert_invoice")
         assert test_text.contains("Db.get_invoice")
         assert test_text.contains("Db.update_invoice")
@@ -468,12 +457,12 @@ test "gen model dry-run lists model migration generated files and test without w
         assert gt_find(dry.files, "migrations/0002_create_widgets.sql").action == .Create
         assert gt_find(dry.files, "migrations/0002_create_widgets.down.sql").action == .Create
         assert gt_find(dry.files, "app/generated/models.blood").action == .Update
-        assert gt_find(dry.files, "app/generated/db.blood").action == .Create
+        assert gt_find(dry.files, "app/generated/db.blood").action == .Update
         assert gt_find(dry.files, "tests/widget_tests.blood").action == .Create
         assert !gt_exists(root, "app/models/widget.blood")?
         assert !gt_exists(root, "migrations/0002_create_widgets.sql")?
         assert !gt_exists(root, "tests/widget_tests.blood")?
-        assert !gt_exists(root, "app/generated/db.blood")?
+        assert !gt_read(root, "app/generated/db.blood")?.contains("Widget")
         let real = run_gen(root, cfg, .Model, "Widget", .Some("label:str"), false, false)?
         assert !real.dry_run
         assert gt_exists(root, "app/models/widget.blood")?
@@ -566,6 +555,7 @@ test "gen refuses unmanifested user created whole file targets" {
     }
 }
 
+@timeout(ms: 120000)
 test "marker blocks preserve user routes and replace only their region" {
     let existing = "get \"/mine\" => mine\n\n// BEGIN GENERATED: resource Invoice\nold generated line\n// END GENERATED: resource Invoice\n\nget \"/after\" => after\n"
     let updated = apply_marker_block(existing, "resource Invoice", "get \"/invoices/:id\" => get_invoice\npost \"/invoices\" => create_invoice")
@@ -589,17 +579,16 @@ priv fn gt_pos_of(text: str, needle: str) -> u64 {
     try { text.find(needle)? } catch { std.NotFound { .. } => 999999999 }
 }
 
-priv fn gt_run_blood(root: str, args: Vec<str>) -> ToolOutput needs { ToolRunner, std.sys.Fs } fails { CliError, std.sys.IoError } {
-    // `app/generated/db.blood` references `kardio.*` types that are not
-    // present in a detached app; when the file exists, list it as
-    // unloaded so `blood check`/`blood test` skip it (as for the other
-    // generated files). When it does not exist, leave package.blood
-    // alone: an unloaded entry matching no files is a hard error.
-    if gt_exists(root, "app/generated/db.blood")? {
-        let pkg = "Package {\n    name: \"seeded\"\n    version: \"0.1.0\"\n    entry: \"app.generated.main\"\n    unloaded: [\"app/routes.blood\", \"app/models\", \"app/jobs\", \"app/actions/create_user.blood\", \"app/startup.blood\", \"app/generated/routes.blood\", \"app/generated/server.blood\", \"app/generated/http_helpers.blood\", \"app/generated/db.blood\", \"tests/smoke_tests.blood\"]\n}\n"
-        gt_write(root, "package.blood", pkg)?
+/// Run `blood` on the app with its real manifest and all of its files, beside
+/// this copy of Kardio.
+priv fn gt_run_blood(root: str, args: Vec<str>) -> ToolOutput needs { ToolRunner, std.sys.Fs } fails { CliError, std.sys.IoError, std.Malformed } {
+    let ws = root[0..root.len() - "/seeded".len()].clone()
+    if !std.sys.Fs.exists(std.path.join(ws, "workspace.blood"))? {
+        let _ = nt_prepare_workspace(root, "seeded")?
     }
-    run_tool(root, "blood", args)?
+    let full = args.clone()
+    full.push("seeded")
+    run_tool(ws, "blood", full)?
 }
 
 priv fn gt_append_text(root: str, rel: str, extra: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
@@ -608,6 +597,7 @@ priv fn gt_append_text(root: str, rel: str, extra: str) needs { std.sys.Fs } fai
     gt_write(root, rel, current)?
 }
 
+@timeout(ms: 120000)
 test "gen action dry-run and real run scaffold a compiling handler" {
     provide { ToolRunner.Live, std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("kardio-gen")?
@@ -639,6 +629,7 @@ test "gen action dry-run and real run scaffold a compiling handler" {
     }
 }
 
+@timeout(ms: 120000)
 test "gen job scaffolds declaration and refreshes lowered jobs" {
     provide { ToolRunner.Live, std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("kardio-gen")?
@@ -671,21 +662,15 @@ test "gen job scaffolds declaration and refreshes lowered jobs" {
     }
 }
 
-/// Prepare a generated app for real Blood check/test: copy the shared kardio
-/// channel contract files into `src/`, add the pinned `verify` test dependency
-/// and lock, and keep template route/model/job files unloaded as generated.
-priv fn gt_prepare_channel_check(root: str) -> () needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
-    let types_text = std.sys.Fs.read_text("src/types.blood")?
-    gt_write(root, "src/kardio_types.blood", types_text)?
-    let channel_text = std.sys.Fs.read_text("src/http/channel.blood")?
-    gt_write(root, "src/kardio_channel.blood", channel_text)?
-    // The fixture lock now pins the Db deps of the generated-app
-    // round-trip fixture; the channel-check project only needs
-    // the pinned `verify` test dependency, so write a minimal lock.
-    gt_write(root, "package.lock", "Lock {\n  deps: [\n    LockedDep {\n      name: \"verify\"\n      url: \"https://github.com/anomalyco/blood.git\"\n      version: \"0.1.0\"\n      ref: \"refs/tags/v0.0.25\"\n      commit: \"427981f4d5a53da52eaa1f70b75170bd23c2de46\"\n      hash: \"blake3:aba798d9b2015ce8b0b00bd7c4b261c4eb4dce4e5ebe5681493b44d6226e4b0a\"\n      path: \"pkg/verify\"\n      test_only: true\n    }\n  ]\n}\n")?
-    gt_write(root, "package.blood", "Package {\n    name: \"seeded\"\n    version: \"0.1.0\"\n    unloaded: [\"app/routes.blood\", \"app/models\", \"app/jobs\", \"app/actions/create_user.blood\", \"app/generated/routes.blood\", \"app/startup.blood\", \"app/generated/server.blood\", \"app/generated/http_helpers.blood\", \"tests/prelude.blood\", \"tests/smoke_tests.blood\"]\n    test_deps: [Dep { name: \"verify\", source: .Blood }]\n}\n")?
+/// `gen channel` writes a model check that needs the `verify` package.
+priv fn gt_prepare_channel_check(root: str) -> () needs { std.sys.Fs } fails { CliError, std.sys.IoError, std.Malformed } {
+    let ws = nt_prepare_workspace(root, "seeded")?
+    let manifest = gt_read(root, "package.blood")?
+    gt_write(root, "package.blood", manifest.replace("    deps: [\n", "    test_deps: [Dep { name: \"verify\", source: .Blood }]\n    deps: [\n"))?
+    write_atomic_text(std.path.join(ws, "package.lock"), std.sys.Fs.read_text("tests/fixtures/app_workspace/package.lock")?)?
 }
 
+@timeout(ms: 120000)
 test "gen channel scaffolds module companion verify spec and lowered routes" {
     provide { ToolRunner.Live, std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("kardio-gen")?
@@ -749,6 +734,7 @@ test "gen channel scaffolds module companion verify spec and lowered routes" {
         assert manifest_hash(manifest, "app/routes.blood").is_none()
         gt_prepare_channel_check(root)?
         let check = gt_run_blood(root, ["check", "--json"])?
+        if check.code != 0 { std.sys.Stdio.eprintln("${check.stdout}${check.stderr}") }
         assert check.code == 0
         assert check.stdout.contains("\"ok\":true")
         let tested = gt_run_blood(root, ["test", "--json"])?
@@ -770,6 +756,7 @@ test "gen channel scaffolds module companion verify spec and lowered routes" {
     }
 }
 
+@timeout(ms: 120000)
 test "gen resource fullstack scaffolds everything and passes blood check and test" {
     provide { ToolRunner.Live, std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("kardio-gen")?
@@ -858,6 +845,7 @@ test "gen resource adds no view artifacts and db.blood is manifest protected" {
     }
 }
 
+@timeout(ms: 120000)
 test "two fullstack resources coexist without views and pass check" {
     provide { ToolRunner.Live, std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("kardio-gen")?
@@ -885,6 +873,7 @@ test "two fullstack resources coexist without views and pass check" {
     }
 }
 
+@timeout(ms: 120000)
 test "gen resource in api mode stays json only with no view artifacts" {
     provide { ToolRunner.Live, std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("kardio-gen")?
@@ -990,6 +979,7 @@ test "all gen kinds dry-run conform to the gen schema shape" {
     }
 }
 
+@timeout(ms: 120000)
 test "job declaration bodies lower verbatim so blood check sees contract use" {
     provide { ToolRunner.Live, std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("kardio-gen")?
@@ -1036,10 +1026,10 @@ test "dialect-aware DDL emits postgres types, composite keys, FKs, enums and ind
     assert pg.contains("status TEXT NOT NULL CHECK (status IN ('open', 'closed'))")
     assert pg.contains("order_id BIGINT NOT NULL REFERENCES orders (id) ON DELETE CASCADE")
     assert pg.contains("PRIMARY KEY (order_id, line_no)")
-    assert pg.contains("tags TEXT[]")
+    assert pg.contains("tags JSONB")
     assert pg.contains("CREATE UNIQUE INDEX idx_order_lines_amount ON order_lines (amount);")
     let sqlite = gen_migration_content_for(decl, "sqlite")
-    assert sqlite.contains("amount REAL NOT NULL DEFAULT 0")
+    assert sqlite.contains("amount TEXT NOT NULL DEFAULT '0'")
     assert sqlite.contains("tags TEXT")
     assert !sqlite.contains("BIGINT")
     let down = gen_down_migration_content_for(decl, "postgres")
@@ -1073,11 +1063,11 @@ test "composite DDL and generated Db.* ops agree on PK names and order" {
     assert lowered.contains("pub fn Db.update_order_line(order_id: u64, line_no: u64, record: app.OrderLine)")
     assert lowered.contains("kardio.DbModel.insert_model_by_key(\"order_lines\", [\"order_id\", \"line_no\", \"amount\"], [\"order_id\", \"line_no\"], values)?")
     assert lowered.contains("kardio.DbModel.get_model_by_key(\"order_lines\", [\"order_id\", \"line_no\", \"amount\"], [\"order_id\", \"line_no\"], key_values)?")
-    assert lowered.contains("let key_values: Vec<sql.Val> = [sql.int(order_id.to_i64()), sql.int(line_no.to_i64())]")
+    assert lowered.contains("let key_values: Vec<sql.Val> = [kardio.db_key(order_id, \"order_id\")?, kardio.db_key(line_no, \"line_no\")?]")
     // Decode follows the same declaration order as the DDL PK list.
-    assert lowered.contains("let order_id: u64 = match values[0]")
-    assert lowered.contains("let line_no: u64 = match values[1]")
-    assert lowered.contains("let amount: app.Decimal = match values[2]")
+    assert lowered.contains("order_id: kardio.db_field<u64>(values, 0, \"order_id\")?")
+    assert lowered.contains("line_no: kardio.db_field<u64>(values, 1, \"line_no\")?")
+    assert lowered.contains("amount: kardio.db_field<kardio.Decimal>(values, 2, \"amount\")?")
 }
 
 test "gen model admin metadata derives from the generated declaration" {

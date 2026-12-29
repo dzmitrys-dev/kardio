@@ -6,15 +6,9 @@ namespace kardio
 // returns `ValidationError` with the exact field and a stable
 // `kardio::validation::*` code instead of trapping (MOD-02).
 //
-// SQL encoding fallback (probed 2026-12-27): `sql.Val`,
-// `sql.ToVal` and `sql.FromVal` are not bound in this package
-// (no `sql` dependency in `package.blood`; `blood check` rejects
-// `sql.Val` as unbound), so no custom `ToVal`/`FromVal` impls are
-// possible here. Encode/decode helpers instead produce and consume
-// the `Text` payload (`str`) and the `Ext` payload (`Vec<u8>`,
-// JSON) that a `sql.Val` would carry, via the local `DbVal`
-// mirror below. Dialect mapping is expressed only as this
-// encode/decode behaviour, never as two wrapper types.
+// `DbField` below is the one place that maps a field type to the
+// database: the generated `app/generated/db.blood` calls it for every
+// column, and the databases differ only inside `from_db`.
 
 priv fn is_hex_digit(b: u8) -> bool {
     (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8) || (b >= 65u8 && b <= 70u8)
@@ -205,10 +199,12 @@ priv fn is_valid_json(s: str) -> bool {
 
 // JSON validation needs `std.json.decode_value_bytes`, which fails
 // and is therefore not a total `where` predicate; `JsonValue` is a
-// checked struct whose only construction in this file is
-// `parse_json` (which validates through `is_valid_json`).
-@derive(Show, Eq)
+// struct that `parse_json` checks. In a request or a response it is
+// the JSON itself, not a string with JSON in it.
+@derive(Show, Eq, std.Json)
+@std.Json(transparent: true)
 pub struct JsonValue {
+    @std.Json(raw: true)
     pub text: str,
 }
 
@@ -261,20 +257,7 @@ pub fn parse_decimal(move raw: str) -> Decimal fails { ValidationError } {
             message: "must be a decimal number",
         }
     }
-    let normalized: str = normalize_decimal(raw)
-    let parsed: (f64, bool) = try {
-        (std.num.parse_f64(normalized)?, true)
-    } catch {
-        std.Malformed { .. } => (0.0, false),
-    }
-    if !parsed.1 || !std.f64.is_finite(parsed.0) {
-        fail ValidationError {
-            field: "decimal",
-            code: "kardio::validation::invalid_decimal",
-            message: "must be a finite decimal number",
-        }
-    }
-    Decimal(normalized)
+    Decimal(normalize_decimal(raw))
 }
 
 pub fn parse_json(move raw: str) -> JsonValue fails { ValidationError } {
@@ -289,129 +272,320 @@ pub fn parse_json(move raw: str) -> JsonValue fails { ValidationError } {
     }
 }
 
-/// Local mirror of `sql.Val`'s `Text`/`Ext` payloads, used because
-/// `sql.Val` is not bound in this package (see the module note).
-/// `Text` carries the canonical `str`; `Ext` carries raw bytes
-/// (JSON) with a tag and a `binary` flag.
-pub enum DbVal {
-    Text(str)
-    Ext { tag: u32, binary: bool, bytes: Vec<u8> }
+// A refined `str` compares, prints and travels as its text. An `Option<T>` or
+// `Vec<T>` field of a model needs these impls of the type itself.
+
+priv fn json_text(bytes: [u8], mut at: u64) -> str fails { std.json.Bad } {
+    std.Json.from_json(bytes, mut at)?
 }
 
-pub fn uuid_encode(value: Uuid) -> str {
-    value.clone()
+priv fn json_refused(at: u64, expected: str) -> std.json.Bad {
+    std.json.Bad { at, expected: expected.clone(), found: .Str }
 }
 
-pub fn uuid_decode(move text: str) -> Uuid fails { ValidationError } {
-    parse_uuid(move text)?
+impl std.Eq for Email {
+    fn eq(a: Email, b: Email) -> bool {
+        let left: str = a
+        let right: str = b
+        left == right
+    }
 }
 
-pub fn timestamp_encode(value: Timestamp) -> str {
-    value.clone()
+impl std.Show for Email {
+    fn show(x: Email, mut s: str) { s.push(x) }
 }
 
-pub fn timestamp_decode(move text: str) -> Timestamp fails { ValidationError } {
-    parse_timestamp(move text)?
+impl std.Json for Email {
+    fn to_json(x: Email, mut out: [u8], mut at: u64) {
+        let text: str = x
+        std.Json.to_json(text, mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Email fails { std.json.Bad } {
+        let start: u64 = at
+        let text: str = json_text(bytes, mut at)?
+        try { parse_email(move text)? } catch { ValidationError { .. } => fail json_refused(start, "an email address") }
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Email fails { std.json.Bad } {
+        let _ = depth
+        let start: u64 = at
+        let text: str = json_text(bytes, mut at)?
+        try { parse_email(move text)? } catch { ValidationError { .. } => fail json_refused(start, "an email address") }
+    }
+    fn absent() -> Email fails { std.json.Bad } { fail std.json.Bad { at: 0, expected: "an email address", found: .Missing } }
 }
 
-pub fn decimal_encode(value: Decimal) -> str {
-    value.clone()
+impl std.Eq for Uuid {
+    fn eq(a: Uuid, b: Uuid) -> bool {
+        let left: str = a
+        let right: str = b
+        left == right
+    }
 }
 
-pub fn decimal_decode(move text: str) -> Decimal fails { ValidationError } {
-    parse_decimal(move text)?
+impl std.Show for Uuid {
+    fn show(x: Uuid, mut s: str) { s.push(x) }
 }
 
-pub fn json_encode(value: JsonValue) -> str {
-    value.text.clone()
+impl std.Json for Uuid {
+    fn to_json(x: Uuid, mut out: [u8], mut at: u64) {
+        let text: str = x
+        std.Json.to_json(text, mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Uuid fails { std.json.Bad } {
+        let start: u64 = at
+        let text: str = json_text(bytes, mut at)?
+        try { parse_uuid(move text)? } catch { ValidationError { .. } => fail json_refused(start, "a UUID") }
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Uuid fails { std.json.Bad } {
+        let _ = depth
+        let start: u64 = at
+        let text: str = json_text(bytes, mut at)?
+        try { parse_uuid(move text)? } catch { ValidationError { .. } => fail json_refused(start, "a UUID") }
+    }
+    fn absent() -> Uuid fails { std.json.Bad } { fail std.json.Bad { at: 0, expected: "a UUID", found: .Missing } }
 }
 
-pub fn json_decode(move text: str) -> JsonValue fails { ValidationError } {
-    parse_json(move text)?
+impl std.Eq for Timestamp {
+    fn eq(a: Timestamp, b: Timestamp) -> bool {
+        let left: str = a
+        let right: str = b
+        left == right
+    }
 }
 
-pub fn json_encode_bytes(value: JsonValue) -> Vec<u8> {
-    std.bytes.of_str(value.text)
+impl std.Show for Timestamp {
+    fn show(x: Timestamp, mut s: str) { s.push(x) }
 }
 
-pub fn json_decode_bytes(bytes: [u8]) -> JsonValue fails { ValidationError } {
-    let result: Result<std.json.Value, std.json.Bad> = try std.json.decode_value_bytes(bytes, std.json.MAX_DEPTH)
-    match result {
-        .Ok(_) => {
-            let text: (str, bool) = try {
-                (std.text.from_utf8_slice(bytes)?, true)
-            } catch {
-                std.Malformed { .. } => ("", false),
+impl std.Json for Timestamp {
+    fn to_json(x: Timestamp, mut out: [u8], mut at: u64) {
+        let text: str = x
+        std.Json.to_json(text, mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Timestamp fails { std.json.Bad } {
+        let start: u64 = at
+        let text: str = json_text(bytes, mut at)?
+        try { parse_timestamp(move text)? } catch { ValidationError { .. } => fail json_refused(start, "a UTC time") }
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Timestamp fails { std.json.Bad } {
+        let _ = depth
+        let start: u64 = at
+        let text: str = json_text(bytes, mut at)?
+        try { parse_timestamp(move text)? } catch { ValidationError { .. } => fail json_refused(start, "a UTC time") }
+    }
+    fn absent() -> Timestamp fails { std.json.Bad } { fail std.json.Bad { at: 0, expected: "a UTC time", found: .Missing } }
+}
+
+impl std.Eq for Decimal {
+    fn eq(a: Decimal, b: Decimal) -> bool {
+        let left: str = a
+        let right: str = b
+        left == right
+    }
+}
+
+impl std.Show for Decimal {
+    fn show(x: Decimal, mut s: str) { s.push(x) }
+}
+
+impl std.Json for Decimal {
+    fn to_json(x: Decimal, mut out: [u8], mut at: u64) {
+        let text: str = x
+        std.Json.to_json(text, mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Decimal fails { std.json.Bad } {
+        let start: u64 = at
+        let text: str = json_text(bytes, mut at)?
+        // As strict as a plain `Decimal` field, which Blood checks itself.
+        if is_decimal_format(text) { Decimal(text) } else { fail json_refused(start, "a decimal number without spare zeros") }
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Decimal fails { std.json.Bad } {
+        let _ = depth
+        let start: u64 = at
+        let text: str = json_text(bytes, mut at)?
+        // As strict as a plain `Decimal` field, which Blood checks itself.
+        if is_decimal_format(text) { Decimal(text) } else { fail json_refused(start, "a decimal number without spare zeros") }
+    }
+    fn absent() -> Decimal fails { std.json.Bad } { fail std.json.Bad { at: 0, expected: "a decimal number", found: .Missing } }
+}
+
+/// One field of a model in the database. An app implements it for its own
+/// field type; the generated code implements it for the enums of the models.
+pub trait DbField {
+    fn to_db(value: Self) -> sql.Val from {} fails { ValidationErrors }
+    fn from_db(value: sql.Val) -> Self from {} fails { DbError }
+}
+
+/// The value of `column` for a statement.
+pub fn db_value<T: DbField>(value: T, column: str) -> sql.Val fails { ValidationErrors } {
+    try { T.to_db(value)? } catch {
+        ValidationErrors { errors } => {
+            let named: Vec<ValidationError> = []
+            for e in errors {
+                named.push(ValidationError { field: column.clone(), code: e.code.clone(), message: e.message.clone() })
             }
-            if !text.1 {
-                fail ValidationError {
-                    field: "json",
-                    code: "kardio::validation::invalid_json",
-                    message: "must be valid JSON",
-                }
-            }
-            JsonValue { text: text.0 }
-        },
-        .Err(_) => fail ValidationError {
-            field: "json",
-            code: "kardio::validation::invalid_json",
-            message: "must be valid JSON",
+            fail ValidationErrors { errors: named }
         },
     }
 }
 
-pub fn uuid_to_db_val(value: Uuid) -> DbVal {
-    .Text(value.clone())
-}
-
-pub fn uuid_from_db_val(move value: DbVal) -> Uuid fails { ValidationError } {
-    match value {
-        .Text(text) => parse_uuid(move text)?,
-        .Ext { .. } => fail ValidationError {
-            field: "uuid",
-            code: "kardio::validation::invalid_uuid",
-            message: "must be a 36-character hyphenated UUID",
-        },
+/// The value of a key column. A key that the database cannot hold belongs to
+/// no row, so it is `not_found` and not an error of the request body.
+pub fn db_key<T: DbField>(value: T, column: str) -> sql.Val fails { DbError } {
+    try { T.to_db(value)? } catch {
+        ValidationErrors { .. } => fail DbError { message: "no row has this $column", kind: "not_found" },
     }
 }
 
-pub fn timestamp_to_db_val(value: Timestamp) -> DbVal {
-    .Text(value.clone())
-}
-
-pub fn timestamp_from_db_val(move value: DbVal) -> Timestamp fails { ValidationError } {
-    match value {
-        .Text(text) => parse_timestamp(move text)?,
-        .Ext { .. } => fail ValidationError {
-            field: "timestamp",
-            code: "kardio::validation::invalid_timestamp",
-            message: "must be YYYY-MM-DDTHH:MM:SSZ",
-        },
+/// The field that column `column` holds at `index` of a row.
+pub fn db_field<T: DbField>(values: Vec<sql.Val>, index: u64, column: str) -> T fails { DbError } {
+    if index >= values.len() {
+        fail DbError { message: "the row has no column $column", kind: "decode_error" }
+    }
+    try { T.from_db(values[index])? } catch {
+        DbError { message, kind } => fail DbError { message: "column $column: $message", kind: kind.clone() },
     }
 }
 
-pub fn decimal_to_db_val(value: Decimal) -> DbVal {
-    .Text(value.clone())
+/// The current time as a `Timestamp` column stores it.
+pub fn db_now() -> sql.Val needs { std.sys.Clock } {
+    sql.text("${std.time.format_rfc3339(std.sys.Clock.wall())[0..19]}Z")
 }
 
-pub fn decimal_from_db_val(move value: DbVal) -> Decimal fails { ValidationError } {
+pub fn db_decode_error(expected: str) -> DbError {
+    DbError { message: "the database holds something else than $expected", kind: "decode_error" }
+}
+
+/// The text of a column of any text-like type.
+pub fn db_text(value: sql.Val) -> str fails { DbError } {
     match value {
-        .Text(text) => parse_decimal(move text)?,
-        .Ext { .. } => fail ValidationError {
-            field: "decimal",
-            code: "kardio::validation::invalid_decimal",
-            message: "must be a decimal number",
-        },
+        .Text(text) => text.clone(),
+        _ => fail db_decode_error("a text"),
     }
 }
 
-pub fn json_to_db_val(value: JsonValue) -> DbVal {
-    .Ext { tag: 1u32, binary: false, bytes: json_encode_bytes(value) }
+impl DbField for str {
+    fn to_db(value: str) -> sql.Val fails { ValidationErrors } { sql.text(value) }
+    fn from_db(value: sql.Val) -> str fails { DbError } { db_text(value)? }
 }
 
-pub fn json_from_db_val(move value: DbVal) -> JsonValue fails { ValidationError } {
-    match value {
-        .Text(text) => parse_json(move text)?,
-        .Ext { bytes, .. } => json_decode_bytes(bytes)?,
+impl DbField for i64 {
+    fn to_db(value: i64) -> sql.Val fails { ValidationErrors } { sql.int(value) }
+    fn from_db(value: sql.Val) -> i64 fails { DbError } {
+        match value {
+            .Int(n) => n,
+            _ => fail db_decode_error("an integer"),
+        }
+    }
+}
+
+/// The databases have no unsigned 64-bit integer: a value above `i64` is
+/// refused on the way in, a negative one on the way out.
+impl DbField for u64 {
+    fn to_db(value: u64) -> sql.Val fails { ValidationErrors } {
+        if value > 9223372036854775807u64 {
+            fail ValidationErrors { errors: [ValidationError { field: "number", code: "kardio::validation::too_large", message: "must not be above 9223372036854775807" }] }
+        }
+        sql.int(value.to_i64())
+    }
+    fn from_db(value: sql.Val) -> u64 fails { DbError } {
+        match value {
+            .Int(n) => if n >= 0 { n.to_u64() } else { fail db_decode_error("a number from 0") },
+            _ => fail db_decode_error("an integer"),
+        }
+    }
+}
+
+impl DbField for f64 {
+    fn to_db(value: f64) -> sql.Val fails { ValidationErrors } { sql.real(value) }
+    fn from_db(value: sql.Val) -> f64 fails { DbError } {
+        match value {
+            .Real(n) => n,
+            .Int(n) => n.to_f64(),
+            _ => fail db_decode_error("a number"),
+        }
+    }
+}
+
+/// SQLite has no boolean type: it stores and returns 0 or 1.
+impl DbField for bool {
+    fn to_db(value: bool) -> sql.Val fails { ValidationErrors } { sql.bool(value) }
+    fn from_db(value: sql.Val) -> bool fails { DbError } {
+        match value {
+            .Bool(b) => b,
+            .Int(n) => if n == 0 || n == 1 { n == 1 } else { fail db_decode_error("true or false") },
+            _ => fail db_decode_error("true or false"),
+        }
+    }
+}
+
+impl DbField for Email {
+    fn to_db(value: Email) -> sql.Val fails { ValidationErrors } { sql.text(value) }
+    fn from_db(value: sql.Val) -> Email fails { DbError } {
+        let text = db_text(value)?
+        try { parse_email(move text)? } catch { ValidationError { .. } => fail db_decode_error("an email address") }
+    }
+}
+
+impl DbField for Uuid {
+    fn to_db(value: Uuid) -> sql.Val fails { ValidationErrors } { sql.text(value) }
+    fn from_db(value: sql.Val) -> Uuid fails { DbError } {
+        let text = db_text(value)?
+        try { parse_uuid(move text)? } catch { ValidationError { .. } => fail db_decode_error("a UUID") }
+    }
+}
+
+/// PostgreSQL returns `NUMERIC` with the zeros of its scale; `parse_decimal`
+/// brings it to the canonical form.
+impl DbField for Decimal {
+    fn to_db(value: Decimal) -> sql.Val fails { ValidationErrors } { sql.text(value) }
+    fn from_db(value: sql.Val) -> Decimal fails { DbError } {
+        let text = db_text(value)?
+        try { parse_decimal(move text)? } catch { ValidationError { .. } => fail db_decode_error("a decimal number") }
+    }
+}
+
+/// PostgreSQL returns `TIMESTAMPTZ` as `2026-12-29 10:00:00.5+00`: the session
+/// runs in UTC, and a fraction of a second is cut off.
+impl DbField for Timestamp {
+    fn to_db(value: Timestamp) -> sql.Val fails { ValidationErrors } { sql.text(value) }
+    fn from_db(value: sql.Val) -> Timestamp fails { DbError } {
+        let text = db_text(value)?
+        let canonical: str = if text.len() > 20 && text.byte(10) == 32u8 && text.ends_with("+00") { "${text[0..10]}T${text[11..19]}Z" } else { text }
+        try { parse_timestamp(move canonical)? } catch { ValidationError { .. } => fail db_decode_error("a UTC time") }
+    }
+}
+
+impl DbField for JsonValue {
+    fn to_db(value: JsonValue) -> sql.Val fails { ValidationErrors } {
+        try { sql.text(parse_json(move value.text.clone())?.text) } catch { e => fail ValidationErrors { errors: [e.clone()] } }
+    }
+    fn from_db(value: sql.Val) -> JsonValue fails { DbError } {
+        let text = db_text(value)?
+        try { parse_json(move text)? } catch { ValidationError { .. } => fail db_decode_error("JSON") }
+    }
+}
+
+/// A list is stored as a JSON array.
+impl<T: std.Json> DbField for Vec<T> {
+    fn to_db(value: Vec<T>) -> sql.Val fails { ValidationErrors } { sql.text(std.json.encode(value)) }
+    fn from_db(value: sql.Val) -> Vec<T> fails { DbError } {
+        let text = db_text(value)?
+        try { std.json.decode<Vec<T>>(text)? } catch { std.json.Bad { .. } => fail db_decode_error("a JSON array") }
+    }
+}
+
+impl<T: DbField> DbField for Option<T> {
+    fn to_db(value: Option<T>) -> sql.Val fails { ValidationErrors } {
+        match value {
+            .Some(inner) => T.to_db(inner)?,
+            .None => sql.null(),
+        }
+    }
+    fn from_db(value: sql.Val) -> Option<T> fails { DbError } {
+        match value {
+            .Null => .None,
+            _ => .Some(T.from_db(value)?),
+        }
     }
 }

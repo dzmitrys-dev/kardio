@@ -89,6 +89,8 @@ re_verification:
     - "WR-08 parse_decimal f64, IN-01..IN-05: info / non-blocking follow-ups, not blocking any SC."
 ---
 
+> **Superseded on 2026-12-29 by [`03-REVIEW-2.md`](03-REVIEW-2.md).** The score below did not hold in a new app.
+
 # Phase 03: Models, Migrations, and Database — Verification Report
 
 **Phase Goal:** Models combine refinement types and `kardio.Table` mapping over Blood's `pkg/sql` primitives into generated typed SQL operations, shared ordered migrations, relations/constraints, transactions/outbox, pagination, seeds/factories, and schema drift checks across SQLite, PostgreSQL, and `Db.Memory`.

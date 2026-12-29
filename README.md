@@ -13,19 +13,15 @@
 [Website](https://dzmitrys-dev.github.io/kardio/) · [Quickstart](https://dzmitrys-dev.github.io/kardio/docs/quickstart/) · [Docs](https://dzmitrys-dev.github.io/kardio/docs/) · [What works today](https://dzmitrys-dev.github.io/kardio/docs/status/)
 
 [![CI](https://github.com/dzmitrys-dev/kardio/actions/workflows/ci.yml/badge.svg)](https://github.com/dzmitrys-dev/kardio/actions/workflows/ci.yml)
-[![Blood](https://img.shields.io/badge/Blood-0.0.25-b31b1b)](https://github.com/anomalyco/blood)
+[![Blood](https://img.shields.io/badge/Blood-0.0.26-b31b1b)](https://github.com/anomalyco/blood)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
 </div>
 
 > [!WARNING]
-> **Pre-alpha.** A Kardio app serves HTTP, SSE and WebSocket today, and models, migrations and the database
-> work end-to-end: Phase 3 verification is `verified` (9/9 success criteria, re-verified in plan 03-22
-> against gap plans 03-16..03-21 with live evidence — see
-> [`.planning/phases/03-models-migrations-and-database/03-VERIFICATION.md`](.planning/phases/03-models-migrations-and-database/03-VERIFICATION.md)).
-> Generated `Db.*` operations delegate to `kardio.Db`, `kardio db` runs in the built binary through the live
-> `sql.migrate` lane, and the SQLite/PostgreSQL layers use `sql`/`bsqlite`/`pg`. HTML pages, login and
-> `kardio dev` are still planned. Do not use Kardio in production; its API, output and file layout will change.
+> **Pre-alpha.** A Kardio app serves HTTP, SSE and WebSocket today and keeps its data in SQLite or PostgreSQL.
+> HTML pages, login and `kardio dev` are planned. Do not use Kardio in production; its API, output and file
+> layout will change.
 
 In a Kardio app each function lists the services it needs and the errors it can return. Blood checks
 those lists. Kardio adds a fixed app layout, code generators, a map of the app, and patches for many
@@ -67,7 +63,7 @@ Both samples are from [the demo app](site/demo/shop), which CI checks.
 
 ## Try it
 
-You need Linux or macOS, Git, [Blood 0.0.25](https://github.com/anomalyco/blood), and Clang 16 or newer
+You need Linux or macOS, Git, [Blood 0.0.26](https://github.com/anomalyco/blood), and Clang 16 or newer
 with LLD.
 
 ```sh
@@ -100,7 +96,8 @@ The [quickstart](https://dzmitrys-dev.github.io/kardio/docs/quickstart/) install
 | Command | What it does |
 |---|---|
 | `kardio new` | Creates a fullstack app, or a JSON API with `--mode api`; both include a JSON create example and `Http.Memory` smoke tests |
-| `kardio gen` | Writes an action, model, job, channel or resource (e.g. `kardio gen model User`); `--dry-run` shows the files first. Model/resource `db.blood` operations delegate to `kardio.Db` and run migrations through `sql.migrate` |
+| `kardio gen` | Writes an action, model, job, channel or resource; `--dry-run` shows the files first. `kardio gen model` also writes a migration, typed database operations and a test |
+| `kardio db` | `migrate`, `rollback`, `status`, `validate`, `diff` and `squash` for SQLite and PostgreSQL |
 | `kardio check` | Checks routes, layout, `needs`, `fails`, route/middleware/channel/security/limits rules, and production TLS settings, and offers patches |
 | `kardio check --deploy` | Production security preflight: secrets (`KARDIO_SECRET_KEY`), crypto layer, cookies/CSP/CSRF, CORS/Host/Origin/proxy CIDRs and limits |
 | `kardio map`, `kardio routes` | Print the routes, models, channels, streams and jobs, and how they are connected (built-in health markers and handler-owned contracts) |
@@ -120,9 +117,7 @@ With `--json` each command prints one object that follows a schema in [`schemas/
 and exit codes are in [`docs/CLI.md`](docs/CLI.md).
 
 **Planned, in this order:** `kardio dev`, HTML pages, login, a job
-queue and `kardio build`, full realtime hub (PostgreSQL adapter, presence, browser client), admin panel. Phase 3
-(models, migrations and database) is done — 9/9 verified; the typed `Page` view component is deferred to Phase 5
-and full admin rendering to Phase 10. Nothing else in this list works yet.
+queue and `kardio build`, full realtime hub (PostgreSQL adapter, presence, browser client), admin panel.
 See the [roadmap](ROADMAP.md) and the [design](docs/SPEC.md).
 
 ## When to use something else

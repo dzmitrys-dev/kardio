@@ -40,7 +40,7 @@ SSE and WebSocket channel modules, and upload/static primitives. The generated
 `app/generated/server.blood` entry starts `kardio.Http.run`. Still planned: the Auth, Mail, Storage,
 Cache, RateLimit, full production Hub, jobs and admin batteries mentioned below, plus `kardio dev`,
 `kardio build` and the database commands. `std.crypto` remains unaudited; TLS stays at the proxy,
-and direct-dev TLS WebSockets are unsupported in Blood 0.0.25.
+and direct-dev TLS WebSockets are unsupported in Blood 0.0.26.
 
 ## Layout
 
@@ -194,7 +194,8 @@ std.sys.Clock
 <!-- END GENERATED: services -->
 
 <!-- BEGIN GENERATED: migrations -->
-0001_init (migrations/0001_init.sql)
+0001_init (migrations/0001_init.sql) checksum=0c977a0dd36e13a0468effd50ddb085c0e1841f19f9c9e8de4c3e1820db5e068
+0002_create_users (migrations/0002_create_users.sql) checksum=eaea1a500bd91433c357609fb71770c44bececb4b4c098a10759b0841e35ed14
 <!-- END GENERATED: migrations -->
 
 <!-- BEGIN GENERATED: commands -->

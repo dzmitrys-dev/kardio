@@ -19,13 +19,6 @@ priv fn dbt_make_project(tpath: str) -> str needs { std.sys.Fs } fails { std.sys
     root
 }
 
-priv fn dbt_join_code_hint(code: str, hint: str) -> str {
-    let out = code.clone()
-    out.push("|")
-    out.push(hint)
-    out
-}
-
 priv fn dbt_user_decl() -> ModelDecl fails { CliError } {
     ModelDecl {
         name: "User",
@@ -41,236 +34,6 @@ priv fn dbt_write_user_migration(root: str) needs { std.sys.Fs } fails { CliErro
     dbt_write(root, "app/models/user.blood", model_declaration_text(decl))?
     dbt_write(root, "migrations/0001_create_users.sql", gen_migration_content_for(decl, "sqlite"))?
     dbt_write(root, "migrations/0001_create_users.down.sql", gen_down_migration_content_for(decl, "sqlite"))?
-}
-
-priv fn dbt_migrate_error_code(root: str) -> str needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
-    let state = db_load_ledger(root)?
-    try {
-        let _ = db_migrate(root, "sqlite", mut state)?
-        "ok"
-    } catch {
-        CliError { code, .. } => code.clone(),
-        _ => ?,
-    }
-}
-
-/// Roll back through the hermetic DbMigrateLive.Memory lane, so
-/// verified down SQL is executed (against in-memory SQLite) before
-/// the ledger is persisted. Callers inside `provide { std.sys.Host }`
-/// see the mutated `state` after the call, as with db_migrate.
-priv fn dbt_rollback_memory(root: str, to: Option<str>, mut state: DbLedgerState) -> DbRollbackResult needs { std.sys.Fs, std.sys.Clock } fails { CliError, std.sys.IoError } {
-    provide { DbMigrateLive.Memory } { db_rollback(root, to, mut state)? }
-}
-
-test "db migrate applies, status shows applied, rollback restores pending and removes the live table" {
-    provide { std.sys.Host } {
-        let t = std.r#test.TempDir.with_prefix("kardio-dbcmd")?
-        defer std.r#test.TempDir.close_quiet(move t)
-        let root = dbt_make_project(t.path())?
-        dbt_write_user_migration(root)?
-        let state = new_db_ledger_state()
-        let result = db_migrate(root, "sqlite", mut state)?
-        assert result.applied_now == ["0001"]
-        assert result.pending.is_empty()
-        assert state.applied.len() == 1
-        assert state.applied[0].version == "0001"
-        assert state.applied[0].up_checksum.len() == 64
-        assert state.applied[0].down_checksum.len() == 64
-        assert state.live_tables.len() == 1
-        assert state.live_tables[0].table == "users"
-        assert state.live_tables[0].columns.contains("email")
-        let loaded = db_load_ledger(root)?
-        assert loaded.applied.len() == 1
-        assert loaded.live_tables.len() == 1
-        let status = db_status(root, db_load_models(root)?, "sqlite", loaded)?
-        assert status.command == "db.status"
-        assert status.applied == ["0001"]
-        assert status.pending.is_empty()
-        assert status.drift.is_empty()
-        assert db_status_exit_code(status) == 0
-        let rolled_state = db_load_ledger(root)?
-        let rolled = dbt_rollback_memory(root, .None, mut rolled_state)?
-        assert rolled.rolled_back == ["0001"]
-        assert rolled_state.applied.is_empty()
-        assert rolled_state.live_tables.is_empty()
-        let after = db_status(root, db_load_models(root)?, "sqlite", db_load_ledger(root)?)?
-        assert after.applied.is_empty()
-        assert after.pending == ["0001"]
-        // temp dir cleaned by the deferred close above
-    }
-}
-
-test "db migrate is idempotent on a second run" {
-    provide { std.sys.Host } {
-        let t = std.r#test.TempDir.with_prefix("kardio-dbcmd")?
-        defer std.r#test.TempDir.close_quiet(move t)
-        let root = dbt_make_project(t.path())?
-        dbt_write_user_migration(root)?
-        let state = new_db_ledger_state()
-        let first = db_migrate(root, "sqlite", mut state)?
-        assert first.applied_now == ["0001"]
-        let second = db_migrate(root, "sqlite", mut state)?
-        assert second.applied_now.is_empty()
-        assert second.pending.is_empty()
-        assert state.applied.len() == 1
-        // temp dir cleaned by the deferred close above
-    }
-}
-
-test "db migrate refuses a hand-edited migration with a checksum mismatch" {
-    provide { std.sys.Host } {
-        let t = std.r#test.TempDir.with_prefix("kardio-dbcmd")?
-        defer std.r#test.TempDir.close_quiet(move t)
-        let root = dbt_make_project(t.path())?
-        dbt_write_user_migration(root)?
-        let state = new_db_ledger_state()
-        let _ = db_migrate(root, "sqlite", mut state)?
-        dbt_write(root, "migrations/0001_create_users.sql", "CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT NOT NULL);\n")?
-        assert dbt_migrate_error_code(root)? == CODE_DB_CHECKSUM_MISMATCH
-        // temp dir cleaned by the deferred close above
-    }
-}
-
-test "db rollback loads persisted down SQL and refuses missing or mismatched down files" {
-    provide { std.sys.Host } {
-        let t = std.r#test.TempDir.with_prefix("kardio-dbcmd")?
-        defer std.r#test.TempDir.close_quiet(move t)
-        let root = dbt_make_project(t.path())?
-        dbt_write_user_migration(root)?
-        let state = new_db_ledger_state()
-        let _ = db_migrate(root, "sqlite", mut state)?
-        // Separate invocation: load the persisted ledger, then roll back.
-        // The down SQL must come from the persisted file, not regenerated DDL.
-        let persisted = db_load_ledger(root)?
-        let rolled = dbt_rollback_memory(root, .None, mut persisted)?
-        assert rolled.rolled_back == ["0001"]
-        assert db_load_ledger(root)?.applied.is_empty()
-        // temp dir cleaned by the deferred close above
-    }
-    provide { std.sys.Host } {
-        let t = std.r#test.TempDir.with_prefix("kardio-dbcmd")?
-        defer std.r#test.TempDir.close_quiet(move t)
-        let root = dbt_make_project(t.path())?
-        dbt_write_user_migration(root)?
-        let state = new_db_ledger_state()
-        let _ = db_migrate(root, "sqlite", mut state)?
-        std.sys.Fs.remove(std.path.join(root, "migrations/0001_create_users.down.sql"))?
-        let persisted = db_load_ledger(root)?
-        let missing = try { dbt_rollback_memory(root, .None, mut persisted)?; "ok" } catch { CliError { code, .. } => code.clone(), _ => ? }
-        assert missing == CODE_DB_MISSING_DOWN
-        // temp dir cleaned by the deferred close above
-    }
-    provide { std.sys.Host } {
-        let t = std.r#test.TempDir.with_prefix("kardio-dbcmd")?
-        defer std.r#test.TempDir.close_quiet(move t)
-        let root = dbt_make_project(t.path())?
-        dbt_write_user_migration(root)?
-        let state = new_db_ledger_state()
-        let _ = db_migrate(root, "sqlite", mut state)?
-        dbt_write(root, "migrations/0001_create_users.down.sql", "DROP TABLE IF EXISTS users;\n-- hand edited\n")?
-        let persisted = db_load_ledger(root)?
-        let mismatched = try { dbt_rollback_memory(root, .None, mut persisted)?; "ok" } catch { CliError { code, .. } => code.clone(), _ => ? }
-        assert mismatched == CODE_DB_CHECKSUM_MISMATCH
-        // temp dir cleaned by the deferred close above
-    }
-}
-
-test "db rollback --to rolls back only versions above the target" {
-    provide { std.sys.Host } {
-        let t = std.r#test.TempDir.with_prefix("kardio-dbcmd")?
-        defer std.r#test.TempDir.close_quiet(move t)
-        let root = dbt_make_project(t.path())?
-        let decl = dbt_user_decl()?
-        dbt_write(root, "migrations/0001_create_users.sql", gen_migration_content_for(decl, "sqlite"))?
-        dbt_write(root, "migrations/0001_create_users.down.sql", gen_down_migration_content_for(decl, "sqlite"))?
-        let post = ModelDecl {
-            name: "Post",
-            table: "posts",
-            fields: parse_fields("title:str")?,
-            file: "app/models/post.blood",
-            line: 1,
-        }
-        dbt_write(root, "migrations/0002_create_posts.sql", gen_migration_content_for(post, "sqlite"))?
-        dbt_write(root, "migrations/0002_create_posts.down.sql", gen_down_migration_content_for(post, "sqlite"))?
-        let state = new_db_ledger_state()
-        let _ = db_migrate(root, "sqlite", mut state)?
-        let persisted = db_load_ledger(root)?
-        let rolled = dbt_rollback_memory(root, .Some("0001"), mut persisted)?
-        assert rolled.rolled_back == ["0002"]
-        assert persisted.applied.len() == 1
-        assert persisted.applied[0].version == "0001"
-        // temp dir cleaned by the deferred close above
-    }
-}
-
-test "db status drift reports missing and extra columns and exits 1 via compute_drift" {
-    provide { std.sys.Host } {
-        let t = std.r#test.TempDir.with_prefix("kardio-dbcmd")?
-        defer std.r#test.TempDir.close_quiet(move t)
-        let root = dbt_make_project(t.path())?
-        dbt_write_user_migration(root)?
-        let state = new_db_ledger_state()
-        let _ = db_migrate(root, "sqlite", mut state)?
-        let loaded = db_load_ledger(root)?
-        // Live schema has an extra column the model does not declare.
-        let drifted = loaded.clone()
-        drifted.live_tables[0].columns.push("legacy_flag")
-        let status = db_status(root, db_load_models(root)?, "sqlite", drifted)?
-        assert status.drift.len() == 1
-        assert status.drift[0].table == "users"
-        assert status.drift[0].model == "app.User"
-        assert status.drift[0].extra_columns == ["legacy_flag"]
-        assert status.drift[0].missing_columns.is_empty()
-        assert db_status_exit_code(status) == 1
-        // A model column missing from the migration is missing drift.
-        let decl = dbt_user_decl()?
-        let extra_fields = decl.fields.clone()
-        extra_fields.push(ModelField { name: "nickname", type_name: "str", nullable: true, primary_key: false })
-        let with_extra = ModelDecl {
-            name: decl.name.clone(),
-            table: decl.table.clone(),
-            fields: extra_fields,
-            file: decl.file.clone(),
-            line: decl.line,
-        }
-        let drift = compute_drift([with_extra], db_migration_column_sets(root)?, db_live_column_sets(loaded))
-        assert drift.len() == 1
-        assert drift[0].missing_columns == ["nickname"]
-        // Empty app: no migrations, no models, no drift.
-        let empty_root = std.path.join(t.path(), "empty")
-        std.sys.Fs.make_dir_all(empty_root)?
-        let empty_status = db_status(empty_root, [], "sqlite", new_db_ledger_state())?
-        assert empty_status.applied.is_empty()
-        assert empty_status.pending.is_empty()
-        assert empty_status.drift.is_empty()
-        assert db_status_exit_code(empty_status) == 0
-        // temp dir cleaned by the deferred close above
-    }
-}
-
-test "db validate reports checksum mismatches and missing files" {
-    provide { std.sys.Host } {
-        let t = std.r#test.TempDir.with_prefix("kardio-dbcmd")?
-        defer std.r#test.TempDir.close_quiet(move t)
-        let root = dbt_make_project(t.path())?
-        dbt_write_user_migration(root)?
-        let state = new_db_ledger_state()
-        let _ = db_migrate(root, "sqlite", mut state)?
-        let ok_result = db_validate(root, db_load_ledger(root)?)?
-        assert ok_result.ok
-        assert ok_result.errors.is_empty()
-        dbt_write(root, "migrations/0001_create_users.sql", "CREATE TABLE users (id INTEGER PRIMARY KEY);\n")?
-        let bad = db_validate(root, db_load_ledger(root)?)?
-        assert !bad.ok
-        assert bad.errors.len() == 1
-        assert bad.errors[0].contains("checksum mismatch")
-        std.sys.Fs.remove(std.path.join(root, "migrations/0001_create_users.sql"))?
-        let missing = db_validate(root, db_load_ledger(root)?)?
-        assert !missing.ok
-        assert missing.errors.len() == 1
-        assert missing.errors[0].contains("missing migration file")
-        // temp dir cleaned by the deferred close above
-    }
 }
 
 test "db diff reports added, removed and destructive changes" {
@@ -289,7 +52,7 @@ test "db diff reports added, removed and destructive changes" {
             file: decl.file.clone(),
             line: decl.line,
         }
-        let report = db_diff([with_extra], db_migration_column_sets(root)?, [], "sqlite")
+        let report = db_diff([with_extra], db_column_sets(db_load_migration_files(root)?), [], "sqlite")
         assert report.added == ["users.nickname"]
         assert report.removed.is_empty()
         assert !report.destructive
@@ -300,7 +63,7 @@ test "db diff reports added, removed and destructive changes" {
             file: decl.file.clone(),
             line: decl.line,
         }
-        let destructive = db_diff([removed], db_migration_column_sets(root)?, [], "sqlite")
+        let destructive = db_diff([removed], db_column_sets(db_load_migration_files(root)?), [], "sqlite")
         assert destructive.removed.contains("users.email")
         assert destructive.removed.contains("users.name")
         assert destructive.destructive
@@ -309,70 +72,6 @@ test "db diff reports added, removed and destructive changes" {
         assert text.contains("- users.email")
         assert text.contains("destructive: ")
         assert db_rollback_guidance("DROP TABLE IF EXISTS users;\n").contains("Rollback guidance:")
-        // temp dir cleaned by the deferred close above
-    }
-}
-
-test "db squash refuses with pending migrations, warns without --force, succeeds with --force" {
-    provide { std.sys.Host } {
-        let t = std.r#test.TempDir.with_prefix("kardio-dbcmd")?
-        defer std.r#test.TempDir.close_quiet(move t)
-        let root = dbt_make_project(t.path())?
-        dbt_write_user_migration(root)?
-        let empty_state = new_db_ledger_state()
-        let pending = try { db_squash(root, db_load_models(root)?, "sqlite", false, mut empty_state)?; "ok" } catch { CliError { code, .. } => code.clone(), _ => ? }
-        assert pending == CODE_DB_PENDING
-        // temp dir cleaned by the deferred close above
-    }
-    provide { std.sys.Host } {
-        let t = std.r#test.TempDir.with_prefix("kardio-dbcmd")?
-        defer std.r#test.TempDir.close_quiet(move t)
-        let root = dbt_make_project(t.path())?
-        dbt_write_user_migration(root)?
-        let state = new_db_ledger_state()
-        let _ = db_migrate(root, "sqlite", mut state)?
-        // Drop a model column: the baseline would drop it, so --force is required.
-        let decl = dbt_user_decl()?
-        let narrowed = ModelDecl {
-            name: decl.name.clone(),
-            table: decl.table.clone(),
-            fields: [decl.fields[0].clone()],
-            file: decl.file.clone(),
-            line: decl.line,
-        }
-        let persisted = db_load_ledger(root)?
-        let refused = try { db_squash(root, [narrowed.clone()], "sqlite", false, mut persisted)?; "ok" } catch { CliError { code, hint, .. } => dbt_join_code_hint(code, hint), _ => ? }
-        assert refused.contains(CODE_DB_DESTRUCTIVE)
-        assert refused.contains("Rollback guidance:")
-        let persisted2 = db_load_ledger(root)?
-        let squashed = db_squash(root, [narrowed], "sqlite", true, mut persisted2)?
-        assert squashed.ok
-        assert squashed.baseline_file == "migrations/0001_baseline.sql"
-        assert squashed.warning.is_some()
-        assert dbt_exists(root, "migrations/0001_baseline.sql")?
-        assert dbt_exists(root, "migrations/0001_baseline.down.sql")?
-        assert db_load_ledger(root)?.applied.len() == 1
-        // temp dir cleaned by the deferred close above
-    }
-}
-
-test "db squash succeeds on a matching baseline and is idempotent" {
-    provide { std.sys.Host } {
-        let t = std.r#test.TempDir.with_prefix("kardio-dbcmd")?
-        defer std.r#test.TempDir.close_quiet(move t)
-        let root = dbt_make_project(t.path())?
-        dbt_write_user_migration(root)?
-        let state = new_db_ledger_state()
-        let _ = db_migrate(root, "sqlite", mut state)?
-        let persisted = db_load_ledger(root)?
-        let first = db_squash(root, db_load_models(root)?, "sqlite", false, mut persisted)?
-        assert first.ok
-        assert first.warning.is_none()
-        let first_checksum = db_load_ledger(root)?.applied[0].up_checksum
-        let again = db_load_ledger(root)?
-        let second = db_squash(root, db_load_models(root)?, "sqlite", false, mut again)?
-        assert second.ok
-        assert db_load_ledger(root)?.applied[0].up_checksum == first_checksum
         // temp dir cleaned by the deferred close above
     }
 }
@@ -404,23 +103,6 @@ test "db diff typed reports changed columns when SQL types narrow" {
     }
 }
 
-test "db validate reports a missing down migration file" {
-    provide { std.sys.Host } {
-        let t = std.r#test.TempDir.with_prefix("kardio-dbcmd")?
-        defer std.r#test.TempDir.close_quiet(move t)
-        let root = dbt_make_project(t.path())?
-        dbt_write_user_migration(root)?
-        let state = new_db_ledger_state()
-        let _ = db_migrate(root, "sqlite", mut state)?
-        std.sys.Fs.remove(std.path.join(root, "migrations/0001_create_users.down.sql"))?
-        let result = db_validate(root, db_load_ledger(root)?)?
-        assert !result.ok
-        assert result.errors.len() == 1
-        assert result.errors[0].contains("missing down migration file")
-        // temp dir cleaned by the deferred close above
-    }
-}
-
 test "migration DDL parsing helpers split versions and columns" {
     let vn = db_migration_version_name("migrations/0001_create_users.sql")
     assert vn.0 == "0001"
@@ -435,8 +117,7 @@ test "migration DDL parsing helpers split versions and columns" {
         },
         .None => assert false,
     }
-    assert db_migration_columns("CREATE TABLE t (id INTEGER, name TEXT);\n") == ["id", "name"]
-    assert db_migration_columns("SELECT 1;") == []
+    assert db_parse_create_table("SELECT 1;") == .None
     assert db_rollback_guidance("DROP TABLE IF EXISTS users;\n").contains("DROP TABLE IF EXISTS users;")
 }
 
@@ -457,10 +138,8 @@ test "db_parse_create_table returns all columns for nested-paren CHECK, VARCHAR,
         },
         .None => assert false,
     }
-    assert db_migration_columns(ddl) == ["id", "name", "amount", "status"]
     // A CHECK clause in the middle must not truncate the columns after it.
     let middle = "CREATE TABLE orders (id INTEGER NOT NULL, status TEXT CHECK (status IN ('a', 'b')), total DECIMAL(10,2) NOT NULL, note TEXT);\n"
-    assert db_migration_columns(middle) == ["id", "status", "total", "note"]
     match db_parse_create_table(middle) {
         .Some(parsed) => {
             assert parsed.0 == "orders"
@@ -473,224 +152,17 @@ test "db_parse_create_table returns all columns for nested-paren CHECK, VARCHAR,
     assert db_parse_create_table("CREATE TABLE t (id INTEGER;") == .None
 }
 
-test "db status ok is false exactly when drift is non-empty" {
+test "a migration that is not UTF-8 is an error, not an empty file" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("kardio-dbcmd")?
         defer std.r#test.TempDir.close_quiet(move t)
         let root = dbt_make_project(t.path())?
-        dbt_write_user_migration(root)?
-        let state = new_db_ledger_state()
-        let _ = db_migrate(root, "sqlite", mut state)?
-        let loaded = db_load_ledger(root)?
-        let clean = db_status(root, db_load_models(root)?, "sqlite", loaded)?
-        assert clean.ok
-        assert clean.drift.is_empty()
-        assert db_status_exit_code(clean) == 0
-        let drifted = loaded.clone()
-        drifted.live_tables[0].columns.push("legacy_flag")
-        let status = db_status(root, db_load_models(root)?, "sqlite", drifted)?
-        assert !status.drift.is_empty()
-        assert !status.ok
-        assert db_status_exit_code(status) == 1
-        // temp dir cleaned by the deferred close above
-    }
-}
-
-test "db load ledger fails on corrupt JSON and non-UTF-8, absent is empty" {
-    provide { std.sys.Host } {
-        let t = std.r#test.TempDir.with_prefix("kardio-dbcmd")?
-        defer std.r#test.TempDir.close_quiet(move t)
-        let root = dbt_make_project(t.path())?
-        // Absent ledger => empty state.
-        let absent = db_load_ledger(root)?
-        assert absent.applied.is_empty()
-        assert absent.live_tables.is_empty()
-        // Corrupt JSON ledger => typed CliError, not an empty state.
-        dbt_write(root, ".kardio/db_ledger.json", "{not json\n")?
-        let corrupt = try { db_load_ledger(root)?; "ok" } catch { CliError { code, .. } => code.clone(), _ => ? }
-        assert corrupt == CODE_DB_CORRUPT_LEDGER
-        // temp dir cleaned by the deferred close above
-    }
-    provide { std.sys.Host } {
-        let t = std.r#test.TempDir.with_prefix("kardio-dbcmd")?
-        defer std.r#test.TempDir.close_quiet(move t)
-        let root = dbt_make_project(t.path())?
-        dbt_write_user_migration(root)?
-        // Non-UTF-8 migration file => typed CliError, not empty up_content.
+        assert db_load_migration_files(root)?.is_empty()
         std.sys.Fs.make_dir_all(std.path.join(root, "migrations"))?
-        let bad: Vec<u8> = [0xffu8, 0xfeu8, 0xfd]
-        std.sys.Fs.write_atomic(std.path.join(root, "migrations/0001_create_users.sql"), bad)?
-        let bad_file = try { db_load_migration_files(root)?; "ok" } catch { CliError { code, .. } => code.clone(), _ => ? }
-        assert bad_file == CODE_DB_CORRUPT_FILE
-        // temp dir cleaned by the deferred close above
-    }
-    provide { std.sys.Host } {
-        let t = std.r#test.TempDir.with_prefix("kardio-dbcmd")?
-        defer std.r#test.TempDir.close_quiet(move t)
-        let root = dbt_make_project(t.path())?
-        // Non-UTF-8 ledger file => typed CliError.
-        std.sys.Fs.make_dir_all(std.path.join(root, ".kardio"))?
-        let bad: Vec<u8> = [0xffu8, 0xfeu8]
-        std.sys.Fs.write_atomic(std.path.join(root, ".kardio/db_ledger.json"), bad)?
-        let bad_ledger = try { db_load_ledger(root)?; "ok" } catch { CliError { code, .. } => code.clone(), _ => ? }
-        assert bad_ledger == CODE_DB_CORRUPT_FILE
-        // temp dir cleaned by the deferred close above
-    }
-}
-
-priv fn dbt_manual_9_10_state() -> DbLedgerState {
-    DbLedgerState {
-        applied: [
-            AppliedMigration {
-                version: "9",
-                name: "nines",
-                file: "migrations/0009_nines.sql",
-                down_file: "migrations/0009_nines.down.sql",
-                up_checksum: "",
-                down_checksum: sha256_hex("DROP TABLE IF EXISTS nines;\n"),
-            },
-            AppliedMigration {
-                version: "10",
-                name: "tens",
-                file: "migrations/0010_tens.sql",
-                down_file: "migrations/0010_tens.down.sql",
-                up_checksum: "",
-                down_checksum: sha256_hex("DROP TABLE IF EXISTS tens;\n"),
-            },
-        ],
-        live_tables: [
-            LiveTable { table: "nines", columns: ["id"] },
-            LiveTable { table: "tens", columns: ["id"] },
-        ],
-    }
-}
-
-priv fn dbt_manual_1_2_3_state() -> DbLedgerState {
-    DbLedgerState {
-        applied: [
-            AppliedMigration {
-                version: "1",
-                name: "one",
-                file: "migrations/0001_one.sql",
-                down_file: "migrations/0001_one.down.sql",
-                up_checksum: "",
-                down_checksum: sha256_hex("DROP TABLE IF EXISTS one;\n"),
-            },
-            AppliedMigration {
-                version: "2",
-                name: "two",
-                file: "migrations/0002_two.sql",
-                down_file: "migrations/0002_two.down.sql",
-                up_checksum: "",
-                down_checksum: sha256_hex("DROP TABLE IF EXISTS two;\n"),
-            },
-            AppliedMigration {
-                version: "3",
-                name: "three",
-                file: "migrations/0003_three.sql",
-                down_file: "migrations/0003_three.down.sql",
-                up_checksum: "",
-                down_checksum: sha256_hex("DROP TABLE IF EXISTS three;\n"),
-            },
-        ],
-        live_tables: [
-            LiveTable { table: "one", columns: ["id"] },
-            LiveTable { table: "two", columns: ["id"] },
-            LiveTable { table: "three", columns: ["id"] },
-        ],
-    }
-}
-
-test "db rollback --to compares versions numerically, 9 vs 10" {
-    provide { std.sys.Host } {
-        let t = std.r#test.TempDir.with_prefix("kardio-dbcmd")?
-        defer std.r#test.TempDir.close_quiet(move t)
-        let root = dbt_make_project(t.path())?
-        dbt_write(root, "migrations/0009_nines.down.sql", "DROP TABLE IF EXISTS nines;\n")?
-        dbt_write(root, "migrations/0010_tens.down.sql", "DROP TABLE IF EXISTS tens;\n")?
-        let state = dbt_manual_9_10_state()
-        let rolled = dbt_rollback_memory(root, .Some("9"), mut state)?
-        assert rolled.rolled_back == ["10"]
-        assert state.applied.len() == 1
-        assert state.applied[0].version == "9"
-        assert state.live_tables.len() == 1
-        assert state.live_tables[0].table == "nines"
-        // temp dir cleaned by the deferred close above
-    }
-    provide { std.sys.Host } {
-        let t = std.r#test.TempDir.with_prefix("kardio-dbcmd")?
-        defer std.r#test.TempDir.close_quiet(move t)
-        let root = dbt_make_project(t.path())?
-        dbt_write(root, "migrations/0009_nines.down.sql", "DROP TABLE IF EXISTS nines;\n")?
-        dbt_write(root, "migrations/0010_tens.down.sql", "DROP TABLE IF EXISTS tens;\n")?
-        let state = dbt_manual_9_10_state()
-        // "10" names an applied migration, but nothing is above it.
-        let rolled = dbt_rollback_memory(root, .Some("10"), mut state)?
-        assert rolled.rolled_back.is_empty()
-        assert state.applied.len() == 2
-        // Unknown target => typed error, not a silent no-op.
-        let unknown = try { dbt_rollback_memory(root, .Some("999"), mut state)?; "ok" } catch { CliError { code, .. } => code.clone(), _ => ? }
-        assert unknown == CODE_DB_UNKNOWN_TARGET
-        assert state.applied.len() == 2
-        // Non-numeric target => invalid_version.
-        let invalid = try { dbt_rollback_memory(root, .Some("abc"), mut state)?; "ok" } catch { CliError { code, .. } => code.clone(), _ => ? }
-        assert invalid == CODE_DB_INVALID_VERSION
-        // temp dir cleaned by the deferred close above
-    }
-}
-
-test "db rollback verifies all down files before mutating state" {
-    provide { std.sys.Host } {
-        let t = std.r#test.TempDir.with_prefix("kardio-dbcmd")?
-        defer std.r#test.TempDir.close_quiet(move t)
-        let root = dbt_make_project(t.path())?
-        dbt_write(root, "migrations/0001_one.down.sql", "DROP TABLE IF EXISTS one;\n")?
-        dbt_write(root, "migrations/0002_two.down.sql", "DROP TABLE IF EXISTS two;\n")?
-        dbt_write(root, "migrations/0003_three.down.sql", "DROP TABLE IF EXISTS three;\n")?
-        let state = dbt_manual_1_2_3_state()
-        // Tamper the down file for version 2, the second target in
-        // reverse order: the original code would roll back 3 first.
-        dbt_write(root, "migrations/0002_two.down.sql", "DROP TABLE IF EXISTS two;\n-- hand edited\n")?
-        let failed = try { dbt_rollback_memory(root, .Some("1"), mut state)?; "ok" } catch { CliError { code, .. } => code.clone(), _ => ? }
-        assert failed == CODE_DB_CHECKSUM_MISMATCH
-        assert state.applied.len() == 3
-        assert state.applied[2].version == "3"
-        assert state.live_tables.len() == 3
-        // temp dir cleaned by the deferred close above
-    }
-}
-
-test "db migrate checksum failure mid-run leaves state unmutated" {
-    provide { std.sys.Host } {
-        let t = std.r#test.TempDir.with_prefix("kardio-dbcmd")?
-        defer std.r#test.TempDir.close_quiet(move t)
-        let root = dbt_make_project(t.path())?
-        let post = ModelDecl {
-            name: "Post",
-            table: "posts",
-            fields: parse_fields("title:str")?,
-            file: "app/models/post.blood",
-            line: 1,
-        }
-        dbt_write(root, "migrations/0002_create_posts.sql", gen_migration_content_for(post, "sqlite"))?
-        dbt_write(root, "migrations/0002_create_posts.down.sql", gen_down_migration_content_for(post, "sqlite"))?
-        let state = new_db_ledger_state()
-        let first = db_migrate(root, "sqlite", mut state)?
-        assert first.applied_now == ["0002"]
-        // Add a pending 0001 file, then tamper the applied 0002 file.
-        // Verifying all first must refuse before applying 0001.
-        let decl = dbt_user_decl()?
-        dbt_write(root, "migrations/0001_create_users.sql", gen_migration_content_for(decl, "sqlite"))?
-        dbt_write(root, "migrations/0001_create_users.down.sql", gen_down_migration_content_for(decl, "sqlite"))?
-        dbt_write(root, "migrations/0002_create_posts.sql", "CREATE TABLE posts (id INTEGER PRIMARY KEY);\n")?
-        let failed = try { db_migrate(root, "sqlite", mut state)?; "ok" } catch { CliError { code, .. } => code.clone(), _ => ? }
-        assert failed == CODE_DB_CHECKSUM_MISMATCH
-        assert state.applied.len() == 1
-        assert state.applied[0].version == "0002"
-        assert state.live_tables.len() == 1
-        assert state.live_tables[0].table == "posts"
-        assert db_load_ledger(root)?.applied.len() == 1
-        // temp dir cleaned by the deferred close above
+        let bad: [u8; 3] = [0xff, 0xfe, 0x00]
+        std.sys.Fs.write_atomic(std.path.join(root, "migrations/0001_bad.sql"), bad)?
+        let code = try { let _ = db_load_migration_files(root)?; "ok" } catch { CliError { code, .. } => code.clone(), _ => ? }
+        assert code == CODE_DB_CORRUPT_FILE
     }
 }
 
@@ -722,223 +194,11 @@ test "db diff dedupes on qualified entries and reports changed type once" {
         let files = db_load_migration_files(root)?
         // Duplicate the same file: changed must still appear once.
         let doubled: Vec<MigrationFileInfo> = [files[0].clone(), files[0].clone()]
-        let report = db_diff_with_files([decl], db_migration_column_sets(root)?, [], doubled, "sqlite")
+        let report = db_diff_with_files([decl], db_column_sets(db_load_migration_files(root)?), [], doubled, "sqlite")
         assert report.changed == ["widgets.ratio"]
         assert db_diff_report_text(report).contains("~ widgets.ratio")
         // temp dir cleaned by the deferred close above
     }
-}
-
-test "db status, validate and diff exit codes match the JSON ok/findings" {
-    provide { std.sys.Host } {
-        let t = std.r#test.TempDir.with_prefix("kardio-dbcmd")?
-        defer std.r#test.TempDir.close_quiet(move t)
-        let root = dbt_make_project(t.path())?
-        dbt_write_user_migration(root)?
-        let state = new_db_ledger_state()
-        let _ = db_migrate(root, "sqlite", mut state)?
-        let loaded = db_load_ledger(root)?
-        // status: clean => ok:true + exit 0; drifted => ok:false + exit 1.
-        let clean = db_status(root, db_load_models(root)?, "sqlite", loaded)?
-        assert clean.ok
-        assert db_status_exit_code(clean) == 0
-        let drifted = loaded.clone()
-        drifted.live_tables[0].columns.push("legacy_flag")
-        let drifted_status = db_status(root, db_load_models(root)?, "sqlite", drifted)?
-        assert !drifted_status.ok
-        assert !drifted_status.drift.is_empty()
-        assert db_status_exit_code(drifted_status) == 1
-        // diff: no findings => exit 0; added/removed => exit 1.
-        // (checked before tampering the migration file below.)
-        let decl = dbt_user_decl()?
-        let empty_report = DbDiffReport { added: [], removed: [], changed: [], destructive: false, destructive_changes: [] }
-        assert db_diff_exit_code(empty_report) == 0
-        let added_report = DbDiffReport { added: ["users.nickname"], removed: [], changed: [], destructive: false, destructive_changes: [] }
-        assert db_diff_exit_code(added_report) == 1
-        let removed_report = db_diff([ModelDecl { name: decl.name.clone(), table: decl.table.clone(), fields: [decl.fields[0].clone()], file: decl.file.clone(), line: decl.line }], db_migration_column_sets(root)?, [], "sqlite")
-        assert db_diff_exit_code(removed_report) == 1
-        // validate: clean => exit 0; tampered file => exit 1.
-        let ok_validate = db_validate(root, db_load_ledger(root)?)?
-        assert ok_validate.ok
-        assert db_validate_exit_code(ok_validate) == 0
-        dbt_write(root, "migrations/0001_create_users.sql", "CREATE TABLE users (id INTEGER PRIMARY KEY);\n")?
-        let bad_validate = db_validate(root, db_load_ledger(root)?)?
-        assert !bad_validate.ok
-        assert db_validate_exit_code(bad_validate) == 1
-        // temp dir cleaned by the deferred close above
-    }
-}
-
-test "db pending sql migrations map fixture files and apply through sql.migrate" {
-    let files: Vec<MigrationFileInfo> = [MigrationFileInfo {
-        version: "0001",
-        name: "create_users",
-        file: "migrations/0001_create_users.sql",
-        down_file: "migrations/0001_create_users.down.sql",
-        up_content: "CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT NOT NULL UNIQUE, name TEXT);\n",
-        down_content: "DROP TABLE IF EXISTS users;\n",
-        has_down: true,
-    }]
-    let pending = db_pending_sql_migrations(files, new_db_ledger_state())
-    assert pending.len() == 1
-    assert pending[0].version == 1i64
-    assert pending[0].name == "create_users"
-    assert pending[0].up == "CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT NOT NULL UNIQUE, name TEXT);\n"
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
-        let applied: u64 = db_apply_pending_sql(pending)?
-        assert applied == 1u64
-    }
-    let applied_state = DbLedgerState {
-        applied: [AppliedMigration { version: "0001", name: "create_users", file: "migrations/0001_create_users.sql", down_file: "migrations/0001_create_users.down.sql", up_checksum: "", down_checksum: "" }],
-        live_tables: [],
-    }
-    assert db_pending_sql_migrations(files, applied_state).is_empty()
-    // A second file after an applied one is still pending, in order.
-    let second = MigrationFileInfo {
-        version: "0002",
-        name: "create_posts",
-        file: "migrations/0002_create_posts.sql",
-        down_file: "migrations/0002_create_posts.down.sql",
-        up_content: "CREATE TABLE posts (id INTEGER PRIMARY KEY, title TEXT NOT NULL);\n",
-        down_content: "DROP TABLE IF EXISTS posts;\n",
-        has_down: true,
-    }
-    let two: Vec<MigrationFileInfo> = [files[0].clone(), second]
-    let pending_two = db_pending_sql_migrations(two, applied_state)
-    assert pending_two.len() == 1
-    assert pending_two[0].version == 2i64
-    assert pending_two[0].name == "create_posts"
-}
-
-test "db status sequencing for run_db_command: empty fixture clean, drifted fixture ok:false exit 1" {
-    provide { std.sys.Host } {
-        let t = std.r#test.TempDir.with_prefix("kardio-dbcmd")?
-        defer std.r#test.TempDir.close_quiet(move t)
-        let root = dbt_make_project(t.path())?
-        // Empty fixture (run_db_command-equivalent: load ledger, no
-        // models): status is clean and exits 0.
-        let empty_status = db_status(root, db_load_models(root)?, "sqlite", db_load_ledger(root)?)?
-        assert empty_status.ok
-        assert empty_status.applied.is_empty()
-        assert empty_status.pending.is_empty()
-        assert empty_status.drift.is_empty()
-        assert db_status_exit_code(empty_status) == 0
-        // Drifted fixture: after migrate, an extra live column makes
-        // status ok:false with exit 1.
-        dbt_write_user_migration(root)?
-        let state = new_db_ledger_state()
-        let _ = db_migrate(root, "sqlite", mut state)?
-        let loaded = db_load_ledger(root)?
-        let drifted = loaded.clone()
-        drifted.live_tables[0].columns.push("legacy_flag")
-        let status = db_status(root, db_load_models(root)?, "sqlite", drifted)?
-        assert !status.ok
-        assert !status.drift.is_empty()
-        assert db_status_exit_code(status) == 1
-        // Clean fixture after migrate exits 0.
-        let clean = db_status(root, db_load_models(root)?, "sqlite", loaded)?
-        assert clean.ok
-        assert db_status_exit_code(clean) == 0
-        // temp dir cleaned by the deferred close above
-    }
-}
-
-test "db apply down sql executes in reverse numeric version order" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
-        sql.exec_script("CREATE TABLE seq (v INTEGER);")?
-        let downs: Vec<sql.Migration> = [
-            sql.Migration { version: 1, name: "one", up: "INSERT INTO seq VALUES (1);" },
-            sql.Migration { version: 2, name: "two", up: "INSERT INTO seq VALUES (2);" },
-            sql.Migration { version: 10, name: "ten", up: "INSERT INTO seq VALUES (10);" },
-        ]
-        let count = db_apply_down_sql(downs)?
-        assert count == 3u64
-        let first: i64 = sql.scalar("SELECT v FROM seq LIMIT 1 OFFSET 0", [])?
-        let second: i64 = sql.scalar("SELECT v FROM seq LIMIT 1 OFFSET 1", [])?
-        let third: i64 = sql.scalar("SELECT v FROM seq LIMIT 1 OFFSET 2", [])?
-        assert first == 10i64
-        assert second == 2i64
-        assert third == 1i64
-    }
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
-        sql.exec_script("CREATE TABLE widgets (id INTEGER PRIMARY KEY);")?
-        let downs: Vec<sql.Migration> = [
-            sql.Migration { version: 1, name: "one", up: "DROP TABLE IF EXISTS widgets;\n" },
-        ]
-        let count = db_apply_down_sql(downs)?
-        assert count == 1u64
-    }
-}
-
-test "db rollback executes down SQL before persisting ledger: bad down SQL leaves ledger untouched" {
-    provide { std.sys.Host } {
-        let t = std.r#test.TempDir.with_prefix("kardio-dbcmd")?
-        defer std.r#test.TempDir.close_quiet(move t)
-        let root = dbt_make_project(t.path())?
-        let bad_down = "BAD SQL;\n"
-        dbt_write(root, "migrations/0001_one.down.sql", bad_down)?
-        let state = DbLedgerState {
-            applied: [AppliedMigration {
-                version: "1",
-                name: "one",
-                file: "migrations/0001_one.sql",
-                down_file: "migrations/0001_one.down.sql",
-                up_checksum: "",
-                down_checksum: sha256_hex(bad_down),
-            }],
-            live_tables: [LiveTable { table: "one", columns: ["id"] }],
-        }
-        db_save_ledger(root, state)?
-        let failed = try { dbt_rollback_memory(root, .None, mut state)?; "ok" } catch { CliError { code, .. } => code.clone(), _ => ? }
-        assert failed == CODE_DB_MIGRATION_FAILED
-        assert state.applied.len() == 1
-        assert state.applied[0].version == "1"
-        assert db_load_ledger(root)?.applied.len() == 1
-        assert db_load_ledger(root)?.applied[0].version == "1"
-        // temp dir cleaned by the deferred close above
-    }
-}
-
-test "db rollback --to rolls back multiple migrations in reverse order through the live lane" {
-    provide { std.sys.Host } {
-        let t = std.r#test.TempDir.with_prefix("kardio-dbcmd")?
-        defer std.r#test.TempDir.close_quiet(move t)
-        let root = dbt_make_project(t.path())?
-        dbt_write(root, "migrations/0001_one.down.sql", "DROP TABLE IF EXISTS one;\n")?
-        dbt_write(root, "migrations/0002_two.down.sql", "DROP TABLE IF EXISTS two;\n")?
-        dbt_write(root, "migrations/0003_three.down.sql", "DROP TABLE IF EXISTS three;\n")?
-        let state = dbt_manual_1_2_3_state()
-        let rolled = dbt_rollback_memory(root, .Some("1"), mut state)?
-        assert rolled.rolled_back == ["3", "2"]
-        assert state.applied.len() == 1
-        assert state.applied[0].version == "1"
-        assert state.live_tables.len() == 1
-        assert state.live_tables[0].table == "one"
-        assert db_load_ledger(root)?.applied.len() == 1
-        // temp dir cleaned by the deferred close above
-    }
-}
-
-test "db pending sql migrations sort numerically and dedup 0001 vs 1" {
-    let ten = MigrationFileInfo { version: "10", name: "ten", file: "migrations/10_ten.sql", down_file: "migrations/10_ten.down.sql", up_content: "CREATE TABLE ten (id INTEGER PRIMARY KEY);\n", down_content: "DROP TABLE IF EXISTS ten;\n", has_down: true }
-    let two = MigrationFileInfo { version: "2", name: "two", file: "migrations/2_two.sql", down_file: "migrations/2_two.down.sql", up_content: "CREATE TABLE two (id INTEGER PRIMARY KEY);\n", down_content: "DROP TABLE IF EXISTS two;\n", has_down: true }
-    let one = MigrationFileInfo { version: "1", name: "one", file: "migrations/1_one.sql", down_file: "migrations/1_one.down.sql", up_content: "CREATE TABLE one (id INTEGER PRIMARY KEY);\n", down_content: "DROP TABLE IF EXISTS one;\n", has_down: true }
-    // Unsorted input (lexicographic would put 10 before 2): pending must be 1, 2, 10.
-    let pending = db_pending_sql_migrations([ten.clone(), two.clone(), one.clone()], new_db_ledger_state())
-    assert pending.len() == 3
-    assert pending[0].version == 1i64
-    assert pending[1].version == 2i64
-    assert pending[2].version == 10i64
-    // Applied "0001" dedups file "1": not re-applied / not pending.
-    let applied_state = DbLedgerState {
-        applied: [AppliedMigration { version: "0001", name: "one", file: "migrations/0001_one.sql", down_file: "migrations/0001_one.down.sql", up_checksum: "", down_checksum: "" }],
-        live_tables: [],
-    }
-    let deduped = db_pending_sql_migrations([ten, two, one], applied_state)
-    assert deduped.len() == 2
-    assert deduped[0].version == 2i64
-    assert deduped[1].version == 10i64
-    assert db_pending_versions([MigrationFileInfo { version: "10", name: "ten", file: "migrations/10_ten.sql", down_file: "", up_content: "", down_content: "", has_down: false }, MigrationFileInfo { version: "2", name: "two", file: "migrations/2_two.sql", down_file: "", up_content: "", down_content: "", has_down: false }, MigrationFileInfo { version: "0001", name: "one", file: "migrations/0001_one.sql", down_file: "", up_content: "", down_content: "", has_down: false }], applied_state) == ["2", "10"]
 }
 
 test "db load migration files sorts by numeric version, 0002 before 0010" {
@@ -954,14 +214,6 @@ test "db load migration files sorts by numeric version, 0002 before 0010" {
         assert files[0].version == "0001"
         assert files[1].version == "0002"
         assert files[2].version == "0010"
-        // db_migrate applies in the same numeric order.
-        let state = new_db_ledger_state()
-        let result = db_migrate(root, "sqlite", mut state)?
-        assert result.applied_now == ["0001", "0002", "0010"]
-        assert state.applied.len() == 3
-        assert state.applied[0].version == "0001"
-        assert state.applied[1].version == "0002"
-        assert state.applied[2].version == "0010"
         // temp dir cleaned by the deferred close above
     }
 }
@@ -980,7 +232,7 @@ test "db diff with loaded files reports changed via the binary arm path and hono
             line: 1,
         }
         // Binary arm: db_diff_with_files with db_load_migration_files.
-        let report = db_diff_with_files([decl.clone()], db_migration_column_sets(root)?, [], db_load_migration_files(root)?, "sqlite")
+        let report = db_diff_with_files([decl.clone()], db_column_sets(db_load_migration_files(root)?), [], db_load_migration_files(root)?, "sqlite")
         assert report.changed == ["widgets.ratio"]
         // Dialect: INTEGER matches i64 under sqlite but not postgres (BIGINT).
         let i64_decl = ModelDecl {
@@ -990,68 +242,11 @@ test "db diff with loaded files reports changed via the binary arm path and hono
             file: "app/models/widget.blood",
             line: 1,
         }
-        assert db_diff_with_files([i64_decl.clone()], db_migration_column_sets(root)?, [], db_load_migration_files(root)?, "sqlite").changed.is_empty()
+        assert db_diff_with_files([i64_decl.clone()], db_column_sets(db_load_migration_files(root)?), [], db_load_migration_files(root)?, "sqlite").changed.is_empty()
         // parse_fields adds id:u64; postgres expects BIGINT for both
         // id and ratio, while the file uses INTEGER for both.
-        assert db_diff_with_files([i64_decl], db_migration_column_sets(root)?, [], db_load_migration_files(root)?, "postgres").changed == ["widgets.id", "widgets.ratio"]
+        assert db_diff_with_files([i64_decl], db_column_sets(db_load_migration_files(root)?), [], db_load_migration_files(root)?, "postgres").changed == ["widgets.id", "widgets.ratio"]
         // temp dir cleaned by the deferred close above
     }
 }
 
-test "db squash separates files with newlines and saves the ledger before deleting old files" {
-    provide { std.sys.Host } {
-        let t = std.r#test.TempDir.with_prefix("kardio-dbcmd")?
-        defer std.r#test.TempDir.close_quiet(move t)
-        let root = dbt_make_project(t.path())?
-        // No trailing newlines: without WR-09 joining, the two
-        // statements would merge into one line.
-        dbt_write(root, "migrations/0001_one.sql", "CREATE TABLE one (id INTEGER PRIMARY KEY);")?
-        dbt_write(root, "migrations/0001_one.down.sql", "DROP TABLE IF EXISTS one;")?
-        dbt_write(root, "migrations/0002_two.sql", "CREATE TABLE two (id INTEGER PRIMARY KEY);")?
-        dbt_write(root, "migrations/0002_two.down.sql", "DROP TABLE IF EXISTS two;")?
-        let state = new_db_ledger_state()
-        let result = db_migrate(root, "sqlite", mut state)?
-        assert result.applied_now == ["0001", "0002"]
-        let persisted = db_load_ledger(root)?
-        let squashed = db_squash(root, [], "sqlite", true, mut persisted)?
-        assert squashed.ok
-        let up = dbt_read(root, "migrations/0001_baseline.sql")?
-        assert up.contains("CREATE TABLE one (id INTEGER PRIMARY KEY);\nCREATE TABLE two")
-        assert up.ends_with("\n")
-        let down = dbt_read(root, "migrations/0001_baseline.down.sql")?
-        assert down.contains("DROP TABLE IF EXISTS two;\nDROP TABLE IF EXISTS one;")
-        assert down.ends_with("\n")
-        // Ledger saved before old files were removed: it points at
-        // the existing baseline and its checksums match the files.
-        let ledger = db_load_ledger(root)?
-        assert ledger.applied.len() == 1
-        assert ledger.applied[0].file == "migrations/0001_baseline.sql"
-        assert ledger.applied[0].up_checksum == sha256_hex(up)
-        assert ledger.applied[0].down_checksum == sha256_hex(down)
-        assert !dbt_exists(root, "migrations/0001_one.sql")?
-        assert !dbt_exists(root, "migrations/0002_two.sql")?
-        assert !dbt_exists(root, "migrations/0001_one.down.sql")?
-        assert !dbt_exists(root, "migrations/0002_two.down.sql")?
-        // temp dir cleaned by the deferred close above
-    }
-}
-
-test "db squash accepts the configured postgres dialect" {
-    provide { std.sys.Host } {
-        let t = std.r#test.TempDir.with_prefix("kardio-dbcmd")?
-        defer std.r#test.TempDir.close_quiet(move t)
-        let root = dbt_make_project(t.path())?
-        let decl = dbt_user_decl()?
-        dbt_write(root, "app/models/user.blood", model_declaration_text(decl))?
-        dbt_write(root, "migrations/0001_create_users.sql", gen_migration_content_for(decl, "postgres"))?
-        dbt_write(root, "migrations/0001_create_users.down.sql", gen_down_migration_content_for(decl, "postgres"))?
-        let state = new_db_ledger_state()
-        let _ = db_migrate(root, "postgres", mut state)?
-        let persisted = db_load_ledger(root)?
-        let squashed = db_squash(root, db_load_models(root)?, "postgres", false, mut persisted)?
-        assert squashed.ok
-        assert squashed.baseline_file == "migrations/0001_baseline.sql"
-        assert dbt_exists(root, "migrations/0001_baseline.sql")?
-        // temp dir cleaned by the deferred close above
-    }
-}

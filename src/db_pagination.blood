@@ -115,11 +115,11 @@ pub const PAGINATION_MIN_SECRET_LEN: u64 = 16
 /// naming `KARDIO_SECRET_KEY`; the secret value is never stored
 /// or printed. Rotating the secret invalidates all previously
 /// issued cursors (they are short-lived and re-minted).
-pub fn derive_signing_key(secret: str) -> [u8; 32] fails { PaginationKeyError } {
+pub fn derive_signing_key(secret: [u8]) -> [u8; 32] fails { PaginationKeyError } {
     if secret.len() < PAGINATION_MIN_SECRET_LEN {
         fail PaginationKeyError { message: "KARDIO_SECRET_KEY must be at least 16 bytes" }
     }
-    let prk: [u8; 32] = std.crypto.hkdf_sha256_extract(std.bytes.of_str(PAGINATION_HKDF_SALT), std.bytes.of_str(secret))
+    let prk: [u8; 32] = std.crypto.hkdf_sha256_extract(std.bytes.of_str(PAGINATION_HKDF_SALT), secret)
     let expanded: Vec<u8> = try {
         std.crypto.hkdf_sha256_expand(prk, std.bytes.of_str(PAGINATION_HKDF_INFO), 32)?
     } catch {
@@ -148,24 +148,6 @@ pub fn resolve_pagination_signing_key(config: DbConfig) -> [u8; 32] fails { Pagi
                 pagination_test_signing_key()
             } else {
                 fail PaginationKeyError { message: "KARDIO_SECRET_KEY is required for the ${config.profile} profile" }
-            }
-        },
-    }
-}
-
-/// Resolve a signing key from an explicit secret and profile
-/// (startup wiring): a present secret is derived via
-/// `derive_signing_key`; an absent secret in the `"test"` profile
-/// uses the deterministic test key; an absent or too-short secret
-/// in any other profile fails typed, naming `KARDIO_SECRET_KEY`.
-pub fn pagination_signing_key_for(secret: Option<str>, profile: str) -> [u8; 32] fails { PaginationKeyError } {
-    match secret {
-        .Some(value) => derive_signing_key(value)?,
-        .None => {
-            if profile == "test" {
-                pagination_test_signing_key()
-            } else {
-                fail PaginationKeyError { message: "KARDIO_SECRET_KEY is required for the $profile profile" }
             }
         },
     }
@@ -318,94 +300,6 @@ pub fn decode_cursor(signing_key: [u8], token: str, expected_sort_key: str, expe
     payload
 }
 
-/// Sort value for a `User` under `sort_key`: the `name` field for
-/// "name", the `email` field for "email", else the id as text.
-/// Lexical order of the value, then id, is the deterministic order.
-pub fn user_sort_value(user: User, sort_key: str) -> str {
-    if sort_key == "name" {
-        match user.name {
-            .Some(n) => n.clone(),
-            .None => "",
-        }
-    } else if sort_key == "email" {
-        user.email.clone()
-    } else {
-        let out: str = ""
-        std.text.push_u64(mut out, user.id)
-        out
-    }
-}
-
-/// Sort a copy of `items` by (sort_key, id) under `params.sort_key`.
-/// `sort_value` is the lexical key; `id` is the immutable tie-breaker.
-/// For `sort_key == "id"` the primary key is the numeric `id` itself
-/// (2 before 10), not its decimal text, so the order is numeric.
-pub fn sort_users_by_key(items: Vec<User>, sort_key: str) -> Vec<User> {
-    let sorted: Vec<User> = items.clone()
-    if sort_key == "id" {
-        sorted.sort_by { a, b => a.id.cmp(b.id) }
-    } else {
-        sorted.sort_by { a, b =>
-            let av: str = user_sort_value(a, sort_key)
-            let bv: str = user_sort_value(b, sort_key)
-            av.cmp(bv).then(a.id.cmp(b.id))
-        }
-    }
-    sorted
-}
-
-/// Paginate a filtered, unsorted user set: validate, sort by
-/// (sort_key, id), apply cursor or offset, fetch limit+1 and
-/// compute `has_more` / `next_cursor` from the extra row.
-pub fn paginate_users(signing_key: [u8], items: Vec<User>, params: PageParams) -> Page<User> fails { ValidationError } {
-    validate_page_params(signing_key, params)?
-    let sorted: Vec<User> = sort_users_by_key(items, params.sort_key)
-    let start: u64 = match params.cursor {
-        .Some(token) => {
-            let payload: CursorPayload = decode_cursor(signing_key, token, params.sort_key, params.filter)?
-            let idx: u64 = 0
-            while idx < sorted.len() {
-                let candidate: User = sorted[idx]
-                // For "id" the after-test uses the same numeric
-                // comparison as the sort (a cursor after id 2 must
-                // return id 10 next, not skip past it lexically).
-                let after: bool = if params.sort_key == "id" {
-                    candidate.id > payload.id
-                } else {
-                    let value: str = user_sort_value(candidate, params.sort_key)
-                    value > payload.sort_value || (value == payload.sort_value && candidate.id > payload.id)
-                }
-                if after {
-                    break
-                }
-                idx += 1
-            }
-            idx
-        },
-        .None => params.offset,
-    }
-    if start >= sorted.len() {
-        return Page { items: [], next_cursor: .None, has_more: false, limit: params.limit, effective_limit: params.limit }
-    }
-    let window_end: u64 = std.num.min(sorted.len(), start + params.limit + 1)
-    let window: Vec<User> = []
-    for i in start..window_end {
-        window.push(sorted[i].clone())
-    }
-    let has_more: bool = window.len() > params.limit
-    let page_items: Vec<User> = []
-    for i in 0..std.num.min(window.len(), params.limit) {
-        page_items.push(window[i].clone())
-    }
-    let next_cursor: Option<str> = if has_more {
-        let last: User = page_items[page_items.len() - 1]
-        .Some(encode_cursor(signing_key, params.sort_key, last.id, user_sort_value(last, params.sort_key), params.filter))
-    } else {
-        .None
-    }
-    Page { items: page_items, next_cursor, has_more, limit: params.limit, effective_limit: params.limit }
-}
-
 /// Paginate a fixed (sort_key, id) sequence the same way:
 /// validate, sort by (sort_key, id), apply cursor or offset,
 /// fetch limit+1 for `has_more` / `next_cursor`.
@@ -488,135 +382,134 @@ pub fn model_val_string(v: sql.Val) -> str {
     }
 }
 
-/// String form of a row's sort value under `sort_key` (column name
-/// in `columns`, or `id` for the numeric primary key).
-pub fn model_row_sort_string(row: ModelRow, columns: Vec<str>, sort_key: str) -> str {
-    if sort_key == "id" {
-        return std.text.show(row.id)
-    }
+/// Value of `column` in `row`: a declared column, or the assigned `id`.
+priv fn model_row_value(row: ModelRow, columns: Vec<str>, column: str) -> sql.Val {
     for i in 0..columns.len() {
-        if columns[i] == sort_key && i < row.values.len() {
-            return model_val_string(row.values[i])
+        if columns[i] == column && i < row.values.len() {
+            return row.values[i].clone()
         }
     }
-    std.text.show(row.id)
+    sql.int(row.id.to_i64())
 }
 
-/// Sort a copy of `rows` by (sort_key, id): numeric id tie-breaker,
-/// numeric comparison for `Int`/`Real` sort values (2 before 10).
-pub fn sort_model_rows(rows: Vec<ModelRow>, columns: Vec<str>, sort_key: str) -> Vec<ModelRow> {
-    let sorted: Vec<ModelRow> = rows.clone()
-    sorted.sort_by { a, b =>
-        if sort_key == "id" {
-            a.id.cmp(b.id)
-        } else {
-            let av: Option<sql.Val> = .None
-            let bv: Option<sql.Val> = .None
-            for i in 0..columns.len() {
-                if columns[i] == sort_key {
-                    if i < a.values.len() { av = .Some(a.values[i].clone()) }
-                    if i < b.values.len() { bv = .Some(b.values[i].clone()) }
-                    break
-                }
-            }
-            match (av, bv) {
-                (.Some(x), .Some(y)) => match compare_model_vals(x, y) {
-                    .Equal => a.id.cmp(b.id),
-                    other => other,
-                },
-                _ => a.id.cmp(b.id),
-            }
-        }
-    }
-    sorted
-}
-
-/// Paginate generic model rows: validate `params` (with `signing_key`)
-/// first, sort by (sort_key, id), apply cursor or offset, fetch
-/// limit+1 and compute `has_more` / `next_cursor`.
-pub fn paginate_model_rows(signing_key: [u8], rows: Vec<ModelRow>, columns: Vec<str>, params: PageParams) -> Page<ModelRow> fails { ValidationError } {
-    validate_page_params(signing_key, params)?
-    let sorted: Vec<ModelRow> = sort_model_rows(rows, columns, params.sort_key)
-    let start: u64 = match params.cursor {
-        .Some(token) => {
-            let payload: CursorPayload = decode_cursor(signing_key, token, params.sort_key, params.filter)?
-            let idx: u64 = 0
-            while idx < sorted.len() {
-                let candidate: ModelRow = sorted[idx]
-                let after: bool = if params.sort_key == "id" {
-                    candidate.id > payload.id
-                } else {
-                    let cand_val: Option<sql.Val> = .None
-                    for i in 0..columns.len() {
-                        if columns[i] == params.sort_key && i < candidate.values.len() {
-                            cand_val = .Some(candidate.values[i].clone())
-                            break
-                        }
-                    }
-                    match cand_val {
-                        .Some(.Int(n)) => {
-                            // Numeric comparison, mirroring
-                            // `compare_model_vals` / `sort_model_rows`:
-                            // parse the cursor's string form back to
-                            // an integer and compare as integers, so
-                            // -10 < -2 and 10 > 2. Fall back to the
-                            // lexical form only if the cursor value
-                            // is unparseable (defensive).
-                            let parsed: (i64, bool) = try { (std.num.parse_i64(payload.sort_value)?, true) } catch { std.Malformed { .. } => (0i64, false), std.Overflow { .. } => (0i64, false) }
-                            if parsed.1 {
-                                n > parsed.0 || (n == parsed.0 && candidate.id > payload.id)
-                            } else {
-                                let s: str = std.text.show(n)
-                                s > payload.sort_value || (s == payload.sort_value && candidate.id > payload.id)
-                            }
-                        },
-                        .Some(.Real(x)) => {
-                            // Numeric comparison for Real, mirroring
-                            // `compare_model_vals`: 10.0 > 2.0
-                            // numerically (lexical order would say
-                            // the opposite).
-                            let parsed: (f64, bool) = try { (std.num.parse_f64(payload.sort_value)?, true) } catch { std.Malformed { .. } => (0.0, false) }
-                            if parsed.1 {
-                                x > parsed.0 || (x == parsed.0 && candidate.id > payload.id)
-                            } else {
-                                let s: str = model_val_string(.Real(x))
-                                s > payload.sort_value || (s == payload.sort_value && candidate.id > payload.id)
-                            }
-                        },
-                        .Some(v) => {
-                            let s: str = model_val_string(v)
-                            s > payload.sort_value || (s == payload.sort_value && candidate.id > payload.id)
-                        },
-                        .None => candidate.id > payload.id,
-                    }
-                }
-                if after {
-                    break
-                }
-                idx += 1
-            }
-            idx
+/// Order of a stored value against a cursor position, where `.None`
+/// is NULL. Numbers compare as numbers (2 before 10).
+priv fn compare_to_position(value: sql.Val, position: Option<str>) -> Ordering {
+    match position {
+        .None => if value is .Null { .Equal } else { .Greater },
+        .Some(text) => match value {
+            .Null => .Less,
+            .Int(n) => {
+                let parsed: Option<i64> = (try std.num.parse_i64(text)).ok()
+                match parsed { .Some(p) => n.cmp(p), .None => model_val_string(value).cmp(text) }
+            },
+            .Real(x) => {
+                let parsed: Option<f64> = (try std.num.parse_f64(text)).ok()
+                match parsed { .Some(p) => compare_model_vals(.Real(x), .Real(p)), .None => model_val_string(value).cmp(text) }
+            },
+            _ => model_val_string(value).cmp(text),
         },
-        .None => params.offset,
     }
-    if start >= sorted.len() {
-        return Page { items: [], next_cursor: .None, has_more: false, limit: params.limit, effective_limit: params.limit }
+}
+
+/// Validate `params` and turn them into the rows to read: `limit + 1`
+/// rows ordered by the sort key and then by the primary key, which
+/// makes the order total. The sort key must be a column of the model.
+pub fn page_window(signing_key: [u8], columns: Vec<str>, key_columns: Vec<str>, params: PageParams) -> RowWindow fails { ValidationErrors } {
+    validate_page_params_errors(signing_key, params)?
+    let keys: Vec<str> = if key_columns.is_empty() { ["id"] } else { key_columns.clone() }
+    // `id` is the default sort key; a table without that column falls
+    // back to its own primary key.
+    let sort_key: str = if params.sort_key == "id" && !columns.contains("id") { keys[0].clone() } else { params.sort_key.clone() }
+    if !columns.contains(sort_key) && !keys.contains(sort_key) {
+        fail ValidationErrors { errors: [pagination_error("sort_key", "kardio::pagination::invalid_sort_key", "sort_key is not a column of this model")] }
     }
-    let window_end: u64 = std.num.min(sorted.len(), start + params.limit + 1)
-    let window: Vec<ModelRow> = []
-    for i in start..window_end {
-        window.push(sorted[i].clone())
+    let order: Vec<str> = [sort_key.clone()]
+    for key in keys {
+        if key != sort_key { order.push(key.clone()) }
     }
-    let has_more: bool = window.len() > params.limit
-    let page_items: Vec<ModelRow> = []
-    for i in 0..std.num.min(window.len(), params.limit) {
-        page_items.push(window[i].clone())
+    let after: Option<Vec<Option<str>>> = match params.cursor {
+        .None => .None,
+        .Some(token) => {
+            let decoded: Result<Vec<Option<str>>, ValidationError> = try {
+                let payload: CursorPayload = decode_cursor(signing_key, token, params.sort_key, params.filter)?
+                cursor_position(payload.sort_value, order.len())?
+            }
+            match decoded {
+                .Ok(position) => .Some(position),
+                .Err(err) => fail ValidationErrors { errors: [err] },
+            }
+        },
+    }
+    RowWindow { order, after, offset: params.offset, limit: .Some(params.limit + 1u64) }
+}
+
+/// The signed cursor carries one value for each order column.
+priv fn cursor_position(text: str, columns: u64) -> Vec<Option<str>> fails { ValidationError } {
+    let position: Vec<Option<str>> = try {
+        std.json.decode<Vec<Option<str>>>(text)?
+    } catch {
+        std.json.Bad { .. } => fail pagination_error("cursor", "kardio::pagination::invalid_cursor", "cursor position is not valid"),
+    }
+    if position.len() != columns {
+        fail pagination_error("cursor", "kardio::pagination::invalid_cursor", "cursor position does not match the primary key")
+    }
+    position
+}
+
+/// Build the page from the `limit + 1` rows of `page_window`.
+pub fn page_from_rows(signing_key: [u8], rows: Vec<ModelRow>, columns: Vec<str>, order: Vec<str>, params: PageParams) -> Page<ModelRow> {
+    let has_more: bool = rows.len() > params.limit
+    let items: Vec<ModelRow> = []
+    for i in 0..std.num.min(rows.len(), params.limit) {
+        items.push(rows[i].clone())
     }
     let next_cursor: Option<str> = if has_more {
-        let last: ModelRow = page_items[page_items.len() - 1]
-        .Some(encode_cursor(signing_key, params.sort_key, last.id, model_row_sort_string(last, columns, params.sort_key), params.filter))
+        let last: ModelRow = items[items.len() - 1]
+        let position: Vec<Option<str>> = []
+        for column in order {
+            let value: sql.Val = model_row_value(last, columns, column)
+            position.push(if value is .Null { .None } else { .Some(model_val_string(value)) })
+        }
+        .Some(encode_cursor(signing_key, params.sort_key, last.id, std.json.encode(position), params.filter))
     } else {
         .None
     }
-    Page { items: page_items, next_cursor, has_more, limit: params.limit, effective_limit: params.limit }
+    Page { items, next_cursor, has_more, limit: params.limit, effective_limit: params.limit }
+}
+
+/// Apply `window` to rows held in memory: order, position, offset, limit.
+pub fn window_model_rows(rows: Vec<ModelRow>, columns: Vec<str>, window: RowWindow) -> Vec<ModelRow> {
+    let sorted: Vec<ModelRow> = rows.clone()
+    sorted.sort_by { a, b =>
+        let result: Ordering = .Equal
+        for column in window.order {
+            result = compare_model_vals(model_row_value(a, columns, column), model_row_value(b, columns, column))
+            if result != .Equal { break }
+        }
+        result
+    }
+    let out: Vec<ModelRow> = []
+    let skipped: u64 = 0
+    for row in sorted {
+        let is_after: bool = match window.after {
+            .None => true,
+            .Some(position) => {
+                let result: Ordering = .Equal
+                for i in 0..window.order.len() {
+                    result = compare_to_position(model_row_value(row, columns, window.order[i]), position[i])
+                    if result != .Equal { break }
+                }
+                result == .Greater
+            },
+        }
+        if !is_after { continue }
+        if skipped < window.offset {
+            skipped += 1
+            continue
+        }
+        match window.limit { .Some(n) => if out.len() >= n { break }, .None => {} }
+        out.push(row.clone())
+    }
+    out
 }

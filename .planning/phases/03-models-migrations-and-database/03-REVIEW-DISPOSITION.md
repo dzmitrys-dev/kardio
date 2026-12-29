@@ -7,8 +7,10 @@ findings:
   warning: 12
   info: 5
   total: 22
-disposition: open
+disposition: closed
 ---
+
+> **Closed on 2026-12-29.** The database layers were rewritten; see [`03-REVIEW-2.md`](03-REVIEW-2.md). The table below is the old state.
 
 # Phase 03 Code Review Disposition
 

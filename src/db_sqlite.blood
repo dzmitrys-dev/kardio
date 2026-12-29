@@ -1,1624 +1,414 @@
 namespace kardio
 
-// Db.Sqlite layer (D-17 / DB-01). When `DbConfig` carries a path,
-// the live lane opens `sql.sqlite.Open` with `busy_ms` from
-// `config.busy_timeout_ms`, applies pending migrations through
-// `sql.migrate`, and runs typed per-model operations through
-// bound `sql.Query` fragments (see `model_*_template` below).
-// With no path (`DbConfig {}`) the hermetic lane runs the
-// deterministic bridge store with SQLite dialect semantics:
-// `Immediate` write locks (tx_write) bounded by `busy_timeout_ms`,
-// and the same typed per-model operations as Db.Memory.
-// Refinements are validated before any side effect, in the same
-// way as Db.Memory.
+// `Db.Sqlite`: SQLite through `bsqlite`, with one connection for each
+// operation or transaction that runs at the same moment. Connections
+// go back to a small idle list and are used again.
+//
+// `sql.sqlite` offers its pool only as a layer of `sql.Db`, and that
+// service cannot be reached from request workers. So Kardio keeps the
+// connections itself.
 
-/// One migration for the deterministic `MemoryWith` lane: a
-/// version, a name and the `up` SQL. This local record mirrors
-/// the `sql.migrate` shape for the hermetic lane; the live lane
-/// converts to `sql.Migration` values (see `sqlite_users_migrations`).
-@derive(Show, Eq)
-pub struct SqliteMigration {
-    pub version: u64,
-    pub name: str,
-    pub up: str,
+priv const SQLITE_MAX_IDLE: u64 = 8
+
+priv linear struct SqliteTx {
+    id: u64,
+    conn: bsqlite.Database,
 }
 
-/// A deterministic in-memory SQLite schema built by applying
-/// migrations in version order: the tables created, in order.
-/// This is the conformance lane's substitute for
-/// `sql.sqlite.MemoryWith` (see docs/IMPLEMENTATION-NOTES.md);
-/// the Kardio ledger in `src/cli/dbcmd.blood` owns the real
-/// apply/rollback contract.
-@derive(Show, Eq)
-pub struct SqliteMemory {
-    pub tables: Vec<str>,
-    pub applied: Vec<u64>,
+priv linear struct SqliteConns {
+    next_tx: u64,
+    idle: Vec<bsqlite.Database>,
+    active: Vec<SqliteTx>,
 }
 
-/// Extract the table name from a `CREATE TABLE` up migration.
-/// Returns `.None` for non-`CREATE TABLE` up SQL.
-pub fn sqlite_table_from_up(up: str) -> Option<str> {
-    if !up.starts_with("CREATE TABLE ") {
-        return .None
+priv fn sqlite_error(e: bsqlite.Error) -> sql.Error {
+    match e {
+        .Io => .Connection,
+        .BrokenPipe => .Connection,
+        .Busy => .Busy,
+        .Constraint => .Constraint,
+        .Sql { at } => .Syntax { at },
+        .NotFound => .NotFound,
+        .Mismatch => .Decode,
+        .IntegerOverflow => .Decode,
+        .Transaction => .Transaction,
+        .Usage => .Usage,
+        .Unsupported => .Usage,
+        .Ambiguous => .Usage,
+        _ => .Internal,
     }
-    let rest: str = up[13u64..].clone()
-    let parts: Vec<str> = rest.split(" ")
-    if parts.is_empty() {
-        return .None
+}
+
+/// Call it directly after the failed statement: the next one clears
+/// the constraint kind.
+priv fn sqlite_error_on(db: bsqlite.Database, e: bsqlite.Error) -> sql.Error {
+    // "Not found" is a missing table or column here, never a missing row.
+    if e is .NotFound { return .Usage }
+    if !(e is .Constraint) { return sqlite_error(e) }
+    match db.last_constraint_kind() {
+        .Some(.Unique) | .Some(.PrimaryKey) | .Some(.RowId) => .UniqueViolation,
+        .Some(.ForeignKey) => .ForeignKeyViolation,
+        _ => .Constraint,
     }
-    let name: str = parts[0].clone()
-    if name.is_empty() {
-        return .None
+}
+
+priv fn sqlite_param(value: sql.Val) -> bsqlite.OwnedVal fails { sql.Error } {
+    match value {
+        .Null => .Null,
+        .Bool(b) => bsqlite.OwnedVal.bool(b),
+        .Int(i) => .Int(i),
+        .Real(f) => .Real(f),
+        .Text(s) => bsqlite.OwnedVal.text(s),
+        .Bytes(b) => bsqlite.OwnedVal.blob(b.view_of()),
+        .Ext { .. } => fail .Usage,
     }
-    .Some(name)
 }
 
-/// Apply migrations in order to a fresh `SqliteMemory`, recording
-/// each created table and applied version. Non-`CREATE TABLE`
-/// up SQL records its version but no table.
-pub fn sqlite_memory_with_migrations(migrations: Vec<SqliteMigration>) -> SqliteMemory {
-    let tables: Vec<str> = []
-    let applied: Vec<u64> = []
-    for m in migrations {
-        applied.push(m.version)
-        match sqlite_table_from_up(m.up) {
-            .Some(name) => tables.push(name.clone()),
-            .None => {},
-        }
+priv fn sqlite_value(value: bsqlite.OwnedVal) -> sql.Val fails { sql.Error } {
+    match value {
+        .Null => .Null,
+        .Int(i) => .Int(i),
+        .Real(f) => .Real(f),
+        .Text(b) => .Text(try { std.bytes.to_str(b.view_of())? } catch { std.Malformed { .. } => fail sql.Error.Decode }),
+        .Blob(b) => .Bytes(b.clone()),
     }
-    SqliteMemory { tables, applied }
 }
 
-/// SQLite dialect name for the bridge.
-pub fn sqlite_dialect_name() -> str {
-    "sqlite"
-}
-
-/// The `SELECT ... FOR UPDATE` equivalent on SQLite is an
-/// `BEGIN IMMEDIATE` write lock taken first (TxMode.Immediate),
-/// so concurrent writers serialize on the database file.
-pub fn sqlite_lock_mode() -> str {
-    "immediate"
-}
-
-/// Row shape for the `users` table in the live `sql.sqlite` lane:
-/// decoded with `@derive(sql.Row)` from `SELECT id, email, name`.
-@derive(Eq, Show, sql.Row)
-pub struct UserRow {
-    pub id: i64,
-    pub email: str,
-    pub name: Option<str>,
-}
-
-/// The pending migrations for the live lane: one `users` table
-/// with a unique `email`, applied through `sql.migrate` on every
-/// live open (idempotent: already-applied versions are skipped).
-pub fn sqlite_users_migrations() -> Vec<sql.Migration> {
-    [sql.Migration { version: 1i64, name: "create_users", up: "CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, email TEXT NOT NULL UNIQUE, name TEXT)" }]
-}
-
-/// Convert a decoded `UserRow` back to the typed `User` model.
-pub fn user_row_to_user(row: UserRow) -> User {
-    User { id: row.id.to_u64(), email: Email(row.email.clone()), name: row.name.clone() }
-}
-
-/// Generic per-model insert template: `INSERT INTO <table>
-/// (<columns>) VALUES (?, ...) RETURNING id`. Identifiers go
-/// through `push_ident` and every value is a bound `sql.Val`;
-/// user data is never interpolated into SQL text.
-pub fn model_insert_template(table: str, columns: Vec<str>, values: Vec<sql.Val>) -> sql.Query {
-    let b: sql.QueryBuilder = sql.begin(values.len(), 256u64)
-    b.lit("INSERT INTO ")
-    b.push_ident(table)
-    b.lit(" (")
-    for i in 0..columns.len() {
-        if i > 0u64 {
-            b.lit(", ")
-        }
-        b.push_ident(columns[i].clone())
-    }
-    b.lit(") VALUES (")
-    for i in 0..values.len() {
-        if i > 0u64 {
-            b.lit(", ")
-        }
-        b.push_val(values[i].clone())
-    }
-    b.lit(") RETURNING ")
-    b.push_ident("id")
-    b.finish()
-}
-
-/// Generic per-model select template: `SELECT <columns> FROM
-/// <table> WHERE id = ?` with the id bound by value.
-pub fn model_select_template(table: str, columns: Vec<str>, move id: sql.Val) -> sql.Query {
-    let b: sql.QueryBuilder = sql.begin(1u64, 256u64)
-    b.lit("SELECT ")
-    for i in 0..columns.len() {
-        if i > 0u64 {
-            b.lit(", ")
-        }
-        b.push_ident(columns[i].clone())
-    }
-    b.lit(" FROM ")
-    b.push_ident(table)
-    b.lit(" WHERE ")
-    b.push_ident("id")
-    b.lit(" = ")
-    b.push_val(id)
-    b.finish()
-}
-
-/// Generic per-model update template: `UPDATE <table> SET
-/// <col> = ?, ... WHERE id = ?` with values bound by value.
-pub fn model_update_template(table: str, columns: Vec<str>, values: Vec<sql.Val>, move id: sql.Val) -> sql.Query {
-    let b: sql.QueryBuilder = sql.begin(values.len() + 1u64, 256u64)
-    b.lit("UPDATE ")
-    b.push_ident(table)
-    b.lit(" SET ")
-    for i in 0..columns.len() {
-        if i > 0u64 {
-            b.lit(", ")
-        }
-        b.push_ident(columns[i].clone())
-        b.lit(" = ")
-        b.push_val(values[i].clone())
-    }
-    b.lit(" WHERE ")
-    b.push_ident("id")
-    b.lit(" = ")
-    b.push_val(id)
-    b.finish()
-}
-
-/// Generic per-model delete template: `DELETE FROM <table>
-/// WHERE id = ?` with the id bound by value.
-pub fn model_delete_template(table: str, move id: sql.Val) -> sql.Query {
-    let b: sql.QueryBuilder = sql.begin(1u64, 128u64)
-    b.lit("DELETE FROM ")
-    b.push_ident(table)
-    b.lit(" WHERE ")
-    b.push_ident("id")
-    b.lit(" = ")
-    b.push_val(id)
-    b.finish()
-}
-
-/// Generic per-model query template: `SELECT <columns> FROM
-/// <table>` with optional equality filters (`WHERE col = ? AND
-/// ...`), an `ORDER BY <order_by>, id` clause, and an optional
-/// `LIMIT ?` bound by value. Filter values are bound `sql.Val`s;
-/// no user data is interpolated into SQL text.
-pub fn model_query_template(table: str, columns: Vec<str>, filters: Vec<(str, sql.Val)>, order_by: str, limit: Option<u64>) -> sql.Query {
-    let b: sql.QueryBuilder = sql.begin(filters.len() + if limit is .Some(_) { 1u64 } else { 0u64 }, 256u64)
-    b.lit("SELECT ")
-    for i in 0..columns.len() {
-        if i > 0u64 {
-            b.lit(", ")
-        }
-        b.push_ident(columns[i].clone())
-    }
-    b.lit(" FROM ")
-    b.push_ident(table)
-    if !filters.is_empty() {
-        b.lit(" WHERE ")
-        for i in 0..filters.len() {
-            if i > 0u64 {
-                b.lit(" AND ")
+priv fn sqlite_rows(set: bsqlite.RowSet) -> sql.Rows fails { sql.Error } {
+    let items: Vec<sql.Record> = []
+    let width: u64 = set.columns.len()
+    for r in 0..set.len() {
+        let vals: Vec<sql.Val> = []
+        for c in 0..width {
+            match set.cell(r, c) {
+                .Some(cell) => vals.push(sqlite_value(cell)?),
+                .None => fail .Decode,
             }
-            b.push_ident(filters[i].0.clone())
-            b.lit(" = ")
-            b.push_val(filters[i].1.clone())
         }
+        items.push(sql.Record { vals })
     }
-    if !order_by.is_empty() {
-        b.lit(" ORDER BY ")
-        b.push_ident(order_by)
-        if order_by != "id" {
-            b.lit(", ")
-            b.push_ident("id")
-        }
-    }
-    match limit {
-        .Some(n) => {
-            b.lit(" LIMIT ")
-            b.push_val(sql.int(n.to_i64()))
+    sql.Rows { columns: [], items }
+}
+
+/// Run one statement on `db`.
+priv fn sqlite_exec(mut db: bsqlite.Database, kind: sql.BatchKind, text: str, params: [sql.Val]) -> sql.BatchOut needs { std.sys.Fs } fails { sql.Error } {
+    let bound: Vec<bsqlite.OwnedVal> = []
+    for p in params { bound.push(sqlite_param(p)?) }
+    match kind {
+        .Exec => .Exec { changes: try { db.exec_params(text, bound)? } catch { e => fail sqlite_error_on(db, e) } },
+        .Query => {
+            let set = try { db.query_params(text, bound)? } catch { e => fail sqlite_error_on(db, e) }
+            .Rows { rows: sqlite_rows(set)? }
         },
-        .None => {},
-    }
-    b.finish()
-}
-
-/// Live insert on a provided `sql.Db`: apply migrations, then
-/// insert via `model_insert_template` and return the new row.
-/// Fails with `sql.Error.UniqueViolation` on a duplicate email.
-/// Callers provide `sql.sqlite.Open(path, busy_ms: ...)` first.
-pub fn sqlite_live_insert_user(body: NewUser) -> User needs { sql.Db } fails { sql.Error } {
-    let _applied: u64 = sql.migrate(sqlite_users_migrations())?
-    let name_val: sql.Val = match body.name {
-        .Some(n) => sql.text(n),
-        .None => sql.null(),
-    }
-    let q: sql.Query = model_insert_template("users", ["email", "name"], [sql.text(body.email), name_val])
-    let id: i64 = q.scalar<i64>()?
-    User { id: id.to_u64(), email: Email(body.email.clone()), name: body.name.clone() }
-}
-
-/// Live get on a provided `sql.Db`: apply migrations, then select
-/// via `model_select_template`. Returns `.None` when absent.
-pub fn sqlite_live_get_user(id: u64) -> Option<UserRow> needs { sql.Db } fails { sql.Error } {
-    let _applied: u64 = sql.migrate(sqlite_users_migrations())?
-    let q: sql.Query = model_select_template("users", ["id", "email", "name"], sql.int(id.to_i64()))
-    q.query_opt<UserRow>()?
-}
-
-/// Live update on a provided `sql.Db`: apply migrations, then
-/// update via `model_update_template` and re-select. Returns
-/// `.None` when the id is absent.
-pub fn sqlite_live_update_user(id: u64, body: NewUser) -> Option<UserRow> needs { sql.Db } fails { sql.Error } {
-    let _applied: u64 = sql.migrate(sqlite_users_migrations())?
-    let name_val: sql.Val = match body.name {
-        .Some(n) => sql.text(n),
-        .None => sql.null(),
-    }
-    let q: sql.Query = model_update_template("users", ["email", "name"], [sql.text(body.email), name_val], sql.int(id.to_i64()))
-    let affected: i64 = q.exec()?
-    if affected == 0i64 {
-        .None
-    } else {
-        let sel: sql.Query = model_select_template("users", ["id", "email", "name"], sql.int(id.to_i64()))
-        sel.query_opt<UserRow>()?
-    }
-}
-
-/// Live delete on a provided `sql.Db`: apply migrations, then
-/// delete via `model_delete_template`. True when a row was removed.
-pub fn sqlite_live_delete_user(id: u64) -> bool needs { sql.Db } fails { sql.Error } {
-    let _applied: u64 = sql.migrate(sqlite_users_migrations())?
-    let q: sql.Query = model_delete_template("users", sql.int(id.to_i64()))
-    q.exec()? != 0i64
-}
-
-/// Live query on a provided `sql.Db`: apply migrations, then
-/// select via `model_query_template` with bound equality filters.
-/// Returns all matching rows in (order_by, id) order.
-pub fn sqlite_live_query_users(q: QueryUser) -> Vec<UserRow> needs { sql.Db } fails { sql.Error } {
-    let _applied: u64 = sql.migrate(sqlite_users_migrations())?
-    let filters: Vec<(str, sql.Val)> = []
-    match q.email {
-        .Some(e) => filters.push(("email", sql.text(e))),
-        .None => {},
-    }
-    match q.name {
-        .Some(n) => filters.push(("name", sql.text(n))),
-        .None => {},
-    }
-    let order: str = if q.order_by == "name" { "name" } else { "id" }
-    let query: sql.Query = model_query_template("users", ["id", "email", "name"], filters, order, .None)
-    query.query_as<UserRow>()?
-}
-
-/// Map a live `sql.Error` to the layer's `DbError` kind, except
-/// `UniqueViolation`, which callers turn into a
-/// `kardio::db::unique_violation` `ValidationErrors` aggregate.
-pub fn sqlite_live_error_kind(err: sql.Error) -> str {
-    match err {
-        .UniqueViolation => "unique_violation",
-        .NotFound => "not_found",
-        .Timeout => "statement_timeout",
-        _ => "db_error",
-    }
-}
-
-/// The `kardio::db::unique_violation` aggregate for live
-/// `sql.Error.UniqueViolation` failures (insert/update).
-priv fn sqlite_live_unique_error() -> ValidationErrors {
-    ValidationErrors { errors: [ValidationError { field: "email", code: "kardio::db::unique_violation", message: "must be unique" }] }
-}
-
-/// The `sql.Table` mapping for a generic model: `table_name`,
-/// `pk_column` (`id`) and the non-id `columns` from the ModelDecl.
-/// Live helpers build every `sql.Template` / `sql.Query` operation
-/// from this mapping; no JSON text column is ever added.
-@derive(Show, Eq)
-pub struct ModelTable {
-    pub table_name: str,
-    pub pk_column: str,
-    pub columns: Vec<str>,
-}
-
-pub fn model_table(table: str, columns: Vec<str>) -> ModelTable {
-    ModelTable { table_name: table.clone(), pk_column: "id", columns: columns.clone() }
-}
-
-/// Single-id params for the `sql.Template` select/delete builders.
-@derive(Copy, sql.Params)
-pub struct ModelIdParams {
-    pub id: i64,
-}
-
-/// `sql.Template<ModelIdParams>` select: `SELECT <cols> FROM
-/// <table> WHERE id = ?` built with `sql.tmpl` (lit/ident/slot).
-pub fn model_select_template_tmpl(table: str, columns: Vec<str>) -> sql.Template<ModelIdParams> {
-    sql.tmpl<ModelIdParams> { mut b =>
-        b.lit("SELECT ")
-        for i in 0..columns.len() {
-            if i > 0u64 { b.lit(", ") }
-            b.ident(columns[i].clone())
-        }
-        b.lit(" FROM ")
-        b.ident(table)
-        b.lit(" WHERE ")
-        b.ident("id")
-        b.lit(" = ")
-        b.slot(ModelIdParams.slots().id)
-    }
-}
-
-/// `sql.Template<ModelIdParams>` delete: `DELETE FROM <table>
-/// WHERE id = ?` built with `sql.tmpl`.
-pub fn model_delete_template_tmpl(table: str) -> sql.Template<ModelIdParams> {
-    sql.tmpl<ModelIdParams> { mut b =>
-        b.lit("DELETE FROM ")
-        b.ident(table)
-        b.lit(" WHERE ")
-        b.ident("id")
-        b.lit(" = ")
-        b.slot(ModelIdParams.slots().id)
-    }
-}
-
-fn sqlite_val_type(v: sql.Val) -> str {
-    match v {
-        .Int(_) => "INTEGER",
-        .Real(_) => "REAL",
-        .Bool(_) => "INTEGER",
-        _ => "TEXT",
-    }
-}
-
-/// Quote an identifier for DDL text, doubling any embedded `"`
-/// (WR-03): `we"ird` becomes `"we""ird"`.
-pub fn quoted_ident(name: str) -> str {
-    let out: str = "\""
-    out.push(name.replace("\"", "\"\""))
-    out.push("\"")
-    out
-}
-
-/// Ensure the model table exists (idempotent `CREATE TABLE IF NOT
-/// EXISTS`) with one `TEXT` column per entry in `columns`, derived
-/// from the declaration only — never from the first row's values
-/// (WR-02). Identifiers go through `push_ident`, so a column name
-/// containing a `"` is doubled and escaped (WR-03). The `id`
-/// column is `INTEGER PRIMARY KEY`.
-pub fn sqlite_ensure_model_table(mt: ModelTable, values: Vec<sql.Val>) -> () needs { sql.Db } fails { sql.Error } {
-    let ddl: str = "CREATE TABLE IF NOT EXISTS "
-    ddl.push(quoted_ident(mt.table_name))
-    ddl.push(" (")
-    ddl.push(quoted_ident("id"))
-    ddl.push(" INTEGER PRIMARY KEY")
-    for c in mt.columns {
-        ddl.push(", ")
-        ddl.push(quoted_ident(c))
-        ddl.push(" TEXT")
-    }
-    ddl.push(")")
-    sql.exec_script(ddl)?
-    ()
-}
-
-/// Run a built `sql.Query` through `Db.run` as a query and return
-/// the raw `sql.Record`s (generic `sql.Row` decode via `Record.vals`).
-pub fn sqlite_run_query(q: sql.Query) -> Vec<sql.Record> needs { sql.Db } fails { sql.Error } {
-    let built: (str, Vec<sql.Val>) = q.build(sql.Dialect.Sqlite)?
-    match sql.Db.run(.Auto, .Query, built.0, built.1.view_of(), 0u64)? {
-        .Rows { rows } => rows.items,
-        .Exec { .. } => fail sql.Error.Usage,
-    }
-}
-
-pub fn sqlite_run_exec(q: sql.Query) -> i64 needs { sql.Db } fails { sql.Error } {
-    let built: (str, Vec<sql.Val>) = q.build(sql.Dialect.Sqlite)?
-    match sql.Db.run(.Auto, .Exec, built.0, built.1.view_of(), 0u64)? {
-        .Exec { changes } => changes,
-        .Rows { .. } => fail sql.Error.Usage,
-    }
-}
-
-pub fn sqlite_live_insert_model(table: str, columns: Vec<str>, values: Vec<sql.Val>) -> u64 needs { sql.Db } fails { sql.Error } {
-    sqlite_ensure_model_table(model_table(table, columns), values)?
-    let q: sql.Query = model_insert_template(table, columns, values)
-    let built: (str, Vec<sql.Val>) = q.build(sql.Dialect.Sqlite)?
-    match sql.Db.run(.Auto, .Returning, built.0, built.1.view_of(), 0u64)? {
-        .Rows { rows } => {
-            if rows.items.is_empty() || rows.items[0].vals.is_empty() { fail sql.Error.NotFound }
-            match rows.items[0].vals[0] {
-                .Int(n) => n.to_u64(),
-                _ => fail sql.Error.Decode,
-            }
+        .Returning => {
+            let set = try { db.returning_params(text, bound)? } catch { e => fail sqlite_error_on(db, e) }
+            .Rows { rows: sqlite_rows(set)? }
         },
-        .Exec { .. } => fail sql.Error.Usage,
     }
 }
 
-pub fn sqlite_live_get_model(table: str, columns: Vec<str>, id: u64) -> Option<Vec<sql.Val>> needs { sql.Db } fails { sql.Error } {
-    // Read-only: never create the table here (WR-02). A missing
-    // table fails with sql.Error, mapped by the layer to DbError.
-    let tmpl: sql.Template<ModelIdParams> = model_select_template_tmpl(table, columns)
-    let built: (str, Vec<sql.Val>) = tmpl.build(ModelIdParams { id: id.to_i64() }, sql.Dialect.Sqlite)?
-    match sql.Db.run(.Auto, .Query, built.0, built.1.view_of(), 0u64)? {
-        .Rows { rows } => if rows.items.is_empty() { .None } else { .Some(rows.items[0].vals.clone()) },
-        .Exec { .. } => fail sql.Error.Usage,
-    }
+priv fn sqlite_script(mut db: bsqlite.Database, text: str) -> () needs { std.sys.Fs } fails { sql.Error } {
+    try { let _ = db.exec(text)? } catch { e => fail sqlite_error_on(db, e) }
 }
 
-pub fn sqlite_live_update_model(table: str, columns: Vec<str>, id: u64, values: Vec<sql.Val>) -> bool needs { sql.Db } fails { sql.Error } {
-    sqlite_ensure_model_table(model_table(table, columns), values)?
-    sqlite_run_exec(model_update_template(table, columns, values, sql.int(id.to_i64())))? != 0i64
+/// Open a connection: WAL, so readers do not wait for a writer, and
+/// foreign keys on.
+priv fn sqlite_open(path: str, busy_ms: u64) -> bsqlite.Database needs { std.sys.Fs } fails { sql.Error } {
+    let db = try { bsqlite.Database.open_rw(path)? } catch { e => fail sqlite_error(e) }
+    errdefer bsqlite.Database.close(move db)
+    db.set_busy_timeout(std.time.millis(std.num.min(busy_ms, 2_147_483_647u64).to_i64()))
+    let _mode = try { db.query("PRAGMA journal_mode = WAL")? } catch { e => fail sqlite_error_on(db, e) }
+    sqlite_script(mut db, "PRAGMA synchronous = NORMAL")?
+    sqlite_script(mut db, "PRAGMA foreign_keys = ON")?
+    move db
 }
 
-pub fn sqlite_live_delete_model(table: str, id: u64) -> bool needs { sql.Db } fails { sql.Error } {
-    sqlite_ensure_model_table(model_table(table, []), [])?
-    let tmpl: sql.Template<ModelIdParams> = model_delete_template_tmpl(table)
-    let built: (str, Vec<sql.Val>) = tmpl.build(ModelIdParams { id: id.to_i64() }, sql.Dialect.Sqlite)?
-    match sql.Db.run(.Auto, .Exec, built.0, built.1.view_of(), 0u64)? {
-        .Exec { changes } => changes != 0i64,
-        .Rows { .. } => fail sql.Error.Usage,
-    }
-}
-
-pub fn sqlite_live_query_model(table: str, columns: Vec<str>, fragment: Vec<(str, sql.Val)>, sort_key: str) -> Vec<ModelRow> needs { sql.Db } fails { sql.Error } {
-    // Read-only: never create the table here (WR-02). A missing
-    // table yields an empty result rather than a new table.
-    let result: Vec<ModelRow> = try {
-        let all_columns: Vec<str> = ["id"]
-        for c in columns {
-            all_columns.push(c.clone())
-        }
-        let q: sql.Query = model_query_template(table, all_columns, fragment, sort_key, .None)
-        let records: Vec<sql.Record> = sqlite_run_query(q)?
-        let out: Vec<ModelRow> = []
-        for record in records {
-            let id: u64 = match record.vals[0] {
-                .Int(n) => n.to_u64(),
-                _ => 0u64,
-            }
-            let values: Vec<sql.Val> = []
-            for i in 1..record.vals.len() {
-                values.push(record.vals[i].clone())
-            }
-            out.push(ModelRow { table: table.clone(), id, values })
-        }
-        out
-    } catch {
-        sql.Error.Connection => [],
-        sql.Error.Busy => [],
-        sql.Error.Timeout => [],
-        sql.Error.UniqueViolation => [],
-        sql.Error.ForeignKeyViolation => [],
-        sql.Error.Constraint => [],
-        sql.Error.Syntax { .. } => [],
-        sql.Error.NotFound => [],
-        sql.Error.Decode => [],
-        sql.Error.Transaction => [],
-        sql.Error.MigrationMismatch { .. } => [],
-        sql.Error.Usage => [],
-        sql.Error.Internal => [],
-    }
-    result
-}
-
-/// Tuple-keyed table ensure: `CREATE TABLE IF NOT EXISTS` with one
-/// typed column per `columns` entry and a table `PRIMARY KEY
-/// (key_columns...)` constraint (no synthetic `id` column).
-pub fn sqlite_ensure_keyed_table(table: str, columns: Vec<str>, key_columns: Vec<str>, values: Vec<sql.Val>) -> () needs { sql.Db } fails { sql.Error } {
-    let ddl: str = "CREATE TABLE IF NOT EXISTS "
-    ddl.push(quoted_ident(table))
-    ddl.push(" (")
-    for i in 0..columns.len() {
-        if i > 0u64 { ddl.push(", ") }
-        ddl.push(quoted_ident(columns[i].clone()))
-        ddl.push(" TEXT")
-    }
-    ddl.push(", PRIMARY KEY (")
-    for i in 0..key_columns.len() {
-        if i > 0u64 { ddl.push(", ") }
-        ddl.push(quoted_ident(key_columns[i].clone()))
-    }
-    ddl.push("))")
-    sql.exec_script(ddl)?
-    ()
-}
-
-/// Tuple-keyed insert template: `INSERT INTO <table> (<columns>)
-/// VALUES (?, ...)` (no `RETURNING`; the caller supplies the PK).
-pub fn model_keyed_insert_template(table: str, columns: Vec<str>, values: Vec<sql.Val>) -> sql.Query {
-    let b: sql.QueryBuilder = sql.begin(values.len(), 256u64)
-    b.lit("INSERT INTO ")
-    b.push_ident(table)
-    b.lit(" (")
-    for i in 0..columns.len() {
-        if i > 0u64 { b.lit(", ") }
-        b.push_ident(columns[i].clone())
-    }
-    b.lit(") VALUES (")
-    for i in 0..values.len() {
-        if i > 0u64 { b.lit(", ") }
-        b.push_val(values[i].clone())
-    }
-    b.lit(")")
-    b.finish()
-}
-
-/// Tuple-keyed select: `SELECT <columns> FROM <table> WHERE
-/// k1 = ? AND k2 = ?` with every key bound by value.
-pub fn model_keyed_select_template(table: str, columns: Vec<str>, key_columns: Vec<str>, key_values: Vec<sql.Val>) -> sql.Query {
-    let b: sql.QueryBuilder = sql.begin(key_values.len(), 256u64)
-    b.lit("SELECT ")
-    for i in 0..columns.len() {
-        if i > 0u64 { b.lit(", ") }
-        b.push_ident(columns[i].clone())
-    }
-    b.lit(" FROM ")
-    b.push_ident(table)
-    b.lit(" WHERE ")
-    for i in 0..key_columns.len() {
-        if i > 0u64 { b.lit(" AND ") }
-        b.push_ident(key_columns[i].clone())
-        b.lit(" = ")
-        b.push_val(key_values[i].clone())
-    }
-    b.finish()
-}
-
-/// Tuple-keyed update: `UPDATE <table> SET <col> = ?, ... WHERE
-/// k1 = ? AND ...` with all values bound by value.
-pub fn model_keyed_update_template(table: str, columns: Vec<str>, key_columns: Vec<str>, key_values: Vec<sql.Val>, values: Vec<sql.Val>) -> sql.Query {
-    let b: sql.QueryBuilder = sql.begin(values.len() + key_values.len(), 256u64)
-    b.lit("UPDATE ")
-    b.push_ident(table)
-    b.lit(" SET ")
-    for i in 0..columns.len() {
-        if i > 0u64 { b.lit(", ") }
-        b.push_ident(columns[i].clone())
-        b.lit(" = ")
-        b.push_val(values[i].clone())
-    }
-    b.lit(" WHERE ")
-    for i in 0..key_columns.len() {
-        if i > 0u64 { b.lit(" AND ") }
-        b.push_ident(key_columns[i].clone())
-        b.lit(" = ")
-        b.push_val(key_values[i].clone())
-    }
-    b.finish()
-}
-
-/// Tuple-keyed delete: `DELETE FROM <table> WHERE k1 = ? AND ...`.
-pub fn model_keyed_delete_template(table: str, key_columns: Vec<str>, key_values: Vec<sql.Val>) -> sql.Query {
-    let b: sql.QueryBuilder = sql.begin(key_values.len(), 128u64)
-    b.lit("DELETE FROM ")
-    b.push_ident(table)
-    b.lit(" WHERE ")
-    for i in 0..key_columns.len() {
-        if i > 0u64 { b.lit(" AND ") }
-        b.push_ident(key_columns[i].clone())
-        b.lit(" = ")
-        b.push_val(key_values[i].clone())
-    }
-    b.finish()
-}
-
-pub fn sqlite_live_insert_model_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, values: Vec<sql.Val>) -> () needs { sql.Db } fails { sql.Error } {
-    sqlite_ensure_keyed_table(table, columns, key_columns, values)?
-    sqlite_run_exec(model_keyed_insert_template(table, columns, values))?
-    ()
-}
-
-pub fn sqlite_live_get_model_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, key_values: Vec<sql.Val>) -> Option<Vec<sql.Val>> needs { sql.Db } fails { sql.Error } {
-    // Read-only: never create the table here (WR-02).
-    let q: sql.Query = model_keyed_select_template(table, columns, key_columns, key_values)
-    let built: (str, Vec<sql.Val>) = q.build(sql.Dialect.Sqlite)?
-    match sql.Db.run(.Auto, .Query, built.0, built.1.view_of(), 0u64)? {
-        .Rows { rows } => if rows.items.is_empty() { .None } else { .Some(rows.items[0].vals.clone()) },
-        .Exec { .. } => fail sql.Error.Usage,
-    }
-}
-
-pub fn sqlite_live_update_model_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, key_values: Vec<sql.Val>, values: Vec<sql.Val>) -> bool needs { sql.Db } fails { sql.Error } {
-    sqlite_ensure_keyed_table(table, columns, key_columns, values)?
-    sqlite_run_exec(model_keyed_update_template(table, columns, key_columns, key_values, values))? != 0i64
-}
-
-pub fn sqlite_live_delete_model_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, key_values: Vec<sql.Val>) -> bool needs { sql.Db } fails { sql.Error } {
-    sqlite_ensure_keyed_table(table, columns, key_columns, [])?
-    sqlite_run_exec(model_keyed_delete_template(table, key_columns, key_values))? != 0i64
-}
-
-pub fn sqlite_live_query_model_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, fragment: Vec<(str, sql.Val)>, sort_key: str) -> Vec<ModelRow> needs { sql.Db } fails { sql.Error } {
-    // Read-only: never create the table here (WR-02).
-    let result: Vec<ModelRow> = try {
-        let order: str = if sort_key == "id" && !columns.contains("id") && !key_columns.is_empty() { key_columns[0].clone() } else { sort_key.clone() }
-        let q: sql.Query = model_query_template_keyed(table, columns, fragment, order)
-        let records: Vec<sql.Record> = sqlite_run_query(q)?
-        let out: Vec<ModelRow> = []
-        for record in records {
-            out.push(ModelRow { table: table.clone(), id: model_key_id(record.vals), values: record.vals.clone() })
-        }
-        out
-    } catch {
-        sql.Error.Connection => [],
-        sql.Error.Busy => [],
-        sql.Error.Timeout => [],
-        sql.Error.UniqueViolation => [],
-        sql.Error.ForeignKeyViolation => [],
-        sql.Error.Constraint => [],
-        sql.Error.Syntax { .. } => [],
-        sql.Error.NotFound => [],
-        sql.Error.Decode => [],
-        sql.Error.Transaction => [],
-        sql.Error.MigrationMismatch { .. } => [],
-        sql.Error.Usage => [],
-        sql.Error.Internal => [],
-    }
-    result
-}
-
-/// Like `model_query_template` but never appends an `id` tie-breaker:
-/// tuple-keyed tables have no synthetic `id` column.
-pub fn model_query_template_keyed(table: str, columns: Vec<str>, filters: Vec<(str, sql.Val)>, order_by: str) -> sql.Query {
-    let b: sql.QueryBuilder = sql.begin(filters.len(), 256u64)
-    b.lit("SELECT ")
-    for i in 0..columns.len() {
-        if i > 0u64 { b.lit(", ") }
-        b.push_ident(columns[i].clone())
-    }
-    b.lit(" FROM ")
-    b.push_ident(table)
-    if !filters.is_empty() {
-        b.lit(" WHERE ")
-        for i in 0..filters.len() {
-            if i > 0u64 { b.lit(" AND ") }
-            b.push_ident(filters[i].0.clone())
-            b.lit(" = ")
-            b.push_val(filters[i].1.clone())
-        }
-    }
-    if !order_by.is_empty() {
-        b.lit(" ORDER BY ")
-        b.push_ident(order_by)
-    }
-    b.finish()
-}
-
-/// Load every user from the live lane (applying migrations first)
-/// on a provided `sql.Db`. Used by `Db.Sqlite.begin_transaction`
-/// to seed the live-transaction overlay; CRUD inside the
-/// transaction then runs on the overlay and only the outermost
-/// commit flushes it back to the file.
-pub fn sqlite_live_load_all_users() -> Vec<User> needs { sql.Db } fails { sql.Error } {
-    let rows: Vec<UserRow> = sqlite_live_query_users(QueryUser { email: .None, name: .None, order_by: "id" })?
-    let out: Vec<User> = []
-    for row in rows { out.push(user_row_to_user(row)) }
-    out
-}
-
-/// Flush the live-transaction overlay users back to the live lane
-/// on a provided `sql.Db`: delete every row, then re-insert each
-/// overlay user with its explicit id. Only called from the
-/// outermost commit, after which `bridge_commit` delivers the
-/// pending outbox.
-pub fn sqlite_live_flush_users(users: Vec<User>) -> () needs { sql.Db } fails { sql.Error } {
-    let _applied: u64 = sql.migrate(sqlite_users_migrations())?
-    let empty: Vec<sql.Val> = []
-    match sql.Db.run(.Auto, .Exec, "DELETE FROM users", empty.view_of(), 0u64)? {
-        .Exec { .. } => (),
-        .Rows { .. } => fail sql.Error.Usage,
-    }
-    for user in users {
-        let b: sql.QueryBuilder = sql.begin(3u64, 256u64)
-        b.lit("INSERT INTO ")
-        b.push_ident("users")
-        b.lit(" (")
-        b.push_ident("id")
-        b.lit(", ")
-        b.push_ident("email")
-        b.lit(", ")
-        b.push_ident("name")
-        b.lit(") VALUES (")
-        b.push_val(sql.int(user.id.to_i64()))
-        b.lit(", ")
-        b.push_val(sql.text(user.email))
-        b.lit(", ")
-        match user.name {
-            .Some(n) => b.push_val(sql.text(n)),
-            .None => b.push_val(sql.null()),
-        }
-        b.lit(") RETURNING ")
-        b.push_ident("id")
-        let built: (str, Vec<sql.Val>) = b.finish().build(sql.Dialect.Sqlite)?
-        match sql.Db.run(.Auto, .Returning, built.0, built.1.view_of(), 0u64)? {
-            .Rows { rows } => if rows.items.is_empty() { fail sql.Error.NotFound },
-            .Exec { .. } => fail sql.Error.Usage,
-        }
-    }
-    ()
-}
-
-/// Load every row of a model table from the live lane into a
-/// `Vec<ModelRow>` on a provided `sql.Db` (single-id via
-/// `sqlite_live_query_model`, tuple-keyed via
-/// `sqlite_live_query_model_by_key`). Missing tables are treated
-/// as empty so a live-transaction insert can create them at
-/// flush time.
-pub fn sqlite_live_load_model_rows(table: str, columns: Vec<str>, key_columns: Vec<str>, keyed: bool) -> Vec<ModelRow> needs { sql.Db } fails { sql.Error } {
-    if keyed {
-        sqlite_live_query_model_by_key(table, columns, key_columns, [], "id")?
-    } else {
-        sqlite_live_query_model(table, columns, [], "id")?
-    }
-}
-
-/// Flush one loaded model table back to the live lane on a
-/// provided `sql.Db`: ensure the table, delete every row, then
-/// re-insert each overlay row with its explicit id (single-id)
-/// or full key tuple (keyed).
-pub fn sqlite_live_flush_model(entry: LoadedModelTable, rows: Vec<ModelRow>) -> () needs { sql.Db } fails { sql.Error } {
-    let first_values: Vec<sql.Val> = if rows.is_empty() { [] } else { rows[0].values.clone() }
-    if entry.keyed {
-        sqlite_ensure_keyed_table(entry.table, entry.columns, entry.key_columns, first_values)?
-    } else {
-        sqlite_ensure_model_table(model_table(entry.table, entry.columns), first_values)?
-    }
-    let del_q: sql.QueryBuilder = sql.begin(0u64, 128u64)
-    del_q.lit("DELETE FROM ")
-    del_q.push_ident(entry.table)
-    let del_built: (str, Vec<sql.Val>) = del_q.finish().build(sql.Dialect.Sqlite)?
-    match sql.Db.run(.Auto, .Exec, del_built.0, del_built.1.view_of(), 0u64)? {
-        .Exec { .. } => (),
-        .Rows { .. } => fail sql.Error.Usage,
-    }
-    for row in rows {
-        if entry.keyed {
-            sqlite_run_exec(model_keyed_insert_template(entry.table, entry.columns, row.values))?
-        } else {
-            let b: sql.QueryBuilder = sql.begin(entry.columns.len() + 1u64, 256u64)
-            b.lit("INSERT INTO ")
-            b.push_ident(entry.table)
-            b.lit(" (")
-            b.push_ident("id")
-            for c in entry.columns {
-                b.lit(", ")
-                b.push_ident(c)
-            }
-            b.lit(") VALUES (")
-            b.push_val(sql.int(row.id.to_i64()))
-            for i in 0..row.values.len() {
-                if i > 0u64 {
-                    b.lit(", ")
-                }
-                b.push_val(row.values[i].clone())
-            }
-            b.lit(") RETURNING ")
-            b.push_ident("id")
-            let built: (str, Vec<sql.Val>) = b.finish().build(sql.Dialect.Sqlite)?
-            match sql.Db.run(.Auto, .Returning, built.0, built.1.view_of(), 0u64)? {
-                .Rows { rows: result_rows } => if result_rows.items.is_empty() { fail sql.Error.NotFound },
-                .Exec { .. } => fail sql.Error.Usage,
-            }
-        }
-    }
-    ()
-}
-
-priv fn new_bridge_state(config: DbConfig) -> std.sync.Mutex<BridgeState> fails { PaginationKeyError } {
-    let signing_key: [u8; 32] = resolve_pagination_signing_key(config)?
-    std.sync.Mutex.new(BridgeState {
-        dialect: .Sqlite,
-        config: config.clone(),
-        signing_key,
-        users: [],
-        next_id: 1,
-        models: [],
-        next_model_id: 1,
-        frames: [],
-        pending_outbox: [],
-        delivered: [],
-        locked: [],
-        next_outbox_id: 1,
-        forced_deadline_ms: .None,
-        write_lock_held: false,
-        users_loaded: false,
-        loaded_models: [],
-    })
-}
-
-/// Db.Sqlite: typed per-model CRUD + bridge transactions,
-/// outbox and lock-update over the shared bridge helpers.
-/// The live lane (path configured) opens `sql.sqlite.Open`
-/// with `std.sys.Clock.Fixed` and `std.sys.SystemFs`;
-/// the hermetic bridge lane needs neither.
-pub layer Db.Sqlite(config: DbConfig): Db, DbBridge, DbPaged, DbModel needs { std.sys.Fs, std.sys.Clock } fails { PaginationKeyError } {
-    let state: std.sync.Mutex<BridgeState> = new_bridge_state(config)?
-
-    fn insert_user(body: NewUser) -> User fails { ValidationErrors, DbError } {
-        match bridge_check_deadline(state, std.sys.Clock.now()) {
-            .Some(deadline_kind) => fail deadline_db_error(deadline_kind),
-            .None => (),
-        }
-        validate_new_user(body)?
-        let cfg: DbConfig = state.with { mut s => s.config.clone() }
-        let in_tx: bool = state.with { mut s => bridge_live_tx_active(s) }
-        let live_path: Option<str> = if in_tx { .None } else { cfg.path }
-        match live_path {
-            .Some(path) => {
-                let live: Result<User, sql.Error> = try { provide { std.sys.Clock.Fixed, std.sys.SystemFs, sql.sqlite.Open(path, busy_ms: cfg.busy_timeout_ms) } { sqlite_live_insert_user(body)? } }
-                match live {
-                    .Ok(user) => user,
-                    .Err(err) => match err {
-                        .UniqueViolation => fail sqlite_live_unique_error(),
-                        _ => fail DbError { message: "sqlite live insert failed", kind: sqlite_live_error_kind(err) },
-                    },
-                }
-            },
-            .None => {
-                let result: Result<User, ValidationErrors> = state.with { mut s => bridge_insert_user_checked(mut s, body.clone()) }
-                match result {
-                    .Ok(user) => user,
-                    .Err(err) => fail err,
-                }
-            },
-        }
-    }
-
-    fn get_user(id: u64) -> User fails { DbError } {
-        match bridge_check_deadline(state, std.sys.Clock.now()) {
-            .Some(deadline_kind) => fail deadline_db_error(deadline_kind),
-            .None => (),
-        }
-        let cfg: DbConfig = state.with { mut s => s.config.clone() }
-        let in_tx: bool = state.with { mut s => bridge_live_tx_active(s) }
-        let live_path: Option<str> = if in_tx { .None } else { cfg.path }
-        match live_path {
-            .Some(path) => {
-                let live: Result<Option<UserRow>, sql.Error> = try { provide { std.sys.Clock.Fixed, std.sys.SystemFs, sql.sqlite.Open(path, busy_ms: cfg.busy_timeout_ms) } { sqlite_live_get_user(id)? } }
-                match live {
-                    .Ok(found) => match found {
-                        .Some(row) => user_row_to_user(row),
-                        .None => fail DbError { message: "user $id not found", kind: "not_found" },
-                    },
-                    .Err(err) => fail DbError { message: "sqlite live get failed", kind: sqlite_live_error_kind(err) },
-                }
-            },
-            .None => {
-                let found: Option<User> = state.with { mut s => bridge_get_user(s, id) }
-                match found {
-                    .Some(user) => user,
-                    .None => fail DbError { message: "user $id not found", kind: "not_found" },
-                }
-            },
-        }
-    }
-
-    fn update_user(id: u64, body: NewUser) -> User fails { ValidationErrors, DbError } {
-        match bridge_check_deadline(state, std.sys.Clock.now()) {
-            .Some(deadline_kind) => fail deadline_db_error(deadline_kind),
-            .None => (),
-        }
-        validate_new_user(body)?
-        let cfg: DbConfig = state.with { mut s => s.config.clone() }
-        let in_tx: bool = state.with { mut s => bridge_live_tx_active(s) }
-        let live_path: Option<str> = if in_tx { .None } else { cfg.path }
-        match live_path {
-            .Some(path) => {
-                let live: Result<Option<UserRow>, sql.Error> = try { provide { std.sys.Clock.Fixed, std.sys.SystemFs, sql.sqlite.Open(path, busy_ms: cfg.busy_timeout_ms) } { sqlite_live_update_user(id, body)? } }
-                match live {
-                    .Ok(updated) => match updated {
-                        .Some(row) => user_row_to_user(row),
-                        .None => fail DbError { message: "user $id not found", kind: "not_found" },
-                    },
-                    .Err(err) => match err {
-                        .UniqueViolation => fail sqlite_live_unique_error(),
-                        _ => fail DbError { message: "sqlite live update failed", kind: sqlite_live_error_kind(err) },
-                    },
-                }
-            },
-            .None => {
-                let result: Result<Option<User>, ValidationErrors> = state.with { mut s => bridge_update_user_checked(mut s, id, body.clone()) }
-                let updated: Option<User> = match result {
-                    .Ok(v) => v,
-                    .Err(err) => fail err,
-                }
-                match updated {
-                    .Some(user) => user,
-                    .None => fail DbError { message: "user $id not found", kind: "not_found" },
-                }
-            },
-        }
-    }
-
-    fn delete_user(id: u64) -> () fails { DbError } {
-        match bridge_check_deadline(state, std.sys.Clock.now()) {
-            .Some(deadline_kind) => fail deadline_db_error(deadline_kind),
-            .None => (),
-        }
-        let cfg: DbConfig = state.with { mut s => s.config.clone() }
-        let in_tx: bool = state.with { mut s => bridge_live_tx_active(s) }
-        let live_path: Option<str> = if in_tx { .None } else { cfg.path }
-        match live_path {
-            .Some(path) => {
-                let live: Result<bool, sql.Error> = try { provide { std.sys.Clock.Fixed, std.sys.SystemFs, sql.sqlite.Open(path, busy_ms: cfg.busy_timeout_ms) } { sqlite_live_delete_user(id)? } }
-                match live {
-                    .Ok(deleted) => {
-                        if !deleted {
-                            fail DbError { message: "user $id not found", kind: "not_found" }
-                        }
-                        ()
-                    },
-                    .Err(err) => fail DbError { message: "sqlite live delete failed", kind: sqlite_live_error_kind(err) },
-                }
-            },
-            .None => {
-                let deleted: bool = state.with { mut s => bridge_delete_user(mut s, id) }
-                if !deleted {
-                    fail DbError { message: "user $id not found", kind: "not_found" }
-                }
-                ()
-            },
-        }
-    }
-
-    fn query_user(q: QueryUser) -> Vec<User> fails { DbError } {
-        match bridge_check_deadline(state, std.sys.Clock.now()) {
-            .Some(deadline_kind) => fail deadline_db_error(deadline_kind),
-            .None => (),
-        }
-        let cfg: DbConfig = state.with { mut s => s.config.clone() }
-        let in_tx: bool = state.with { mut s => bridge_live_tx_active(s) }
-        let live_path: Option<str> = if in_tx { .None } else { cfg.path }
-        match live_path {
-            .Some(path) => {
-                let live: Result<Vec<UserRow>, sql.Error> = try { provide { std.sys.Clock.Fixed, std.sys.SystemFs, sql.sqlite.Open(path, busy_ms: cfg.busy_timeout_ms) } { sqlite_live_query_users(q)? } }
-                match live {
-                    .Ok(rows) => {
-                        let out: Vec<User> = []
-                        for row in rows {
-                            out.push(user_row_to_user(row))
-                        }
-                        out
-                    },
-                    .Err(err) => fail DbError { message: "sqlite live query failed", kind: sqlite_live_error_kind(err) },
-                }
-            },
-            .None => state.with { mut s => bridge_query_user(s, q.clone()) },
-        }
-    }
-
-    fn query_user_page(q: QueryUser, params: PageParams) -> Page<User> fails { ValidationErrors, DbError } {
-        match bridge_check_deadline(state, std.sys.Clock.now()) {
-            .Some(deadline_kind) => fail deadline_db_error(deadline_kind),
-            .None => (),
-        }
-        let cfg: DbConfig = state.with { mut s => s.config.clone() }
-        let in_tx: bool = state.with { mut s => bridge_live_tx_active(s) }
-        let live_path: Option<str> = if in_tx { .None } else { cfg.path }
-        let filtered: Vec<User> = match live_path {
-            .Some(path) => {
-                let live: Result<Vec<UserRow>, sql.Error> = try { provide { std.sys.Clock.Fixed, std.sys.SystemFs, sql.sqlite.Open(path, busy_ms: cfg.busy_timeout_ms) } { sqlite_live_query_users(q)? } }
-                match live {
-                    .Ok(rows) => {
-                        let out: Vec<User> = []
-                        for row in rows {
-                            out.push(user_row_to_user(row))
-                        }
-                        out
-                    },
-                    .Err(err) => fail DbError { message: "sqlite live query failed", kind: sqlite_live_error_kind(err) },
-                }
-            },
-            .None => state.with { mut s => bridge_query_user(s, q.clone()) },
-        }
-        // Same (sort_key, id) deterministic ordering as Db.Memory
-        // before paginating, in both lanes.
-        let signing_key: [u8; 32] = state.with { mut s => s.signing_key }
-        let result: Result<Page<User>, ValidationError> = try paginate_users(signing_key, filtered, params)
-        match result {
-            .Ok(page) => page,
-            .Err(err) => fail ValidationErrors { errors: [err] },
-        }
-    }
-
-    fn user_count() -> u64 fails { DbError } {
-        match bridge_check_deadline(state, std.sys.Clock.now()) {
-            .Some(deadline_kind) => fail deadline_db_error(deadline_kind),
-            .None => (),
-        }
-        let cfg: DbConfig = state.with { mut s => s.config.clone() }
-        let in_tx: bool = state.with { mut s => bridge_live_tx_active(s) }
-        let live_path: Option<str> = if in_tx { .None } else { cfg.path }
-        match live_path {
-            .Some(path) => {
-                let live: Result<Vec<UserRow>, sql.Error> = try { provide { std.sys.Clock.Fixed, std.sys.SystemFs, sql.sqlite.Open(path, busy_ms: cfg.busy_timeout_ms) } { sqlite_live_query_users(QueryUser { email: .None, name: .None, order_by: "id" })? } }
-                match live {
-                    .Ok(rows) => rows.len(),
-                    .Err(err) => fail DbError { message: "sqlite live query failed", kind: sqlite_live_error_kind(err) },
-                }
-            },
-            .None => state.with { mut s => s.users.len() },
-        }
-    }
-
-    fn insert_model(table: str, columns: Vec<str>, values: Vec<sql.Val>) -> u64 fails { ValidationErrors, DbError } {
-        let cfg: DbConfig = state.with { mut s => s.config.clone() }
-        let in_tx: bool = state.with { mut s => bridge_live_tx_active(s) }
-        if in_tx {
-            let already: bool = state.with { mut s => bridge_loaded_model_table(s.loaded_models.view_of(), table).is_some() }
-            if !already {
-                match cfg.path {
-                    .Some(live_p) => {
-                        let loaded: Result<Vec<ModelRow>, sql.Error> = try { provide { std.sys.Clock.Fixed, std.sys.SystemFs, sql.sqlite.Open(live_p, busy_ms: cfg.busy_timeout_ms) } { sqlite_live_load_model_rows(table, columns, [], false)? } }
-                        match loaded {
-                            .Ok(rows) => state.with { mut s => bridge_load_model_rows(mut s, LoadedModelTable { table: table.clone(), columns: columns.clone(), key_columns: [], keyed: false }, rows) },
-                            .Err(_) => state.with { mut s => bridge_load_model_rows(mut s, LoadedModelTable { table: table.clone(), columns: columns.clone(), key_columns: [], keyed: false }, []) },
-                        }
-                    },
-                    .None => ({}),
-                }
-            }
-        }
-        let live_path: Option<str> = if in_tx { .None } else { cfg.path }
-        match live_path {
-            .Some(path) => {
-                let live: Result<u64, sql.Error> = try { provide { std.sys.Clock.Fixed, std.sys.SystemFs, sql.sqlite.Open(path, busy_ms: cfg.busy_timeout_ms) } { sqlite_live_insert_model(table, columns, values)? } }
-                match live {
-                    .Ok(id) => id,
-                    .Err(err) => match err {
-                        .UniqueViolation => fail ValidationErrors { errors: [ValidationError { field: columns.get_cloned(0u64) ?? "id", code: "kardio::db::unique_violation", message: "must be unique" }] },
-                        _ => fail DbError { message: "sqlite live insert_model failed", kind: sqlite_live_error_kind(err) },
-                    },
-                }
-            },
-            .None => state.with { mut s => bridge_model_insert(mut s, table, values) },
-        }
-    }
-
-    fn get_model(table: str, columns: Vec<str>, id: u64) -> Vec<sql.Val> fails { DbError } {
-        let cfg: DbConfig = state.with { mut s => s.config.clone() }
-        let in_tx: bool = state.with { mut s => bridge_live_tx_active(s) }
-        if in_tx {
-            let already: bool = state.with { mut s => bridge_loaded_model_table(s.loaded_models.view_of(), table).is_some() }
-            if !already {
-                match cfg.path {
-                    .Some(live_p) => {
-                        let loaded: Result<Vec<ModelRow>, sql.Error> = try { provide { std.sys.Clock.Fixed, std.sys.SystemFs, sql.sqlite.Open(live_p, busy_ms: cfg.busy_timeout_ms) } { sqlite_live_load_model_rows(table, columns, [], false)? } }
-                        match loaded {
-                            .Ok(rows) => state.with { mut s => bridge_load_model_rows(mut s, LoadedModelTable { table: table.clone(), columns: columns.clone(), key_columns: [], keyed: false }, rows) },
-                            .Err(_) => state.with { mut s => bridge_load_model_rows(mut s, LoadedModelTable { table: table.clone(), columns: columns.clone(), key_columns: [], keyed: false }, []) },
-                        }
-                    },
-                    .None => ({}),
-                }
-            }
-        }
-        let live_path: Option<str> = if in_tx { .None } else { cfg.path }
-        match live_path {
-            .Some(path) => {
-                let live: Result<Option<Vec<sql.Val>>, sql.Error> = try { provide { std.sys.Clock.Fixed, std.sys.SystemFs, sql.sqlite.Open(path, busy_ms: cfg.busy_timeout_ms) } { sqlite_live_get_model(table, columns, id)? } }
-                match live {
-                    .Ok(found) => match found {
-                        .Some(values) => values,
-                        .None => fail DbError { message: "$table row $id not found", kind: "not_found" },
-                    },
-                    .Err(err) => fail DbError { message: "sqlite live get_model failed", kind: sqlite_live_error_kind(err) },
-                }
-            },
-            .None => {
-                let found: Option<Vec<sql.Val>> = state.with { mut s => bridge_model_get(s, table, id) }
-                match found {
-                    .Some(values) => values,
-                    .None => fail DbError { message: "$table row $id not found", kind: "not_found" },
-                }
-            },
-        }
-    }
-
-    fn update_model(table: str, columns: Vec<str>, id: u64, values: Vec<sql.Val>) -> () fails { ValidationErrors, DbError } {
-        let cfg: DbConfig = state.with { mut s => s.config.clone() }
-        let in_tx: bool = state.with { mut s => bridge_live_tx_active(s) }
-        if in_tx {
-            let already: bool = state.with { mut s => bridge_loaded_model_table(s.loaded_models.view_of(), table).is_some() }
-            if !already {
-                match cfg.path {
-                    .Some(live_p) => {
-                        let loaded: Result<Vec<ModelRow>, sql.Error> = try { provide { std.sys.Clock.Fixed, std.sys.SystemFs, sql.sqlite.Open(live_p, busy_ms: cfg.busy_timeout_ms) } { sqlite_live_load_model_rows(table, columns, [], false)? } }
-                        match loaded {
-                            .Ok(rows) => state.with { mut s => bridge_load_model_rows(mut s, LoadedModelTable { table: table.clone(), columns: columns.clone(), key_columns: [], keyed: false }, rows) },
-                            .Err(_) => state.with { mut s => bridge_load_model_rows(mut s, LoadedModelTable { table: table.clone(), columns: columns.clone(), key_columns: [], keyed: false }, []) },
-                        }
-                    },
-                    .None => ({}),
-                }
-            }
-        }
-        let live_path: Option<str> = if in_tx { .None } else { cfg.path }
-        match live_path {
-            .Some(path) => {
-                let live: Result<bool, sql.Error> = try { provide { std.sys.Clock.Fixed, std.sys.SystemFs, sql.sqlite.Open(path, busy_ms: cfg.busy_timeout_ms) } { sqlite_live_update_model(table, columns, id, values)? } }
-                match live {
-                    .Ok(updated) => if !updated { fail DbError { message: "$table row $id not found", kind: "not_found" } } else { () },
-                    .Err(err) => match err {
-                        .UniqueViolation => fail ValidationErrors { errors: [ValidationError { field: columns.get_cloned(0u64) ?? "id", code: "kardio::db::unique_violation", message: "must be unique" }] },
-                        _ => fail DbError { message: "sqlite live update_model failed", kind: sqlite_live_error_kind(err) },
-                    },
-                }
-            },
-            .None => {
-                let updated: bool = state.with { mut s => bridge_model_update(mut s, table, id, values) }
-                if !updated {
-                    fail DbError { message: "$table row $id not found", kind: "not_found" }
-                }
-                ()
-            },
-        }
-    }
-
-    fn delete_model(table: str, id: u64) -> () fails { DbError } {
-        let cfg: DbConfig = state.with { mut s => s.config.clone() }
-        let in_tx: bool = state.with { mut s => bridge_live_tx_active(s) }
-        if in_tx {
-            let already: bool = state.with { mut s => bridge_loaded_model_table(s.loaded_models.view_of(), table).is_some() }
-            if !already {
-                match cfg.path {
-                    .Some(live_p) => {
-                        let loaded: Result<Vec<ModelRow>, sql.Error> = try { provide { std.sys.Clock.Fixed, std.sys.SystemFs, sql.sqlite.Open(live_p, busy_ms: cfg.busy_timeout_ms) } { sqlite_live_load_model_rows(table, [], [], false)? } }
-                        match loaded {
-                            .Ok(rows) => state.with { mut s => bridge_load_model_rows(mut s, LoadedModelTable { table: table.clone(), columns: [], key_columns: [], keyed: false }, rows) },
-                            .Err(_) => state.with { mut s => bridge_load_model_rows(mut s, LoadedModelTable { table: table.clone(), columns: [], key_columns: [], keyed: false }, []) },
-                        }
-                    },
-                    .None => ({}),
-                }
-            }
-        }
-        let live_path: Option<str> = if in_tx { .None } else { cfg.path }
-        match live_path {
-            .Some(path) => {
-                let live: Result<bool, sql.Error> = try { provide { std.sys.Clock.Fixed, std.sys.SystemFs, sql.sqlite.Open(path, busy_ms: cfg.busy_timeout_ms) } { sqlite_live_delete_model(table, id)? } }
-                match live {
-                    .Ok(deleted) => if !deleted { fail DbError { message: "$table row $id not found", kind: "not_found" } } else { () },
-                    .Err(err) => fail DbError { message: "sqlite live delete_model failed", kind: sqlite_live_error_kind(err) },
-                }
-            },
-            .None => {
-                let deleted: bool = state.with { mut s => bridge_model_delete(mut s, table, id) }
-                if !deleted {
-                    fail DbError { message: "$table row $id not found", kind: "not_found" }
-                }
-                ()
-            },
-        }
-    }
-
-    fn query_model_page(table: str, columns: Vec<str>, fragment: Vec<(str, sql.Val)>, params: PageParams) -> Page<ModelRow> fails { ValidationErrors, DbError } {
-        let signing_key: [u8; 32] = state.with { mut s => s.signing_key }
-        validate_page_params_errors(signing_key, params)?
-        let cfg: DbConfig = state.with { mut s => s.config.clone() }
-        let in_tx: bool = state.with { mut s => bridge_live_tx_active(s) }
-        if in_tx {
-            let already: bool = state.with { mut s => bridge_loaded_model_table(s.loaded_models.view_of(), table).is_some() }
-            if !already {
-                match cfg.path {
-                    .Some(live_p) => {
-                        let loaded: Result<Vec<ModelRow>, sql.Error> = try { provide { std.sys.Clock.Fixed, std.sys.SystemFs, sql.sqlite.Open(live_p, busy_ms: cfg.busy_timeout_ms) } { sqlite_live_load_model_rows(table, columns, [], false)? } }
-                        match loaded {
-                            .Ok(rows) => state.with { mut s => bridge_load_model_rows(mut s, LoadedModelTable { table: table.clone(), columns: columns.clone(), key_columns: [], keyed: false }, rows) },
-                            .Err(_) => state.with { mut s => bridge_load_model_rows(mut s, LoadedModelTable { table: table.clone(), columns: columns.clone(), key_columns: [], keyed: false }, []) },
-                        }
-                    },
-                    .None => ({}),
-                }
-            }
-        }
-        let live_path: Option<str> = if in_tx { .None } else { cfg.path }
-        let rows: Vec<ModelRow> = match live_path {
-            .Some(path) => {
-                let live: Result<Vec<ModelRow>, sql.Error> = try { provide { std.sys.Clock.Fixed, std.sys.SystemFs, sql.sqlite.Open(path, busy_ms: cfg.busy_timeout_ms) } { sqlite_live_query_model(table, columns, fragment, params.sort_key)? } }
-                match live {
-                    .Ok(rows) => rows,
-                    .Err(err) => fail DbError { message: "sqlite live query_model failed", kind: sqlite_live_error_kind(err) },
-                }
-            },
-            .None => bridge_model_filter(state.with { mut s => bridge_model_rows(s, table) }, columns, fragment),
-        }
-        let result: Result<Page<ModelRow>, ValidationError> = try paginate_model_rows(signing_key, rows, columns, params)
-        match result {
-            .Ok(page) => page,
-            .Err(err) => fail ValidationErrors { errors: [err] },
-        }
-    }
-
-    fn insert_model_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, values: Vec<sql.Val>) -> () fails { ValidationErrors, DbError } {
-        let cfg: DbConfig = state.with { mut s => s.config.clone() }
-        let in_tx: bool = state.with { mut s => bridge_live_tx_active(s) }
-        if in_tx {
-            let already: bool = state.with { mut s => bridge_loaded_model_table(s.loaded_models.view_of(), table).is_some() }
-            if !already {
-                match cfg.path {
-                    .Some(live_p) => {
-                        let loaded: Result<Vec<ModelRow>, sql.Error> = try { provide { std.sys.Clock.Fixed, std.sys.SystemFs, sql.sqlite.Open(live_p, busy_ms: cfg.busy_timeout_ms) } { sqlite_live_load_model_rows(table, columns, key_columns, true)? } }
-                        match loaded {
-                            .Ok(rows) => state.with { mut s => bridge_load_model_rows(mut s, LoadedModelTable { table: table.clone(), columns: columns.clone(), key_columns: key_columns.clone(), keyed: true }, rows) },
-                            .Err(_) => state.with { mut s => bridge_load_model_rows(mut s, LoadedModelTable { table: table.clone(), columns: columns.clone(), key_columns: key_columns.clone(), keyed: true }, []) },
-                        }
-                    },
-                    .None => ({}),
-                }
-            }
-        }
-        let live_path: Option<str> = if in_tx { .None } else { cfg.path }
-        match live_path {
-            .Some(path) => {
-                let live: Result<(), sql.Error> = try { provide { std.sys.Clock.Fixed, std.sys.SystemFs, sql.sqlite.Open(path, busy_ms: cfg.busy_timeout_ms) } { sqlite_live_insert_model_by_key(table, columns, key_columns, values)? } }
-                match live {
-                    .Ok(_) => (),
-                    .Err(err) => match err {
-                        .UniqueViolation => fail ValidationErrors { errors: [ValidationError { field: key_columns[0].clone(), code: "kardio::db::unique_violation", message: "must be unique" }] },
-                        _ => fail DbError { message: "sqlite live insert_model_by_key failed", kind: sqlite_live_error_kind(err) },
-                    },
-                }
-            },
-            .None => state.with { mut s => bridge_model_insert_by_key(mut s, table, values) },
-        }
-    }
-
-    fn get_model_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, key_values: Vec<sql.Val>) -> Vec<sql.Val> fails { DbError } {
-        let cfg: DbConfig = state.with { mut s => s.config.clone() }
-        let in_tx: bool = state.with { mut s => bridge_live_tx_active(s) }
-        if in_tx {
-            let already: bool = state.with { mut s => bridge_loaded_model_table(s.loaded_models.view_of(), table).is_some() }
-            if !already {
-                match cfg.path {
-                    .Some(live_p) => {
-                        let loaded: Result<Vec<ModelRow>, sql.Error> = try { provide { std.sys.Clock.Fixed, std.sys.SystemFs, sql.sqlite.Open(live_p, busy_ms: cfg.busy_timeout_ms) } { sqlite_live_load_model_rows(table, columns, key_columns, true)? } }
-                        match loaded {
-                            .Ok(rows) => state.with { mut s => bridge_load_model_rows(mut s, LoadedModelTable { table: table.clone(), columns: columns.clone(), key_columns: key_columns.clone(), keyed: true }, rows) },
-                            .Err(_) => state.with { mut s => bridge_load_model_rows(mut s, LoadedModelTable { table: table.clone(), columns: columns.clone(), key_columns: key_columns.clone(), keyed: true }, []) },
-                        }
-                    },
-                    .None => ({}),
-                }
-            }
-        }
-        let live_path: Option<str> = if in_tx { .None } else { cfg.path }
-        match live_path {
-            .Some(path) => {
-                let live: Result<Option<Vec<sql.Val>>, sql.Error> = try { provide { std.sys.Clock.Fixed, std.sys.SystemFs, sql.sqlite.Open(path, busy_ms: cfg.busy_timeout_ms) } { sqlite_live_get_model_by_key(table, columns, key_columns, key_values)? } }
-                match live {
-                    .Ok(found) => match found {
-                        .Some(values) => values,
-                        .None => fail DbError { message: "$table row not found", kind: "not_found" },
-                    },
-                    .Err(err) => fail DbError { message: "sqlite live get_model_by_key failed", kind: sqlite_live_error_kind(err) },
-                }
-            },
-            .None => {
-                let found: Option<Vec<sql.Val>> = state.with { mut s => bridge_model_get_by_key(s, table, columns, key_columns, key_values) }
-                match found {
-                    .Some(values) => values,
-                    .None => fail DbError { message: "$table row not found", kind: "not_found" },
-                }
-            },
-        }
-    }
-
-    fn update_model_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, key_values: Vec<sql.Val>, values: Vec<sql.Val>) -> () fails { ValidationErrors, DbError } {
-        let cfg: DbConfig = state.with { mut s => s.config.clone() }
-        let in_tx: bool = state.with { mut s => bridge_live_tx_active(s) }
-        if in_tx {
-            let already: bool = state.with { mut s => bridge_loaded_model_table(s.loaded_models.view_of(), table).is_some() }
-            if !already {
-                match cfg.path {
-                    .Some(live_p) => {
-                        let loaded: Result<Vec<ModelRow>, sql.Error> = try { provide { std.sys.Clock.Fixed, std.sys.SystemFs, sql.sqlite.Open(live_p, busy_ms: cfg.busy_timeout_ms) } { sqlite_live_load_model_rows(table, columns, key_columns, true)? } }
-                        match loaded {
-                            .Ok(rows) => state.with { mut s => bridge_load_model_rows(mut s, LoadedModelTable { table: table.clone(), columns: columns.clone(), key_columns: key_columns.clone(), keyed: true }, rows) },
-                            .Err(_) => state.with { mut s => bridge_load_model_rows(mut s, LoadedModelTable { table: table.clone(), columns: columns.clone(), key_columns: key_columns.clone(), keyed: true }, []) },
-                        }
-                    },
-                    .None => ({}),
-                }
-            }
-        }
-        let live_path: Option<str> = if in_tx { .None } else { cfg.path }
-        match live_path {
-            .Some(path) => {
-                let live: Result<bool, sql.Error> = try { provide { std.sys.Clock.Fixed, std.sys.SystemFs, sql.sqlite.Open(path, busy_ms: cfg.busy_timeout_ms) } { sqlite_live_update_model_by_key(table, columns, key_columns, key_values, values)? } }
-                match live {
-                    .Ok(updated) => if !updated { fail DbError { message: "$table row not found", kind: "not_found" } } else { () },
-                    .Err(err) => match err {
-                        .UniqueViolation => fail ValidationErrors { errors: [ValidationError { field: key_columns[0].clone(), code: "kardio::db::unique_violation", message: "must be unique" }] },
-                        _ => fail DbError { message: "sqlite live update_model_by_key failed", kind: sqlite_live_error_kind(err) },
-                    },
-                }
-            },
-            .None => {
-                let updated: bool = state.with { mut s => bridge_model_update_by_key(mut s, table, columns, key_columns, key_values, values) }
-                if !updated {
-                    fail DbError { message: "$table row not found", kind: "not_found" }
-                }
-                ()
-            },
-        }
-    }
-
-    fn delete_model_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, key_values: Vec<sql.Val>) -> () fails { DbError } {
-        let cfg: DbConfig = state.with { mut s => s.config.clone() }
-        let in_tx: bool = state.with { mut s => bridge_live_tx_active(s) }
-        if in_tx {
-            let already: bool = state.with { mut s => bridge_loaded_model_table(s.loaded_models.view_of(), table).is_some() }
-            if !already {
-                match cfg.path {
-                    .Some(live_p) => {
-                        let loaded: Result<Vec<ModelRow>, sql.Error> = try { provide { std.sys.Clock.Fixed, std.sys.SystemFs, sql.sqlite.Open(live_p, busy_ms: cfg.busy_timeout_ms) } { sqlite_live_load_model_rows(table, columns, key_columns, true)? } }
-                        match loaded {
-                            .Ok(rows) => state.with { mut s => bridge_load_model_rows(mut s, LoadedModelTable { table: table.clone(), columns: columns.clone(), key_columns: key_columns.clone(), keyed: true }, rows) },
-                            .Err(_) => state.with { mut s => bridge_load_model_rows(mut s, LoadedModelTable { table: table.clone(), columns: columns.clone(), key_columns: key_columns.clone(), keyed: true }, []) },
-                        }
-                    },
-                    .None => ({}),
-                }
-            }
-        }
-        let live_path: Option<str> = if in_tx { .None } else { cfg.path }
-        match live_path {
-            .Some(path) => {
-                let live: Result<bool, sql.Error> = try { provide { std.sys.Clock.Fixed, std.sys.SystemFs, sql.sqlite.Open(path, busy_ms: cfg.busy_timeout_ms) } { sqlite_live_delete_model_by_key(table, columns, key_columns, key_values)? } }
-                match live {
-                    .Ok(deleted) => if !deleted { fail DbError { message: "$table row not found", kind: "not_found" } } else { () },
-                    .Err(err) => fail DbError { message: "sqlite live delete_model_by_key failed", kind: sqlite_live_error_kind(err) },
-                }
-            },
-            .None => {
-                let deleted: bool = state.with { mut s => bridge_model_delete_by_key(mut s, table, columns, key_columns, key_values) }
-                if !deleted {
-                    fail DbError { message: "$table row not found", kind: "not_found" }
-                }
-                ()
-            },
-        }
-    }
-
-    fn query_model_page_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, fragment: Vec<(str, sql.Val)>, params: PageParams) -> Page<ModelRow> fails { ValidationErrors, DbError } {
-        let signing_key: [u8; 32] = state.with { mut s => s.signing_key }
-        validate_page_params_errors(signing_key, params)?
-        let cfg: DbConfig = state.with { mut s => s.config.clone() }
-        let in_tx: bool = state.with { mut s => bridge_live_tx_active(s) }
-        if in_tx {
-            let already: bool = state.with { mut s => bridge_loaded_model_table(s.loaded_models.view_of(), table).is_some() }
-            if !already {
-                match cfg.path {
-                    .Some(live_p) => {
-                        let loaded: Result<Vec<ModelRow>, sql.Error> = try { provide { std.sys.Clock.Fixed, std.sys.SystemFs, sql.sqlite.Open(live_p, busy_ms: cfg.busy_timeout_ms) } { sqlite_live_load_model_rows(table, columns, key_columns, true)? } }
-                        match loaded {
-                            .Ok(rows) => state.with { mut s => bridge_load_model_rows(mut s, LoadedModelTable { table: table.clone(), columns: columns.clone(), key_columns: key_columns.clone(), keyed: true }, rows) },
-                            .Err(_) => state.with { mut s => bridge_load_model_rows(mut s, LoadedModelTable { table: table.clone(), columns: columns.clone(), key_columns: key_columns.clone(), keyed: true }, []) },
-                        }
-                    },
-                    .None => ({}),
-                }
-            }
-        }
-        let live_path: Option<str> = if in_tx { .None } else { cfg.path }
-        let rows: Vec<ModelRow> = match live_path {
-            .Some(path) => {
-                let live: Result<Vec<ModelRow>, sql.Error> = try { provide { std.sys.Clock.Fixed, std.sys.SystemFs, sql.sqlite.Open(path, busy_ms: cfg.busy_timeout_ms) } { sqlite_live_query_model_by_key(table, columns, key_columns, fragment, params.sort_key)? } }
-                match live {
-                    .Ok(rows) => rows,
-                    .Err(err) => fail DbError { message: "sqlite live query_model_by_key failed", kind: sqlite_live_error_kind(err) },
-                }
-            },
-            .None => bridge_model_filter(state.with { mut s => bridge_model_rows(s, table) }, columns, fragment),
-        }
-        let result: Result<Page<ModelRow>, ValidationError> = try paginate_model_rows(signing_key, rows, columns, params)
-        match result {
-            .Ok(page) => page,
-            .Err(err) => fail ValidationErrors { errors: [err] },
-        }
-    }
-
-    fn dialect() -> str {
-        "sqlite"
-    }
-
-    fn config() -> DbConfig {
-        state.with { mut s => s.config.clone() }
-    }
-
-    fn tx_depth() -> u64 {
-        state.with { mut s => s.frames.len() }
-    }
-
-    fn begin_transaction() -> () fails { DbError } {
-        let start_ns: u64 = std.sys.Clock.now()
-        match bridge_check_deadline(state, start_ns) {
-            .Some(deadline_kind) => fail deadline_db_error(deadline_kind),
-            .None => (),
-        }
-        let already: bool = state.with { mut s => !s.frames.is_empty() }
-        if already {
-            state.with { mut s => bridge_begin(mut s) }
-            return ()
-        }
-        let cfg: DbConfig = state.with { mut s => s.config.clone() }
-        match cfg.path {
-            .None => state.with { mut s => { bridge_start_tx(mut s, start_ns); bridge_begin(mut s) } },
-            .Some(path) => {
-                let loaded: Result<Vec<User>, sql.Error> = try { provide { std.sys.Clock.Fixed, std.sys.SystemFs, sql.sqlite.Open(path, busy_ms: cfg.busy_timeout_ms) } { sqlite_live_load_all_users()? } }
-                match loaded {
-                    .Ok(users) => {
-                        let next_id: u64 = 1
-                        for user in users {
-                            if user.id >= next_id { next_id = user.id + 1 }
-                        }
-                        state.with { mut s => {
-                            s.users = users.clone()
-                            s.next_id = next_id
-                            s.users_loaded = true
-                            bridge_start_tx(mut s, start_ns)
-                            bridge_begin(mut s)
-                        } }
-                        ()
-                    },
-                    .Err(err) => fail DbError { message: "sqlite live begin failed", kind: sqlite_live_error_kind(err) },
-                }
-            },
-        }
-    }
-
-    fn commit_transaction() -> Vec<OutboxRecord> fails { DbError } {
-        match bridge_check_deadline(state, std.sys.Clock.now()) {
-            .Some(deadline_kind) => fail deadline_db_error(deadline_kind),
-            .None => (),
-        }
-        let outermost_live: bool = state.with { mut s => !s.frames.is_empty() && s.frames.len() == 1 && s.users_loaded }
-        if outermost_live {
-            let cfg: DbConfig = state.with { mut s => s.config.clone() }
-            let snapshot: (Vec<User>, Vec<LoadedModelTable>) = state.with { mut s => (s.users.clone(), s.loaded_models.clone()) }
-            match cfg.path {
-                .Some(path) => {
-                    let flushed: Result<(), sql.Error> = try { provide { std.sys.Clock.Fixed, std.sys.SystemFs, sql.sqlite.Open(path, busy_ms: cfg.busy_timeout_ms) } {
-                        sqlite_live_flush_users(snapshot.0)?
-                        for entry in snapshot.1 {
-                            let rows: Vec<ModelRow> = state.with { mut s => bridge_model_rows(s, entry.table) }
-                            sqlite_live_flush_model(entry, rows)?
-                        }
-                        ()
-                    } }
-                    match flushed {
-                        .Ok(_) => (),
-                        .Err(err) => {
-                            state.with { mut s => bridge_rollback(mut s) }
-                            fail DbError { message: "sqlite live commit failed", kind: sqlite_live_error_kind(err) }
-                        },
-                    }
+priv fn sqlite_conns(config: DbConfig) -> std.sync.Mutex<SqliteConns> needs { std.sys.Fs } fails { DbError } {
+    let idle: Vec<bsqlite.Database> = Vec.new_linear<bsqlite.Database>()
+    match config.path {
+        .Some(path) => {
+            // Open the first connection now: a wrong path stops the
+            // start of the application, not the first request.
+            match move (try sqlite_open(path, config.busy_timeout_ms)) {
+                .Ok(db) => idle.push_linear(move db),
+                .Err(err) => {
+                    sqlite_close_all(move idle)
+                    fail store_sql_error("cannot open the SQLite file $path", err)
                 },
-                .None => (),
             }
+        },
+        .None => {},
+    }
+    std.sync.Mutex.new(SqliteConns { next_tx: 1, idle: move idle, active: Vec.new_linear<SqliteTx>() })
+}
+
+priv fn sqlite_close_all(move list: Vec<bsqlite.Database>) -> () needs { std.sys.Fs } {
+    for db in move list { bsqlite.Database.close(move db) }
+}
+
+/// Closing a connection rolls its open transaction back.
+priv fn sqlite_close_conns(move conns: std.sync.Mutex<SqliteConns>) -> () needs { std.sys.Fs } {
+    let SqliteConns { idle, active, .. } = std.sync.Mutex.into_inner(move conns)
+    sqlite_close_all(move idle)
+    for tx in move active {
+        let SqliteTx { conn, .. } = move tx
+        bsqlite.Database.close(move conn)
+    }
+}
+
+priv fn sqlite_checkout(conns: std.sync.Mutex<SqliteConns>, path: str, busy_ms: u64) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let ready: Option<bsqlite.Database> = conns.with { mut c =>
+        if c.idle.is_empty_linear() { .None } else { (try c.idle.pop_linear()).ok() }
+    }
+    let db = match move ready {
+        .Some(db) => move db,
+        .None => sqlite_open(path, busy_ms)?,
+    }
+    db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+    move db
+}
+
+priv fn sqlite_checkin(conns: std.sync.Mutex<SqliteConns>, move db: bsqlite.Database) -> () needs { std.sys.Fs } {
+    if db.is_poisoned() || db.is_in_transaction() {
+        bsqlite.Database.close(move db)
+        return ()
+    }
+    let extra: Option<bsqlite.Database> = conns.with { mut c =>
+        if c.idle.len_linear() < SQLITE_MAX_IDLE {
+            c.idle.push_linear(move db)
+            .None
+        } else {
+            .Some(move db)
         }
-        state.with { mut s => bridge_commit(mut s) }
     }
+    match move extra {
+        .Some(unused) => bsqlite.Database.close(move unused),
+        .None => {},
+    }
+}
 
-    fn rollback_transaction() -> () fails { DbError } {
-        match bridge_check_deadline(state, std.sys.Clock.now()) {
-            .Some(deadline_kind) => fail deadline_db_error(deadline_kind),
-            .None => (),
+/// Take the connection of an open transaction out of the list.
+priv fn sqlite_take(conns: std.sync.Mutex<SqliteConns>, id: u64) -> bsqlite.Database fails { DbError } {
+    let found: Option<bsqlite.Database> = conns.with { mut c =>
+        let index: Option<u64> = .None
+        let open: [SqliteTx] = c.active.view_linear()
+        for i in 0..open.len() {
+            if open[i].id == id { index = .Some(i) }
         }
-        state.with { mut s => bridge_rollback(mut s) }
-    }
-
-    fn savepoint() -> () fails { DbError } {
-        match bridge_check_deadline(state, std.sys.Clock.now()) {
-            .Some(deadline_kind) => fail deadline_db_error(deadline_kind),
-            .None => (),
+        match index {
+            .Some(i) => match move (try c.active.swap_remove(i)) {
+                .Ok(tx) => {
+                    let SqliteTx { conn, .. } = move tx
+                    .Some(move conn)
+                },
+                .Err(_) => .None,
+            },
+            .None => .None,
         }
-        state.with { mut s => bridge_begin(mut s) }
     }
-
-    fn release_savepoint() -> () fails { DbError } {
-        match bridge_check_deadline(state, std.sys.Clock.now()) {
-            .Some(deadline_kind) => fail deadline_db_error(deadline_kind),
-            .None => (),
-        }
-        state.with { mut s => bridge_release_savepoint(mut s) }
+    match move found {
+        .Some(db) => move db,
+        .None => fail tx_closed_error(),
     }
+}
 
-    fn rollback_savepoint() -> () fails { DbError } {
-        match bridge_check_deadline(state, std.sys.Clock.now()) {
-            .Some(deadline_kind) => fail deadline_db_error(deadline_kind),
-            .None => (),
-        }
-        state.with { mut s => bridge_rollback(mut s) }
+priv fn sqlite_put(conns: std.sync.Mutex<SqliteConns>, id: u64, move conn: bsqlite.Database) -> () {
+    conns.with { mut c => c.active.push_linear(SqliteTx { id, conn: move conn }) }
+}
+
+priv fn sqlite_run(conns: std.sync.Mutex<SqliteConns>, path: str, busy_ms: u64, tx: Option<DbTx>, op: StoreOp) -> StoreOut needs { std.sys.Fs, std.sys.Clock } fails { DbError } {
+    let table: str = store_op_table(op)
+    let (kind, query): (sql.BatchKind, sql.Query) = store_op_sql(op, .Sqlite)
+    let (text, params): (str, Vec<sql.Val>) = try { query.build(.Sqlite)? } catch { e => fail store_sql_error(table, e) }
+    let ran: Result<sql.BatchOut, sql.Error> = match tx {
+        .Some(t) => {
+            let db = sqlite_take(conns, t.id)?
+            let out: Result<sql.BatchOut, sql.Error> = try sqlite_exec(mut db, kind, text, params)
+            sqlite_put(conns, t.id, move db)
+            out
+        },
+        .None => {
+            let started_ns: u64 = std.sys.Clock.now()
+            let out: Result<sql.BatchOut, sql.Error> = .Err(.Busy)
+            let tries: u64 = 0
+            while out is .Err(.Busy) && sqlite_wait(started_ns, busy_ms, tries) {
+                tries += 1
+                match move (try sqlite_checkout(conns, path, busy_ms)) {
+                    .Ok(db) => {
+                        out = try sqlite_exec(mut db, kind, text, params)
+                        sqlite_checkin(conns, move db)
+                    },
+                    .Err(err) => out = .Err(err),
+                }
+            }
+            out
+        },
     }
-
-    fn enqueue_outbox(record: OutboxRecord) -> () fails { DbError } {
-        match bridge_check_deadline(state, std.sys.Clock.now()) {
-            .Some(deadline_kind) => fail deadline_db_error(deadline_kind),
-            .None => (),
-        }
-        state.with { mut s => bridge_enqueue_outbox(mut s, record.clone()) }
+    match ran {
+        .Ok(out) => store_op_result(op, out)?,
+        .Err(err) => fail store_sql_error(table, err),
     }
+}
 
-    fn pending_outbox() -> Vec<OutboxRecord> {
-        state.with { mut s => s.pending_outbox.clone() }
-    }
+/// Wait before another try; `false` when `busy_ms` has passed. The driver
+/// waits for a lock by itself, but it also answers "busy" at once while
+/// another connection opens, recovers or checkpoints the WAL. Nothing has
+/// changed then, so the same statement can run again.
+priv fn sqlite_wait(started_ns: u64, busy_ms: u64, tries: u64) -> bool needs { std.sys.Clock } {
+    if tries == 0u64 { return true }
+    let waited_ms: u64 = std.sys.Clock.now().saturating_sub(started_ns) / 1_000_000u64
+    if waited_ms >= busy_ms || tries > busy_ms { return false }
+    std.sys.Clock.sleep(std.time.millis(std.num.min(tries, 20u64).to_i64()))
+    true
+}
 
-    fn delivered_outbox() -> Vec<OutboxRecord> {
-        state.with { mut s => s.delivered.clone() }
-    }
-
-    fn lock_update_user(id: u64, update: (User) -> NewUser) -> User fails { ValidationErrors, DbError } {
-        match bridge_check_deadline(state, std.sys.Clock.now()) {
-            .Some(deadline_kind) => fail deadline_db_error(deadline_kind),
-            .None => (),
-        }
-        // SQLite takes the write lock first (Immediate), then
-        // the shared bridge locks, loads, applies, validates
-        // and saves in one call.
-        lock_update_with_state(state, id, update)?
-    }
-
-    fn run_statement(elapsed_ms: u64) -> () fails { DbError } {
-        let ok: bool = state.with { mut s => bridge_statement_ok(s, elapsed_ms) }
-        if !ok {
-            fail DbError { message: "statement timeout", kind: "statement_timeout" }
-        }
-        ()
-    }
-
-    fn run_live_statement() -> () fails { DbError } {
-        let cfg: DbConfig = state.with { mut s => s.config.clone() }
-        let forced: Option<u64> = state.with { mut s => s.forced_deadline_ms }
-        let start_ns: u64 = std.sys.Clock.now()
-        match cfg.path {
-            .Some(path) => {
-                let live: Result<(), sql.Error> = try { provide { std.sys.Clock.Fixed, std.sys.SystemFs, sql.sqlite.Open(path, busy_ms: cfg.busy_timeout_ms) } { sql.exec_script("SELECT 1")?; () } }
-                match live {
-                    .Ok(_) => (),
-                    .Err(err) => fail DbError { message: "sqlite live statement failed", kind: sqlite_live_error_kind(err) },
+/// A connection with an open `BEGIN IMMEDIATE`.
+priv fn sqlite_checkout_begun(conns: std.sync.Mutex<SqliteConns>, path: str, busy_ms: u64) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let started_ns: u64 = std.sys.Clock.now()
+    let tries: u64 = 0
+    while sqlite_wait(started_ns, busy_ms, tries) {
+        tries += 1
+        match move (try sqlite_checkout(conns, path, busy_ms)) {
+            .Ok(db) => {
+                match try sqlite_script(mut db, "BEGIN IMMEDIATE") {
+                    .Ok(_) => return move db,
+                    .Err(err) => {
+                        sqlite_checkin(conns, move db)
+                        if !(err is .Busy) { fail err }
+                    },
                 }
             },
-            .None => fail DbError { message: "live statement requires a configured sqlite path", kind: "statement_timeout" },
+            .Err(err) => if !(err is .Busy) { fail err },
         }
-        check_live_statement(start_ns, std.sys.Clock.now(), cfg, forced)?
-        ()
     }
+    fail .Busy
+}
 
-    fn set_forced_deadline_ms(deadline: u64) -> () {
-        state.with { mut s => s.forced_deadline_ms = .Some(deadline) }
+/// `BEGIN IMMEDIATE` takes the write lock at once, so two transactions
+/// cannot both read a row and then overwrite each other.
+priv fn sqlite_begin(conns: std.sync.Mutex<SqliteConns>, path: str, busy_ms: u64, parent: Option<DbTx>) -> DbTx needs { std.sys.Fs, std.sys.Clock } fails { DbError } {
+    match parent {
+        .Some(outer) => {
+            let inner: DbTx = DbTx { id: outer.id, depth: outer.depth + 1u64 }
+            sqlite_control(conns, inner, "SAVEPOINT ${savepoint_name(inner)}")?
+            inner
+        },
+        .None => {
+            let db = try { sqlite_checkout_begun(conns, path, busy_ms)? } catch { e => fail store_sql_error("begin", e) }
+            let id: u64 = conns.with { mut c =>
+                let id: u64 = c.next_tx
+                c.next_tx += 1
+                id
+            }
+            sqlite_put(conns, id, move db)
+            DbTx { id }
+        },
     }
+}
 
-    fn clear_forced_deadline() -> () {
-        state.with { mut s => s.forced_deadline_ms = .None }
-    }
+/// Run a transaction statement on the connection of `tx`.
+priv fn sqlite_control(conns: std.sync.Mutex<SqliteConns>, tx: DbTx, text: str) -> () needs { std.sys.Fs } fails { DbError } {
+    let db = sqlite_take(conns, tx.id)?
+    let out: Result<(), sql.Error> = try sqlite_script(mut db, text)
+    sqlite_put(conns, tx.id, move db)
+    match out { .Ok(_) => (), .Err(err) => fail store_sql_error("transaction", err) }
+}
 
-    fn statement_timeout_ms() -> u64 {
-        state.with { mut s => s.config.statement_ms }
-    }
+priv fn sqlite_commit(conns: std.sync.Mutex<SqliteConns>, tx: DbTx) -> () needs { std.sys.Fs } fails { DbError } {
+    if tx.depth > 0u64 { return sqlite_control(conns, tx, "RELEASE SAVEPOINT ${savepoint_name(tx)}")? }
+    // A failed COMMIT leaves the transaction open: the caller rolls back.
+    sqlite_control(conns, tx, "COMMIT")?
+    sqlite_checkin(conns, move sqlite_take(conns, tx.id)?)
+}
 
-    fn lock_timeout_ms() -> u64 {
-        state.with { mut s => s.config.lock_ms }
+priv fn sqlite_rollback(conns: std.sync.Mutex<SqliteConns>, tx: DbTx) -> () needs { std.sys.Fs } fails { DbError } {
+    if tx.depth > 0u64 {
+        sqlite_control(conns, tx, "ROLLBACK TO SAVEPOINT ${savepoint_name(tx)}")?
+        return sqlite_control(conns, tx, "RELEASE SAVEPOINT ${savepoint_name(tx)}")?
     }
+    let db = sqlite_take(conns, tx.id)?
+    // A connection that cannot roll back is closed by the check-in,
+    // which has the same effect.
+    let _ = (try sqlite_script(mut db, "ROLLBACK")).ok()
+    sqlite_checkin(conns, move db)
+}
 
-    fn idle_timeout_ms() -> u64 {
-        state.with { mut s => s.config.idle_ms }
-    }
+priv fn savepoint_name(tx: DbTx) -> str {
+    "kardio_${tx.depth}"
+}
 
-    fn transaction_timeout_ms() -> u64 {
-        state.with { mut s => s.config.transaction_ms }
+priv layer DbStore.Sqlite(config: DbConfig, key: [u8; 32], memory: std.sync.Mutex<MemState>, conns: std.sync.Mutex<SqliteConns>, clocks: std.sync.Mutex<Vec<TxClock>>): DbStore needs { std.sys.Fs, std.sys.Clock } {
+    fn run(tx: Option<DbTx>, op: StoreOp) -> StoreOut fails { DbError } {
+        match tx { .Some(t) => sqlite_limit(config, memory, conns, clocks, t)?, .None => {} }
+        match config.path {
+            .Some(path) => sqlite_run(conns, path, config.busy_timeout_ms, tx, op)?,
+            .None => mem_run(memory, config.lock_ms, tx, op)?,
+        }
     }
+    fn begin(parent: Option<DbTx>) -> DbTx fails { DbError } {
+        match parent { .Some(t) => sqlite_limit(config, memory, conns, clocks, t)?, .None => {} }
+        let tx: DbTx = match config.path {
+            .Some(path) => sqlite_begin(conns, path, config.busy_timeout_ms, parent)?,
+            .None => mem_begin(memory, config.lock_ms, parent)?,
+        }
+        if tx.depth == 0u64 { tx_clock_start(clocks, tx.id, std.sys.Clock.now()) }
+        tx
+    }
+    fn commit(tx: DbTx) -> () fails { DbError } {
+        sqlite_limit(config, memory, conns, clocks, tx)?
+        if config.path is .Some(_) { sqlite_commit(conns, tx)? } else { mem_end(memory, tx, true)? }
+        if tx.depth == 0u64 { tx_clock_stop(clocks, tx.id) }
+    }
+    fn rollback(tx: DbTx) -> () fails { DbError } {
+        if tx.depth == 0u64 { tx_clock_stop(clocks, tx.id) }
+        if config.path is .Some(_) { sqlite_rollback(conns, tx)? } else { mem_end(memory, tx, false)? }
+    }
+    fn signing_key() -> [u8; 32] { key }
+}
 
-    fn busy_timeout_ms() -> u64 {
-        state.with { mut s => s.config.busy_timeout_ms }
+/// Roll a transaction back when it has passed one of its limits.
+priv fn sqlite_limit(config: DbConfig, memory: std.sync.Mutex<MemState>, conns: std.sync.Mutex<SqliteConns>, clocks: std.sync.Mutex<Vec<TxClock>>, tx: DbTx) -> () needs { std.sys.Fs, std.sys.Clock } fails { DbError } {
+    match tx_clock_touch(clocks, tx.id, std.sys.Clock.now(), config)? {
+        .None => (),
+        .Some(kind) => {
+            tx_clock_stop(clocks, tx.id)
+            let whole: DbTx = DbTx { id: tx.id }
+            if config.path is .Some(_) { sqlite_rollback(conns, whole)? } else { mem_end(memory, whole, false)? }
+            fail tx_expired_error(kind)
+        },
     }
+}
+
+/// `Db` over SQLite. `config.path` is the database file; without it
+/// the rows stay in memory (`Db.Memory` with the limits of `config`).
+/// The tables come from migrations: this layer never changes a schema.
+pub layer Db.Sqlite(config: DbConfig): Db, DbPaged, DbModel, DbStore needs { std.sys.Fs, std.sys.Clock } fails { PaginationKeyError, DbError } {
+    let key: [u8; 32] = resolve_pagination_signing_key(config)?
+    let memory: std.sync.Mutex<MemState> = new_mem_state()
+    let clocks: std.sync.Mutex<Vec<TxClock>> = new_tx_clocks()
+    let conns: std.sync.Mutex<SqliteConns> = sqlite_conns(config)?
+    defer sqlite_close_conns(move conns)
+
+    fn insert_user(body: NewUser) -> User fails { ValidationErrors, DbError } { provide { DbStore.Sqlite(config, key, memory, conns, clocks) } { user_insert(body)? } }
+    fn get_user(id: u64) -> User fails { DbError } { provide { DbStore.Sqlite(config, key, memory, conns, clocks) } { user_get(id)? } }
+    fn update_user(id: u64, body: NewUser) -> User fails { ValidationErrors, DbError } { provide { DbStore.Sqlite(config, key, memory, conns, clocks) } { user_update(id, body)? } }
+    fn delete_user(id: u64) -> () fails { DbError } { provide { DbStore.Sqlite(config, key, memory, conns, clocks) } { user_delete(id)? } }
+    fn query_user(q: QueryUser) -> Vec<User> fails { DbError } { provide { DbStore.Sqlite(config, key, memory, conns, clocks) } { user_query(q)? } }
+    fn user_count() -> u64 fails { DbError } { provide { DbStore.Sqlite(config, key, memory, conns, clocks) } { user_count()? } }
+    fn query_user_page(q: QueryUser, params: PageParams) -> Page<User> fails { ValidationErrors, DbError } { provide { DbStore.Sqlite(config, key, memory, conns, clocks) } { user_page(q, params)? } }
+    fn insert_model(table: str, columns: Vec<str>, values: Vec<sql.Val>) -> u64 fails { ValidationErrors, DbError } { provide { DbStore.Sqlite(config, key, memory, conns, clocks) } { model_insert(table, columns, values)? } }
+    fn get_model(table: str, columns: Vec<str>, id: u64) -> Vec<sql.Val> fails { DbError } { provide { DbStore.Sqlite(config, key, memory, conns, clocks) } { model_get(table, columns, id_key(id))? } }
+    fn update_model(table: str, columns: Vec<str>, id: u64, values: Vec<sql.Val>) -> () fails { ValidationErrors, DbError } { provide { DbStore.Sqlite(config, key, memory, conns, clocks) } { model_update(table, columns, id_key(id), values)? } }
+    fn delete_model(table: str, id: u64) -> () fails { DbError } { provide { DbStore.Sqlite(config, key, memory, conns, clocks) } { model_delete(table, [], id_key(id))? } }
+    fn query_model_page(table: str, columns: Vec<str>, fragment: Vec<(str, sql.Val)>, params: PageParams) -> Page<ModelRow> fails { ValidationErrors, DbError } { provide { DbStore.Sqlite(config, key, memory, conns, clocks) } { model_page(table, columns, [], fragment, params)? } }
+    fn insert_model_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, values: Vec<sql.Val>) -> () fails { ValidationErrors, DbError } { provide { DbStore.Sqlite(config, key, memory, conns, clocks) } { model_insert_keyed(table, columns, key_columns, values)? } }
+    fn get_model_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, key_values: Vec<sql.Val>) -> Vec<sql.Val> fails { DbError } { provide { DbStore.Sqlite(config, key, memory, conns, clocks) } { model_get(table, columns, key_pairs(key_columns, key_values)?)? } }
+    fn update_model_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, key_values: Vec<sql.Val>, values: Vec<sql.Val>) -> () fails { ValidationErrors, DbError } { provide { DbStore.Sqlite(config, key, memory, conns, clocks) } { model_update(table, columns, key_pairs(key_columns, key_values)?, values)? } }
+    fn delete_model_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, key_values: Vec<sql.Val>) -> () fails { DbError } { provide { DbStore.Sqlite(config, key, memory, conns, clocks) } { model_delete(table, columns, key_pairs(key_columns, key_values)?)? } }
+    fn query_model_page_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, fragment: Vec<(str, sql.Val)>, params: PageParams) -> Page<ModelRow> fails { ValidationErrors, DbError } { provide { DbStore.Sqlite(config, key, memory, conns, clocks) } { model_page(table, columns, key_columns, fragment, params)? } }
+    fn run(tx: Option<DbTx>, op: StoreOp) -> StoreOut fails { DbError } { provide { DbStore.Sqlite(config, key, memory, conns, clocks) } { DbStore.run(tx, op)? } }
+    fn begin(parent: Option<DbTx>) -> DbTx fails { DbError } { provide { DbStore.Sqlite(config, key, memory, conns, clocks) } { DbStore.begin(parent)? } }
+    fn commit(tx: DbTx) -> () fails { DbError } { provide { DbStore.Sqlite(config, key, memory, conns, clocks) } { DbStore.commit(tx)? } }
+    fn rollback(tx: DbTx) -> () fails { DbError } { provide { DbStore.Sqlite(config, key, memory, conns, clocks) } { DbStore.rollback(tx)? } }
+    fn signing_key() -> [u8; 32] { provide { DbStore.Sqlite(config, key, memory, conns, clocks) } { DbStore.signing_key() } }
 }

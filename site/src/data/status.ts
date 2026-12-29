@@ -1,6 +1,6 @@
 // The single list of what works and what does not. Update it in the same commit as the code.
 export const summary =
-  'You can create, check and test an app, build it with blood build, and serve HTTP, SSE and WebSocket. Models, migrations and the database work end-to-end (Phase 3 verification: verified, 9/9, re-verified in plan 03-22 with live evidence). HTML pages, login, kardio dev and kardio build are planned.';
+  'You can create, check and test an app, build it with blood build, serve HTTP, SSE and WebSocket, and keep data in SQLite or PostgreSQL. HTML pages, login, kardio dev and kardio build are planned.';
 
 export const works = [
   '`blood build` turns an app into a server that answers over HTTP, SSE and WebSocket and finishes open requests on SIGTERM',
@@ -11,7 +11,7 @@ export const works = [
   '`kardio map` and `kardio routes` print the app as text or JSON, including built-in health markers and handler-owned contracts',
   '`kardio test` runs tests, or only the affected ones with `--changed`',
   '`kardio sync` keeps `SKILLS.md` current for agents',
-  '`kardio gen model`/`resource` write models and dialect migrations (with `.down.sql`) and generated `app/generated/db.blood` typed operations that delegate to `kardio.Db`; `kardio db` is dispatched in the built binary through the live `sql.migrate` lane, and the SQLite/PostgreSQL layers use live `sql`/`bsqlite`/`pg` (bridge when no path/URL is configured)',
+  '`kardio gen model` writes a model, its migration, typed database operations and a test; `kardio db` applies, undoes and compares migrations on SQLite and PostgreSQL',
   'The library covers routing lowering, middleware, sessions/CSRF, security headers/CORS/Host/Origin, HTTP limits, problem+json, `kardio.Crypto`, health/telemetry, minimal Hub, SSE and WebSocket channel modules, and upload/static primitives',
 ];
 

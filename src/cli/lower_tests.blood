@@ -218,10 +218,11 @@ test "lower_db_ops emits five Db methods for a refined model" {
     assert !lowered.contains("@kardio.")
     assert !lowered.contains("kardio.Table")
     // models.blood stays plain: no attributes in lower_models either,
-    // and the refined Email type is defined in the app namespace.
+    // and an Email field uses the type of the library.
     let models_lowered = lower_models(parsed)
     assert models_lowered.contains("pub struct User")
-    assert models_lowered.contains("pub type Email = str where has_at(self) && self.len() >= 5")
+    assert models_lowered.contains("pub email: kardio.Email")
+    assert !models_lowered.contains("pub type")
     assert !models_lowered.contains("@kardio.")
     assert !models_lowered.contains("kardio.Table")
 }
@@ -243,8 +244,18 @@ test "lower_models and lower_db_ops emit full MOD-04 metadata" {
     assert db.contains("// index idx_posts_author_title unique (author_id, title)")
     assert db.contains("pub fn Db.insert_post(body: app.Post)")
     assert db.contains("pub fn Db.query_post(fragment: PostQueryFragment, params: kardio.PageParams)")
-    // Enum model: query fragment keeps the enum type for status.
-    assert db.contains("pub status: Option<Status>")
+    // The enum of the model is a type of the app that the database code knows.
+    assert lowered.contains("pub enum Status {\n    Draft,\n    Open,\n    Closed,\n}")
+    assert lowered.contains("pub status: app.Status")
+    assert lowered.contains("pub body: kardio.JsonValue")
+    assert db.contains("pub status: Option<app.Status>")
+    assert db.contains("impl kardio.DbField for app.Status {")
+    assert db.contains("status: kardio.db_field<app.Status>(values, 2, \"status\")?")
+    // Models can share an enum, but not give it two meanings.
+    let other = parse_model_declarations("app/models/page.blood", "@derive(std.Json, kardio.Table(name: \"pages\"))\nstruct Page {\n    pub id: u64,\n    pub status: Status enum=Hidden|Shown,\n}\n")?
+    assert lower_db_ops([parsed[0].clone(), parsed[0].clone()])?.split("impl kardio.DbField for app.Status").len() == 2
+    let conflict = try { lower_db_ops([parsed[0].clone(), other[0].clone()])?; "ok" } catch { CliError { code, .. } => code.clone() }
+    assert conflict == "kardio::gen::enum_conflict"
 }
 
 test "lower_db_ops keys composite primary keys by the full tuple" {
@@ -259,14 +270,14 @@ test "lower_db_ops keys composite primary keys by the full tuple" {
     // Full-tuple keying: no `keys[0]`-only calls, every PK is encoded
     // and decoded, and the tuple-keyed DbModel methods are used.
     assert lowered.contains("priv fn line_item_decode(values: Vec<sql.Val>) -> app.LineItem")
-    assert lowered.contains("let order_id: u64 = match values[0]")
-    assert lowered.contains("let position: u64 = match values[1]")
+    assert lowered.contains("order_id: kardio.db_field<u64>(values, 0, \"order_id\")?")
+    assert lowered.contains("position: kardio.db_field<u64>(values, 1, \"position\")?")
     assert lowered.contains("kardio.DbModel.insert_model_by_key(\"line_items\", [\"order_id\", \"position\", \"title\"], [\"order_id\", \"position\"], values)?")
     assert lowered.contains("kardio.DbModel.get_model_by_key(\"line_items\", [\"order_id\", \"position\", \"title\"], [\"order_id\", \"position\"], key_values)?")
     assert lowered.contains("kardio.DbModel.update_model_by_key(\"line_items\", [\"order_id\", \"position\", \"title\"], [\"order_id\", \"position\"], key_values, values)?")
     assert lowered.contains("kardio.DbModel.delete_model_by_key(\"line_items\", [\"order_id\", \"position\", \"title\"], [\"order_id\", \"position\"], key_values)?")
-    assert lowered.contains("kardio.DbModel.query_model_page_by_key(\"line_items\", [\"order_id\", \"position\", \"title\"], [\"order_id\", \"position\"], frag, params)?")
-    assert lowered.contains("let key_values: Vec<sql.Val> = [sql.int(order_id.to_i64()), sql.int(position.to_i64())]")
+    assert lowered.contains("kardio.DbModel.query_model_page_by_key(\"line_items\", [\"order_id\", \"position\", \"title\"], [\"order_id\", \"position\"], filter, params)?")
+    assert lowered.contains("let key_values: Vec<sql.Val> = [kardio.db_key(order_id, \"order_id\")?, kardio.db_key(position, \"position\")?]")
     assert !lowered.contains("kardio.DbModel.get_model(\"")
     assert !lowered.contains("kardio.DbModel.delete_model(\"")
     assert !lowered.contains("priv fn line_item_decode(id: u64")
@@ -297,18 +308,16 @@ test "lower_db_ops delegates non-User models to DbModel with encode/decode" {
     let text = "@derive(std.Json, kardio.Table(name: \"invoices\"))\nstruct Invoice {\n    pub id: u64,\n    pub title: str,\n    pub total: Decimal refined=decimal,\n}\n"
     let parsed = parse_model_declarations("app/models/invoice.blood", text)?
     let lowered = lower_db_ops(parsed)?
-    assert lowered.contains("priv fn invoice_table() -> kardio.ModelTable")
-    assert lowered.contains("kardio.ModelTable { table_name: \"invoices\", pk_column: \"id\", columns: [\"title\", \"total\"] }")
     assert lowered.contains("priv fn invoice_encode(body: app.Invoice) -> Vec<sql.Val>")
     assert lowered.contains("priv fn invoice_decode(id: u64, values: Vec<sql.Val>) -> app.Invoice")
     assert lowered.contains("kardio.DbModel.insert_model(\"invoices\", [\"title\", \"total\"], values)?")
     assert lowered.contains("kardio.DbModel.get_model(\"invoices\", [\"title\", \"total\"], id)?")
     assert lowered.contains("kardio.DbModel.update_model(\"invoices\", [\"title\", \"total\"], id, values)?")
     assert lowered.contains("kardio.DbModel.delete_model(\"invoices\", id)?")
-    assert lowered.contains("kardio.DbModel.query_model_page(\"invoices\", [\"title\", \"total\"], frag, params)?")
+    assert lowered.contains("kardio.DbModel.query_model_page(\"invoices\", [\"title\", \"total\"], filter, params)?")
     assert !lowered.contains("kardio.pagination_signing_key")
-    assert lowered.contains("cursor signing run in the Db layer")
-    assert lowered.contains("kardio.parse_decimal(")
+    assert lowered.contains("kardio.db_value(body.total, \"total\")?")
+    assert lowered.contains("total: kardio.db_field<kardio.Decimal>(values, 1, \"total\")?")
     assert !lowered.contains("body.clone()")
     assert !lowered.contains("items: []")
     assert !lowered.contains("kardio.Db.insert_user")
@@ -319,12 +328,22 @@ test "lower_db_ops query returns Page<Model> with PageParams and validates befor
     let parsed = parse_model_declarations("app/models/user.blood", text)?
     let lowered = lower_db_ops(parsed)?
     assert lowered.contains("pub fn Db.query_user(fragment: QueryUser, params: kardio.PageParams) -> kardio.Page<app.User>")
-    assert lowered.contains("// PageParams validation and cursor signing run in the Db layer, which resolves its signing key from KARDIO_SECRET_KEY at construction; deterministic (sort_key, id) ordering")
+    assert lowered.contains("// the Db layer validates PageParams, signs cursors and orders by (sort_key, id)")
     assert !lowered.contains("kardio.pagination_signing_key")
-    assert lowered.contains("cursor signing run in the Db layer")
     assert lowered.contains("kardio.DbPaged.query_user_page(q, params)?")
     assert !lowered.contains("items: []")
     let post_text = "@derive(std.Json, kardio.Table(name: \"posts\"))\nstruct Post {\n    pub id: u64,\n    pub title: str,\n}\n"
     let post_parsed = parse_model_declarations("app/models/post.blood", post_text)?
     assert lower_db_ops(post_parsed)?.contains("pub fn Db.query_post(fragment: PostQueryFragment, params: kardio.PageParams) -> kardio.Page<app.Post>")
+}
+
+test "a handler that fails with DbError needs no mapping, and a mapping replaces the default" {
+    let sig = HandlerSig { name: "show", file: "app/actions/show.blood", input_type: .None, output_type: "str", needs: ["kardio.Db"], fails: ["kardio.DbError"], params: [] }
+    let plain = parse_route_file("app/routes.blood", "get \"/show\" => show\n")?
+    let lowered = lower_routes(plain.routes, [], [], plain.blocks, plain.error_maps, [sig.clone()], [])
+    assert lowered.contains("kardio.DbError { kind, message } => kardio.HttpOutcome.Reply(kardio.db_error_response(kardio.default_problem_profile(), kind, message, \"app/actions/show.blood\"))")
+    let mapped = parse_route_file("app/routes.blood", "group \"/a\" {\n    errors { kardio.DbError => 502 }\n    get \"/show\" => show\n}\n")?
+    let replaced = lower_routes(mapped.routes, [], [], mapped.blocks, mapped.error_maps, [sig], [])
+    assert replaced.contains("\"kardio.DbError\", 502u16")
+    assert !replaced.contains("db_error_response")
 }

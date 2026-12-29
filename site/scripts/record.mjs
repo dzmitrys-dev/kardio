@@ -74,8 +74,23 @@ const recordings = {
     const out = await json(['new', 'shop', '--dry-run', '--json'], work);
     return { ...out, files: out.files.map(({ diff, ...file }) => file) };
   },
+  async db() {
+    const app = join(work, 'db');
+    await cp(demo, app, { recursive: true });
+    await rm(join(app, 'var'), { recursive: true, force: true });
+    const steps = {};
+    const step = async (name, args, codes) => { steps[name] = await run(args, app, codes); };
+    await step('migrate', ['db', 'migrate']);
+    const model = join(app, 'app/models/order.blood');
+    const source = await readFile(model, 'utf8');
+    await writeFile(model, source.replace('    pub total: u64,\n', '    pub total: u64,\n    pub note: Option<str>,\n'));
+    await step('changed', ['db', 'status'], [1]);
+    const result = JSON.parse(await run(['check', '--json'], app, [1]));
+    steps.patch = result.diagnostics.find((d) => d.code === 'kardio::db::drift').patch.diff;
+    return steps;
+  },
   async help() {
-    const names = ['new', 'gen', 'check', 'map', 'routes', 'sync', 'test'];
+    const names = ['new', 'gen', 'check', 'map', 'routes', 'sync', 'test', 'db'];
     const texts = await Promise.all([run(['--help'], work), ...names.map((n) => run([n, '--help'], work))]);
     return { main: texts[0], commands: Object.fromEntries(names.map((n, i) => [n, texts[i + 1]])) };
   },

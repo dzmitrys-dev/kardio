@@ -20,7 +20,9 @@ Available now:
 - `kardio gen <action|model|job|channel|resource> <Name> --dry-run --json` — preview codegen.
 - `kardio sync` — refresh the GENERATED blocks of this file.
 - `kardio test [--changed] --json` — run tests (targets forwarded to `blood test`; `--changed` runs only affected tests from the green baseline, plus invariant checks).
-- `kardio db status --json` — migrations and schema drift; `db seed|validate|diff|squash` for seeding/integrity. `gen model`/`resource` also write generated `app/generated/db.blood` typed operations.
+- `kardio db migrate`, `kardio db status --json` — apply migrations; list applied, pending and drift. Also
+  `rollback [--to VERSION]`, `validate`, `diff`, `squash`. `seed` is planned. After you change a model, add the
+  migration that `kardio check` proposes; never edit an applied one.
 
 Planned, not implemented yet. Do not call these:
 
@@ -39,8 +41,8 @@ security headers/Host/Origin/CORS, HTTP limits, `problem+json` and content negot
 SSE and WebSocket channel modules, and upload/static primitives. The generated
 `app/generated/server.blood` entry starts `kardio.Http.run`. Still planned: the Auth, Mail, Storage,
 Cache, RateLimit, full production Hub, jobs and admin batteries mentioned below, plus `kardio dev`,
-`kardio build` and the database commands. `std.crypto` remains unaudited; TLS stays at the proxy,
-and direct-dev TLS WebSockets are unsupported in Blood 0.0.25.
+`kardio build` and `kardio db seed`. `std.crypto` remains unaudited; TLS stays at the proxy,
+and direct-dev TLS WebSockets are unsupported in Blood 0.0.26.
 
 ## Layout
 
@@ -150,8 +152,11 @@ stream "/orders/:id/events" => order_events
 - Mail uses `kardio.Mail` + typed HTML/text views; uploads use `kardio.Storage` with signed URLs,
   MIME/magic/size validation and traversal-safe local storage; cache/limits use `kardio.Cache` and
   `kardio.RateLimit` (`429 + Retry-After`).
-- DB: use `kardio.Db.transaction` and enqueue-after-commit/outbox for atomic side effects; use
-  `Page<T>`/`PageParams` for pagination; no dynamic SQL in handlers.
+- DB: call `app.generated.Db.insert_product(...)` and the other operations of `app/generated/db.blood` with
+  the `needs` that the file shows for them. `kardio.DbError` answers 404, 409,
+  503 or 500 by its kind without a mapping. Use `Page<T>`/`PageParams` for lists; no SQL in handlers.
+- Transaction: `kardio.Db.transaction({ tx => provide { kardio.Db.InTx(tx) } { ... } })?` with
+  `needs { kardio.DbStore }`. Without the inner `provide` the operations run outside of the transaction.
 - Broadcast only through explicit `needs { kardio.Hub }`; no ambient hub/server handles. Realtime
   clients handle reconnect/heartbeat; critical events use outbox/catch-up cursors; respect limits.
 - Fullstack HTML routes return typed `kardio.Html` views from `app/views/` over `pkg/html` (no

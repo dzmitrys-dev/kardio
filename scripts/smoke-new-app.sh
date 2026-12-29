@@ -11,6 +11,9 @@ cd "$work"
 cd shop
 [ -z "${KARDIO_URL:-}" ] || sed -i "s#https://github.com/dzmitrys-dev/kardio.git#$KARDIO_URL#" package.blood package.lock
 blood pkg fetch
+"$bin" gen model Product --fields "title:str,price:Decimal,code:Uuid,sold_at:Timestamp,extra:JsonValue" > gen.log
+"$bin" db migrate
+"$bin" db status
 "$bin" check
 "$bin" test
 blood build -o ./shop-server

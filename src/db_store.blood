@@ -1,0 +1,197 @@
+namespace kardio
+
+// The row store behind `kardio.Db`.
+//
+// Every backend (memory, SQLite, PostgreSQL) implements one narrow
+// service, `DbStore`: run one row operation, begin, commit, roll
+// back. The typed operations (`Db`, `DbPaged`, `DbModel`) are
+// written once, over `DbStore`, in db_ops.blood.
+//
+// A transaction is an explicit `DbTx` value that belongs to the code
+// that opened it. A layer has no "current transaction", so requests
+// that run at the same time never see each other's open work.
+
+/// One open transaction. `depth` counts savepoints: `0` is the
+/// transaction itself, each nested block adds one.
+@derive(Copy, Show, Eq)
+pub struct DbTx {
+    pub id: u64,
+    pub depth: u64 = 0,
+}
+
+/// One row operation. `key` locates a row by its primary key; an
+/// `id` table uses the single pair `("id", value)`.
+@derive(Show, Eq)
+pub enum StoreOp {
+    /// `key_columns` empty: the database assigns `id`. `unique` names
+    /// the unique columns, which only `Db.Memory` needs because it has
+    /// no schema. `skip_existing` ignores a row that breaks a unique
+    /// rule instead of failing.
+    Insert {
+        table: str,
+        columns: Vec<str>,
+        key_columns: Vec<str>,
+        values: Vec<sql.Val>,
+        unique: Vec<str>,
+        skip_existing: bool,
+    },
+    /// `lock` holds the row until the transaction ends.
+    Get { table: str, columns: Vec<str>, key: Vec<(str, sql.Val)>, lock: bool },
+    Update { table: str, columns: Vec<str>, values: Vec<sql.Val>, key: Vec<(str, sql.Val)>, unique: Vec<str> },
+    Delete { table: str, columns: Vec<str>, key: Vec<(str, sql.Val)> },
+    Count { table: str },
+    Select { table: str, columns: Vec<str>, key_columns: Vec<str>, filter: Vec<(str, sql.Val)>, window: RowWindow },
+}
+
+/// Which rows a `Select` returns: ordered by `order`, after the
+/// position `after` (one value for each `order` column, `.None` for
+/// NULL), then `offset` and `limit`.
+@derive(Show, Eq)
+pub struct RowWindow {
+    pub order: Vec<str>,
+    pub after: Option<Vec<Option<str>>> = .None,
+    pub offset: u64 = 0,
+    pub limit: Option<u64> = .None,
+}
+
+@derive(Show, Eq)
+pub enum StoreOut {
+    /// Assigned `id`; `0` for a keyed table or a skipped row.
+    Inserted { id: u64, written: bool },
+    Row { values: Option<Vec<sql.Val>> },
+    Changed { rows: u64 },
+    Count { rows: u64 },
+    Rows { rows: Vec<ModelRow> },
+}
+
+/// Row operations and transactions of one database. Handlers use it
+/// only through `Db.transaction` and `Db.InTx`.
+pub shareable service DbStore {
+    /// `.None` runs the operation on its own and commits it.
+    fn run(tx: Option<DbTx>, op: StoreOp) -> StoreOut fails { DbError }
+    /// `.Some(parent)` opens a savepoint inside `parent`.
+    fn begin(parent: Option<DbTx>) -> DbTx fails { DbError }
+    fn commit(tx: DbTx) -> () fails { DbError }
+    fn rollback(tx: DbTx) -> () fails { DbError }
+    /// Key that signs pagination cursors.
+    fn signing_key() -> [u8; 32]
+}
+
+/// Run `body` in one transaction: commit when it returns, roll back
+/// when it fails. Provide `Db.InTx(tx)` inside, so that the same
+/// `Db.*` operations write to this transaction:
+///
+/// ```
+/// kardio.Db.transaction({ tx =>
+///     provide { kardio.Db.InTx(tx) } {
+///         let order = app.generated.Db.insert_order(new_order)?
+///         kardio.Db.enqueue_outbox("order-${order.id}", payload)?
+///         order
+///     }
+/// })?
+/// ```
+///
+/// A `transaction` inside `Db.InTx` is a savepoint: its failure undoes
+/// only its own work when the outer body catches it.
+@inline
+pub fn Db.transaction<T>(body: (DbTx) -> T from { body } fails E) -> T needs { DbStore } fails { DbError, E } {
+    let tx: DbTx = DbStore.begin(.None)?
+    let done: bool = false
+    defer {
+        if !done {
+            let _ = (try DbStore.rollback(tx)).ok()
+        }
+    }
+    let out = body(tx)?
+    DbStore.commit(tx)?
+    done = true
+    out
+}
+
+/// The `Db` operations inside the open transaction `tx`.
+pub layer Db.InTx(tx: DbTx): Db, DbPaged, DbModel, DbStore needs { DbStore } {
+    fn insert_user(body: NewUser) -> User fails { ValidationErrors, DbError } { provide { DbStore.In(tx) } { user_insert(body)? } }
+    fn get_user(id: u64) -> User fails { DbError } { provide { DbStore.In(tx) } { user_get(id)? } }
+    fn update_user(id: u64, body: NewUser) -> User fails { ValidationErrors, DbError } { provide { DbStore.In(tx) } { user_update(id, body)? } }
+    fn delete_user(id: u64) -> () fails { DbError } { provide { DbStore.In(tx) } { user_delete(id)? } }
+    fn query_user(q: QueryUser) -> Vec<User> fails { DbError } { provide { DbStore.In(tx) } { user_query(q)? } }
+    fn user_count() -> u64 fails { DbError } { provide { DbStore.In(tx) } { user_count()? } }
+    fn query_user_page(q: QueryUser, params: PageParams) -> Page<User> fails { ValidationErrors, DbError } { provide { DbStore.In(tx) } { user_page(q, params)? } }
+    fn insert_model(table: str, columns: Vec<str>, values: Vec<sql.Val>) -> u64 fails { ValidationErrors, DbError } { provide { DbStore.In(tx) } { model_insert(table, columns, values)? } }
+    fn get_model(table: str, columns: Vec<str>, id: u64) -> Vec<sql.Val> fails { DbError } { provide { DbStore.In(tx) } { model_get(table, columns, id_key(id))? } }
+    fn update_model(table: str, columns: Vec<str>, id: u64, values: Vec<sql.Val>) -> () fails { ValidationErrors, DbError } { provide { DbStore.In(tx) } { model_update(table, columns, id_key(id), values)? } }
+    fn delete_model(table: str, id: u64) -> () fails { DbError } { provide { DbStore.In(tx) } { model_delete(table, [], id_key(id))? } }
+    fn query_model_page(table: str, columns: Vec<str>, fragment: Vec<(str, sql.Val)>, params: PageParams) -> Page<ModelRow> fails { ValidationErrors, DbError } { provide { DbStore.In(tx) } { model_page(table, columns, [], fragment, params)? } }
+    fn insert_model_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, values: Vec<sql.Val>) -> () fails { ValidationErrors, DbError } { provide { DbStore.In(tx) } { model_insert_keyed(table, columns, key_columns, values)? } }
+    fn get_model_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, key_values: Vec<sql.Val>) -> Vec<sql.Val> fails { DbError } { provide { DbStore.In(tx) } { model_get(table, columns, key_pairs(key_columns, key_values)?)? } }
+    fn update_model_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, key_values: Vec<sql.Val>, values: Vec<sql.Val>) -> () fails { ValidationErrors, DbError } { provide { DbStore.In(tx) } { model_update(table, columns, key_pairs(key_columns, key_values)?, values)? } }
+    fn delete_model_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, key_values: Vec<sql.Val>) -> () fails { DbError } { provide { DbStore.In(tx) } { model_delete(table, columns, key_pairs(key_columns, key_values)?)? } }
+    fn query_model_page_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, fragment: Vec<(str, sql.Val)>, params: PageParams) -> Page<ModelRow> fails { ValidationErrors, DbError } { provide { DbStore.In(tx) } { model_page(table, columns, key_columns, fragment, params)? } }
+    fn run(inner: Option<DbTx>, op: StoreOp) -> StoreOut fails { DbError } { DbStore.run(.Some(inner ?? tx), op)? }
+    fn begin(parent: Option<DbTx>) -> DbTx fails { DbError } { DbStore.begin(.Some(parent ?? tx))? }
+    fn commit(inner: DbTx) -> () fails { DbError } { DbStore.commit(inner)? }
+    fn rollback(inner: DbTx) -> () fails { DbError } { DbStore.rollback(inner)? }
+    fn signing_key() -> [u8; 32] { DbStore.signing_key() }
+}
+
+/// `DbStore` with every operation routed into `tx`.
+pub layer DbStore.In(tx: DbTx): DbStore needs { DbStore } {
+    fn run(inner: Option<DbTx>, op: StoreOp) -> StoreOut fails { DbError } { DbStore.run(.Some(inner ?? tx), op)? }
+    fn begin(parent: Option<DbTx>) -> DbTx fails { DbError } { DbStore.begin(.Some(parent ?? tx))? }
+    fn commit(inner: DbTx) -> () fails { DbError } { DbStore.commit(inner)? }
+    fn rollback(inner: DbTx) -> () fails { DbError } { DbStore.rollback(inner)? }
+    fn signing_key() -> [u8; 32] { DbStore.signing_key() }
+}
+
+/// `DbError` for a transaction handle that is not open any more.
+priv fn tx_closed_error() -> DbError {
+    DbError { message: "the transaction is already closed", kind: "transaction_closed" }
+}
+
+/// Start and last use of the open transactions of one layer, for the
+/// `transaction_timeout_ms` and `idle_timeout_ms` limits.
+@derive(Copy)
+priv struct TxClock {
+    id: u64,
+    started_ns: u64,
+    last_ns: u64,
+}
+
+priv fn new_tx_clocks() -> std.sync.Mutex<Vec<TxClock>> {
+    let empty: Vec<TxClock> = []
+    std.sync.Mutex.new(empty)
+}
+
+priv fn tx_clock_start(clocks: std.sync.Mutex<Vec<TxClock>>, id: u64, now_ns: u64) -> () {
+    clocks.with { mut c => c.push(TxClock { id, started_ns: now_ns, last_ns: now_ns }) }
+}
+
+priv fn tx_clock_stop(clocks: std.sync.Mutex<Vec<TxClock>>, id: u64) -> () {
+    clocks.with { mut c => c.retain { t => t.id != id } }
+}
+
+/// Record a use of `id`; returns the limit it has passed, if any. An id
+/// that is not open belongs to a finished transaction.
+priv fn tx_clock_touch(clocks: std.sync.Mutex<Vec<TxClock>>, id: u64, now_ns: u64, config: DbConfig) -> Option<DbTimeoutKind> fails { DbError } {
+    let transaction_ms: u64 = config.transaction_ms
+    let idle_ms: u64 = config.idle_ms
+    let checked: Result<Option<DbTimeoutKind>, DbError> = clocks.with { mut c =>
+        for i in 0..c.len() {
+            if c[i].id == id {
+                let age_ms: u64 = now_ns.saturating_sub(c[i].started_ns) / 1_000_000u64
+                let still_ms: u64 = now_ns.saturating_sub(c[i].last_ns) / 1_000_000u64
+                if transaction_ms > 0u64 && age_ms >= transaction_ms { return .Ok(.Some(.Transaction)) }
+                if idle_ms > 0u64 && still_ms >= idle_ms { return .Ok(.Some(.Idle)) }
+                c[i] = TxClock { id, started_ns: c[i].started_ns, last_ns: now_ns }
+                return .Ok(.None)
+            }
+        }
+        .Err(tx_closed_error())
+    }
+    match move checked { .Ok(limit) => limit, .Err(err) => fail err }
+}
+
+priv fn tx_expired_error(kind: DbTimeoutKind) -> DbError {
+    let name: str = timeout_kind_name(kind)
+    DbError { message: "the transaction passed its $name limit and was rolled back", kind: name.clone() }
+}

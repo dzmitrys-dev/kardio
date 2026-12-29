@@ -198,45 +198,6 @@ test "pagination empty sequence returns an empty page not an error" {
     assert page.effective_limit == 2
 }
 
-priv fn pg_users_out_of_order() -> Vec<User> {
-    [
-        User { id: 10, email: Email("u10@example.com"), name: .Some("Ten") },
-        User { id: 2, email: Email("u2@example.com"), name: .Some("Two") },
-        User { id: 20, email: Email("u20@example.com"), name: .Some("Twenty") },
-        User { id: 1, email: Email("u1@example.com"), name: .Some("One") },
-    ]
-}
-
-test "pagination id sort is numeric in offset mode" {
-    let page: Page<User> = paginate_users(test_signing_key(), pg_users_out_of_order(), pg_params(4, 0, "id", ""))?
-    assert page.items.len() == 4
-    assert page.items[0].id == 1
-    assert page.items[1].id == 2
-    assert page.items[2].id == 10
-    assert page.items[3].id == 20
-    assert !page.has_more
-    // Offset windows follow the same numeric order.
-    let first: Page<User> = paginate_users(test_signing_key(), pg_users_out_of_order(), pg_params(2, 0, "id", ""))?
-    assert first.items[0].id == 1
-    assert first.items[1].id == 2
-    let second: Page<User> = paginate_users(test_signing_key(), pg_users_out_of_order(), pg_params(2, 2, "id", ""))?
-    assert second.items[0].id == 10
-    assert second.items[1].id == 20
-}
-
-test "pagination id cursor after id 2 returns id 10 next" {
-    let first: Page<User> = paginate_users(test_signing_key(), pg_users_out_of_order(), pg_params(2, 0, "id", ""))?
-    assert first.items[0].id == 1
-    assert first.items[1].id == 2
-    let cursor: str = first.next_cursor ?? ""
-    assert !cursor.is_empty()
-    let second: Page<User> = paginate_users(test_signing_key(), pg_users_out_of_order(), PageParams { limit: 2, offset: 0, cursor: .Some(cursor), sort_key: "id", max_limit: 100, filter: "" })?
-    assert second.items.len() == 2
-    assert second.items[0].id == 10
-    assert second.items[1].id == 20
-    assert !second.has_more
-}
-
 test "pagination id sort via paginate_items is numeric in offset and cursor modes" {
     let items: Vec<PageItem> = [
         PageItem { sort_key: "id", id: 10 },
@@ -352,15 +313,15 @@ test "pagination signed cursor rejects a short signing key" {
 }
 
 test "derive_signing_key is deterministic, secret-dependent, 32 bytes" {
-    let a: [u8; 32] = derive_signing_key("correct horse battery staple")?
-    let b: [u8; 32] = derive_signing_key("correct horse battery staple")?
-    let c: [u8; 32] = derive_signing_key("different secret value here")?
+    let a: [u8; 32] = derive_signing_key(std.bytes.of_str("correct horse battery staple"))?
+    let b: [u8; 32] = derive_signing_key(std.bytes.of_str("correct horse battery staple"))?
+    let c: [u8; 32] = derive_signing_key(std.bytes.of_str("different secret value here"))?
     assert a == b
     assert a != c
     assert a != pagination_test_signing_key()
     // Too-short and empty secrets fail typed, naming KARDIO_SECRET_KEY.
     let short_bad = try {
-        derive_signing_key("short")?
+        derive_signing_key(std.bytes.of_str("short"))?
         "ok"
     } catch {
         PaginationKeyError { message } => {
@@ -370,7 +331,7 @@ test "derive_signing_key is deterministic, secret-dependent, 32 bytes" {
     }
     assert short_bad == "errors"
     let empty_bad = try {
-        derive_signing_key("")?
+        derive_signing_key(std.bytes.of_str(""))?
         "ok"
     } catch {
         PaginationKeyError { .. } => "errors",
@@ -400,23 +361,13 @@ test "resolve_pagination_signing_key fails closed outside the test profile" {
     }
     assert dev_bad == "errors"
     // A stored derived key wins in any profile.
-    let derived: [u8; 32] = derive_signing_key("correct horse battery staple")?
+    let derived: [u8; 32] = derive_signing_key(std.bytes.of_str("correct horse battery staple"))?
     assert resolve_pagination_signing_key(DbConfig { profile: "prod", signing_key: .Some(derived) })? == derived
-    // Startup resolution helper: absent secret in test is gated, in prod fails.
-    assert pagination_signing_key_for(.None, "test")? == pagination_test_signing_key()
-    let startup_bad = try {
-        pagination_signing_key_for(.None, "prod")?
-        "ok"
-    } catch {
-        PaginationKeyError { .. } => "errors",
-    }
-    assert startup_bad == "errors"
-    assert pagination_signing_key_for(.Some("correct horse battery staple"), "prod")? == derived
 }
 
 test "cursor signed under one secret is rejected under another secret" {
-    let key_a: [u8; 32] = derive_signing_key("first secret value long enough")?
-    let key_b: [u8; 32] = derive_signing_key("second secret value long enough")?
+    let key_a: [u8; 32] = derive_signing_key(std.bytes.of_str("first secret value long enough"))?
+    let key_b: [u8; 32] = derive_signing_key(std.bytes.of_str("second secret value long enough"))?
     let token: str = encode_cursor(key_a, "sort_key", 1, "a", "email=ada@example.com")
     let ok_decoded: CursorPayload = decode_cursor(key_a, token, "sort_key", "email=ada@example.com")?
     assert ok_decoded.id == 1
@@ -462,42 +413,4 @@ test "pagination length-framed payload rejects re-encoded boundary payload" {
     // signature under the same key.
     let legit: str = encode_cursor(key, "sort_key", 1, mut_sv, "")
     assert decode_cursor(key, legit, "sort_key", "")?.signature != decoded.signature
-}
-
-test "paginate_model_rows Int after-test compares numerically for negative values" {
-    let rows: Vec<ModelRow> = [
-        ModelRow { table: "t", id: 1, values: [sql.int(-10i64)] },
-        ModelRow { table: "t", id: 2, values: [sql.int(-2i64)] },
-        ModelRow { table: "t", id: 3, values: [sql.int(10i64)] },
-    ]
-    let first: Page<ModelRow> = paginate_model_rows(test_signing_key(), rows, ["total"], PageParams { limit: 2, offset: 0, cursor: .None, sort_key: "total", max_limit: 100, filter: "" })?
-    assert first.items.len() == 2
-    assert first.items[0].id == 1
-    assert first.items[1].id == 2
-    assert first.has_more
-    let cursor1: str = first.next_cursor ?? ""
-    let second: Page<ModelRow> = paginate_model_rows(test_signing_key(), rows, ["total"], PageParams { limit: 2, offset: 0, cursor: .Some(cursor1), sort_key: "total", max_limit: 100, filter: "" })?
-    assert second.items.len() == 1
-    assert second.items[0].id == 3
-    assert !second.has_more
-}
-
-test "paginate_model_rows Real after-test compares numerically for fractional values" {
-    let rows: Vec<ModelRow> = [
-        ModelRow { table: "t", id: 1, values: [sql.real(2.0)] },
-        ModelRow { table: "t", id: 2, values: [sql.real(10.0)] },
-        ModelRow { table: "t", id: 3, values: [sql.real(20.5)] },
-    ]
-    let first: Page<ModelRow> = paginate_model_rows(test_signing_key(), rows, ["total"], PageParams { limit: 1, offset: 0, cursor: .None, sort_key: "total", max_limit: 100, filter: "" })?
-    assert first.items.len() == 1
-    assert first.items[0].id == 1
-    let cursor1: str = first.next_cursor ?? ""
-    let second: Page<ModelRow> = paginate_model_rows(test_signing_key(), rows, ["total"], PageParams { limit: 1, offset: 0, cursor: .Some(cursor1), sort_key: "total", max_limit: 100, filter: "" })?
-    assert second.items.len() == 1
-    assert second.items[0].id == 2
-    let cursor2: str = second.next_cursor ?? ""
-    let third: Page<ModelRow> = paginate_model_rows(test_signing_key(), rows, ["total"], PageParams { limit: 1, offset: 0, cursor: .Some(cursor2), sort_key: "total", max_limit: 100, filter: "" })?
-    assert third.items.len() == 1
-    assert third.items[0].id == 3
-    assert !third.has_more
 }
