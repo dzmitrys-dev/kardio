@@ -1,62 +1,95 @@
 namespace kardio
 
-/// Persistence boundary. Swap with `Db.Memory` in tests or a SQL layer in production.
-/// Worker-reachable (`shareable`): layers keep thread-safe state and reach only
-/// shareable services.
+/// Typed query fragment for `query_user`: optional `email` and
+/// `name` exact-match filters plus an `order_by` key (`id` or `name`).
+/// No-match returns an empty result, never an error.
+@derive(Show, Eq)
+pub struct QueryUser {
+    pub email: Option<str>,
+    pub name: Option<str>,
+    pub order_by: str = "id",
+}
+
+/// Persistence boundary: `Db.Memory` in tests, `Db.Sqlite` or
+/// `Db.Postgres` in production. Request workers reach it, so it is
+/// `shareable`.
 pub shareable service Db {
-    fn insert_user(body: NewUser) -> User fails { ValidationError, DbError }
+    fn insert_user(body: NewUser) -> User fails { ValidationErrors, DbError }
     fn get_user(id: u64) -> User fails { DbError }
-    fn user_count() -> u64
+    fn update_user(id: u64, body: NewUser) -> User fails { ValidationErrors, DbError }
+    fn delete_user(id: u64) -> () fails { DbError }
+    fn query_user(q: QueryUser) -> Vec<User> fails { DbError }
+    fn user_count() -> u64 fails { DbError }
 }
 
-priv struct DbState {
-    next_id: u64,
-    users: Vec<User>,
+/// Paginated query face (DB-04 / D-20): generated `query_<model>`
+/// operations return `Page<Model>` over the same typed fragments,
+/// ordered by (sort_key, id).
+pub shareable service DbPaged {
+    fn query_user_page(q: QueryUser, params: PageParams) -> Page<User> fails { ValidationErrors, DbError }
 }
 
-priv fn new_db_state() -> std.sync.Mutex<DbState> {
-    std.sync.Mutex.new(DbState { next_id: 1, users: [] })
+/// One stored model row: the table name, the assigned `id` and the
+/// field values in the caller's `columns` order (excluding `id`).
+@derive(Show, Eq)
+pub struct ModelRow {
+    pub table: str,
+    pub id: u64,
+    pub values: Vec<sql.Val>,
 }
 
-priv fn find_user(users: [User], id: u64) -> Option<User> {
-    for i in 0..users.len() {
-        if users[i].id == id { return .Some(users[i].clone()) }
+/// Generic per-model persistence (MOD-03 / DB-02): generated
+/// `Db.insert_<model>` / `get_` / `update_` / `delete_` / `query_`
+/// operations delegate to `DbModel`. Refinement validation runs in
+/// the generated caller before any `DbModel` call.
+pub shareable service DbModel {
+    fn insert_model(table: str, columns: Vec<str>, values: Vec<sql.Val>) -> u64 fails { ValidationErrors, DbError }
+    fn get_model(table: str, columns: Vec<str>, id: u64) -> Vec<sql.Val> fails { DbError }
+    fn update_model(table: str, columns: Vec<str>, id: u64, values: Vec<sql.Val>) -> () fails { ValidationErrors, DbError }
+    fn delete_model(table: str, id: u64) -> () fails { DbError }
+    fn query_model_page(table: str, columns: Vec<str>, fragment: Vec<(str, sql.Val)>, params: PageParams) -> Page<ModelRow> fails { ValidationErrors, DbError }
+    /// Tuple-keyed variants for composite (or non-`id`) primary keys:
+    /// `columns`/`values` carry every field in declaration order and
+    /// `key_columns`/`key_values` locate the row by the full PK tuple.
+    /// `insert_model_by_key` takes the PK values from the caller (no
+    /// synthetic `id` is assigned); `get_model_by_key` returns values
+    /// in `columns` order; `query_model_page_by_key` returns
+    /// `ModelRow`s whose `values` are in `columns` order.
+    fn insert_model_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, values: Vec<sql.Val>) -> () fails { ValidationErrors, DbError }
+    fn get_model_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, key_values: Vec<sql.Val>) -> Vec<sql.Val> fails { DbError }
+    fn update_model_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, key_values: Vec<sql.Val>, values: Vec<sql.Val>) -> () fails { ValidationErrors, DbError }
+    fn delete_model_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, key_values: Vec<sql.Val>) -> () fails { DbError }
+    fn query_model_page_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, fragment: Vec<(str, sql.Val)>, params: PageParams) -> Page<ModelRow> fails { ValidationErrors, DbError }
+}
+
+/// Validate a `NewUser` before any side effect, collecting every field
+/// error in declared field order into one `ValidationErrors` aggregate
+/// (email first, then a present-but-empty `name`). Absent `name` is not
+/// an error; the caller persists only on success.
+priv fn validate_new_user(body: NewUser) -> () fails { ValidationErrors } {
+    let errors: Vec<ValidationError> = []
+    if !(has_at(body.email) && body.email.len() >= 5) {
+        errors.push(ValidationError {
+            field: "email",
+            code: "kardio::validation::invalid_email",
+            message: "must contain @ and be at least 5 bytes",
+        })
     }
-    .None
+    match body.name {
+        .Some(n) => {
+            if n.is_empty() {
+                errors.push(ValidationError {
+                    field: "name",
+                    code: "kardio::validation::required",
+                    message: "must not be empty",
+                })
+            }
+        },
+        .None => {},
+    }
+    fail_if_errors(move errors)?
 }
 
-/// In-memory `Db` layer for deterministic tests and local prototypes.
-pub layer Db.Memory: Db {
-    let state: std.sync.Mutex<DbState> = new_db_state()
-
-    fn insert_user(body: NewUser) -> User fails { ValidationError, DbError } {
-        let email = parse_email(body.email.clone())?
-        let name = body.name.clone()
-        state.with { mut s =>
-            let id = s.next_id
-            s.next_id += 1
-            let user = User { id, email: email.clone(), name: name.clone() }
-            s.users.push(user.clone())
-            user
-        }
-    }
-
-    fn get_user(id: u64) -> User fails { DbError } {
-        let found = state.with { mut s => find_user(s.users, id) }
-        if found is .Some(user) {
-            user
-        } else {
-            fail DbError { message: "user $id not found" }
-        }
-    }
-
-    fn user_count() -> u64 {
-        state.with { mut s => s.users.len() }
-    }
-}
-
-/// Background work boundary. `Queue.Inline` runs jobs in-process for tests.
-/// Worker-reachable (`shareable`) with thread-safe state.
 pub shareable service Queue {
     fn push(task: Task) fails { QueueError }
     fn pending() -> u64

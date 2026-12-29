@@ -1,0 +1,252 @@
+namespace kardio.cli
+
+priv fn dbt_write(root: str, rel: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_atomic_text(std.path.join(root, rel), text)?
+}
+
+priv fn dbt_read(root: str, rel: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(std.path.join(root, rel))?
+}
+
+priv fn dbt_exists(root: str, rel: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.exists(std.path.join(root, rel))?
+}
+
+priv fn dbt_make_project(tpath: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = std.path.join(tpath, "proj")
+    std.sys.Fs.make_dir_all(root)?
+    dbt_write(root, "kardio.toml", "[app]\nname = \"dbapp\"\nmode = \"fullstack\"\nprofile = \"dev\"\n")?
+    root
+}
+
+priv fn dbt_user_decl() -> ModelDecl fails { CliError } {
+    ModelDecl {
+        name: "User",
+        table: "users",
+        fields: parse_fields("email:Email,name:str")?,
+        file: "app/models/user.blood",
+        line: 1,
+    }
+}
+
+priv fn dbt_write_user_migration(root: str) needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+    let decl = dbt_user_decl()?
+    dbt_write(root, "app/models/user.blood", model_declaration_text(decl))?
+    dbt_write(root, "migrations/0001_create_users.sql", gen_migration_content_for(decl, "sqlite"))?
+    dbt_write(root, "migrations/0001_create_users.down.sql", gen_down_migration_content_for(decl, "sqlite"))?
+}
+
+test "db diff reports added, removed and destructive changes" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-dbcmd")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = dbt_make_project(t.path())?
+        dbt_write_user_migration(root)?
+        let decl = dbt_user_decl()?
+        let extra_fields = decl.fields.clone()
+        extra_fields.push(ModelField { name: "nickname", type_name: "str", nullable: true, primary_key: false })
+        let with_extra = ModelDecl {
+            name: decl.name.clone(),
+            table: decl.table.clone(),
+            fields: extra_fields,
+            file: decl.file.clone(),
+            line: decl.line,
+        }
+        let report = db_diff([with_extra], db_column_sets(db_load_migration_files(root)?), [], "sqlite")
+        assert report.added == ["users.nickname"]
+        assert report.removed.is_empty()
+        assert !report.destructive
+        let removed = ModelDecl {
+            name: decl.name.clone(),
+            table: decl.table.clone(),
+            fields: [decl.fields[0].clone()],
+            file: decl.file.clone(),
+            line: decl.line,
+        }
+        let destructive = db_diff([removed], db_column_sets(db_load_migration_files(root)?), [], "sqlite")
+        assert destructive.removed.contains("users.email")
+        assert destructive.removed.contains("users.name")
+        assert destructive.destructive
+        assert destructive.destructive_changes.contains("users.email")
+        let text = db_diff_report_text(destructive)
+        assert text.contains("- users.email")
+        assert text.contains("destructive: ")
+        assert db_rollback_guidance("DROP TABLE IF EXISTS users;\n").contains("Rollback guidance:")
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "db diff typed reports changed columns when SQL types narrow" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-dbcmd")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = dbt_make_project(t.path())?
+        dbt_write(root, "migrations/0001_create_widgets.sql", "CREATE TABLE widgets (id INTEGER PRIMARY KEY, ratio INTEGER NOT NULL);\n")?
+        let decl = ModelDecl {
+            name: "Widget",
+            table: "widgets",
+            fields: parse_fields("ratio:f64")?,
+            file: "app/models/widget.blood",
+            line: 1,
+        }
+        let changed = db_diff_typed([decl], db_load_migration_files(root)?, "sqlite")
+        assert changed == ["widgets.ratio"]
+        let matching = ModelDecl {
+            name: "Widget",
+            table: "widgets",
+            fields: parse_fields("ratio:i64")?,
+            file: "app/models/widget.blood",
+            line: 1,
+        }
+        assert db_diff_typed([matching], db_load_migration_files(root)?, "sqlite").is_empty()
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "migration DDL parsing helpers split versions and columns" {
+    let vn = db_migration_version_name("migrations/0001_create_users.sql")
+    assert vn.0 == "0001"
+    assert vn.1 == "create_users"
+    assert db_parse_drop_table("DROP TABLE IF EXISTS users;\n") == .Some("users")
+    assert db_parse_drop_table("DROP TABLE users;\n") == .Some("users")
+    match db_parse_create_table("CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT NOT NULL, score DOUBLE PRECISION);\n") {
+        .Some(parsed) => {
+            assert parsed.0 == "users"
+            assert parsed.1.len() == 3
+            assert parsed.1[2].sql_type == "DOUBLE PRECISION"
+        },
+        .None => assert false,
+    }
+    assert db_parse_create_table("SELECT 1;") == .None
+    assert db_rollback_guidance("DROP TABLE IF EXISTS users;\n").contains("DROP TABLE IF EXISTS users;")
+}
+
+test "db_parse_create_table returns all columns for nested-paren CHECK, VARCHAR, DECIMAL and composite PRIMARY KEY" {
+    let ddl = "CREATE TABLE widgets (id INTEGER NOT NULL, name VARCHAR(255) NOT NULL, amount DECIMAL(10,2) NOT NULL, status TEXT CHECK (status IN ('a', 'b')), PRIMARY KEY (id, name));\n"
+    match db_parse_create_table(ddl) {
+        .Some(parsed) => {
+            assert parsed.0 == "widgets"
+            assert parsed.1.len() == 4
+            assert parsed.1[0].name == "id"
+            assert parsed.1[0].sql_type == "INTEGER"
+            assert parsed.1[1].name == "name"
+            assert parsed.1[1].sql_type == "VARCHAR(255)"
+            assert parsed.1[2].name == "amount"
+            assert parsed.1[2].sql_type == "DECIMAL(10,2)"
+            assert parsed.1[3].name == "status"
+            assert parsed.1[3].sql_type == "TEXT"
+        },
+        .None => assert false,
+    }
+    // A CHECK clause in the middle must not truncate the columns after it.
+    let middle = "CREATE TABLE orders (id INTEGER NOT NULL, status TEXT CHECK (status IN ('a', 'b')), total DECIMAL(10,2) NOT NULL, note TEXT);\n"
+    match db_parse_create_table(middle) {
+        .Some(parsed) => {
+            assert parsed.0 == "orders"
+            assert parsed.1.len() == 4
+            assert parsed.1[3].name == "note"
+        },
+        .None => assert false,
+    }
+    // Unbalanced opening parenthesis: no depth-zero close.
+    assert db_parse_create_table("CREATE TABLE t (id INTEGER;") == .None
+}
+
+test "a migration that is not UTF-8 is an error, not an empty file" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-dbcmd")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = dbt_make_project(t.path())?
+        assert db_load_migration_files(root)?.is_empty()
+        std.sys.Fs.make_dir_all(std.path.join(root, "migrations"))?
+        let bad: [u8; 3] = [0xff, 0xfe, 0x00]
+        std.sys.Fs.write_atomic(std.path.join(root, "migrations/0001_bad.sql"), bad)?
+        let code = try { let _ = db_load_migration_files(root)?; "ok" } catch { CliError { code, .. } => code.clone(), _ => ? }
+        assert code == CODE_DB_CORRUPT_FILE
+    }
+}
+
+test "db diff dedupes on qualified entries and reports changed type once" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-dbcmd")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let _root = dbt_make_project(t.path())?
+        let decl = dbt_user_decl()?
+        let sets: Vec<ColumnSet> = [ColumnSet { table: "users", columns: ["email", "name", "legacy"] }]
+        let report = db_diff([decl], sets, sets, "sqlite")
+        assert report.removed == ["users.legacy"]
+        assert report.destructive_changes == ["users.legacy"]
+        assert report.destructive
+        // temp dir cleaned by the deferred close above
+    }
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-dbcmd")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = dbt_make_project(t.path())?
+        dbt_write(root, "migrations/0001_create_widgets.sql", "CREATE TABLE widgets (id INTEGER PRIMARY KEY, ratio INTEGER NOT NULL);\n")?
+        let decl = ModelDecl {
+            name: "Widget",
+            table: "widgets",
+            fields: parse_fields("ratio:f64")?,
+            file: "app/models/widget.blood",
+            line: 1,
+        }
+        let files = db_load_migration_files(root)?
+        // Duplicate the same file: changed must still appear once.
+        let doubled: Vec<MigrationFileInfo> = [files[0].clone(), files[0].clone()]
+        let report = db_diff_with_files([decl], db_column_sets(db_load_migration_files(root)?), [], doubled, "sqlite")
+        assert report.changed == ["widgets.ratio"]
+        assert db_diff_report_text(report).contains("~ widgets.ratio")
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "db load migration files sorts by numeric version, 0002 before 0010" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-dbcmd")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = dbt_make_project(t.path())?
+        dbt_write(root, "migrations/0010_ten.sql", "CREATE TABLE ten (id INTEGER PRIMARY KEY);\n")?
+        dbt_write(root, "migrations/0002_two.sql", "CREATE TABLE two (id INTEGER PRIMARY KEY);\n")?
+        dbt_write(root, "migrations/0001_one.sql", "CREATE TABLE one (id INTEGER PRIMARY KEY);\n")?
+        let files = db_load_migration_files(root)?
+        assert files.len() == 3
+        assert files[0].version == "0001"
+        assert files[1].version == "0002"
+        assert files[2].version == "0010"
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "db diff with loaded files reports changed via the binary arm path and honours dialect" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-dbcmd")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = dbt_make_project(t.path())?
+        dbt_write(root, "migrations/0001_create_widgets.sql", "CREATE TABLE widgets (id INTEGER PRIMARY KEY, ratio INTEGER NOT NULL);\n")?
+        let decl = ModelDecl {
+            name: "Widget",
+            table: "widgets",
+            fields: parse_fields("ratio:f64")?,
+            file: "app/models/widget.blood",
+            line: 1,
+        }
+        // Binary arm: db_diff_with_files with db_load_migration_files.
+        let report = db_diff_with_files([decl.clone()], db_column_sets(db_load_migration_files(root)?), [], db_load_migration_files(root)?, "sqlite")
+        assert report.changed == ["widgets.ratio"]
+        // Dialect: INTEGER matches i64 under sqlite but not postgres (BIGINT).
+        let i64_decl = ModelDecl {
+            name: "Widget",
+            table: "widgets",
+            fields: parse_fields("ratio:i64")?,
+            file: "app/models/widget.blood",
+            line: 1,
+        }
+        assert db_diff_with_files([i64_decl.clone()], db_column_sets(db_load_migration_files(root)?), [], db_load_migration_files(root)?, "sqlite").changed.is_empty()
+        // parse_fields adds id:u64; postgres expects BIGINT for both
+        // id and ratio, while the file uses INTEGER for both.
+        assert db_diff_with_files([i64_decl], db_column_sets(db_load_migration_files(root)?), [], db_load_migration_files(root)?, "postgres").changed == ["widgets.id", "widgets.ratio"]
+        // temp dir cleaned by the deferred close above
+    }
+}
+

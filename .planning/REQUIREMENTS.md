@@ -16,9 +16,10 @@ Requirements for initial release. Each maps to exactly one roadmap phase.
 The ideology in `PROJECT.md`, as testable requirements. Research: `docs/research/magic-and-performance.md`.
 
 - [x] **DX-01**: A route, channel or stream in `app/routes.blood` names only its method, path and handler (D-34: `get "/users/:id" => get_user`, `channel "/rooms/:room_id" => room`, `stream "/orders/:id/events" => order_events`; legacy inline declarations error with a verified patch); its parameters, result, `needs` and `fails` are written once, in the handler function, and every tool reads them from there
-- [ ] **DX-02**: One `kardio.Db` call locks a row, applies a function and saves the result in one transaction
+- [x] **DX-02**: One `kardio.Db` call locks a row, applies a function and saves the result in one transaction
 - [ ] **DX-03**: `kardio explain <symbol>` shows the convention that applies, its source and how to override it; a default can be changed by config, by replacing one function or layer, or by ejecting one unit, without taking over the rest
 - [ ] **DX-04**: Reference tasks measure hand-written lines, files touched and repeated facts per feature; CI fails on an unapproved increase
+- [ ] **DX-05**: An app names the layers of its own services once, in a file the user owns; the generated server and the tests use them, and `kardio check` names a missing layer and where to add it
 - [x] **TOOL-01**: Kardio, its templates and docs target Blood 0.0.24 before Phase 3 starts (D-35)
 
 ### CLI & Agent Contract
@@ -55,6 +56,7 @@ The ideology in `PROJECT.md`, as testable requirements. Research: `docs/research
 ### Docs & Contract Reconciliation (from Phase 2)
 
 - [x] **DOCS-01**: Before later generators multiply contract drift, reconcile `docs/SPEC.md`, `docs/CLI.md`, `README.md`, `ROADMAP.md`, `.planning/*`, and `templates/*` (D-33; after TOOL-01 and before runtime API work): include the admin contract in SPEC/CLI/README/templates and root ROADMAP; define `kardio.Mail`/`kardio.MailError`; fix SPEC §4.3 `fails`; define `kardio sync` browser-client scope/paths (`app/assets/kardio-client.js`, Phase 9); add `[app] base_url`, `[admin]`, capability keys, consistent profile keys, and production `channels.adapter = "postgres"`; name the TLS override flag (`--allow-direct-tls`) and unify WASM flag naming (`--target wasm32`); make `kardio check` scope-aware; link the research report from affected docs; keep `templates/SKILLS.md` library-served auth + `--eject <screen>` wording
+- [ ] **DOCS-02**: The demo of the site is a normal app that starts, and the home page shows a recorded request and response from it; CI follows the quickstart as printed, with an empty home folder
 
 ### App Modes
 
@@ -189,13 +191,13 @@ The ideology in `PROJECT.md`, as testable requirements. Research: `docs/research
 
 ### Models & Validation
 
-- [ ] **MOD-01**: Models in `app/models/` combine `std.Json` serialization with `@derive(kardio.Table(name: "..."))` SQL mapping; `kardio gen`/`kardio check` lower model declarations into SQL column mapping, SELECT/INSERT/UPDATE fragments, and schema metadata; fields with refined types such as `Email` work without extra code, although Blood's own `sql.Table` derive refuses them
-- [ ] **MOD-02**: Validation lives in refined `where` types in `app/models/`; untrusted input crosses a validating boundary returning `kardio.ValidationError` with the exact field, direct construction traps on violation, and `kardio check --json` reports validation failures with the exact field and a patch hint
-- [ ] **MOD-03**: Per-model typed operations (`insert`, `get`, `update`, `query`, or equivalent generated wrappers) are generated from model declarations so handlers contain no dynamic SQL
-- [ ] **MOD-04**: Model metadata supports relations/foreign keys, indexes/unique constraints, defaults, timestamps, enums, JSON, arrays, and composite keys; `kardio check`/`db status` validate them and admin auto-discovery consumes the same metadata
-- [ ] **MOD-05**: Validation returns multiple field errors with stable codes; DB constraint violations map to the same typed `ValidationError` shape; refinements remain the source of truth and failed validation produces no side effects
-- [ ] **MOD-06**: Migration tooling supports a typed SQL migration DSL/generator, checksums/`db validate`, `db diff`, squash/baseline, and destructive-migration warnings with rollback guidance
-- [ ] **MOD-07**: A shared conformance suite covers schema metadata, constraints, validation mapping, and migrations across SQLite, PostgreSQL, and `kardio.Db.Memory` for the documented subset
+- [x] **MOD-01**: Models in `app/models/` combine `std.Json` serialization with `@derive(kardio.Table(name: "..."))` SQL mapping; `kardio gen`/`kardio check` lower model declarations into SQL column mapping, SELECT/INSERT/UPDATE fragments, and schema metadata; fields with refined types such as `Email` work without extra code, although Blood's own `sql.Table` derive refuses them
+- [x] **MOD-02**: Validation lives in refined `where` types in `app/models/`; untrusted input crosses a validating boundary returning `kardio.ValidationError` with the exact field, direct construction traps on violation, and `kardio check --json` reports validation failures with the exact field and a patch hint
+- [x] **MOD-03**: Per-model typed operations (`insert`, `get`, `update`, `query`, or equivalent generated wrappers) are generated from model declarations so handlers contain no dynamic SQL
+- [x] **MOD-04**: Model metadata supports relations/foreign keys, indexes/unique constraints, defaults, timestamps, enums, JSON, arrays, and composite keys; `kardio check`/`db status` validate them and admin auto-discovery consumes the same metadata
+- [x] **MOD-05**: Validation returns multiple field errors with stable codes; DB constraint violations map to the same typed `ValidationError` shape; refinements remain the source of truth and failed validation produces no side effects
+- [x] **MOD-06**: Migration tooling supports a typed SQL migration DSL/generator, checksums/`db validate`, `db diff`, squash/baseline, and destructive-migration warnings with rollback guidance
+- [x] **MOD-07**: A shared conformance suite covers schema metadata, constraints, validation mapping, and migrations across SQLite, PostgreSQL, and `kardio.Db.Memory` for the documented subset
 
 ### Data Access Styles
 
@@ -208,14 +210,14 @@ The ideology in `PROJECT.md`, as testable requirements. Research: `docs/research
 
 ### Database & Migrations
 
-- [ ] **DB-01**: `kardio.Db` provides SQLite (over `pkg/sql` + `bsqlite`) and PostgreSQL (over `pkg/pg`) layers that validate refinements before any side effect and expose typed per-model operations
-- [ ] **DB-02**: `kardio.Db.Memory` offers deterministic in-memory parity with the SQL layers for the documented supported data-access subset defined by AR-04 and for local prototypes
-- [ ] **MIG-01**: `migrations/` contains ordered SQL migrations aligned with `kardio.Table` models; `kardio db migrate|rollback|status` applies and reverts in order, and `status --json` reports applied/pending plus drift entries (`table`, `model`, `missing_columns`, `extra_columns`)
-- [ ] **MIG-02**: `kardio check` verifies `migrations/` against `kardio.Table` model definitions and reports schema/SQL contract diagnostics
-- [ ] **DB-03**: `kardio.Db.transaction` works in mapper and active_record styles; enqueue-after-commit is the default and transactional outbox primitives make DB writes and Queue/Mail/Hub side effects atomic
-- [ ] **DB-04**: Typed pagination primitives `Page<T>`/`PageParams` support limit/offset and cursor modes with a mandatory max limit, deterministic ordering, JSON envelope, and a typed view component
+- [x] **DB-01**: `kardio.Db` provides SQLite (over `pkg/sql` + `bsqlite`) and PostgreSQL (over `pkg/pg`) layers that validate refinements before any side effect and expose typed per-model operations
+- [x] **DB-02**: `kardio.Db.Memory` offers deterministic in-memory parity with the SQL layers for the documented supported data-access subset defined by AR-04 and for local prototypes
+- [x] **MIG-01**: `migrations/` contains ordered SQL migrations aligned with `kardio.Table` models; `kardio db migrate|rollback|status` applies and reverts in order, and `status --json` reports applied/pending plus drift entries (`table`, `model`, `missing_columns`, `extra_columns`)
+- [x] **MIG-02**: `kardio check` verifies `migrations/` against `kardio.Table` model definitions and reports schema/SQL contract diagnostics
+- [x] **DB-03**: `kardio.Db.transaction` works in mapper and active_record styles; enqueue-after-commit is the default and transactional outbox primitives make DB writes and Queue/Mail/Hub side effects atomic
+- [x] **DB-04**: Typed pagination primitives `Page<T>`/`PageParams` support limit/offset and cursor modes with a mandatory max limit, deterministic ordering, JSON envelope, and a typed view component
 - [ ] **DB-05**: `kardio db seed [--reset]` offers idempotent seeds, generated factories with seedable RNG, and fixtures/snapshots that run deterministically against memory and SQL layers
-- [ ] **DB-06**: Statement, lock, idle and transaction timeouts have safe defaults and end with a typed error
+- [x] **DB-06**: Statement, lock, idle and transaction timeouts have safe defaults and end with a typed error
 
 ### Background Jobs & Queue
 
@@ -321,7 +323,6 @@ Deferred to future release. Tracked but not in current roadmap.
 - **ECO-03**: Admin UI for feature flags and a tenant product feature matrix (the core moved to FLAG-01)
 - **ECO-04**: Enterprise identity beyond AUTH-07: per-customer SSO connections managed inside the app, SCIM, acting as an OAuth2/OIDC server, passkey attestation; SAML stays with an external broker
 - **LIVE-01**: View state held on the server, as in Phoenix LiveView: decide after Phase 10, only if real screens cannot be built with regions (`docs/research/views-and-interactivity.md`)
-- **ACT-01**: `Entity`, a record with behaviour that handles one request at a time (an analogue of Microsoft Orleans without a cluster): prototype after Phase 3, decide after Phase 7 by the criteria in `docs/research/virtual-actors.md`
 - **ECO-05**: Media pipeline (image/video variants), job batches/DAG UI, retention pruning, precompressed assets/CDN integration
 
 ## Out of Scope
@@ -338,7 +339,7 @@ Explicitly excluded. Documented to prevent scope creep.
 | Dynamic SQL in handlers | Typed per-model generated methods only (SPEC §4.3) |
 | Active Record magic (lazy loading, implicit callbacks/observers, dynamic finders) | The optional `active_record` style stays explicit: preloads, joins, transactions, and effects are declared (SPEC §4.6) |
 | SAML inside Kardio | XML signature handling keeps producing login bypasses; an external OIDC broker covers it (`docs/research/authentication.md`) |
-| Cluster membership and in-memory state shared between servers | No workload needs it yet; PostgreSQL gives per-record ordering (`docs/research/virtual-actors.md`) |
+| Actor model, cluster membership and in-memory state shared between servers | Not needed in the framework (owner, 2026-12-29); PostgreSQL row locks give per-record ordering |
 | A separate HTML template DSL | Fullstack views are typed Blood functions over `pkg/html` (SPEC §4.7) |
 | Multiple route/model DSLs or alternative project layouts | One canonical style enforced by `kardio check` (SPEC §2.3) |
 | Docker, ports, or network in tests | Deterministic in-memory prelude with substituted effects (SPEC §6.2) |
@@ -363,6 +364,7 @@ Which phases cover which requirements. Updated during roadmap creation.
 | CLI-10 | Phase 7 | Pending |
 | CLI-11 | Phase 12 | Pending |
 | DOCS-01 | Phase 2 | Complete |
+| DOCS-02 | Phase 2.2 | Pending |
 | MODE-01 | Phase 1 | Complete |
 | MODE-02 | Phase 1 | Complete |
 | MODE-03 | Phase 1 | Complete |
@@ -432,25 +434,25 @@ Which phases cover which requirements. Updated during roadmap creation.
 | SEO-01 | Phase 5 | Pending |
 | SEO-02 | Phase 5 | Pending |
 | SEO-03 | Phase 5 | Pending |
-| MOD-01 | Phase 3 | Pending |
-| MOD-02 | Phase 3 | Pending |
-| MOD-03 | Phase 3 | Pending |
-| MOD-04 | Phase 3 | Pending |
-| MOD-05 | Phase 3 | Pending |
-| MOD-06 | Phase 3 | Pending |
-| MOD-07 | Phase 3 | Pending |
+| MOD-01 | Phase 3 | Complete |
+| MOD-02 | Phase 3 | Complete |
+| MOD-03 | Phase 3 | Complete |
+| MOD-04 | Phase 3 | Complete |
+| MOD-05 | Phase 3 | Complete |
+| MOD-06 | Phase 3 | Complete |
+| MOD-07 | Phase 3 | Complete |
 | AR-01 | Phase 4 | Pending |
 | AR-02 | Phase 4 | Pending |
 | AR-03 | Phase 4 | Pending |
 | AR-04 | Phase 4 | Pending |
 | AR-05 | Phase 4 | Pending |
 | AR-06 | Phase 4 | Pending |
-| DB-01 | Phase 3 | Pending |
-| DB-02 | Phase 3 | Pending |
-| MIG-01 | Phase 3 | Pending |
-| MIG-02 | Phase 3 | Pending |
-| DB-03 | Phase 3 | Pending |
-| DB-04 | Phase 3 | Pending |
+| DB-01 | Phase 3 | Complete |
+| DB-02 | Phase 3 | Complete |
+| MIG-01 | Phase 3 | Complete |
+| MIG-02 | Phase 3 | Complete |
+| DB-03 | Phase 3 | Complete |
+| DB-04 | Phase 3 | Complete |
 | DB-05 | Phase 7 | Pending |
 | JOB-01 | Phase 7 | Pending |
 | JOB-02 | Phase 7 | Pending |
@@ -493,11 +495,12 @@ Which phases cover which requirements. Updated during roadmap creation.
 | API-01 | Phase 12 | Pending |
 | API-02 | Phase 12 | Pending |
 | DX-01 | Phase 2 | Complete |
-| DX-02 | Phase 3 | Pending |
+| DX-02 | Phase 3 | Complete |
 | DX-03 | Phase 5 | Pending |
 | DX-04 | Phase 12 | Pending |
+| DX-05 | Phase 2.2 | Pending |
 | TOOL-01 | Phase 2 | Complete |
-| DB-06 | Phase 3 | Pending |
+| DB-06 | Phase 3 | Complete |
 | HTTP-14 | Phase 5.2 | Pending |
 | CONF-01 | Phase 5.2 | Pending |
 | CACHE-03 | Phase 5.2 | Pending |
@@ -554,11 +557,11 @@ Which phases cover which requirements. Updated during roadmap creation.
 | REL-10 | Phase 12 | Pending |
 
 **Coverage:**
-- v1 requirements: 201 total
-- Mapped to phases: 201
+- v1 requirements: 203 total
+- Mapped to phases: 203
 - Unmapped: 0 ✓
 
 ---
 
 *Requirements defined: 2026-12-26*
-*Last updated: 2026-12-27: added Phase 2.2 (releases and upgrades, REL); earlier the same day split Phase 5 into 5, 5.1 and 5.2, added Phase 2.1 (CLI output) and the view, interactivity and admin requirements; earlier the same day added Phase 3.1 (local development) and the missing batteries from `docs/research/cloud-patterns.md`; earlier the same day the ideology (DX), login providers and SSO, access rules, Redis, events and brokers, microservices; phases 6-9 became 7, 9, 10 and 12*
+*Last updated: 2026-12-27: added DX-05 and DOCS-02 to Phase 2.2 (own services on the server, a demo that starts); earlier the same day added Phase 2.2 (releases and upgrades, REL); earlier the same day split Phase 5 into 5, 5.1 and 5.2, added Phase 2.1 (CLI output) and the view, interactivity and admin requirements; earlier the same day added Phase 3.1 (local development) and the missing batteries from `docs/research/cloud-patterns.md`; earlier the same day the ideology (DX), login providers and SSO, access rules, Redis, events and brokers, microservices; phases 6-9 became 7, 9, 10 and 12*

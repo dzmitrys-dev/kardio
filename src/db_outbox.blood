@@ -1,0 +1,58 @@
+namespace kardio
+
+// The transactional outbox: side effects are rows of the table
+// `kardio_outbox`, written in the same transaction as the data. A
+// rollback removes them; a crash after the commit does not lose them.
+// `kardio db migrate` creates the table.
+
+/// One side effect that waits for delivery.
+@derive(Show, Eq)
+pub struct OutboxRecord {
+    pub id: u64,
+    pub dedupe_key: str,
+    pub payload: str,
+}
+
+pub const OUTBOX_TABLE: str = "kardio_outbox"
+
+priv fn outbox_columns() -> Vec<str> {
+    ["dedupe_key", "payload", "delivered"]
+}
+
+/// Record a side effect. Inside `Db.InTx(tx)` it is saved or undone
+/// together with that transaction. A `dedupe_key` is stored once: the
+/// result is `false` when the key is already there.
+pub fn Db.enqueue_outbox(dedupe_key: str, payload: str) -> bool needs { DbStore } fails { DbError } {
+    if dedupe_key.is_empty() { fail DbError { message: "an outbox record needs a dedupe key", kind: "usage" } }
+    match DbStore.run(.None, .Insert { table: OUTBOX_TABLE, columns: outbox_columns(), key_columns: [], values: [sql.text(dedupe_key), sql.text(payload), sql.int(0i64)], unique: ["dedupe_key"], skip_existing: true })? {
+        .Inserted { written, .. } => written,
+        _ => fail unexpected_output(),
+    }
+}
+
+/// The oldest records that are committed and not delivered yet.
+pub fn Db.pending_outbox(limit: u64) -> Vec<OutboxRecord> needs { DbStore } fails { DbError } {
+    match DbStore.run(.None, .Select { table: OUTBOX_TABLE, columns: outbox_columns(), key_columns: [], filter: [("delivered", sql.int(0i64))], window: RowWindow { order: ["id"], limit: .Some(limit) } })? {
+        .Rows { rows } => {
+            let out: Vec<OutboxRecord> = []
+            for row in rows {
+                match (row.values[0], row.values[1]) {
+                    (.Text(dedupe_key), .Text(payload)) => out.push(OutboxRecord { id: row.id, dedupe_key: dedupe_key.clone(), payload: payload.clone() }),
+                    _ => fail decode_error(OUTBOX_TABLE),
+                }
+            }
+            out
+        },
+        _ => fail unexpected_output(),
+    }
+}
+
+/// Mark a record after its delivery. A crash between the delivery and
+/// this call delivers it again, so the receiver must accept a
+/// `dedupe_key` twice.
+pub fn Db.mark_outbox_delivered(record: OutboxRecord) -> () needs { DbStore } fails { DbError } {
+    match DbStore.run(.None, .Update { table: OUTBOX_TABLE, columns: outbox_columns(), values: [sql.text(record.dedupe_key), sql.text(record.payload), sql.int(1i64)], key: id_key(record.id), unique: [] })? {
+        .Changed { rows } => if rows == 0u64 { fail not_found_error("outbox record ${record.id}") },
+        _ => fail unexpected_output(),
+    }
+}

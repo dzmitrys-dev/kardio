@@ -19,6 +19,8 @@ priv fn unexpected_parsed() -> ParsedCommand {
         mode: .None,
         db: .None,
         targets: [],
+        db_action: .None,
+        db_to: .None,
     }
 }
 
@@ -333,6 +335,8 @@ test "golden parsed command for gen resource" {
         mode: .None,
         db: .None,
         targets: [],
+        db_action: .None,
+        db_to: .None,
     }
     assert pc == expected
 }
@@ -509,6 +513,8 @@ Commands:
     routes               List compiled routes, channels, and streams
     sync                 Regenerate the managed sections of SKILLS.md
     test [TARGET...]     Run reachable tests and invariant specs
+    db <subcommand>      Apply, roll back, inspect and validate ordered SQL
+                         migrations
 
 Options:
     --json                  Emit one schema-versioned JSON object on stdout;
@@ -521,6 +527,7 @@ Options:
     --changed               Run tests affected since the last green run
     --deploy                Evaluate the production profile for check
     --force                 Overwrite user-edited generated files
+    --to VERSION            Roll back down to VERSION (db rollback only)
     --help                  Show help for a command
 
 Examples:
@@ -534,6 +541,9 @@ Examples:
     kardio sync --check
     kardio gen resource Invoice --fields "title:str,total:u64" --dry-run --json
     kardio test --changed --json
+    kardio db migrate --json
+    kardio db rollback --to 0001 --json
+    kardio db status --json
 """
     let help = render_help(.None, 80)
     expected.push("\n")
@@ -575,6 +585,7 @@ test "help at 32 preserves every description character" {
         "List compiled routes, channels, and streams",
         "Regenerate the managed sections of SKILLS.md",
         "Run reachable tests and invariant specs",
+        "Apply, roll back, inspect and validate ordered SQL migrations",
         "Emit one schema-versioned JSON object on stdout; human logs go to stderr.",
         "Preview generated files and diffs without writing",
         "Select app mode for new (default fullstack)",
@@ -614,6 +625,68 @@ test "per-command help shows only its options" {
     assert help.contains("Usage: kardio sync [options]")
     assert help.contains("--check")
 
+    let help = render_help(.Some("db"), 80)
+    for name in ["migrate", "rollback", "status", "validate", "diff", "squash"] {
+        assert help.contains("\n    $name ")
+    }
+    assert !help.contains("for new")
+    assert !help.contains("Overwrite")
+
     // Unknown topics fall back to the global help.
     assert render_help(.Some("bogus"), 80) == render_help(.None, 80)
+}
+
+test "db subcommands parse with --to, --force and --json" {
+    let pc = ok_of(["db", "migrate", "--json"])
+    assert pc.command == .Db
+    assert pc.db_action == .Some("migrate")
+    assert pc.json
+    assert pc.db_to.is_none()
+
+    let pc = ok_of(["db", "rollback", "--to", "0001", "--json"])
+    assert pc.command == .Db
+    assert pc.db_action == .Some("rollback")
+    assert pc.db_to == .Some("0001")
+
+    let pc = ok_of(["db", "rollback", "--to=0002"])
+    assert pc.db_to == .Some("0002")
+
+    let pc = ok_of(["db", "squash", "--force"])
+    assert pc.db_action == .Some("squash")
+    assert pc.force
+
+    let pc = ok_of(["db", "status", "--db", "postgres"])
+    assert pc.db_action == .Some("status")
+    assert pc.db == .Some("postgres")
+
+    let pc = ok_of(["db", "validate"])
+    assert pc.db_action == .Some("validate")
+    let pc = ok_of(["db", "diff"])
+    assert pc.db_action == .Some("diff")
+}
+
+test "db usage errors exit 2" {
+    let e = err_of(["db"])
+    assert e.kind == .Usage
+    assert e.code == "kardio::usage::missing_argument"
+
+    let e = err_of(["db", "bogus"])
+    assert e.kind == .Usage
+    assert e.code == "kardio::usage::invalid_value"
+
+    let e = err_of(["db", "migrate", "--to", "0001"])
+    assert e.kind == .Usage
+
+    let e = err_of(["db", "migrate", "extra"])
+    assert e.kind == .Usage
+
+    let e = err_of(["db", "status", "--force", "--to"])
+    assert e.kind == .Usage
+}
+
+test "db help lists subcommands and flags" {
+    let help = render_help(.Some("db"), 80)
+    assert help.contains("Usage: kardio db <subcommand> [--to VERSION] [options]")
+    assert help.contains("--to VERSION")
+    assert help.contains("kardio db rollback --to 0001 --json")
 }

@@ -1,0 +1,123 @@
+namespace kardio.cli
+
+priv fn at_order_decl() -> ModelDecl {
+    ModelDecl {
+        name: "Order",
+        table: "orders",
+        fields: [
+            ModelField { name: "order_id", type_name: "u64", nullable: false, primary_key: true },
+            ModelField { name: "position", type_name: "u64", nullable: false, primary_key: true },
+            ModelField { name: "customer_id", type_name: "u64", nullable: false, primary_key: false, foreign_key: .Some(ForeignKey { model: "Customer", field: "id", on_delete: "cascade" }) },
+            ModelField { name: "email", type_name: "Email", nullable: false, primary_key: false, refinement: .Some("email"), indexes: ["unique_email"] },
+            ModelField { name: "status", type_name: "OrderStatus", nullable: false, primary_key: false, enum_values: .Some(["Draft", "Open", "Closed"]), default: .Some("Draft") },
+            ModelField { name: "amount", type_name: "Decimal", nullable: false, primary_key: false, default: .Some("0") },
+            ModelField { name: "password", type_name: "str", nullable: false, primary_key: false },
+            ModelField { name: "title", type_name: "str", nullable: true, primary_key: false },
+        ],
+        file: "app/models/order.blood",
+        line: 1,
+        timestamps: true,
+        relations: [ModelRelation { kind: "belongs_to", target: "Customer", foreign_key: "customer_id", on_delete: "cascade" }],
+        indexes: [IndexDecl { name: "idx_orders_amount", columns: ["amount"], unique: true }],
+        enums: [],
+    }
+}
+
+test "admin resource derives every MOD-04 field from a refined composite-key model" {
+    let resource = admin_resource_for(at_order_decl())
+    assert resource.name == "Order"
+    assert resource.table == "orders"
+    assert resource.file == "app/models/order.blood"
+    assert resource.label == "Order"
+    assert resource.primary_keys == ["order_id", "position"]
+    assert resource.relations.len() == 1
+    assert resource.relations[0].kind == "belongs_to"
+    assert resource.relations[0].target == "Customer"
+    // Declared fields plus created_at/updated_at from gen_effective_fields.
+    assert resource.fields.len() == 10
+    assert resource.fields[0].name == "order_id"
+    assert resource.fields[0].primary_key
+    assert resource.fields[0].read_only
+    assert !resource.fields[0].masked
+    assert resource.fields[0].label == "order_id"
+    assert resource.fields[1].name == "position"
+    assert resource.fields[1].primary_key
+    assert resource.fields[1].read_only
+    assert resource.fields[2].name == "customer_id"
+    assert resource.fields[2].foreign_key == .Some(ForeignKey { model: "Customer", field: "id", on_delete: "cascade" })
+    assert !resource.fields[2].primary_key
+    assert !resource.fields[2].read_only
+    assert resource.fields[3].name == "email"
+    assert resource.fields[3].type == "Email"
+    assert resource.fields[3].refinement == .Some("email")
+    assert resource.fields[3].indexes == ["unique_email"]
+    assert resource.fields[4].name == "status"
+    assert resource.fields[4].enum_values == .Some(["Draft", "Open", "Closed"])
+    assert resource.fields[4].default == .Some("Draft")
+    assert resource.fields[5].name == "amount"
+    assert resource.fields[5].default == .Some("0")
+    assert resource.fields[5].indexes == ["idx_orders_amount"]
+    assert resource.fields[6].name == "password"
+    assert resource.fields[6].masked
+    assert !resource.fields[6].read_only
+    assert resource.fields[7].name == "title"
+    assert resource.fields[7].type == "Option<str>"
+    assert resource.fields[7].nullable
+    assert !resource.fields[7].masked
+    assert resource.fields[8].name == "created_at"
+    assert resource.fields[8].type == "Timestamp"
+    assert resource.fields[9].name == "updated_at"
+    assert resource.fields[9].type == "Timestamp"
+}
+
+test "admin field derivation masks password-ish fields and marks primary keys read-only" {
+    let pk = admin_field_for(ModelField { name: "id", type_name: "u64", nullable: false, primary_key: true })
+    assert pk.read_only
+    assert !pk.masked
+    assert pk.label == "id"
+    assert pk.type == "u64"
+    let pw = admin_field_for(ModelField { name: "user_password_hash", type_name: "str", nullable: false, primary_key: false })
+    assert pw.masked
+    assert !pw.read_only
+    let api_token = admin_field_for(ModelField { name: "api_token", type_name: "str", nullable: false, primary_key: false })
+    assert api_token.masked
+    let plain = admin_field_for(ModelField { name: "title", type_name: "str", nullable: false, primary_key: false })
+    assert !plain.masked
+    assert !plain.read_only
+}
+
+test "admin resource resolves enum values from decl enums and preserves them" {
+    let decl = ModelDecl {
+        name: "Widget",
+        table: "widgets",
+        fields: [
+            ModelField { name: "id", type_name: "u64", nullable: false, primary_key: true },
+            ModelField { name: "state", type_name: "WidgetState", nullable: false, primary_key: false },
+        ],
+        file: "app/models/widget.blood",
+        line: 1,
+        enums: [EnumDecl { name: "WidgetState", values: ["new", "done"] }],
+    }
+    let resource = admin_resource_for(decl)
+    assert resource.primary_keys == ["id"]
+    assert resource.fields.len() == 2
+    assert resource.fields[1].enum_values == .Some(["new", "done"])
+    assert resource.fields[1].type == "WidgetState"
+}
+
+test "admin resources for models preserves declaration order" {
+    let order = admin_resources_for_models([at_order_decl(), ModelDecl {
+        name: "Customer",
+        table: "customers",
+        fields: [ModelField { name: "id", type_name: "u64", nullable: false, primary_key: true }],
+        file: "app/models/customer.blood",
+        line: 1,
+    }])
+    assert order.len() == 2
+    assert order[0].name == "Order"
+    assert order[0].table == "orders"
+    assert order[1].name == "Customer"
+    assert order[1].table == "customers"
+    assert order[1].fields.len() == 1
+    assert admin_resources_for_models([]).is_empty()
+}

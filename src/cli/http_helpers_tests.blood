@@ -9,83 +9,12 @@ priv fn hp_write(root: str, rel: str, text: str) needs { std.sys.Fs } fails { st
     write_atomic_text(std.path.join(root, rel), text)?
 }
 
-priv fn hp_copy_tree(src: str, dst: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.make_dir_all(dst)?
-    let entries = std.sys.Fs.list(src)?
-    for e in entries {
-        if e.name.starts_with(".") || e.kind == .Symlink {
-            continue
-        }
-        let from = std.path.join(src, e.name)
-        let to = std.path.join(dst, e.name)
-        if e.kind == .Dir {
-            hp_copy_tree(from, to)?
-        } else if e.kind == .File {
-            let data = std.sys.Fs.read(from)?
-            std.sys.Fs.write_atomic(to, data)?
-        }
-    }
-}
-
 priv fn hp_queue_blood_ok(root: str) needs { ToolScript } {
     ToolScript.queue(root, "blood", ["check", "--json"], ToolOutput {
         code: 0,
         stdout: "{\"ok\":true,\"diagnostics\":[]}",
         stderr: "",
     })
-}
-
-/// Materialize a real workspace with the kardio package copy and generated
-/// app (no symlinks/network) so generated `http_helpers.blood` can be compiled
-/// and executed through `blood check`/`blood test`.
-priv fn hp_prepare_workspace(app_root: str, app_name: str) -> str needs { std.sys.Fs } fails { CliError, std.sys.IoError, std.Malformed } {
-    let parent_res = try std.path.parent(app_root)
-    let ws = match parent_res {
-        .Ok(p) => p,
-        .Err(std.NotFound { .. }) => {
-            assert false
-            "".clone()
-        },
-    }
-    let kardio_dir = std.path.join(ws, "kardio")
-    hp_copy_tree("src", std.path.join(kardio_dir, "src"))?
-    hp_copy_tree("bin", std.path.join(kardio_dir, "bin"))?
-    let pkg_text = std.sys.Fs.read_text("package.blood")?
-    let marker = "    grants: ["
-    let at = try {
-        pkg_text.find(marker)?
-    } catch {
-        std.NotFound { .. } => pkg_text.len(),
-    }
-    let stripped = if at < pkg_text.len() {
-        let out = pkg_text[0..at].clone()
-        out.push("}\n")
-        out
-    } else {
-        pkg_text.clone()
-    }
-    hp_write(kardio_dir, "package.blood", stripped)?
-    let lock = std.sys.Fs.read("package.lock")?
-    std.sys.Fs.write_atomic(std.path.join(ws, "package.lock"), lock)?
-    let ws_text = "Workspace {\n    members: [\"kardio\", \""
-    ws_text.push(app_name)
-    ws_text.push("\"]\n    grants: [\n        Grant { via: [\"http\", \"schedule\"], caps: [.Clock] },\n        Grant { via: [\"http\", \"tls\"], caps: [.Fs] },\n        Grant { via: [\"http\", \"tls.io\"], caps: [.Fs, .Net] }\n    ]\n}\n")
-    hp_write(ws, "workspace.blood", ws_text)?
-    let pkg = "Package {\n    name: \""
-    pkg.push(app_name)
-    pkg.push("\"\n    version: \"0.1.0\"\n    entry: \"app.generated.main\"\n    unloaded: [\"")
-    pkg.push(app_name)
-    pkg.push("/app/routes.blood\", \"")
-    pkg.push(app_name)
-    pkg.push("/app/models\", \"")
-    pkg.push(app_name)
-    pkg.push("/app/jobs\"]\n    deps: [\n        Dep { name: \"kardio\", source: .Path { path: \"../kardio\" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env, .Stdio, .Tty] }\n    ]\n}\n")
-    hp_write(app_root, "package.blood", pkg)?
-    let lock_path = std.path.join(app_root, "package.lock")
-    if std.sys.Fs.exists(lock_path)? {
-        std.sys.Fs.remove(lock_path)?
-    }
-    ws
 }
 
 priv fn hp_create_sig(name: str, body_type: str, output_type: str) -> HandlerSig {
@@ -263,8 +192,8 @@ test "generated Http.Memory helpers compile and exercise the memory pipeline" {
         let root = std.path.join(t.path(), "hpapp")
         let _ = run_new(root, "hpapp", .Fullstack, "sqlite", false)?
         hp_write(root, "app/types.blood", "namespace app\n\n@derive(Show, Eq, std.Json)\npub struct HpCreateUser {\n    pub name: str,\n}\n\n@derive(Show, Eq, std.Json)\npub struct HpUser {\n    pub id: u64,\n    pub name: str,\n}\n\n@derive(Show, Eq, std.Json)\npub struct Filter {\n    pub q: str,\n}\n\n@derive(Show, Eq, std.Json)\npub struct AuthHeaders {\n    pub x_token: str,\n}\n\n@derive(Show, Eq, std.Json)\npub struct SearchResult {\n    pub q: str,\n    pub token: str,\n}\n")?
-        hp_write(root, "app/actions/create_user.blood", "namespace app.actions\n\npub fn create_user(body: kardio.Json<app.HpCreateUser>) -> kardio.Created<app.HpUser>\n    fails { kardio.ValidationError }\n{\n    if body.value.name.len() == 0u64 {\n        fail kardio.ValidationError { field: \"name\", message: \"required\" }\n    }\n    kardio.Created { value: app.HpUser { id: 1u64, name: body.value.name.clone() } }\n}\n")?
-        hp_write(root, "app/actions/get_user.blood", "namespace app.actions\n\npub fn get_user(id: u64) -> app.User {\n    app.User { id: id, email: \"user@example.com\".clone(), name: \"user\".clone() }\n}\n")?
+        hp_write(root, "app/actions/create_user.blood", "namespace app.actions\n\npub fn create_user(body: kardio.Json<app.HpCreateUser>) -> kardio.Created<app.HpUser>\n    fails { kardio.ValidationError }\n{\n    if body.value.name.len() == 0u64 {\n        fail kardio.ValidationError { field: \"name\", code: \"kardio::validation::required\", message: \"required\" }\n    }\n    kardio.Created { value: app.HpUser { id: 1u64, name: body.value.name.clone() } }\n}\n")?
+        hp_write(root, "app/actions/get_user.blood", "namespace app.actions\n\npub fn get_user(id: u64) -> app.User {\n    app.User { id: id, email: kardio.Email(\"user@example.com\"), name: \"user\".clone() }\n}\n")?
         hp_write(root, "app/actions/session_set.blood", "namespace app.actions\n\npub fn session_set(session: kardio.Session) -> str\n    needs { kardio.SessionStore }\n{\n    let ok = kardio.Session.set(session, \"user\", \"ada\")\n    let _ = ok\n    \"set\"\n}\n")?
         hp_write(root, "app/actions/session_check.blood", "namespace app.actions\n\npub fn session_check(session: kardio.Session) -> str\n    needs { kardio.SessionStore }\n{\n    match kardio.Session.get(session, \"user\") {\n        .Some(v) => v,\n        .None => \"none\".clone(),\n    }\n}\n")?
         hp_write(root, "app/actions/search.blood", "namespace app.actions\n\npub fn search(query: kardio.Query<app.Filter>, headers: kardio.Headers<app.AuthHeaders>) -> app.SearchResult {\n    app.SearchResult { q: query.value.q.clone(), token: headers.value.x_token.clone() }\n}\n")?
@@ -287,7 +216,7 @@ test "generated Http.Memory helpers compile and exercise the memory pipeline" {
         hp_write(root, "app/generated/routes.blood", lowered_routes)?
         hp_write(root, "app/generated/http_helpers.blood", lower_http_helpers(fs_scan.routes, fs_scan.channels, fs_scan.streams, handlers))?
         hp_write(root, "tests/helpers_tests.blood", "namespace app.tests\n\ntest \"generated helpers cover create validation path and call escape hatch\" {\n    provide { TestEnv } {\n        let client = kardio.Http.client(\"localhost\", true)\n        let ok = app.generated.post_create_user(client, app.HpCreateUser { name: \"ada\" })\n        assert ok.status == 201u16\n        match ok.value.clone() {\n            .Some(u) => {\n                assert u.id == 1u64\n                assert u.name == \"ada\"\n            },\n            .None => assert false,\n        }\n        let bad = app.generated.post_create_user(client, app.HpCreateUser { name: \"\" })\n        assert bad.status == 422u16\n        assert bad.value.is_none()\n        let typed = app.generated.get_get_user(client, 2u64)\n        assert typed.status == 200u16\n        let raw = app.generated.call_with(client, \"GET\", \"/users/2\", [], [])\n        assert raw.status == 200u16\n        let generic = app.generated.call(\"GET\", \"/health\", [], [])\n        assert generic.status == 200u16\n    }\n}\n\ntest \"generated helpers share cookie jar session state\" {\n    provide { TestEnv } {\n        let client = kardio.Http.client(\"localhost\", true)\n        let set_res = app.generated.get_session_set(client)\n        assert set_res.status == 200u16\n        let check = app.generated.get_session_check(client)\n        assert check.status == 200u16\n        let name = check.value ?? \"\"\n        assert name == \"ada\"\n    }\n}\n\ntest \"generated helper encodes typed query and headers\" {\n    provide { TestEnv } {\n        let client = kardio.Http.client(\"localhost\", true)\n        let res = app.generated.get_search(client, app.Filter { q: \"hello world\" }, app.AuthHeaders { x_token: \"tok-1\" })\n        assert res.status == 200u16\n        match res.value.clone() {\n            .Some(v) => {\n                assert v.q == \"hello world\"\n                assert v.token == \"tok-1\"\n            },\n            .None => assert false,\n        }\n    }\n}\n")?
-        let ws = hp_prepare_workspace(root, "hpapp")?
+        let ws = nt_prepare_workspace(root, "hpapp")?
         let check = run_tool(ws, "blood", ["check", "--json", "hpapp"])?
         assert check.code == 0
         assert check.stdout.contains("\"ok\":true")

@@ -1,0 +1,70 @@
+# 03-21 timeout expiry gate evidence — 2026-12-28
+
+## Live proof (not hermetic only)
+
+### SQLite (file-backed, Clock.Test)
+- `db live slow query expires with statement_timeout measured on the real clock`
+  (src/db_tests.blood): Db.Sqlite on a TempDir file, statement_ms=10,
+  Clock.Test step 20 ms -> `statement_timeout`; step 0 passes.
+- `db live forgotten transaction expires with transaction_timeout and releases
+  the handle`: transaction_ms=10, advance 10 ms -> commit fails
+  `transaction_timeout`, tx_depth()==0, inserted row absent, new
+  begin/insert/commit succeeds.
+- `db live idle connection expires with idle_timeout and releases the handle`:
+  idle_ms=5, advance 5 ms -> commit fails `idle_timeout`, tx_depth()==0.
+
+### Postgres (live, KARDIO_PG_URL=postgres://postgres:postgres@127.0.0.1:5433/postgres?sslmode=disable)
+- `pg live timeout lane expires slow queries and forgotten transactions (SC9)`
+  (tests/conformance/pg_conformance_tests.blood): session sql carries
+  statement/lock/idle limits; forced 10 ms deadline + 20 ms Clock.Test
+  step -> `statement_timeout`; forgotten transaction past
+  transaction_ms=10 -> `transaction_timeout`, tx_depth()==0, live lane
+  accepts a new insert outside a transaction.
+- `db postgres forgotten transaction expires with transaction_timeout` and
+  `db postgres idle transaction expires with idle_timeout` (Db.Postgres
+  bridge lane, Clock.Test advance).
+
+### Prod zero rejection
+- `db prod profile rejects zero for all five timeouts and keeps parsed values
+  in non-prod` (src/db_tests.blood): statement_ms, lock_ms, idle_ms,
+  transaction_ms, busy_timeout_ms all rejected for profile "prod",
+  accepted for "dev"; parsed values validate in "prod".
+
+## Verify commands
+
+```
+blood check
+blood test --json src/db_tests.blood tests/conformance/pg_conformance_tests.blood
+  picked=42 executed=36 cached=6 passed=42 failed=0   (with KARDIO_PG_URL set)
+blood lint --json  -> {"count":0}
+```
+
+## Deferred (pre-existing, not introduced by 03-21)
+
+- `postgres_live_flush_users` live begin/commit flush fails with generic
+  `db_error` on a live Db.Postgres layer. Reproduced on unmodified
+  6936090 (pre-03-21 HEAD) with the same debug test, so it is not a
+  timeout-path defect. The SC9 test therefore proves handle release via
+  rollback + a live non-transaction insert instead of a second commit
+  flush. See deferred-items.md in the phase directory.
+
+## 03-22 re-verification (2026-12-29)
+
+The deferred `postgres_live_flush_users` defect is FIXED in 03-22 Task 2:
+`OVERRIDING SYSTEM VALUE` was emitted after `VALUES`; PostgreSQL requires
+it before `VALUES`. Both flush builders in src/db_postgres.blood now emit
+it before VALUES. Live Db.Postgres commit-flush proof:
+`pg live Db layer transaction commit persists live insert` passes in the
+serial (BLOOD_TEST_COHORT=0) 9/9 run on a clean DB.
+
+Timeout lane re-run (same serial 9/9 run, KARDIO_PG_URL set):
+- `pg live timeout lane expires slow queries and forgotten transactions (SC9)`
+  Complete: forced deadline + Clock.Test step -> statement_timeout;
+  forgotten transaction past transaction_ms=10 -> transaction_timeout,
+  tx_depth()==0.
+- New Task 2 tests `pg live Db layer transaction rollback discards live insert`
+  and `pg live Db layer transaction commit persists live insert` Complete.
+
+$ BLOOD_TEST_COHORT=0 KARDIO_PG_URL=... blood test --json tests/conformance/pg_conformance_tests.blood
+exit:0 picked=9 passed=9 failed=0
+$ blood lint --json -> {"count":0}

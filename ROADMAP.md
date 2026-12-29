@@ -34,7 +34,7 @@ code as possible. See [Principles](README.md#principles).
 - [x] `kardio.Http` service and `kardio.Http.Memory` test adapter over `pkg/http`.
 - [x] Compiled route tree from `app/routes.blood`; zero-copy `view` request slices.
 - [x] A handler signature written once (`DX-01`): `get "/users/:id" => get_user`, `post "/users" => create_user`, `channel "/rooms/:room_id" => room`, `stream "/orders/:id/events" => order_events`; `app/routes.blood` names only method/kind, path and handler; legacy `@kardio.<verb>`/`@kardio.channel`/`@kardio.stream` declarations error with a verified patch.
-- [x] Blood 0.0.25 before Phase 3 (`TOOL-01`).
+- [x] Blood 0.0.25 before Phase 3 (`TOOL-01`), 0.0.26 after it.
 - [x] Middleware groups (`app/middleware/`, declaration order), `kardio.Json<T>` / `kardio.Created<T>` wrappers, SSE/WebSocket route kinds (`app/channels/`), `kardio.Startup`/`app/startup.blood`, generated runtime under `app/generated/`.
 - [x] Phase 2 config keys: `[app] base_url`, `[server] runtime = "generated" | "custom"`, `allowed_hosts`/`allowed_origins`/`trusted_proxy_cidrs`, `[server.limits]` safe defaults, `[security] crypto = "live"` and `secret_refs` (`env:VAR`/`file:/path`; prod `KARDIO_SECRET_KEY`), `[channels] mode = "basic" | "realtime"` with production `channels.adapter = "postgres"`, `[admin]`, `[capabilities]`, `[profiles.<profile>]` overrides.
 - [x] Sessions/flash/CSRF, HTTP hardening limits, security headers/CSP/CORS/trusted proxy/Host/Origin, deterministic `fails` → HTTP/problem+json, scope-aware `kardio check` (warnings exit 0; `--deploy` fails closed on insecure prod defaults).
@@ -50,6 +50,8 @@ Phase 2 is implemented and accepted on Blood 0.0.25: repo, verify fixture and ge
 
 ## Phase 2.2 — Releases and upgrades
 
+- [ ] An app names the layers of its own services once and starts; today it must edit a generated file, and `kardio check` refuses that.
+- [ ] The demo of the site starts like a new app, and the home page shows a real request and response.
 - [ ] Each app records the Kardio version that made it.
 - [ ] `kardio upgrade`: plan, apply one version step, verify; user edits are merged.
 - [ ] `[app] defaults` keeps the behavior of a version until you raise it.
@@ -58,12 +60,17 @@ Phase 2 is implemented and accepted on Blood 0.0.25: repo, verify fixture and ge
 
 ## Phase 3 — Models, migrations, database, transactions
 
-- [ ] `kardio.Table` codegen: SQL mapping, relations/FK/indexes/enums/JSON/composite keys, typed ops.
-- [ ] Multi-error validation + DB constraint mapping; migration DSL/checksums/`db validate|diff|squash`.
-- [ ] `kardio.Db.transaction` in both styles, enqueue-after-commit/outbox, `Page<T>`/`PageParams` pagination.
-- [ ] One call that locks a row, applies a function and saves it.
-- [ ] `kardio db migrate|rollback|status|seed`; SQLite/PostgreSQL layers; `Db.Memory` parity; schema drift.
-- [ ] Safe default timeouts for queries, locks and transactions.
+> Done. A review after the phase found defects in the layers and the generator; they are fixed and tested on
+> memory, SQLite and PostgreSQL. What differs between the databases is in
+> [`docs/IMPLEMENTATION-NOTES.md`](docs/IMPLEMENTATION-NOTES.md).
+
+- [x] Models: columns, indexes, foreign keys, enums, JSON, lists and composite keys; typed insert, get, update, delete and query.
+- [x] All errors of an input at once; a unique value that is taken names its field.
+- [x] `kardio.Db.transaction`, an outbox table written with the data, `Page<T>` with signed cursors.
+- [x] One call that locks a row, applies a function and saves it.
+- [x] `kardio db migrate|rollback|status|validate|diff|squash` for SQLite and PostgreSQL; schema drift.
+- [x] Time limits for statements, locks and transactions.
+- [ ] Later: relations in queries (Phase 4), the page component (Phase 5), the outbox worker and seeds (Phase 7).
 
 ## Phase 3.1 — Local development
 
@@ -152,7 +159,6 @@ Phase 2 is implemented and accepted on Blood 0.0.25: repo, verify fixture and ge
 
 ## v2 / deferred
 
-- [ ] `Entity`, a record that handles one request at a time (Orleans analogue): prototype after Phase 3, decision after Phase 7.
 - [ ] Process-per-core `[server] processes` mode (`PROC-01`).
 - [ ] Optional ecosystem packages (`ECO-01`..`ECO-05`): AI/vector/search, enterprise identity, media pipeline/job DAG UI.
 - [ ] Production direct TLS without proxy (`SEC-01`), additional DB drivers (`DBX-01`), native `@kardio.*` attributes (`GEN-01`).

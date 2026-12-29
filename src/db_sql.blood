@@ -1,0 +1,248 @@
+namespace kardio
+
+// Row operations as SQL, shared by SQLite and PostgreSQL. Names go
+// through `push_ident` and every value is a bound parameter.
+
+priv fn push_names(mut b: sql.QueryBuilder, names: Vec<str>) -> () {
+    for i in 0..names.len() {
+        if i > 0u64 { b.lit(", ") }
+        b.push_ident(names[i].clone())
+    }
+}
+
+/// ` WHERE a = ? AND b IS NULL`
+priv fn push_where(mut b: sql.QueryBuilder, pairs: Vec<(str, sql.Val)>) -> () {
+    for i in 0..pairs.len() {
+        b.lit(if i == 0u64 { " WHERE " } else { " AND " })
+        push_equals(mut b, pairs[i].0, pairs[i].1)
+    }
+}
+
+priv fn push_equals(mut b: sql.QueryBuilder, name: str, value: sql.Val) -> () {
+    b.push_ident(name)
+    if value is .Null {
+        b.lit(" IS NULL")
+    } else {
+        b.lit(" = ")
+        b.push_val(value.clone())
+    }
+}
+
+/// Rows after `position` in the order `names`: for each column, the
+/// columns before it are equal and it is greater. SQLite sorts NULL
+/// first and PostgreSQL last, so the condition follows the database.
+priv fn push_after(mut b: sql.QueryBuilder, names: Vec<str>, position: Vec<Option<str>>, dialect: sql.Dialect) -> () {
+    let nulls_last: bool = dialect == .Postgres
+    b.lit("(")
+    let written: bool = false
+    for i in 0..names.len() {
+        // Nothing sorts after NULL when NULL comes last.
+        if position[i] is .None && nulls_last { continue }
+        if written { b.lit(" OR ") }
+        written = true
+        b.lit("(")
+        for j in 0..i {
+            let value: sql.Val = match position[j] { .Some(text) => sql.text(text), .None => sql.null() }
+            push_equals(mut b, names[j], value)
+            b.lit(" AND ")
+        }
+        match position[i] {
+            .None => {
+                b.push_ident(names[i].clone())
+                b.lit(" IS NOT NULL")
+            },
+            .Some(text) => {
+                b.lit("(")
+                b.push_ident(names[i].clone())
+                b.lit(" > ")
+                b.push_val(sql.text(text))
+                if nulls_last {
+                    b.lit(" OR ")
+                    b.push_ident(names[i].clone())
+                    b.lit(" IS NULL")
+                }
+                b.lit(")")
+            },
+        }
+        b.lit(")")
+    }
+    if !written { b.lit("1 = 0") }
+    b.lit(")")
+}
+
+/// The statement for `op`, and how the driver must run it.
+pub fn store_op_sql(op: StoreOp, dialect: sql.Dialect) -> (sql.BatchKind, sql.Query) {
+    let b: sql.QueryBuilder = sql.begin(8u64, 256u64)
+    let kind: sql.BatchKind = match op {
+        .Insert { table, columns, key_columns, values, skip_existing, .. } => {
+            b.lit("INSERT INTO ")
+            b.push_ident(table)
+            b.lit(" (")
+            push_names(mut b, columns)
+            b.lit(") VALUES (")
+            for i in 0..values.len() {
+                if i > 0u64 { b.lit(", ") }
+                b.push_val(values[i].clone())
+            }
+            b.lit(")")
+            if skip_existing { b.lit(" ON CONFLICT DO NOTHING") }
+            if key_columns.is_empty() {
+                b.lit(" RETURNING ")
+                b.push_ident("id")
+                .Returning
+            } else {
+                .Exec
+            }
+        },
+        .Get { table, columns, key, lock } => {
+            b.lit("SELECT ")
+            push_names(mut b, columns)
+            b.lit(" FROM ")
+            b.push_ident(table)
+            push_where(mut b, key)
+            // A SQLite transaction already holds the write lock.
+            if lock && dialect == .Postgres { b.lit(" FOR UPDATE") }
+            .Query
+        },
+        .Update { table, columns, values, key, .. } => {
+            b.lit("UPDATE ")
+            b.push_ident(table)
+            b.lit(" SET ")
+            for i in 0..columns.len() {
+                if i > 0u64 { b.lit(", ") }
+                b.push_ident(columns[i].clone())
+                b.lit(" = ")
+                b.push_val(values[i].clone())
+            }
+            push_where(mut b, key)
+            .Exec
+        },
+        .Delete { table, key, .. } => {
+            b.lit("DELETE FROM ")
+            b.push_ident(table)
+            push_where(mut b, key)
+            .Exec
+        },
+        .Count { table } => {
+            b.lit("SELECT count(*) FROM ")
+            b.push_ident(table)
+            .Query
+        },
+        .Select { table, columns, key_columns, filter, window } => {
+            b.lit("SELECT ")
+            if key_columns.is_empty() {
+                b.push_ident("id")
+                b.lit(", ")
+            }
+            push_names(mut b, columns)
+            b.lit(" FROM ")
+            b.push_ident(table)
+            push_where(mut b, filter)
+            match window.after {
+                .Some(position) => {
+                    b.lit(if filter.is_empty() { " WHERE " } else { " AND " })
+                    push_after(mut b, window.order, position, dialect)
+                },
+                .None => {},
+            }
+            b.lit(" ORDER BY ")
+            push_names(mut b, window.order)
+            match window.limit {
+                .Some(limit) => {
+                    b.lit(" LIMIT ")
+                    b.push_val(sql.int(limit.to_i64()))
+                    b.lit(" OFFSET ")
+                    b.push_val(sql.int(window.offset.to_i64()))
+                },
+                .None => {},
+            }
+            .Query
+        },
+    }
+    (kind, b.finish())
+}
+
+priv fn first_cell_u64(rows: sql.Rows) -> Option<u64> {
+    if rows.items.is_empty() || rows.items[0].vals.is_empty() { return .None }
+    match rows.items[0].vals[0] {
+        .Int(n) => if n >= 0i64 { .Some(n.to_u64()) } else { .None },
+        _ => .None,
+    }
+}
+
+/// Read the driver's answer to the statement of `store_op_sql`.
+pub fn store_op_result(op: StoreOp, out: sql.BatchOut) -> StoreOut fails { DbError } {
+    match (op, out) {
+        (.Insert { skip_existing, .. }, .Rows { rows }) => {
+            if rows.items.is_empty() && skip_existing { return .Inserted { id: 0u64, written: false } }
+            match first_cell_u64(rows) {
+                .Some(id) => .Inserted { id, written: true },
+                .None => fail unexpected_output(),
+            }
+        },
+        (.Insert { .. }, .Exec { changes }) => .Inserted { id: 0u64, written: changes > 0i64 },
+        (.Get { .. }, .Rows { rows }) => .Row { values: if rows.items.is_empty() { .None } else { .Some(rows.items[0].vals.clone()) } },
+        (.Update { .. }, .Exec { changes }) => .Changed { rows: changes.to_u64() },
+        (.Delete { .. }, .Exec { changes }) => .Changed { rows: changes.to_u64() },
+        (.Count { .. }, .Rows { rows }) => .Count { rows: first_cell_u64(rows) ?? 0u64 },
+        (.Select { table, key_columns, .. }, .Rows { rows }) => {
+            let found: Vec<ModelRow> = []
+            for item in rows.items {
+                if !key_columns.is_empty() {
+                    found.push(ModelRow { table: table.clone(), id: model_key_id(item.vals), values: item.vals.clone() })
+                    continue
+                }
+                let id: u64 = match item.vals[0] { .Int(n) => n.to_u64(), _ => fail decode_error(table) }
+                let values: Vec<sql.Val> = []
+                for i in 1..item.vals.len() { values.push(item.vals[i].clone()) }
+                found.push(ModelRow { table: table.clone(), id, values })
+            }
+            .Rows { rows: found }
+        },
+        _ => fail unexpected_output(),
+    }
+}
+
+/// First number of a composite key: a display `id` for keyed rows.
+priv fn model_key_id(values: Vec<sql.Val>) -> u64 {
+    for v in values {
+        match v {
+            .Int(n) => if n >= 0i64 { return n.to_u64() },
+            _ => {},
+        }
+    }
+    0u64
+}
+
+priv fn store_op_table(op: StoreOp) -> str {
+    match op {
+        .Insert { table, .. } => table.clone(),
+        .Get { table, .. } => table.clone(),
+        .Update { table, .. } => table.clone(),
+        .Delete { table, .. } => table.clone(),
+        .Count { table } => table.clone(),
+        .Select { table, .. } => table.clone(),
+    }
+}
+
+/// Stable `DbError` kinds for driver errors. The message names the
+/// table and never contains values.
+pub fn store_sql_error(what: str, err: sql.Error) -> DbError {
+    let schema: str = "the database schema does not match the code; run `kardio db migrate`"
+    let (kind, message): (str, str) = match err {
+        .UniqueViolation => ("unique_violation", "a row with this value already exists"),
+        .ForeignKeyViolation => ("foreign_key_violation", "a referenced row does not exist, or is still in use"),
+        .Constraint => ("constraint_violation", "a database constraint was not met"),
+        .NotFound => ("not_found", "not found"),
+        .Timeout => ("statement_timeout", "the statement passed its time limit"),
+        .Busy => ("lock_timeout", "the row or the database stayed locked by another transaction"),
+        .Connection => ("connection", "the database cannot be reached"),
+        .Transaction => ("transaction", "the transaction cannot continue"),
+        .Syntax { .. } => ("schema_mismatch", schema),
+        .Usage => ("schema_mismatch", schema),
+        .Decode => ("decode_error", "a value has an unexpected type"),
+        .MigrationMismatch { .. } => ("schema_mismatch", schema),
+        .Internal => ("db_error", "the database reported an internal error"),
+    }
+    DbError { message: "$what: $message", kind }
+}

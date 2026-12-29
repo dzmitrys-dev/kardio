@@ -1,0 +1,75 @@
+pg two-connection FOR UPDATE + live rollback live proof (plan 03-22 Task 2)
+date: 2026-12-29 (executor run; file name retained from plan)
+toolchain: blood 0.0.25 (store vintage #e480e909)
+container: sqlx-admin-postgres-1 (postgres:17, 0.0.0.0:5433->5432/tcp)
+KARDIO_PG_URL=postgres://postgres:postgres@127.0.0.1:5433/postgres?sslmode=disable
+
+Precondition: KARDIO_PG_URL set and server reachable on 5433 (nc confirmed in
+prior runs; psql DROP/INSERT probes below succeeded).
+
+$ blood check
+ok: check
+exit:0
+
+Live Db.Postgres lane (clean DB: DROP TABLE IF EXISTS users; DROP TABLE IF
+EXISTS schema_migrations first, so sql.migrate is not skipped). Run with
+BLOOD_TEST_COHORT=0: parallel cohorts race on the shared live users table
+because a Db.Postgres commit flush deletes all rows and re-inserts the
+overlay snapshot; serial cohort is the isolation the live lane requires.
+
+$ BLOOD_TEST_COHORT=0 KARDIO_PG_URL=... blood test --json tests/conformance/pg_conformance_tests.blood
+exit:0
+picked=9 passed=9 failed=0
+kardio.pg bridge lane deterministic CRUD and outbox parity Complete
+kardio.pg conformance live lane runs the documented subset against Db.Postgres Complete
+kardio.pg live Db layer lock_update blocks on held FOR UPDATE then succeeds after commit Complete
+kardio.pg live Db layer lock_update_user uses FOR UPDATE and lock_ms Complete
+kardio.pg live Db layer transaction commit persists live insert Complete
+kardio.pg live Db layer transaction rollback discards live insert Complete
+kardio.pg live query_user propagates sql.Error as DbError on bad url (WR-01) Complete
+kardio.pg live timeout lane expires slow queries and forgotten transactions (SC9) Complete
+kardio.pg live two-connection FOR UPDATE lock blocks second connection then succeeds after commit Complete
+
+live pg proven: two-connection FOR UPDATE
+proof: Db.Postgres lock_update_user / lock_update hold SELECT ... FOR UPDATE;
+second connection blocks / fails with lock_timeout and succeeds after commit;
+two-connection test (pool max_size 2) blocks B on A's FOR UPDATE, then B
+updates and commits. New Task 2 tests additionally prove live Db-layer
+transaction rollback discards an insert and commit persists it (both via
+Db.Postgres, not bridge helpers).
+
+Root cause fixed in this task (src/db_postgres.blood postgres_live_flush_users
+and postgres_live_flush_model): the INSERT ... OVERRIDING SYSTEM VALUE clause
+was emitted after VALUES; PostgreSQL requires it before VALUES. Manual psql
+reproduction gave `syntax error at or near "OVERRIDING"`. Fix moves the clause
+before VALUES in both flush builders. Before the fix, a second Db.Postgres
+commit flush failed with sql.Error.Syntax; after the fix both new tests pass.
+
+Built-binary db rollback --db postgres proof (scratch fixture
+/tmp/opencode/kardio-gap-pg-0322, kardio.toml + app/models/user.blood +
+migrations/0001_baseline.sql / .down.sql, fresh ledger):
+$ blood build kardio.cli.main -o /tmp/opencode/kardio-gap-bin
+ok: built kardio.cli.main -> /tmp/opencode/kardio-gap-bin
+exit:0
+$ KARDIO_PG_URL=... /tmp/opencode/kardio-gap-bin db migrate --db postgres --json
+{"applied_now":["0001"],"pending":[]}
+exit:0
+$ psql: INSERT INTO users (email,name) VALUES ('rollback-proof@example.com','Proof');
+INSERT 0 1
+$ KARDIO_PG_URL=... /tmp/opencode/kardio-gap-bin db rollback --db postgres --json
+{"rolled_back":["0001"]}
+exit:0
+$ psql: SELECT to_regclass('public.users'); -> NULL (table dropped by down SQL)
+$ cat .kardio/db_ledger.json -> {"applied":[],"live_tables":[]}
+
+live pg proven: rollback down SQL executed
+proof: down SQL (DROP TABLE IF EXISTS users;) executed through the
+DbMigrateLive.Postgres live lane, then the ledger was persisted empty.
+Observed deferred asymmetry (recorded, not fixed in this task): rollback
+uses exec_script, so sql.migrate's schema_migrations row for version 1
+remains; a subsequent db migrate then reports applied_now but does not
+recreate the table until schema_migrations is also cleared.
+
+$ blood lint --json
+{"schema_version":1,"count":0,"errors":0,"warnings":0,"advice":0,"findings":[]}
+exit:0

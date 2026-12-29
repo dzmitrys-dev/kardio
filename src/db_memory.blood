@@ -1,0 +1,263 @@
+namespace kardio
+
+// `Db.Memory`: the same operations over rows in memory, for tests and
+// prototypes. It has no schema: a table exists when it has rows.
+
+@derive(Eq)
+priv struct MemTable {
+    name: str,
+    next_id: u64,
+    rows: Vec<ModelRow>,
+}
+
+/// `owner` is the open transaction. `saved` holds the tables as they
+/// were when the transaction and each of its savepoints began, so
+/// `saved[0]` is what every other caller still sees.
+priv struct MemState {
+    tables: Vec<MemTable>,
+    owner: Option<u64>,
+    saved: Vec<Vec<MemTable>>,
+    next_tx: u64,
+}
+
+priv fn new_mem_state() -> std.sync.Mutex<MemState> {
+    std.sync.Mutex.new(MemState { tables: [], owner: .None, saved: [], next_tx: 1 })
+}
+
+/// How long a writer waits for the open transaction of another caller.
+priv const MEM_WAIT_MS: u64 = 5_000
+
+priv fn mem_wait_error() -> DbError {
+    store_sql_error("memory store", .Busy)
+}
+
+/// Sleep without a clock service, so `Db.Memory` needs none.
+priv fn mem_pause(waited_ms: u64, wait_ms: u64) -> u64 fails { DbError } {
+    if waited_ms >= wait_ms { fail mem_wait_error() }
+    let flag = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move flag)
+    let _ = flag.wait_timeout(2_000_000u64)
+    waited_ms + 2u64
+}
+
+priv fn mem_is_write(op: StoreOp) -> bool {
+    match op {
+        .Get { lock, .. } => lock,
+        .Count { .. } => false,
+        .Select { .. } => false,
+        _ => true,
+    }
+}
+
+priv fn mem_table_index(tables: [MemTable], name: str) -> Option<u64> {
+    for i in 0..tables.len() {
+        if tables[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn mem_column(row: ModelRow, columns: Vec<str>, column: str) -> Option<sql.Val> {
+    for i in 0..columns.len() {
+        if columns[i] == column {
+            return if i < row.values.len() { .Some(row.values[i].clone()) } else { .None }
+        }
+    }
+    if column == "id" { .Some(sql.int(row.id.to_i64())) } else { .None }
+}
+
+priv fn mem_matches(row: ModelRow, columns: Vec<str>, pairs: Vec<(str, sql.Val)>) -> bool {
+    for (column, want) in pairs {
+        match mem_column(row, columns, column) {
+            .Some(value) => if value != want { return false },
+            .None => return false,
+        }
+    }
+    true
+}
+
+/// Whether another row than `skip` has the same values in one of the
+/// unique column groups. NULL never equals NULL, as in SQL.
+priv fn mem_breaks_unique(rows: [ModelRow], columns: Vec<str>, values: Vec<sql.Val>, groups: Vec<Vec<str>>, skip: Option<u64>) -> bool {
+    for group in groups {
+        let pairs: Vec<(str, sql.Val)> = []
+        for column in group {
+            for i in 0..columns.len() {
+                if columns[i] == column && !(values[i] is .Null) { pairs.push((column.clone(), values[i].clone())) }
+            }
+        }
+        if pairs.is_empty() || pairs.len() != group.len() { continue }
+        for i in 0..rows.len() {
+            if skip == .Some(i) { continue }
+            if mem_matches(rows[i], columns, pairs) { return true }
+        }
+    }
+    false
+}
+
+priv fn mem_apply(mut tables: Vec<MemTable>, op: StoreOp) -> StoreOut fails { DbError } {
+    let name: str = store_op_table(op)
+    let index: Option<u64> = mem_table_index(tables, name)
+    let rows: Vec<ModelRow> = match index { .Some(i) => tables[i].rows.clone(), .None => [] }
+    match op {
+        .Insert { table, columns, key_columns, values, unique, skip_existing } => {
+            let groups: Vec<Vec<str>> = []
+            for column in unique { groups.push([column.clone()]) }
+            if !key_columns.is_empty() { groups.push(key_columns.clone()) }
+            if mem_breaks_unique(rows, columns, values, groups, .None) {
+                if skip_existing { return .Inserted { id: 0u64, written: false } }
+                fail store_sql_error(table, .UniqueViolation)
+            }
+            let at: u64 = match index {
+                .Some(i) => i,
+                .None => {
+                    tables.push(MemTable { name: table.clone(), next_id: 1u64, rows: [] })
+                    tables.len() - 1u64
+                },
+            }
+            let id: u64 = if key_columns.is_empty() { tables[at].next_id } else { model_key_id(values) }
+            if key_columns.is_empty() { tables[at].next_id += 1u64 }
+            tables[at].rows.push(ModelRow { table: table.clone(), id, values: values.clone() })
+            .Inserted { id: if key_columns.is_empty() { id } else { 0u64 }, written: true }
+        },
+        .Get { columns, key, .. } => {
+            for row in rows {
+                if mem_matches(row, columns, key) { return .Row { values: .Some(row.values.clone()) } }
+            }
+            .Row { values: .None }
+        },
+        .Update { table, columns, values, key, unique } => {
+            let groups: Vec<Vec<str>> = []
+            for column in unique { groups.push([column.clone()]) }
+            let changed: u64 = 0
+            for i in 0..rows.len() {
+                if !mem_matches(rows[i], columns, key) { continue }
+                if mem_breaks_unique(rows, columns, values, groups, .Some(i)) { fail store_sql_error(table, .UniqueViolation) }
+                match index { .Some(at) => tables[at].rows[i].values = values.clone(), .None => {} }
+                changed += 1
+            }
+            .Changed { rows: changed }
+        },
+        .Delete { columns, key, .. } => {
+            let kept: Vec<ModelRow> = []
+            for row in rows {
+                if !mem_matches(row, columns, key) { kept.push(row.clone()) }
+            }
+            let changed: u64 = rows.len() - kept.len()
+            match index { .Some(at) => tables[at].rows = kept, .None => {} }
+            .Changed { rows: changed }
+        },
+        .Count { .. } => .Count { rows: rows.len() },
+        .Select { columns, filter, window, .. } => {
+            let found: Vec<ModelRow> = []
+            for row in rows {
+                if mem_matches(row, columns, filter) { found.push(row.clone()) }
+            }
+            .Rows { rows: window_model_rows(found, columns, window) }
+        },
+    }
+}
+
+/// `.None` when the operation must wait for another transaction.
+priv fn mem_try_run(mut s: MemState, tx: Option<DbTx>, op: StoreOp) -> Option<StoreOut> fails { DbError } {
+    let inside: Option<u64> = match tx { .Some(t) => .Some(t.id), .None => .None }
+    if inside is .Some(_) && inside != s.owner { fail tx_closed_error() }
+    if inside is .None && s.owner is .Some(_) {
+        if mem_is_write(op) { return .None }
+        let committed: Vec<MemTable> = s.saved[0].clone()
+        return .Some(mem_apply(mut committed, op)?)
+    }
+    .Some(mem_apply(mut s.tables, op)?)
+}
+
+priv fn mem_run(state: std.sync.Mutex<MemState>, wait_ms: u64, tx: Option<DbTx>, op: StoreOp) -> StoreOut fails { DbError } {
+    let waited: u64 = 0
+    loop {
+        let done: Result<Option<StoreOut>, DbError> = state.with { mut s => try mem_try_run(mut s, tx, op) }
+        match move done {
+            .Ok(.Some(out)) => return out,
+            .Ok(.None) => waited = mem_pause(waited, wait_ms)?,
+            .Err(err) => fail err.clone(),
+        }
+    }
+}
+
+/// `.None` when the caller must wait for another transaction.
+priv fn mem_try_begin(mut s: MemState, parent: Option<DbTx>) -> Option<DbTx> fails { DbError } {
+    match parent {
+        .Some(outer) => {
+            if s.owner != .Some(outer.id) { fail tx_closed_error() }
+            s.saved.push(s.tables.clone())
+            .Some(DbTx { id: outer.id, depth: s.saved.len() - 1u64 })
+        },
+        .None => {
+            if s.owner is .Some(_) { return .None }
+            let id: u64 = s.next_tx
+            s.next_tx += 1
+            s.owner = .Some(id)
+            s.saved = [s.tables.clone()]
+            .Some(DbTx { id })
+        },
+    }
+}
+
+priv fn mem_begin(state: std.sync.Mutex<MemState>, wait_ms: u64, parent: Option<DbTx>) -> DbTx fails { DbError } {
+    let waited: u64 = 0
+    loop {
+        let opened: Result<Option<DbTx>, DbError> = state.with { mut s => try mem_try_begin(mut s, parent) }
+        match move opened {
+            .Ok(.Some(tx)) => return tx,
+            .Ok(.None) => waited = mem_pause(waited, wait_ms)?,
+            .Err(err) => fail err.clone(),
+        }
+    }
+}
+
+/// End `tx` and keep its rows, or put the saved ones back.
+priv fn mem_end(state: std.sync.Mutex<MemState>, tx: DbTx, keep: bool) -> () fails { DbError } {
+    let open: bool = state.with { mut s =>
+        if s.owner != .Some(tx.id) || s.saved.len() <= tx.depth { return false }
+        if !keep { s.tables = s.saved[tx.depth].clone() }
+        s.saved.truncate(tx.depth)
+        if tx.depth == 0u64 { s.owner = .None }
+        true
+    }
+    if !open { fail tx_closed_error() }
+}
+
+priv layer DbStore.Memory(state: std.sync.Mutex<MemState>): DbStore {
+    fn run(tx: Option<DbTx>, op: StoreOp) -> StoreOut fails { DbError } { mem_run(state, MEM_WAIT_MS, tx, op)? }
+    fn begin(parent: Option<DbTx>) -> DbTx fails { DbError } { mem_begin(state, MEM_WAIT_MS, parent)? }
+    fn commit(tx: DbTx) -> () fails { DbError } { mem_end(state, tx, true)? }
+    fn rollback(tx: DbTx) -> () fails { DbError } { mem_end(state, tx, false)? }
+    fn signing_key() -> [u8; 32] { pagination_test_signing_key() }
+}
+
+/// In-memory `Db` layer for tests and local prototypes. Transactions
+/// work as in the SQL layers: other callers see only committed rows,
+/// and their writes wait for the open transaction.
+pub layer Db.Memory: Db, DbPaged, DbModel, DbStore {
+    let state: std.sync.Mutex<MemState> = new_mem_state()
+
+    fn insert_user(body: NewUser) -> User fails { ValidationErrors, DbError } { provide { DbStore.Memory(state) } { user_insert(body)? } }
+    fn get_user(id: u64) -> User fails { DbError } { provide { DbStore.Memory(state) } { user_get(id)? } }
+    fn update_user(id: u64, body: NewUser) -> User fails { ValidationErrors, DbError } { provide { DbStore.Memory(state) } { user_update(id, body)? } }
+    fn delete_user(id: u64) -> () fails { DbError } { provide { DbStore.Memory(state) } { user_delete(id)? } }
+    fn query_user(q: QueryUser) -> Vec<User> fails { DbError } { provide { DbStore.Memory(state) } { user_query(q)? } }
+    fn user_count() -> u64 fails { DbError } { provide { DbStore.Memory(state) } { user_count()? } }
+    fn query_user_page(q: QueryUser, params: PageParams) -> Page<User> fails { ValidationErrors, DbError } { provide { DbStore.Memory(state) } { user_page(q, params)? } }
+    fn insert_model(table: str, columns: Vec<str>, values: Vec<sql.Val>) -> u64 fails { ValidationErrors, DbError } { provide { DbStore.Memory(state) } { model_insert(table, columns, values)? } }
+    fn get_model(table: str, columns: Vec<str>, id: u64) -> Vec<sql.Val> fails { DbError } { provide { DbStore.Memory(state) } { model_get(table, columns, id_key(id))? } }
+    fn update_model(table: str, columns: Vec<str>, id: u64, values: Vec<sql.Val>) -> () fails { ValidationErrors, DbError } { provide { DbStore.Memory(state) } { model_update(table, columns, id_key(id), values)? } }
+    fn delete_model(table: str, id: u64) -> () fails { DbError } { provide { DbStore.Memory(state) } { model_delete(table, [], id_key(id))? } }
+    fn query_model_page(table: str, columns: Vec<str>, fragment: Vec<(str, sql.Val)>, params: PageParams) -> Page<ModelRow> fails { ValidationErrors, DbError } { provide { DbStore.Memory(state) } { model_page(table, columns, [], fragment, params)? } }
+    fn insert_model_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, values: Vec<sql.Val>) -> () fails { ValidationErrors, DbError } { provide { DbStore.Memory(state) } { model_insert_keyed(table, columns, key_columns, values)? } }
+    fn get_model_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, key_values: Vec<sql.Val>) -> Vec<sql.Val> fails { DbError } { provide { DbStore.Memory(state) } { model_get(table, columns, key_pairs(key_columns, key_values)?)? } }
+    fn update_model_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, key_values: Vec<sql.Val>, values: Vec<sql.Val>) -> () fails { ValidationErrors, DbError } { provide { DbStore.Memory(state) } { model_update(table, columns, key_pairs(key_columns, key_values)?, values)? } }
+    fn delete_model_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, key_values: Vec<sql.Val>) -> () fails { DbError } { provide { DbStore.Memory(state) } { model_delete(table, columns, key_pairs(key_columns, key_values)?)? } }
+    fn query_model_page_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, fragment: Vec<(str, sql.Val)>, params: PageParams) -> Page<ModelRow> fails { ValidationErrors, DbError } { provide { DbStore.Memory(state) } { model_page(table, columns, key_columns, fragment, params)? } }
+    fn run(tx: Option<DbTx>, op: StoreOp) -> StoreOut fails { DbError } { provide { DbStore.Memory(state) } { DbStore.run(tx, op)? } }
+    fn begin(parent: Option<DbTx>) -> DbTx fails { DbError } { provide { DbStore.Memory(state) } { DbStore.begin(parent)? } }
+    fn commit(tx: DbTx) -> () fails { DbError } { provide { DbStore.Memory(state) } { DbStore.commit(tx)? } }
+    fn rollback(tx: DbTx) -> () fails { DbError } { provide { DbStore.Memory(state) } { DbStore.rollback(tx)? } }
+    fn signing_key() -> [u8; 32] { provide { DbStore.Memory(state) } { DbStore.signing_key() } }
+}

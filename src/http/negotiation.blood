@@ -85,7 +85,7 @@ priv fn error_type_last_segment(type_name: str) -> str {
 /// `None`: they are check errors unless a group mapping declares them.
 pub fn canonical_status(type_name: str) -> Option<u16> {
     let key: str = error_type_last_segment(type_name)
-    if key == "ValidationError" {
+    if key == "ValidationError" || key == "ValidationErrors" {
         return .Some(422u16)
     }
     if key == "NotFound" {
@@ -103,7 +103,8 @@ pub fn canonical_status(type_name: str) -> Option<u16> {
     if key == "RateLimited" {
         return .Some(429u16)
     }
-    if key == "InternalError" {
+    // The answer for a `kardio.DbError` depends on its kind: `db_error_mapping`.
+    if key == "InternalError" || error_type_key(type_name) == "DbError" {
         return .Some(500u16)
     }
     .None
@@ -112,7 +113,7 @@ pub fn canonical_status(type_name: str) -> Option<u16> {
 /// Stable code extension for a canonical `fails` type, or `None`.
 pub fn canonical_code(type_name: str) -> Option<str> {
     let key: str = error_type_last_segment(type_name)
-    if key == "ValidationError" {
+    if key == "ValidationError" || key == "ValidationErrors" {
         return .Some("validation_error")
     }
     if key == "NotFound" {
@@ -130,7 +131,7 @@ pub fn canonical_code(type_name: str) -> Option<str> {
     if key == "RateLimited" {
         return .Some("rate_limited")
     }
-    if key == "InternalError" {
+    if key == "InternalError" || error_type_key(type_name) == "DbError" {
         return .Some("internal_error")
     }
     .None
@@ -420,6 +421,25 @@ pub fn problem_json_response(status: u16, move body: ProblemBody) -> Response {
     local.problem.status = .Some(clamped)
     let http_res: http.Response = http.Response.problem_json(clamped, local)
     response_from_http_problem(http_res)
+}
+
+/// The status of a `kardio.DbError`. A missing row and a refused value are
+/// facts about the request; a database that is away or busy is worth a retry;
+/// everything else is a fault of the server.
+pub fn db_error_mapping(kind: str) -> ErrorMapping {
+    let (status, code): (u16, str) = match kind {
+        "not_found" => (404u16, "not_found"),
+        "unique_violation" | "foreign_key_violation" | "constraint_violation" => (409u16, "conflict"),
+        "connection" | "lock_timeout" | "statement_timeout" | "transaction_timeout" => (503u16, "unavailable"),
+        _ => (500u16, "internal_error"),
+    }
+    ErrorMapping { type_name: "kardio.DbError", status, code }
+}
+
+/// The answer of a handler that failed with a `kardio.DbError`.
+pub fn db_error_response(profile: ProblemProfile, kind: str, message: str, location: str) -> Response {
+    let mapping: ErrorMapping = db_error_mapping(kind)
+    problem_response_for_mapping(profile, mapping.type_name, mapping.status, mapping.code, message, .None, .None, .None, .Some(location.clone()), .None)
 }
 
 /// Builds a sanitized problem response for a resolved error mapping. `Dev`

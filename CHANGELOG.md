@@ -40,6 +40,14 @@ What changed for people who use Kardio. There is no release yet, and anything ca
 - `kardio new` creates a fullstack or API app with a JSON create example (`POST /users`,
   `kardio.Json` → `kardio.Created`) and `Http.Memory` smoke tests.
 - `kardio gen` writes actions, models, jobs, channels and resources, and previews them with `--dry-run`.
+- An app keeps its data in SQLite or PostgreSQL. `kardio gen model` writes a model, a migration with its way
+  back, typed insert, get, update, delete and query operations, and a test. All field types work on both databases
+  and on `kardio.Db.Memory`: numbers, `Email`, `Uuid`, `Decimal`, `Timestamp`, `JsonValue`, enums, lists and optional fields.
+- `kardio db` applies, undoes, lists, compares and squashes migrations. It records them only in the database.
+- `kardio.Db.transaction`, a row lock with an update in one call, pages with signed cursors, and time limits for
+  statements, locks and transactions.
+- A handler that fails with `kardio.DbError` needs no mapping: a missing row answers 404, a refused value 409,
+  a database that is away or busy 503, anything else 500.
 - `kardio check` finds undeclared `needs` and `fails`, wrong routes and unsafe production TLS settings,
   and offers patches.
 - `kardio check --deploy` runs the production security preflight (secrets, crypto layer,
@@ -52,11 +60,20 @@ What changed for people who use Kardio. There is no release yet, and anything ca
 - `kardio map` and `kardio routes` print the app as text or JSON, including built-in health markers
   and handler-owned contracts.
 - `kardio test` runs all tests (including channel model specs), or only the affected ones with `--changed`.
-- `kardio sync` keeps `SKILLS.md` current.
+- `kardio sync` keeps `SKILLS.md` current. The guide in a new app tells agents how to fetch the packages and
+  start the server.
 
 ### Changed
 
-- Kardio now needs Blood 0.0.25.
+- **Breaking:** Kardio needs Blood 0.0.26. Blood 0.0.25 cannot build it. Run `blood pkg lock` in your app after the update.
+- **Breaking:** a model field of type `Email` is now `kardio.Email` in the generated struct, not a type of the
+  app. Write `kardio.Email("ann@example.com")` in your code and tests. The compiler names each place.
+- **Breaking:** an app declares `sql`, because its generated model code names `sql.Val`. Add
+  `Dep { name: "sql", source: .Blood, caps: [.Clock] }` and the new grants from the `package.blood` of a new app.
+- `kardio check` proposes a new migration for a changed model. Before, it proposed to change the applied one.
+- The unused key `[admin] alpine` is gone from the template.
+- `kardio.ValidationError` has a `code` field, such as `kardio::validation::required`. It has a default value, so
+  code without it still compiles.
 - A route is one line, `get "/orders/:id" => get_order`, and the signature stays in the handler. `kardio check`
   reports the old form and offers a patch.
 - `kardio new` scaffolds now include `app/actions/create_user.blood` + `app/models/user.blood`, a
@@ -68,6 +85,10 @@ What changed for people who use Kardio. There is no release yet, and anything ca
 - Readiness evaluation no longer sleeps on the caller thread: a check slower
   than its timeout reports `timeout` by deadline comparison, with the status
   and detail shape unchanged (WR-08).
+- An app made with `kardio gen channel` compiles.
+- `schemas/map.schema.json` allows what `kardio map --json` prints for models with keys, indexes and relations.
+- `kardio map` and `SKILLS.md` list a migration once, without its `.down.sql` file.
+- Two models may each have a `unique` field of the same name.
 - `kardio new` apps take Kardio from GitHub at one exact commit and ship `package.lock`, so the
   README quickstart works outside a workspace. Run `blood pkg fetch` once in a new app: `kardio check` and
   `kardio test` name this command when the packages are missing.
@@ -94,8 +115,9 @@ What changed for people who use Kardio. There is no release yet, and anything ca
 
 ### Not yet
 
-- `kardio dev`, `kardio build`, the database commands, login/access rules, full production `kardio.Hub`
-  adapters and the admin panel are still planned. The HTTP server is pre-alpha, was not tested behind a
-  real proxy, and `std.crypto` is unaudited.
-- The start page of a new fullstack app is sent as `text/plain`, so a browser shows its HTML source. The
-  fix is planned for Phase 2.1.
+- The generated server cannot use services that you write yourself, such as `app.Orders`. They work in tests. The
+  fix is planned for Phase 2.2.
+- `kardio dev`, `kardio build`, `kardio db seed`, relations in queries, sending the records of the outbox, login and
+  access rules, full production `kardio.Hub` adapters and the admin panel are still planned.
+- The HTTP server is pre-alpha, was not tested behind a real proxy, and `std.crypto` is unaudited.
+- The answer to a `500` does not say why, and the server log does not either. `/health/ready` does not ask the database.

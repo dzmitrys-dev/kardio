@@ -5,7 +5,7 @@ test "db memory inserts and finds users" {
         let user = Db.insert_user(NewUser { email: "ada@example.com", name: .Some("Ada") })?
         assert user.id == 1
         assert user.email == "ada@example.com"
-        assert Db.user_count() == 1
+        assert Db.user_count()? == 1
         let fetched = Db.get_user(user.id)?
         assert fetched == user
         let missing = try Db.get_user(99)
@@ -20,8 +20,8 @@ test "queue inline counts pending tasks" {
     }
 }
 
-priv fn et_parallel_db_count() -> u64 needs { Db, std.tasks.Tasks } {
-    let pair = all { Db.user_count(), Db.user_count() }
+priv fn et_parallel_db_count() -> u64 needs { Db, std.tasks.Tasks } fails { DbError } {
+    let pair = all { Db.user_count()?, Db.user_count()? }
     pair.0
 }
 
@@ -32,7 +32,247 @@ priv fn et_parallel_queue_pending() -> u64 needs { Queue, std.tasks.Tasks } {
 
 test "db and queue layers are shareable across concurrent tasks" {
     provide { Db.Memory, Queue.Inline, std.tasks.Tasks.Deterministic } {
-        assert et_parallel_db_count() == 0u64
+        assert et_parallel_db_count()? == 0u64
         assert et_parallel_queue_pending() == 0u64
+    }
+}
+
+test "db memory insert with two bad fields returns ValidationErrors and leaves state unchanged" {
+    provide { Db.Memory } {
+        let result = try {
+            let _ = Db.insert_user(NewUser { email: "bad", name: .Some("") })?
+            "ok"
+        } catch {
+            ValidationErrors { errors } => {
+                assert errors.len() == 2
+                assert errors[0].field == "email"
+                assert errors[1].field == "name"
+                "errors"
+            },
+            DbError { .. } => "other",
+        }
+        assert result == "errors"
+        assert Db.user_count()? == 0
+    }
+}
+
+test "db memory update delete and query round-trip the same record" {
+    provide { Db.Memory } {
+        let user = Db.insert_user(NewUser { email: "ada@example.com", name: .Some("Ada") })?
+        assert user.id == 1
+        assert Db.user_count()? == 1
+        let updated = Db.update_user(user.id, NewUser { email: "ada2@example.com", name: .Some("Ada Lovelace") })?
+        assert updated.id == user.id
+        assert updated.email == "ada2@example.com"
+        assert updated.name == .Some("Ada Lovelace")
+        let found = Db.query_user(QueryUser { email: .Some("ada2@example.com"), name: .None, order_by: "id" })?
+        assert found.len() == 1
+        assert found[0] == updated
+        let none = Db.query_user(QueryUser { email: .Some("missing@example.com"), name: .None, order_by: "id" })?
+        assert none.is_empty()
+        Db.delete_user(user.id)?
+        assert Db.user_count()? == 0
+        let missing = try Db.get_user(user.id)
+        assert missing.is_err()
+        let deleted_again = try Db.delete_user(user.id)
+        assert deleted_again.is_err()
+        let bad_update = try {
+            let _ = Db.update_user(user.id, NewUser { email: "bad", name: .Some("") })?
+            "ok"
+        } catch {
+            ValidationErrors { .. } => "errors",
+            DbError { .. } => "db",
+        }
+        assert bad_update == "errors"
+    }
+}
+
+test "db memory query filters by name and orders by name" {
+    provide { Db.Memory } {
+        let _ = Db.insert_user(NewUser { email: "b@example.com", name: .Some("Bob") })?
+        let _ = Db.insert_user(NewUser { email: "a@example.com", name: .Some("Ada") })?
+        let by_name = Db.query_user(QueryUser { email: .None, name: .Some("Ada"), order_by: "id" })?
+        assert by_name.len() == 1
+        assert by_name[0].email == "a@example.com"
+        let ordered = Db.query_user(QueryUser { email: .None, name: .None, order_by: "name" })?
+        assert ordered.len() == 2
+        assert ordered[0].name == .Some("Ada")
+        assert ordered[1].name == .Some("Bob")
+    }
+}
+
+test "db memory query_user_page walks first next and final pages" {
+    provide { Db.Memory } {
+        let _ = Db.insert_user(NewUser { email: "c@example.com", name: .Some("Cy") })?
+        let _ = Db.insert_user(NewUser { email: "a@example.com", name: .Some("Ada") })?
+        let _ = Db.insert_user(NewUser { email: "b@example.com", name: .Some("Bob") })?
+        let first: Page<User> = DbPaged.query_user_page(QueryUser { email: .None, name: .None, order_by: "id" }, PageParams { limit: 2, offset: 0, cursor: .None, sort_key: "name", max_limit: 100, filter: "" })?
+        assert first.items.len() == 2
+        assert first.items[0].name == .Some("Ada")
+        assert first.items[1].name == .Some("Bob")
+        assert first.has_more
+        assert first.next_cursor.is_some()
+        assert first.limit == 2
+        assert first.effective_limit == 2
+        let cursor1: str = first.next_cursor ?? ""
+        let second: Page<User> = DbPaged.query_user_page(QueryUser { email: .None, name: .None, order_by: "id" }, PageParams { limit: 2, offset: 0, cursor: .Some(cursor1), sort_key: "name", max_limit: 100, filter: "" })?
+        assert second.items.len() == 1
+        assert second.items[0].name == .Some("Cy")
+        assert !second.has_more
+        assert second.next_cursor.is_none()
+    }
+}
+
+test "db memory and sqlite page walks agree on out-of-order inserts" {
+    provide { Db.Memory } {
+        let _ = Db.insert_user(NewUser { email: "z@example.com", name: .Some("Zoe") })?
+        let _ = Db.insert_user(NewUser { email: "a@example.com", name: .Some("Amy") })?
+        let _ = Db.insert_user(NewUser { email: "m@example.com", name: .Some("Max") })?
+        let _ = Db.insert_user(NewUser { email: "b@example.com", name: .Some("Ben") })?
+        let first: Page<User> = DbPaged.query_user_page(QueryUser { email: .None, name: .None, order_by: "id" }, PageParams { limit: 2, offset: 0, cursor: .None, sort_key: "name", max_limit: 100, filter: "" })?
+        assert first.items[0].name == .Some("Amy")
+        assert first.items[1].name == .Some("Ben")
+        let cursor1: str = first.next_cursor ?? ""
+        let second: Page<User> = DbPaged.query_user_page(QueryUser { email: .None, name: .None, order_by: "id" }, PageParams { limit: 2, offset: 0, cursor: .Some(cursor1), sort_key: "name", max_limit: 100, filter: "" })?
+        assert second.items[0].name == .Some("Max")
+        assert second.items[1].name == .Some("Zoe")
+        assert !second.has_more
+    }
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, Db.Sqlite(DbConfig {}) } {
+        let _ = Db.insert_user(NewUser { email: "z@example.com", name: .Some("Zoe") })?
+        let _ = Db.insert_user(NewUser { email: "a@example.com", name: .Some("Amy") })?
+        let _ = Db.insert_user(NewUser { email: "m@example.com", name: .Some("Max") })?
+        let _ = Db.insert_user(NewUser { email: "b@example.com", name: .Some("Ben") })?
+        let first: Page<User> = DbPaged.query_user_page(QueryUser { email: .None, name: .None, order_by: "id" }, PageParams { limit: 2, offset: 0, cursor: .None, sort_key: "name", max_limit: 100, filter: "" })?
+        assert first.items[0].name == .Some("Amy")
+        assert first.items[1].name == .Some("Ben")
+        let cursor1: str = first.next_cursor ?? ""
+        let second: Page<User> = DbPaged.query_user_page(QueryUser { email: .None, name: .None, order_by: "id" }, PageParams { limit: 2, offset: 0, cursor: .Some(cursor1), sort_key: "name", max_limit: 100, filter: "" })?
+        assert second.items[0].name == .Some("Max")
+        assert second.items[1].name == .Some("Zoe")
+        assert !second.has_more
+    }
+}
+
+test "db page limit above max fails before any query runs" {
+    provide { Db.Memory } {
+        let _ = Db.insert_user(NewUser { email: "ada@example.com", name: .Some("Ada") })?
+        let over = try {
+            DbPaged.query_user_page(QueryUser { email: .None, name: .None, order_by: "id" }, PageParams { limit: 101, offset: 0, cursor: .None, sort_key: "id", max_limit: 100, filter: "" })?
+            "ok"
+        } catch {
+            ValidationErrors { errors } => {
+                assert errors.len() == 1
+                assert errors[0].field == "limit"
+                assert errors[0].code == "kardio::pagination::limit_exceeds_max"
+                "errors"
+            },
+            DbError { .. } => "db",
+        }
+        assert over == "errors"
+        assert Db.user_count()? == 1
+    }
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, Db.Sqlite(DbConfig {}) } {
+        let _ = Db.insert_user(NewUser { email: "ada@example.com", name: .Some("Ada") })?
+        let over = try {
+            DbPaged.query_user_page(QueryUser { email: .None, name: .None, order_by: "id" }, PageParams { limit: 101, offset: 0, cursor: .None, sort_key: "id", max_limit: 100, filter: "" })?
+            "ok"
+        } catch {
+            ValidationErrors { errors } => {
+                assert errors[0].field == "limit"
+                assert errors[0].code == "kardio::pagination::limit_exceeds_max"
+                "errors"
+            },
+            DbError { .. } => "db",
+        }
+        assert over == "errors"
+        assert Db.user_count()? == 1
+    }
+}
+
+test "db duplicate unique email fails with the same code on memory and sqlite" {
+    provide { Db.Memory } {
+        let _ = Db.insert_user(NewUser { email: "ada@example.com", name: .Some("Ada") })?
+        let dup = try {
+            Db.insert_user(NewUser { email: "ada@example.com", name: .Some("Other") })?
+            "ok"
+        } catch {
+            ValidationErrors { errors } => {
+                assert errors.len() == 1
+                assert errors[0].field == "email"
+                assert errors[0].code == "kardio::db::unique_violation"
+                "errors"
+            },
+            DbError { .. } => "db",
+        }
+        assert dup == "errors"
+        assert Db.user_count()? == 1
+    }
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, Db.Sqlite(DbConfig {}) } {
+        let _ = Db.insert_user(NewUser { email: "ada@example.com", name: .Some("Ada") })?
+        let dup = try {
+            Db.insert_user(NewUser { email: "ada@example.com", name: .Some("Other") })?
+            "ok"
+        } catch {
+            ValidationErrors { errors } => {
+                assert errors[0].field == "email"
+                assert errors[0].code == "kardio::db::unique_violation"
+                "errors"
+            },
+            DbError { .. } => "db",
+        }
+        assert dup == "errors"
+        assert Db.user_count()? == 1
+    }
+}
+
+test "db memory duplicate insert and update to duplicate fail unique_violation and leave count unchanged" {
+    provide { Db.Memory } {
+        let first = Db.insert_user(NewUser { email: "ada@example.com", name: .Some("Ada") })?
+        let dup_insert = try {
+            Db.insert_user(NewUser { email: "ada@example.com", name: .Some("Other") })?
+            "ok"
+        } catch {
+            ValidationErrors { errors } => {
+                assert errors.len() == 1
+                assert errors[0].field == "email"
+                assert errors[0].code == "kardio::db::unique_violation"
+                "errors"
+            },
+            DbError { .. } => "db",
+        }
+        assert dup_insert == "errors"
+        assert Db.user_count()? == 1
+        let second = Db.insert_user(NewUser { email: "bob@example.com", name: .Some("Bob") })?
+        let dup_update = try {
+            Db.update_user(first.id, NewUser { email: "bob@example.com", name: .Some("Ada") })?
+            "ok"
+        } catch {
+            ValidationErrors { errors } => {
+                assert errors.len() == 1
+                assert errors[0].field == "email"
+                assert errors[0].code == "kardio::db::unique_violation"
+                "errors"
+            },
+            DbError { .. } => "db",
+        }
+        assert dup_update == "errors"
+        assert Db.user_count()? == 2
+        assert Db.get_user(first.id)?.email == "ada@example.com"
+        assert Db.get_user(second.id)?.email == "bob@example.com"
+        let own = Db.update_user(first.id, NewUser { email: "ada@example.com", name: .Some("Ada Lovelace") })?
+        assert own.email == "ada@example.com"
+        assert own.name == .Some("Ada Lovelace")
+        assert Db.user_count()? == 2
+    }
+}
+
+test "db memory empty query_user_page returns an empty page" {
+    provide { Db.Memory } {
+        let page: Page<User> = DbPaged.query_user_page(QueryUser { email: .None, name: .None, order_by: "id" }, PageParams { limit: 2, offset: 0, cursor: .None, sort_key: "id", max_limit: 100, filter: "" })?
+        assert page.items.is_empty()
+        assert page.next_cursor.is_none()
+        assert !page.has_more
+        assert page.effective_limit == 2
     }
 }

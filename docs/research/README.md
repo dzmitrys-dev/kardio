@@ -26,4 +26,3 @@ Code samples are sketches and have not been compiled, unless a note marks them a
 | [Star invitations](star-invitations.md) | Where and how we may ask for a GitHub star, also through coding agents, and what we never do |
 | [Agent playbooks](agent-playbooks.md) | How to write rules and skills that coding agents really follow |
 | [Microservices](microservices.md) | Moving a module out of the monolith by configuration |
-| [Virtual actors](virtual-actors.md) | Whether Kardio needs an analogue of Microsoft Orleans |

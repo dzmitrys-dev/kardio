@@ -1,0 +1,416 @@
+namespace kardio
+
+priv fn pg_sequence() -> Vec<PageItem> {
+    [
+        PageItem { sort_key: "b", id: 2 },
+        PageItem { sort_key: "a", id: 1 },
+        PageItem { sort_key: "c", id: 3 },
+        PageItem { sort_key: "a", id: 4 },
+        PageItem { sort_key: "b", id: 5 },
+    ]
+}
+
+priv fn pg_params(limit: u64, offset: u64, sort_key: str, filter: str) -> PageParams {
+    PageParams { limit, offset, cursor: .None, sort_key: sort_key.clone(), max_limit: 100, filter: filter.clone() }
+}
+
+priv fn test_signing_key() -> [u8; 32] {
+    [0x41u8; 32]
+}
+
+priv fn other_signing_key() -> [u8; 32] {
+    [0x42u8; 32]
+}
+
+test "pagination limit offset page over a fixed sequence sorts deterministically" {
+    let page: Page<PageItem> = paginate_items(test_signing_key(), pg_sequence(), pg_params(2, 0, "sort_key", ""))?
+    assert page.items.len() == 2
+    assert page.items[0] == PageItem { sort_key: "a", id: 1 }
+    assert page.items[1] == PageItem { sort_key: "a", id: 4 }
+    assert page.has_more
+    assert page.next_cursor.is_some()
+    assert page.limit == 2
+    assert page.effective_limit == 2
+    let second: Page<PageItem> = paginate_items(test_signing_key(), pg_sequence(), pg_params(2, 2, "sort_key", ""))?
+    assert second.items.len() == 2
+    assert second.items[0] == PageItem { sort_key: "b", id: 2 }
+    assert second.items[1] == PageItem { sort_key: "b", id: 5 }
+    assert second.has_more
+    let third: Page<PageItem> = paginate_items(test_signing_key(), pg_sequence(), pg_params(2, 4, "sort_key", ""))?
+    assert third.items.len() == 1
+    assert third.items[0] == PageItem { sort_key: "c", id: 3 }
+    assert !third.has_more
+    assert third.next_cursor.is_none()
+    // Offset exactly at the last item returns an empty page.
+    let at_last: Page<PageItem> = paginate_items(test_signing_key(), pg_sequence(), pg_params(2, 5, "sort_key", ""))?
+    assert at_last.items.is_empty()
+    assert !at_last.has_more
+    assert at_last.next_cursor.is_none()
+}
+
+test "pagination cursor walk yields every item once in sort_key id order" {
+    let first: Page<PageItem> = paginate_items(test_signing_key(), pg_sequence(), pg_params(2, 0, "sort_key", ""))?
+    assert first.items.len() == 2
+    let cursor1: str = first.next_cursor ?? ""
+    let second: Page<PageItem> = paginate_items(test_signing_key(), pg_sequence(), PageParams { limit: 2, offset: 0, cursor: .Some(cursor1), sort_key: "sort_key", max_limit: 100, filter: "" })?
+    assert second.items.len() == 2
+    assert second.items[0] == PageItem { sort_key: "b", id: 2 }
+    assert second.items[1] == PageItem { sort_key: "b", id: 5 }
+    let cursor2: str = second.next_cursor ?? ""
+    let third: Page<PageItem> = paginate_items(test_signing_key(), pg_sequence(), PageParams { limit: 2, offset: 0, cursor: .Some(cursor2), sort_key: "sort_key", max_limit: 100, filter: "" })?
+    assert third.items.len() == 1
+    assert third.items[0] == PageItem { sort_key: "c", id: 3 }
+    assert !third.has_more
+    assert third.next_cursor.is_none()
+    // No duplicates and no misses across the walk.
+    let all: Vec<PageItem> = []
+    for item in first.items { all.push(item.clone()) }
+    for item in second.items { all.push(item.clone()) }
+    for item in third.items { all.push(item.clone()) }
+    assert all.len() == 5
+    assert all[0].id == 1 && all[1].id == 4 && all[2].id == 2 && all[3].id == 5 && all[4].id == 3
+}
+
+test "pagination limit above max rejected and boundary succeeds" {
+    // Limit exactly at max succeeds.
+    let ok: Page<PageItem> = paginate_items(test_signing_key(), pg_sequence(), PageParams { limit: 100, offset: 0, cursor: .None, sort_key: "sort_key", max_limit: 100, filter: "" })?
+    assert ok.items.len() == 5
+    assert !ok.has_more
+    // Limit max+1 fails before any page is produced.
+    let over = try {
+        paginate_items(test_signing_key(), pg_sequence(), PageParams { limit: 101, offset: 0, cursor: .None, sort_key: "sort_key", max_limit: 100, filter: "" })?
+        "ok"
+    } catch {
+        ValidationError { field, code } => {
+            assert field == "limit"
+            assert code == "kardio::pagination::limit_exceeds_max"
+            "errors"
+        },
+    }
+    assert over == "errors"
+    // A hard cap above 1000 is rejected even when limit fits.
+    let capped = try {
+        validate_page_params(test_signing_key(), PageParams { limit: 2, offset: 0, cursor: .None, sort_key: "sort_key", max_limit: 1001, filter: "" })?
+        "ok"
+    } catch {
+        ValidationError { field, code } => {
+            assert field == "max_limit"
+            assert code == "kardio::pagination::invalid_max_limit"
+            "errors"
+        },
+    }
+    assert capped == "errors"
+}
+
+test "pagination mixed cursor and offset rejected" {
+    let mixed = try {
+        validate_page_params(test_signing_key(), PageParams { limit: 2, offset: 1, cursor: .Some("abc"), sort_key: "sort_key", max_limit: 100, filter: "" })?
+        "ok"
+    } catch {
+        ValidationError { field, code } => {
+            assert field == "cursor"
+            assert code == "kardio::pagination::cursor_offset_mixed"
+            "errors"
+        },
+    }
+    assert mixed == "errors"
+}
+
+test "pagination invalid cursor rejected" {
+    let invalid = try {
+        decode_cursor(test_signing_key(), "not-a-cursor", "sort_key", "")?
+        "ok"
+    } catch {
+        ValidationError { field, code } => {
+            assert field == "cursor"
+            assert code == "kardio::pagination::invalid_cursor"
+            "errors"
+        },
+    }
+    assert invalid == "errors"
+    // A well-formed token for a different payload shape is also invalid.
+    let bogus = try {
+        decode_cursor(test_signing_key(), std.enc.base64_str(std.bytes.of_str("{\"x\":1}"), .UrlNoPad), "sort_key", "")?
+        "ok"
+    } catch {
+        ValidationError { field, .. } => {
+            assert field == "cursor"
+            "errors"
+        },
+    }
+    assert bogus == "errors"
+}
+
+test "pagination cursor minted for a different filter or sort is rejected" {
+    let token: str = encode_cursor(test_signing_key(), "sort_key", 1, "a", "email=ada@example.com")
+    let filter_bad = try {
+        decode_cursor(test_signing_key(), token, "sort_key", "email=bob@example.com")?
+        "ok"
+    } catch {
+        ValidationError { field, code } => {
+            assert field == "cursor"
+            assert code == "kardio::pagination::cursor_filter_mismatch"
+            "errors"
+        },
+    }
+    assert filter_bad == "errors"
+    let sort_bad = try {
+        decode_cursor(test_signing_key(), token, "title", "email=ada@example.com")?
+        "ok"
+    } catch {
+        ValidationError { field, code } => {
+            assert field == "cursor"
+            assert code == "kardio::pagination::cursor_sort_mismatch"
+            "errors"
+        },
+    }
+    assert sort_bad == "errors"
+    // The same token decodes for its own sort and filter.
+    let decoded: CursorPayload = decode_cursor(test_signing_key(), token, "sort_key", "email=ada@example.com")?
+    assert decoded.id == 1
+    assert decoded.sort_value == "a"
+    assert decoded.sort_key == "sort_key"
+}
+
+test "pagination envelope field names are exactly items next_cursor has_more limit effective_limit" {
+    assert page_envelope_fields() == ["items", "next_cursor", "has_more", "limit", "effective_limit"]
+    let page: Page<PageItem> = paginate_items(test_signing_key(), pg_sequence(), pg_params(2, 0, "sort_key", ""))?
+    assert page.items.len() == 2
+    assert page.next_cursor.is_some()
+    assert page.has_more
+    assert page.limit == 2
+    assert page.effective_limit == 2
+    // A Page over a JSON item encodes with those field names.
+    let encoded: str = std.json.encode(page)
+    assert encoded.contains("\"items\"")
+    assert encoded.contains("\"next_cursor\"")
+    assert encoded.contains("\"has_more\"")
+    assert encoded.contains("\"limit\"")
+    assert encoded.contains("\"effective_limit\"")
+}
+
+test "pagination empty sequence returns an empty page not an error" {
+    let page: Page<PageItem> = paginate_items(test_signing_key(), [], pg_params(2, 0, "sort_key", ""))?
+    assert page.items.is_empty()
+    assert page.next_cursor.is_none()
+    assert !page.has_more
+    assert page.limit == 2
+    assert page.effective_limit == 2
+}
+
+test "pagination id sort via paginate_items is numeric in offset and cursor modes" {
+    let items: Vec<PageItem> = [
+        PageItem { sort_key: "id", id: 10 },
+        PageItem { sort_key: "id", id: 2 },
+        PageItem { sort_key: "id", id: 20 },
+        PageItem { sort_key: "id", id: 1 },
+    ]
+    let page: Page<PageItem> = paginate_items(test_signing_key(), items, pg_params(4, 0, "id", ""))?
+    assert page.items[0].id == 1
+    assert page.items[1].id == 2
+    assert page.items[2].id == 10
+    assert page.items[3].id == 20
+    let first: Page<PageItem> = paginate_items(test_signing_key(), items, pg_params(2, 0, "id", ""))?
+    let cursor: str = first.next_cursor ?? ""
+    let second: Page<PageItem> = paginate_items(test_signing_key(), items, PageParams { limit: 2, offset: 0, cursor: .Some(cursor), sort_key: "id", max_limit: 100, filter: "" })?
+    assert second.items[0].id == 10
+    assert second.items[1].id == 20
+}
+
+test "pagination signed cursor rejects tampered id or sort_value with original signature" {
+    let token: str = encode_cursor(test_signing_key(), "sort_key", 1, "a", "email=ada@example.com")
+    let decoded: CursorPayload = decode_cursor(test_signing_key(), token, "sort_key", "email=ada@example.com")?
+    assert decoded.id == 1
+    // Tamper the id but keep the original signature: must be rejected.
+    let tampered_id: CursorPayload = CursorPayload { sort_key: decoded.sort_key.clone(), id: 999, sort_value: decoded.sort_value.clone(), filter_hash: decoded.filter_hash.clone(), signature: decoded.signature.clone() }
+    let tampered_token: str = std.enc.base64_str(std.bytes.of_str(std.json.encode(tampered_id)), .UrlNoPad)
+    let id_bad = try {
+        decode_cursor(test_signing_key(), tampered_token, "sort_key", "email=ada@example.com")?
+        "ok"
+    } catch {
+        ValidationError { field, code } => {
+            assert field == "cursor"
+            assert code == "kardio::pagination::invalid_cursor"
+            "errors"
+        },
+    }
+    assert id_bad == "errors"
+    // Tamper the sort_value but keep the original signature: must be rejected.
+    let tampered_value: CursorPayload = CursorPayload { sort_key: decoded.sort_key.clone(), id: decoded.id, sort_value: "z", filter_hash: decoded.filter_hash.clone(), signature: decoded.signature.clone() }
+    let value_token: str = std.enc.base64_str(std.bytes.of_str(std.json.encode(tampered_value)), .UrlNoPad)
+    let value_bad = try {
+        decode_cursor(test_signing_key(), value_token, "sort_key", "email=ada@example.com")?
+        "ok"
+    } catch {
+        ValidationError { field, code } => {
+            assert field == "cursor"
+            assert code == "kardio::pagination::invalid_cursor"
+            "errors"
+        },
+    }
+    assert value_bad == "errors"
+}
+
+test "pagination signed cursor rejects re-signing with public sha256 or a different key" {
+    // Attacker recomputes the old unkeyed sha256 formula over the
+    // payload bytes and sets that as the signature: must be rejected.
+    let token: str = encode_cursor(test_signing_key(), "sort_key", 1, "a", "email=ada@example.com")
+    let decoded: CursorPayload = decode_cursor(test_signing_key(), token, "sort_key", "email=ada@example.com")?
+    let input: str = ""
+    input.push(decoded.sort_key)
+    input.push("\0")
+    std.text.push_u64(mut input, decoded.id)
+    input.push("\0")
+    input.push(decoded.sort_value)
+    input.push("\0")
+    input.push(decoded.filter_hash)
+    let attacker_payload: CursorPayload = CursorPayload { sort_key: decoded.sort_key.clone(), id: decoded.id, sort_value: decoded.sort_value.clone(), filter_hash: decoded.filter_hash.clone(), signature: std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(input))) }
+    let attacker_token: str = std.enc.base64_str(std.bytes.of_str(std.json.encode(attacker_payload)), .UrlNoPad)
+    let sha_bad = try {
+        decode_cursor(test_signing_key(), attacker_token, "sort_key", "email=ada@example.com")?
+        "ok"
+    } catch {
+        ValidationError { field, code } => {
+            assert field == "cursor"
+            assert code == "kardio::pagination::invalid_cursor"
+            "errors"
+        },
+    }
+    assert sha_bad == "errors"
+    // A payload minted under a different key must be rejected under the test key.
+    let other_token: str = encode_cursor(other_signing_key(), "sort_key", 1, "a", "email=ada@example.com")
+    let other_bad = try {
+        decode_cursor(test_signing_key(), other_token, "sort_key", "email=ada@example.com")?
+        "ok"
+    } catch {
+        ValidationError { field, code } => {
+            assert field == "cursor"
+            assert code == "kardio::pagination::invalid_cursor"
+            "errors"
+        },
+    }
+    assert other_bad == "errors"
+    // A legitimately re-minted payload under the same key decodes.
+    let reminted: str = encode_cursor(test_signing_key(), "sort_key", 1, "a", "email=ada@example.com")
+    let ok_decoded: CursorPayload = decode_cursor(test_signing_key(), reminted, "sort_key", "email=ada@example.com")?
+    assert ok_decoded.id == 1
+    assert ok_decoded.signature == decoded.signature
+}
+
+test "pagination signed cursor rejects a short signing key" {
+    let token: str = encode_cursor(test_signing_key(), "sort_key", 1, "a", "")
+    let short_bad = try {
+        decode_cursor([0x41u8; 8], token, "sort_key", "")?
+        "ok"
+    } catch {
+        ValidationError { field, code } => {
+            assert field == "cursor"
+            assert code == "kardio::pagination::invalid_cursor"
+            "errors"
+        },
+    }
+    assert short_bad == "errors"
+}
+
+test "derive_signing_key is deterministic, secret-dependent, 32 bytes" {
+    let a: [u8; 32] = derive_signing_key(std.bytes.of_str("correct horse battery staple"))?
+    let b: [u8; 32] = derive_signing_key(std.bytes.of_str("correct horse battery staple"))?
+    let c: [u8; 32] = derive_signing_key(std.bytes.of_str("different secret value here"))?
+    assert a == b
+    assert a != c
+    assert a != pagination_test_signing_key()
+    // Too-short and empty secrets fail typed, naming KARDIO_SECRET_KEY.
+    let short_bad = try {
+        derive_signing_key(std.bytes.of_str("short"))?
+        "ok"
+    } catch {
+        PaginationKeyError { message } => {
+            assert message.contains("KARDIO_SECRET_KEY")
+            "errors"
+        },
+    }
+    assert short_bad == "errors"
+    let empty_bad = try {
+        derive_signing_key(std.bytes.of_str(""))?
+        "ok"
+    } catch {
+        PaginationKeyError { .. } => "errors",
+    }
+    assert empty_bad == "errors"
+}
+
+test "resolve_pagination_signing_key fails closed outside the test profile" {
+    // Default DbConfig{} is the explicitly gated test profile.
+    assert resolve_pagination_signing_key(DbConfig {})? == pagination_test_signing_key()
+    // Prod/dev without a derived key fail typed, never the constant.
+    let prod_bad = try {
+        resolve_pagination_signing_key(DbConfig { profile: "prod" })?
+        "ok"
+    } catch {
+        PaginationKeyError { message } => {
+            assert message.contains("KARDIO_SECRET_KEY")
+            "errors"
+        },
+    }
+    assert prod_bad == "errors"
+    let dev_bad = try {
+        resolve_pagination_signing_key(DbConfig { profile: "dev" })?
+        "ok"
+    } catch {
+        PaginationKeyError { .. } => "errors",
+    }
+    assert dev_bad == "errors"
+    // A stored derived key wins in any profile.
+    let derived: [u8; 32] = derive_signing_key(std.bytes.of_str("correct horse battery staple"))?
+    assert resolve_pagination_signing_key(DbConfig { profile: "prod", signing_key: .Some(derived) })? == derived
+}
+
+test "cursor signed under one secret is rejected under another secret" {
+    let key_a: [u8; 32] = derive_signing_key(std.bytes.of_str("first secret value long enough"))?
+    let key_b: [u8; 32] = derive_signing_key(std.bytes.of_str("second secret value long enough"))?
+    let token: str = encode_cursor(key_a, "sort_key", 1, "a", "email=ada@example.com")
+    let ok_decoded: CursorPayload = decode_cursor(key_a, token, "sort_key", "email=ada@example.com")?
+    assert ok_decoded.id == 1
+    let cross_bad = try {
+        decode_cursor(key_b, token, "sort_key", "email=ada@example.com")?
+        "ok"
+    } catch {
+        ValidationError { field, code } => {
+            assert field == "cursor"
+            assert code == "kardio::pagination::invalid_cursor"
+            "errors"
+        },
+    }
+    assert cross_bad == "errors"
+}
+
+test "pagination length-framed payload rejects re-encoded boundary payload" {
+    let key: [u8; 32] = test_signing_key()
+    let token: str = encode_cursor(key, "sort_key", 12, "34", "")
+    let decoded: CursorPayload = decode_cursor(key, token, "sort_key", "")?
+    // Attacker re-encodes the same signed bytes as id=1,
+    // sort_value="2\034" (a NUL byte inside the value) keeping the
+    // original signature: length framing makes the framed bytes
+    // differ, so verification must reject it.
+    let mut_sv: str = ""
+    mut_sv.push("2")
+    mut_sv.push("\0")
+    mut_sv.push("34")
+    let attacker_payload: CursorPayload = CursorPayload { sort_key: decoded.sort_key.clone(), id: 1, sort_value: mut_sv.clone(), filter_hash: decoded.filter_hash.clone(), signature: decoded.signature.clone() }
+    let attacker_token: str = std.enc.base64_str(std.bytes.of_str(std.json.encode(attacker_payload)), .UrlNoPad)
+    let bad = try {
+        decode_cursor(key, attacker_token, "sort_key", "")?
+        "ok"
+    } catch {
+        ValidationError { field, code } => {
+            assert field == "cursor"
+            assert code == "kardio::pagination::invalid_cursor"
+            "errors"
+        },
+    }
+    assert bad == "errors"
+    // The legitimately encoded distinct payload has a different
+    // signature under the same key.
+    let legit: str = encode_cursor(key, "sort_key", 1, mut_sv, "")
+    assert decode_cursor(key, legit, "sort_key", "")?.signature != decoded.signature
+}

@@ -25,8 +25,8 @@ Decimal phases appear between their surrounding integers in numeric order.
 - [x] **Phase 1: CLI and Agent Contract** - Scaffold fullstack-default or API-mode apps, check, generate, introspect, sync, and selectively test Kardio apps through a stable JSON CLI over the Blood compiler. (completed 2026-12-26)
 - [x] **Phase 2: HTTP, Routing, and Channels** - Serve and test routes, middleware groups, request types, sessions/CSRF, security/HTTP hardening, crypto/health/logging primitives, and SSE/WebSocket channels over `kardio.Http` with a compiled route tree and multi-core runtime. (completed 2026-12-27)
 - [ ] **Phase 2.1: CLI Output and Questions** (INSERTED) - Shared printed output and questions over `pkg/tui`, with plain text for pipes, CI and agents.
-- [ ] **Phase 2.2: Releases and Upgrades** (INSERTED) - `kardio upgrade`, version records, fixed defaults, deprecation dates and CI checks, so that new versions do not surprise users.
-- [ ] **Phase 3: Models, Migrations, and Database** - Lower models with relations/constraints to typed SQL over `pkg/sql`, shared migrations, transactions/outbox, pagination, seeds/factories, and drift checks across SQLite, PostgreSQL, and `Db.Memory`.
+- [ ] **Phase 2.2: Releases and Upgrades** (INSERTED) - An app with its own services starts without edits in generated files, the demo is a real running app, and `kardio upgrade`, version records, fixed defaults, deprecation dates and CI checks keep new versions from surprising users.
+- [x] **Phase 3: Models, Migrations, and Database** - Lower models with relations/constraints to typed SQL over `pkg/sql`, shared migrations, transactions/outbox, pagination, seeds/factories, and drift checks across SQLite, PostgreSQL, and `Db.Memory`. (completed 2026-12-29)
 - [ ] **Phase 3.1: Local Development** (INSERTED) - One command after cloning an app gives a running app with its database; missing services start in containers, and the orchestrator is refused in production.
 - [ ] **Phase 4: Optional ActiveRecord-Style Query Layer** - Add an opt-in model-centric API and typed query composition with explicit preloads, joins, transactions, pagination, and no lazy loading or callbacks.
 - [ ] **Phase 5: Views, Forms, Components, and SEO** - Typed HTML views in Blood, generated list, show and form pages, library components, assets and SEO checks; everything works without JavaScript.
@@ -217,9 +217,9 @@ Plans:
 **UI hint**: no
 
 ### Phase 2.2: Releases and Upgrades (INSERTED)
-**Goal**: A user moves to a new Kardio version with a command and a guide, keeps their edits, and never learns about a break from a failed build.
-**Depends on**: Phase 2 (deprecation registry), Phase 2.1
-**Requirements**: REL-01, REL-02, REL-03, REL-04, REL-05, REL-06, REL-07, REL-08
+**Goal**: What the site shows works from start to finish: an app with its own services builds, starts and answers. A user moves to a new Kardio version with a command and a guide, keeps their edits, and never learns about a break from a failed build.
+**Depends on**: Phase 2 (deprecation registry), Phase 2.1 (criterion 10: the start page is sent as `text/plain` today)
+**Requirements**: DX-05, DOCS-02, REL-01, REL-02, REL-03, REL-04, REL-05, REL-06, REL-07, REL-08
 **Research inputs**: `docs/research/stability-policy.md`, `docs/research/upgrades-and-releases.md`. The rules are in `STABILITY.md` and the skill `release-and-break`.
 **Success Criteria** (what must be TRUE):
   1. An app made by the previous version, with typical user edits, upgrades in CI with the documented steps only; an untouched one then equals a new app.
@@ -230,9 +230,18 @@ Plans:
   6. A deprecated form warns with exit code 0 and a date; a removed form fails with exit code 1 and a patch.
   7. Renaming a public function without an entry in `docs/upgrade/` fails CI.
   8. A pushed version tag makes a draft release with the notes from `CHANGELOG.md`; nothing is published without the owner.
-**Do first**: REL-01 before the first tag. An app without a version record cannot be upgraded by a tool later.
+  9. A new app gets a service of its own (`app.Orders`) and a handler that needs it. The user names the layer once, in a file they own; then `kardio check`, `kardio test` and `blood build` pass and the server answers. No file in `app/generated/` was edited.
+  10. When a layer is missing, `kardio check` names the service, the user's file and the line to add. Today it points into `app/generated/server.blood`, which must not be edited.
+  11. `site/demo/shop` starts with the same commands as a new app. `POST /orders` saves an order, `GET /orders/:id` returns that order and 404 for an unknown id, `/` opens as a page in a browser, and a mail outage gives 502.
+  12. The home page shows a real request to the demo and its response, made by `npm run record`. CI fails when the recording is stale; values that change on each run (date, nonce, request id) are fixed or left out.
+  13. CI follows the quickstart on a machine with an empty home folder, command by command as the page prints them, for a new app and for the demo.
+  14. When a handler answers `500`, the server log names the error and the file of the handler, and the answer names them in development. `/health/ready` fails while the database is away.
+  15. CI runs the database tests on a live PostgreSQL.
+**Do first**: DX-05, because the main example of the site cannot be started without it, then DOCS-02. REL-01 before the first tag: an app without a version record cannot be upgraded by a tool later.
+**Known before planning** (tried on `cdb7650`, 2026-12-27): the generated `provide` list in `app/generated/server.blood` is fixed, so an app with its own service is refused with `missing_provider`. Adding the layers there by hand works, and `POST /orders` answers 200, but `kardio check` then fails with `kardio::generated::user_edited`. A prototype with `pub bundle Services = { app.Orders.Memory, app.Receipts.Memory }` in `app/startup.blood` and `app.startup.Services` in the generated list builds. Blood 0.0.25 did not parse an empty bundle, so the generator adds the line only when the app has one. The test prelude needs the same layers: state them once if possible.
+**Owner approves**: the text of the home page before the push.
 **Plans**: TBD
-**UI hint**: no
+**UI hint**: yes (home page: the recorded request and response)
 
 ### Phase 3: Models, Migrations, and Database
 **Goal**: Models combine refinement types and `kardio.Table` mapping over Blood's `pkg/sql` primitives into generated typed SQL operations, shared ordered migrations, relations/constraints, transactions/outbox, pagination, seeds/factories, and schema drift checks across SQLite, PostgreSQL, and `Db.Memory`.
@@ -250,29 +259,51 @@ Plans:
   7. `kardio.Db.transaction` works in both data-access styles with enqueue-after-commit defaults and transactional outbox primitives; `Page<T>`/`PageParams` support limit/offset + cursor pagination with max limits and a typed view component.
   8. One call locks a row, applies a function and saves the result in one transaction; two processes changing the same row on PostgreSQL never lose an update.
   9. A slow query or a forgotten transaction ends at a default limit with a typed error.
-**Plans:** 6 plans
+**Plans:** 22/22 plans complete
 
 Plans:
+- [x] 03-16-PLAN.md
+- [x] 03-17-PLAN.md
+- [x] 03-18-PLAN.md
+- [x] 03-19-PLAN.md
+- [x] 03-20-PLAN.md
+- [x] 03-21-PLAN.md
+- [x] 03-22-PLAN.md
+
 **Wave 1**
-- [ ] 03-01-PLAN.md — Multi-error ValidationError decision, wrapper types, constraint mapping, Phase 2 catch arms
+- [x] 03-07-PLAN.md
+- [x] 03-01-PLAN.md — Multi-error ValidationError decision, wrapper types, constraint mapping, Phase 2 catch arms
 
 **Wave 2** *(blocked on Wave 1 completion)*
-- [ ] 03-02-PLAN.md — Codegen-only model lowering, generated Db ops, Db.Memory CRUD subset
+- [x] 03-08-PLAN.md
+- [x] 03-02-PLAN.md — Codegen-only model lowering, generated Db ops, Db.Memory CRUD subset
 
 **Wave 3** *(blocked on Wave 2 completion)*
-- [ ] 03-03-PLAN.md — kardio.Db/sql.Db bridge, nested transactions, outbox, timeouts, lock-update
+- [x] 03-09-PLAN.md
+- [x] 03-03-PLAN.md — kardio.Db/sql.Db bridge, nested transactions, outbox, timeouts, lock-update
 
 **Wave 4** *(blocked on Wave 3 completion)*
-- [ ] 03-04-PLAN.md — Dialect-aware migrations, kardio db commands, check drift exit 1
+- [x] 03-10-PLAN.md
+- [x] 03-04-PLAN.md — Dialect-aware migrations, kardio db commands, check drift exit 1
 
 **Wave 5** *(blocked on Wave 4 completion)*
-- [ ] 03-05-PLAN.md — Page<T>/PageParams and shared conformance suite
+- [x] 03-11-PLAN.md
+- [x] 03-05-PLAN.md — Page<T>/PageParams and shared conformance suite
 
 **Wave 6** *(blocked on Wave 5 completion)*
-- [ ] 03-06-PLAN.md — gen model/resource, templates, map/sync/check integration, Phase Gate
-**UI hint**: no
+- [x] 03-12-PLAN.md
+- [x] 03-06-PLAN.md — gen model/resource, templates, map/sync/check integration, Phase Gate
 
-**After this phase**: prototype `Entity` (`ACT-01`), a record with behaviour that handles one request at a time. Go/no-go after Phase 7; see `docs/research/virtual-actors.md`.
+**Wave 7** *(blocked on Wave 6 completion)*
+- [x] 03-13-PLAN.md
+
+**Wave 8** *(blocked on Wave 7 completion)*
+- [x] 03-14-PLAN.md
+
+**Wave 9** *(blocked on Wave 8 completion)*
+- [x] 03-15-PLAN.md
+
+**UI hint**: no
 
 ### Phase 3.1: Local Development (INSERTED)
 **Goal**: After cloning an app, one command gives a running app with its database. The author writes no container files, and nothing of this can reach production.
@@ -511,7 +542,7 @@ Phases execute in numeric order: 1 → 2 → 2.1 → 2.2 → 3 → 3.1 → 4 →
 | 2. HTTP, Routing, and Channels | 30/30 | Complete    | 2026-12-27 |
 | 2.1. CLI Output and Questions | 4/8 | In Progress | - |
 | 2.2. Releases and Upgrades | 0/0 | Not started | - |
-| 3. Models, Migrations, and Database | 0/0 | Not started | - |
+| 3. Models, Migrations, and Database | 22/22 | Complete    | 2026-12-29 |
 | 3.1. Local Development | 0/0 | Not started | - |
 | 4. Optional ActiveRecord-Style Query Layer | 0/0 | Not started | - |
 | 5. Views, Forms, Components, and SEO | 0/0 | Not started | - |

@@ -13,14 +13,15 @@
 [Website](https://dzmitrys-dev.github.io/kardio/) · [Quickstart](https://dzmitrys-dev.github.io/kardio/docs/quickstart/) · [Docs](https://dzmitrys-dev.github.io/kardio/docs/) · [What works today](https://dzmitrys-dev.github.io/kardio/docs/status/)
 
 [![CI](https://github.com/dzmitrys-dev/kardio/actions/workflows/ci.yml/badge.svg)](https://github.com/dzmitrys-dev/kardio/actions/workflows/ci.yml)
-[![Blood](https://img.shields.io/badge/Blood-0.0.25-b31b1b)](https://github.com/anomalyco/blood)
+[![Blood](https://img.shields.io/badge/Blood-0.0.26-b31b1b)](https://github.com/anomalyco/blood)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
 </div>
 
 > [!WARNING]
-> **Pre-alpha.** A Kardio app serves HTTP, SSE and WebSocket today. The database, HTML pages, login and
-> `kardio dev` are still planned. Do not use Kardio in production; its API, output and file layout will change.
+> **Pre-alpha.** A Kardio app serves HTTP, SSE and WebSocket today and keeps its data in SQLite or PostgreSQL.
+> HTML pages, login and `kardio dev` are planned. Do not use Kardio in production; its API, output and file
+> layout will change.
 
 In a Kardio app each function lists the services it needs and the errors it can return. Blood checks
 those lists. Kardio adds a fixed app layout, code generators, a map of the app, and patches for many
@@ -62,7 +63,7 @@ Both samples are from [the demo app](site/demo/shop), which CI checks.
 
 ## Try it
 
-You need Linux or macOS, Git, [Blood 0.0.25](https://github.com/anomalyco/blood), and Clang 16 or newer
+You need Linux or macOS, Git, [Blood 0.0.26](https://github.com/anomalyco/blood), and Clang 16 or newer
 with LLD.
 
 ```sh
@@ -95,7 +96,8 @@ The [quickstart](https://dzmitrys-dev.github.io/kardio/docs/quickstart/) install
 | Command | What it does |
 |---|---|
 | `kardio new` | Creates a fullstack app, or a JSON API with `--mode api`; both include a JSON create example and `Http.Memory` smoke tests |
-| `kardio gen` | Writes an action, model, job, channel or resource; `--dry-run` shows the files first |
+| `kardio gen` | Writes an action, model, job, channel or resource; `--dry-run` shows the files first. `kardio gen model` also writes a migration, typed database operations and a test |
+| `kardio db` | `migrate`, `rollback`, `status`, `validate`, `diff` and `squash` for SQLite and PostgreSQL |
 | `kardio check` | Checks routes, layout, `needs`, `fails`, route/middleware/channel/security/limits rules, and production TLS settings, and offers patches |
 | `kardio check --deploy` | Production security preflight: secrets (`KARDIO_SECRET_KEY`), crypto layer, cookies/CSP/CSRF, CORS/Host/Origin/proxy CIDRs and limits |
 | `kardio map`, `kardio routes` | Print the routes, models, channels, streams and jobs, and how they are connected (built-in health markers and handler-owned contracts) |
@@ -114,13 +116,13 @@ measured its speed yet, and the start page of a new app is still sent as plain t
 With `--json` each command prints one object that follows a schema in [`schemas/`](schemas). All flags
 and exit codes are in [`docs/CLI.md`](docs/CLI.md).
 
-**Planned, in this order:** database, `kardio dev`, HTML pages, login, a job queue and `kardio build`, full
-realtime hub (PostgreSQL adapter, presence, browser client), admin panel. Nothing in this list works yet.
+**Planned, in this order:** `kardio dev`, HTML pages, login, a job
+queue and `kardio build`, full realtime hub (PostgreSQL adapter, presence, browser client), admin panel.
 See the [roadmap](ROADMAP.md) and the [design](docs/SPEC.md).
 
 ## When to use something else
 
-- **You want a production server today.** Kardio's HTTP server is pre-alpha, and its database, build
+- **You want a production server today.** Kardio's HTTP server is pre-alpha, and its live PostgreSQL, build
   and dev commands are still planned. [Plasma](https://github.com/hlix-ai/plasma) and
   [Heme](https://github.com/carlosxfelipe/heme) are web frameworks for Blood too. On 27 December 2026
   their READMEs describe a working HTTP server and OpenAPI. We have not tested them.

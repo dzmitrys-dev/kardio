@@ -1,0 +1,240 @@
+namespace kardio.cli
+
+// The tables that the migration files add up to. `kardio check` has no
+// database, so it reads the few statements that change columns; every other
+// statement of a migration is skipped.
+
+/// One table after all migrations: its columns, and the last file that
+/// changed them.
+@derive(Show, Eq)
+pub struct MigrationTable {
+    pub table: str,
+    pub columns: Vec<MigrationColumn>,
+    pub file: str,
+}
+
+/// Split a script at the `;` that end a statement. Comments are dropped, and
+/// a `;` in a string, a quoted name or a `$tag$` body ends nothing.
+priv fn db_statements(script: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let current: str = ""
+    let i: u64 = 0
+    while i < script.len() {
+        let b: u8 = script.byte(i)
+        let next: u8 = if i + 1 < script.len() { script.byte(i + 1) } else { 0u8 }
+        let end: u64 = if b == '-' && next == '-' {
+            current.push(" ")
+            i = db_end_of(script, i, "\n")
+            continue
+        } else if b == '/' && next == '*' {
+            current.push(" ")
+            i = db_end_of(script, i + 2, "*/")
+            continue
+        } else if b == '\'' || b == '"' {
+            db_end_of(script, i + 1, script[i..i + 1])
+        } else if b == '$' {
+            db_end_of_dollar(script, i)
+        } else {
+            i + 1
+        }
+        if b == ';' {
+            out.push(current.trim().clone())
+            current = ""
+        } else {
+            current.push(script[i..end])
+        }
+        i = end
+    }
+    out.push(current.trim().clone())
+    out.filter { s => !s.is_empty() }
+}
+
+/// The position after the next `mark`, or the end of the script.
+priv fn db_end_of(script: str, from: u64, mark: str) -> u64 {
+    try { from + script[from..].find(mark)? + mark.len() } catch { std.NotFound { .. } => script.len() }
+}
+
+/// The end of `$tag$ ... $tag$` that starts at `from`; a `$` without a tag,
+/// such as `$1`, is one character.
+priv fn db_end_of_dollar(script: str, from: u64) -> u64 {
+    let close: u64 = db_end_of(script, from + 1, "$")
+    for i in from + 1..close - 1 {
+        let b: u8 = script.byte(i)
+        if !(b == '_' || b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z') { return from + 1 }
+    }
+    if close >= script.len() || script.byte(from + 1) >= '0' && script.byte(from + 1) <= '9' { return from + 1 }
+    db_end_of(script, close, script[from..close])
+}
+
+/// The parts of a list between commas outside of parentheses.
+priv fn db_list_items(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let depth: i64 = 0
+    let quote: u8 = 0
+    let start: u64 = 0
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        if quote != 0 {
+            if b == quote { quote = 0 }
+        } else if b == '\'' || b == '"' {
+            quote = b
+        } else if b == '(' {
+            depth += 1
+        } else if b == ')' {
+            depth -= 1
+        } else if b == ',' && depth == 0 {
+            out.push(text[start..i].trim().clone())
+            start = i + 1
+        }
+    }
+    out.push(text[start..].trim().clone())
+    out.filter { s => !s.is_empty() }
+}
+
+/// `"public"."users"` -> `users`.
+priv fn db_plain_name(name: str) -> str {
+    let parts = name.replace("\"", "").replace("`", "").split(".")
+    parts[parts.len() - 1].clone()
+}
+
+/// The words of a statement and, at the same places, their upper-case form.
+priv struct SqlWords {
+    words: Vec<str>,
+    upper: Vec<str>,
+    at: u64 = 0,
+}
+
+priv fn db_words(text: str) -> SqlWords {
+    let words = db_split_ws(text.replace("\n", " ").replace("\t", " ").replace("\r", " "))
+    SqlWords { words: words.clone(), upper: [std.text.ascii_upper_str(w) for w in words] }
+}
+
+/// Step over `words` when they come next.
+priv fn SqlWords.skip(mut w: SqlWords, words: Vec<str>) -> bool {
+    for i in 0..words.len() {
+        if w.at + i >= w.upper.len() || w.upper[w.at + i] != words[i] { return false }
+    }
+    w.at += words.len()
+    true
+}
+
+priv fn SqlWords.next(mut w: SqlWords) -> str {
+    let out: str = w.words.get_cloned(w.at) ?? ""
+    w.at += 1
+    out
+}
+
+priv fn db_is_constraint(word: str) -> bool {
+    match word {
+        "PRIMARY" | "FOREIGN" | "UNIQUE" | "CONSTRAINT" | "CHECK" | "EXCLUDE" | "LIKE" => true,
+        _ => false,
+    }
+}
+
+/// A column definition; `None` for a table constraint.
+priv fn db_column_def(text: str) -> Option<MigrationColumn> {
+    let w = db_words(text)
+    if w.words.len() < 2 || db_is_constraint(w.upper[0]) { return .None }
+    let double: bool = w.upper[1] == "DOUBLE" && w.words.len() > 2 && w.upper[2] == "PRECISION"
+    .Some(MigrationColumn { name: db_plain_name(w.words[0]), sql_type: if double { "DOUBLE PRECISION" } else { w.words[1].clone() } })
+}
+
+/// The table and the columns of one `CREATE TABLE` statement.
+pub fn db_parse_create_table(statement: str) -> Option<(str, Vec<MigrationColumn>)> {
+    let open: u64 = try { statement.find("(")? } catch { std.NotFound { .. } => return .None }
+    let w = db_words(statement[..open])
+    if !w.skip(["CREATE", "TABLE"]) { return .None }
+    let _ = w.skip(["IF", "NOT", "EXISTS"])
+    let depth: i64 = 0
+    for i in open..statement.len() {
+        let b: u8 = statement.byte(i)
+        if b == '(' { depth += 1 }
+        if b == ')' { depth -= 1 }
+        if depth == 0 {
+            let columns: Vec<MigrationColumn> = []
+            for item in db_list_items(statement[open + 1..i]) {
+                match db_column_def(item) {
+                    .Some(column) => columns.push(column),
+                    .None => {},
+                }
+            }
+            return .Some((db_plain_name(w.next()), columns))
+        }
+    }
+    .None
+}
+
+/// Apply one action of `ALTER TABLE` to the columns.
+priv fn db_alter_columns(mut table: MigrationTable, action: str) {
+    let w = db_words(action)
+    if w.skip(["ADD"]) {
+        let _ = w.skip(["COLUMN"])
+        let _ = w.skip(["IF", "NOT", "EXISTS"])
+        match db_column_def(std.text.join(w.words[w.at..].to_vec(), " ")) {
+            .Some(column) => table.columns.push(column),
+            .None => {},
+        }
+    } else if w.skip(["DROP"]) {
+        if w.skip(["CONSTRAINT"]) { return }
+        let _ = w.skip(["COLUMN"])
+        let _ = w.skip(["IF", "EXISTS"])
+        let name = db_plain_name(w.next())
+        table.columns = table.columns.filter { c => c.name != name }
+    } else if w.skip(["RENAME", "TO"]) {
+        table.table = db_plain_name(w.next())
+    } else if w.skip(["RENAME"]) {
+        if w.skip(["CONSTRAINT"]) { return }
+        let _ = w.skip(["COLUMN"])
+        let from = db_plain_name(w.next())
+        let _ = w.skip(["TO"])
+        let to = db_plain_name(w.next())
+        table.columns = [if c.name == from { MigrationColumn { name: to.clone(), sql_type: c.sql_type.clone() } } else { c.clone() } for c in table.columns]
+    } else if w.skip(["ALTER"]) {
+        let _ = w.skip(["COLUMN"])
+        let name = db_plain_name(w.next())
+        let _ = w.skip(["SET", "DATA"])
+        if w.skip(["TYPE"]) {
+            match db_column_def("c ${std.text.join(w.words[w.at..].to_vec(), " ")}") {
+                .Some(typed) => table.columns = [if c.name == name { MigrationColumn { name: name.clone(), sql_type: typed.sql_type.clone() } } else { c.clone() } for c in table.columns],
+                .None => {},
+            }
+        }
+    }
+}
+
+/// The tables after all `files`, in the order in which they were created.
+pub fn db_schema_of(files: Vec<MigrationFileInfo>) -> Vec<MigrationTable> {
+    let tables: Vec<MigrationTable> = []
+    for f in files {
+        for statement in db_statements(f.up_content) {
+            match db_parse_create_table(statement) {
+                .Some((table, columns)) => {
+                    if !tables.any({ t => t.table == table }) {
+                        tables.push(MigrationTable { table: table.clone(), columns: columns.clone(), file: f.file.clone() })
+                    }
+                    continue
+                },
+                .None => {},
+            }
+            let w = db_words(statement)
+            if w.skip(["DROP", "TABLE"]) {
+                let _ = w.skip(["IF", "EXISTS"])
+                let name = db_plain_name(w.next())
+                tables = tables.filter { t => t.table != name }
+            } else if w.skip(["ALTER", "TABLE"]) {
+                let _ = w.skip(["IF", "EXISTS"])
+                let _ = w.skip(["ONLY"])
+                let name = db_plain_name(w.next())
+                let actions = db_list_items(std.text.join(w.words[w.at..].to_vec(), " "))
+                for i in 0..tables.len() {
+                    if tables[i].table == name {
+                        for action in actions { db_alter_columns(mut tables[i], action) }
+                        tables[i].file = f.file.clone()
+                        break
+                    }
+                }
+            }
+        }
+    }
+    tables
+}

@@ -40,6 +40,8 @@ pub struct MapChannel {
 
 /// One model field of `schemas/map.schema.json`. `refinement` is omitted
 /// when absent (`omit_empty`); a `None` refinement never appears in JSON.
+/// The same convention covers the MOD-04 metadata fields (`foreign_key`,
+/// `indexes`, `enum_values`, `default`): plain models emit no extra keys.
 @derive(Show, Eq, std.Json)
 pub struct MapModelField {
     pub name: str,
@@ -48,15 +50,30 @@ pub struct MapModelField {
     pub refinement: Option<str>,
     pub nullable: bool,
     pub primary_key: bool,
+    @std.Json(omit_empty)
+    pub foreign_key: Option<ForeignKey>,
+    @std.Json(omit_empty)
+    pub indexes: Vec<str>,
+    @std.Json(omit_empty)
+    pub enum_values: Option<Vec<str>>,
+    @std.Json(omit_empty)
+    pub default: Option<str>,
 }
 
-/// One model object of `schemas/map.schema.json`.
+/// One model object of `schemas/map.schema.json`. `relations` and
+/// `primary_keys` are omitted when empty; `primary_keys` is populated
+/// only for composite primary keys (single-key models already carry
+/// `primary_key` per field).
 @derive(Show, Eq, std.Json)
 pub struct MapModel {
     pub name: str,
     pub table: str,
     pub file: str,
     pub fields: Vec<MapModelField>,
+    @std.Json(omit_empty)
+    pub relations: Vec<ModelRelation>,
+    @std.Json(omit_empty)
+    pub primary_keys: Vec<str>,
 }
 
 /// One job object of `schemas/map.schema.json`; `schedule` is `null` when
@@ -77,7 +94,7 @@ pub struct MapMigration {
     pub version: str,
     pub name: str,
     pub file: str,
-    pub applied: bool,
+    pub checksum: str,
 }
 
 /// One graph node of `schemas/map.schema.json`.
@@ -114,7 +131,10 @@ pub struct MapSummary {
 }
 
 /// The exact `kardio map --json` result (schemas/map.schema.json): no
-/// extra top-level keys.
+/// extra top-level keys. `admin_resources` is populated only for
+/// fullstack apps (admin auto-discovery metadata derived from the
+/// shared ModelDecl); it is omitted for api-mode apps, matching the
+/// api-mode rejection of admin artifacts in `kardio check`.
 @derive(Show, Eq, std.Json)
 pub struct MapResult {
     pub schema_version: str,
@@ -127,6 +147,8 @@ pub struct MapResult {
     pub migrations: Vec<MapMigration>,
     pub graph: MapGraph,
     pub summary: MapSummary,
+    @std.Json(omit_empty)
+    pub admin_resources: Vec<AdminResource>,
 }
 
 priv fn mp_route_node_id(method: str, path: str) -> str {
@@ -197,16 +219,29 @@ pub fn build_map_result(graph: ProjectGraph) -> MapResult {
             fields.push(MapModelField {
                 name: f.name.clone(),
                 type: model_field_type(f),
-                refinement: .None,
+                refinement: f.refinement.clone(),
                 nullable: f.nullable,
                 primary_key: f.primary_key,
+                foreign_key: f.foreign_key.clone(),
+                indexes: f.indexes.clone(),
+                enum_values: f.enum_values.clone(),
+                default: f.default.clone(),
             })
         }
+        let pk_names: Vec<str> = []
+        for f in m.fields {
+            if f.primary_key {
+                pk_names.push(f.name.clone())
+            }
+        }
+        let primary_keys = if pk_names.len() > 1 { pk_names.clone() } else { [] }
         models.push(MapModel {
             name: m.name.clone(),
             table: m.table.clone(),
             file: m.file.clone(),
             fields,
+            relations: m.relations.clone(),
+            primary_keys,
         })
     }
     let jobs: Vec<MapJob> = []
@@ -226,7 +261,7 @@ pub fn build_map_result(graph: ProjectGraph) -> MapResult {
             version: mig.version.clone(),
             name: mig.name.clone(),
             file: mig.file.clone(),
-            applied: false,
+            checksum: mig.checksum.clone(),
         })
     }
 
@@ -371,6 +406,12 @@ pub fn build_map_result(graph: ProjectGraph) -> MapResult {
         o2.then(a.kind.cmp(b.kind))
     }
 
+    let admin_resources = if graph.config.mode == .Fullstack {
+        admin_resources_for_models(graph.models)
+    } else {
+        []
+    }
+
     MapResult {
         schema_version: "1",
         command: "map",
@@ -395,6 +436,7 @@ pub fn build_map_result(graph: ProjectGraph) -> MapResult {
             jobs: jobs.len(),
             migrations: migrations.len(),
         },
+        admin_resources,
     }
 }
 
@@ -594,11 +636,6 @@ pub fn render_map_human(result: MapResult, style: OutputStyle) -> str {
             out.push(" (")
             out.push(mig.file)
             out.push(")")
-            if mig.applied {
-                out.push(" applied")
-            } else {
-                out.push(" pending")
-            }
         }
     }
 

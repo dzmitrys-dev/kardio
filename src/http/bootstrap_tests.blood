@@ -206,3 +206,49 @@ test "bootstrap live key material round trips hmac and aead operations" {
         assert opened_bad.is_err()
     }
 }
+
+/// `startup_db_config` for a project with this `kardio.toml` and environment.
+priv fn bt_db_config(toml_text: str, profile: str, pg_url: Option<str>, material: CryptoKeyMaterial) -> Result<DbConfig, BootstrapError> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.make_dir_all("app")?
+    std.sys.Fs.write_atomic("app/kardio.toml", std.bytes.of_str(toml_text))?
+    let pairs: Vec<(str, str)> = match pg_url {
+        .Some(url) => [("KARDIO_PG_URL", url.clone())],
+        .None => [],
+    }
+    let env = std.sys.EnvMap.from(pairs)?
+    provide { std.sys.Env.Fixed(env) } { startup_db_config("app", profile, material) }
+}
+
+test "startup db config signs page cursors with the key of Crypto.Live" {
+    provide { std.sys.MemFs } {
+        let sqlite = "[db]\ndriver = \"sqlite\"\npath = \"var/dev.db\"\n"
+        // A development app has no secret: its temporary key is enough to start.
+        let one_dev = bootstrap_crypto_material_with("dev", "live", [], bt_env_map(), bt_file_map(), std.bytes.of_str("one"))
+        let other_dev = bootstrap_crypto_material_with("dev", "live", [], bt_env_map(), bt_file_map(), std.bytes.of_str("two"))
+        let assert .Ok(first) = one_dev
+        let assert .Ok(second) = other_dev
+        let assert .Ok(config) = bt_db_config(sqlite, "dev", .None, first.material)?
+        let assert .Ok(changed) = bt_db_config(sqlite, "dev", .None, second.material)?
+        assert config.path == .Some("var/dev.db")
+        assert config.profile == "dev"
+        assert config.signing_key.is_some()
+        assert config.signing_key != changed.signing_key
+        // The cursor key is not the Crypto key itself.
+        assert config.signing_key != .Some(first.material.keys[0].bytes)
+    }
+}
+
+test "startup db config takes the PostgreSQL address from the environment and reports a bad file" {
+    provide { std.sys.MemFs } {
+        let none = CryptoKeyMaterial { keys: [] }
+        let postgres = "[db]\ndriver = \"postgres\"\nurl = \"postgres://localhost/app\"\n"
+        let assert .Ok(written) = bt_db_config(postgres, "dev", .None, none)?
+        assert written.url == .Some("postgres://localhost/app")
+        let assert .Ok(replaced) = bt_db_config(postgres, "dev", .Some("postgres://db/live"), none)?
+        assert replaced.url == .Some("postgres://db/live")
+        assert replaced.signing_key.is_none()
+        let assert .Err(bad) = bt_db_config("[db]\ndriver = \"oracle\"\n", "dev", .None, none)?
+        assert bad.code == "kardio::config::invalid"
+        assert bad.message.contains("[db] driver")
+    }
+}

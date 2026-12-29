@@ -1585,3 +1585,55 @@ pub fn effective_security_settings(eff: EffectiveConfig) -> kardio.SecuritySetti
         trace_response_header: security.trace_response_header,
     }
 }
+
+/// Parse the `[db]` keys from `kardio.toml` text into a
+/// `kardio.DbConfig` (D-19 / DB-06): timeouts
+/// (`statement_timeout_ms`, `lock_timeout_ms`, `idle_timeout_ms`,
+/// `transaction_timeout_ms`, plus `busy_timeout_ms`) plus
+/// `driver`/`url`/`path`, which populate `DbConfig.path`/`url`
+/// (CR-05). The parsed `DbConfig` is propagated unchanged.
+/// Absent keys take the safe defaults (statement 30000, lock
+/// 10000, idle 60000, transaction 120000). For the `prod`
+/// profile, `0` (disabled) timeouts are rejected. Malformed
+/// driver/url/path values fail with `kardio::config::invalid`.
+pub fn parse_db_config(text: str, profile: str) -> kardio.DbConfig fails { CliError } {
+    parse_db_config_with_url(text, profile, .None)?
+}
+
+/// `parse_db_config` with a PostgreSQL URL that replaces `[db] url`.
+pub fn parse_db_config_with_url(text: str, profile: str, pg_url: Option<str>) -> kardio.DbConfig fails { CliError } {
+    let parsed: (kardio.DbConfig, ()) = try {
+        (kardio.parse_db_config_with(text, pg_url)?, ())
+    } catch {
+        kardio.DbConfigError { key, message } => {
+            fail CliError {
+                kind: .Config,
+                code: CODE_CONFIG_INVALID.clone(),
+                message: m_db_config(key, message),
+                hint: "fix the [db] driver/url/path in kardio.toml",
+            }
+        },
+    }
+    let cfg: kardio.DbConfig = parsed.0
+    let _validated: ((), ()) = try {
+        (kardio.validate_db_config_prod(cfg, profile)?, ())
+    } catch {
+        kardio.DbConfigError { key, message } => {
+            fail CliError {
+                kind: .Config,
+                code: CODE_CONFIG_INVALID.clone(),
+                message: m_db_config(key, message),
+                hint: "fix the [db] driver/url/path in kardio.toml",
+            }
+        },
+    }
+    cfg
+}
+
+priv fn m_db_config(key: str, message: str) -> str {
+    let m: str = "`[db] "
+    m.push(key)
+    m.push("`: ")
+    m.push(message)
+    m
+}

@@ -300,3 +300,33 @@ pub fn load_startup_config(root: str) -> Result<kardio.cli.EffectiveConfig, Boot
     }
     result
 }
+
+/// The `[db]` configuration of the running server: `kardio.toml` with
+/// `KARDIO_PG_URL`, plus the key that signs page cursors. That key is derived
+/// from the active `Crypto` key, so an app has one secret to configure and a
+/// development app needs none. Fails with a message for the person who starts
+/// the server; nothing falls back to `Db.Memory`.
+pub fn startup_db_config(root: str, profile: str, material: kardio.CryptoKeyMaterial) -> Result<kardio.DbConfig, BootstrapError> needs { std.sys.Fs, std.sys.Env } {
+    let loaded: Result<kardio.DbConfig, BootstrapError> = try {
+        let text: str = std.sys.Fs.read_text(std.path.join(root, "kardio.toml"))?
+        Result.Ok(kardio.cli.db_config_with_env(text, profile)?)
+    } catch {
+        kardio.cli.CliError { code, message, .. } => Result.Err(boot_error(code, message)),
+        std.sys.IoError { .. } => Result.Err(boot_error("kardio::config::invalid", "failed to read kardio.toml at startup")),
+        std.Malformed { .. } => Result.Err(boot_error("kardio::config::invalid", "kardio.toml is not valid UTF-8")),
+    }
+    let config: kardio.DbConfig = match loaded {
+        .Ok(value) => value,
+        .Err(err) => return Result.Err(err),
+    }
+    config.profile = profile.clone()
+    if material.keys.is_empty() {
+        return Result.Ok(config)
+    }
+    try {
+        config.signing_key = .Some(kardio.derive_signing_key(material.keys[0].bytes)?)
+        Result.Ok(config)
+    } catch {
+        kardio.PaginationKeyError { message } => Result.Err(boot_error(BOOTSTRAP_SECRET_MISSING_CODE, message)),
+    }
+}

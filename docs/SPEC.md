@@ -1,7 +1,7 @@
 # Kardio specification
 
 Status: **WIP (pre-alpha)**. This document describes the intended architecture and target surface.
-The compilable v0 seed in `src/` implements the first slice with plain Blood 0.0.25 constructs; see
+The compilable v0 seed in `src/` implements the first slice with plain Blood 0.0.26 constructs; see
 [`IMPLEMENTATION-NOTES.md`](IMPLEMENTATION-NOTES.md) for the gap list.
 
 ## 1. What Kardio is
@@ -207,7 +207,7 @@ without async/await syntax, colored functions or thread-management boilerplate i
   `shareable service` with thread-safe state (`std.sync.Shared`/`Mutex`/`Atomic`/`Channel`, pools).
   `kardio.Db`, `kardio.Queue`, and `kardio.Hub` — including their `Memory`/`Inline` test layers — are
   shareable by contract, and `kardio check` rejects worker-reachable effects that are not. In Blood
-  0.0.25 `std.sys.Clock/Fs/Net/Random` are shareable, while `std.sys.Env` and `sql.Db` are not:
+  0.0.26 `std.sys.Clock/Fs/Net/Random` are shareable, while `std.sys.Env` and `sql.Db` are not:
   Kardio reads environment configuration at startup into layer state and owns shareable pool wrappers
   for SQL drivers instead of exposing `sql.Db` in handler `needs`.
 - **Graceful lifecycle.** `http.BoundServer`/`ServerHandle` and signal handling stop accepting on
@@ -308,10 +308,11 @@ struct User {
 Target derives:
 
 - `std.Json` — encode/decode already exists in Blood;
-- `kardio.Table(name: "...")` — planned derive that emits SQL column mapping, SELECT/INSERT/UPDATE
-  fragments, and schema metadata checked by `kardio check` / `kardio db status`. It lowers onto
-  Blood `pkg/sql` primitives (`sql.Table`, `sql.Row`, `sql.Patch`, typed query fragments, and
-  `sql.migrate`/`sql.Migration`) rather than inventing a separate mapping runtime.
+- `kardio.Table(name: "...")` — read by `kardio gen` and `kardio check`, which write the plain struct to
+  `app/generated/models.blood` and its typed operations to `app/generated/db.blood`. The operations run through
+  `kardio.DbModel`, and `kardio.DbField` turns each field into a database value. Migrations run through `sql.migrate`.
+  Field types of a model are `str`, `u64`, `i64`, `f64`, `bool`, `kardio.Email`, `kardio.Uuid`, `kardio.Decimal`,
+  `kardio.Timestamp`, `kardio.JsonValue`, an enum, and `Vec<T>` and `Option<T>` of them.
 
 Model metadata covers relations/foreign keys, indexes/unique constraints, defaults, timestamps,
 enums, JSON, arrays, and composite keys, shared by `kardio check`, `kardio db`, admin auto-discovery,
@@ -346,7 +347,8 @@ fn create_user(body: kardio.Json<User>) -> kardio.Created<User>
 - `fails` rows are the contract for error mapping: each declared error type maps deterministically
   to an HTTP status and RFC 9457 `problem+json` code (`kardio.ValidationError` → 422,
   `kardio.NotFound` → 404, `kardio.Unauthorized` → 401, `kardio.Forbidden` → 403, `kardio.Conflict`
-  → 409, `kardio.RateLimited` → 429, unknown internal → 500). `kardio check` rejects a `fails` type
+  → 409, `kardio.RateLimited` → 429, unknown internal → 500). `kardio.DbError` answers by its kind: a missing row
+  404, a refused value 409, a database that is away or busy 503, anything else 500. `kardio check` rejects a `fails` type
   without a deterministic mapping; custom mappings are declared once in group-level mapping blocks
   in `app/routes.blood`, never on route entries.
 - Middleware is declared in `app/routes.blood` around route groups, not ad hoc inside handlers.
@@ -644,6 +646,8 @@ and row/member/bulk actions (including two-step danger actions), server-rendered
 same Blood components as app pages and no Node.js build step. Admin is fullstack-only; API-mode apps reject admin
 artifacts with a `kardio check` diagnostic.
 
+Phase 3 exposes only the shared admin metadata (AdminResource derivation from ModelDecl, surfaced via `kardio map --json`); full admin panel rendering, actions, dashboards, widgets, and audit UI are planned for Phase 10, with the template comment `auto-discovery from kardio.Table/migrations/schema` in `templates/kardio.toml` as the placeholder.
+
 Admin works under a strict CSP (no `unsafe-eval`) and uses no Alpine.js. It has lists with stable
 IDs, touched-field validation UX, loading/disabled submits, and never re-renders passwords. Security
 is default-deny: authentication/authorization hooks, CSRF on every mutation, schema-allowlisted
@@ -781,10 +785,10 @@ Detailed command contract: [`CLI.md`](CLI.md).
 | `kardio dev` | Save loop: check always, rebuild on green. |
 | `kardio build --release [--target wasm32] [--allow-direct-tls]` | Single release binary (embeds migrations/assets/admin), pure-handler `.wasm`, explicit direct-TLS override. |
 
-## 8. Compatibility with Blood 0.0.25
+## 8. Compatibility with Blood 0.0.26
 
-Kardio targets Blood 0.0.25; see [`IMPLEMENTATION-NOTES.md`](IMPLEMENTATION-NOTES.md) for observed
-toolchain behavior, JSON shapes and current gaps. Already available in Blood 0.0.25 and used by the
+Kardio targets Blood 0.0.26; see [`IMPLEMENTATION-NOTES.md`](IMPLEMENTATION-NOTES.md) for observed
+toolchain behavior, JSON shapes and current gaps. Already available in Blood 0.0.26 and used by the
 seed:
 
 - `where` refinements on types;
@@ -810,9 +814,9 @@ Not yet in Blood, therefore provided by codegen or deferred (see `IMPLEMENTATION
 ## 9. Open questions
 
 - Whether `kardio.Table` should be a package-defined derive or stay a `kardio gen` codegen step.
-  Blood 0.0.25 supports package derives through `@deriver`, and a trial `Table` derive with field
+  Blood 0.0.26 supports package derives through `@deriver`, and a trial `Table` derive with field
   attributes compiled and passed its test on 2026-12-26. Relations and row decoding are untested.
-  Compare both before Phase 3. Blood's own `@derive(sql.Table)` refuses fields with a refinement
+  Phase 3 stayed with codegen. Blood's own `@derive(sql.Table)` refuses fields with a refinement
   such as `email: Email` (checked on 0.0.24, 2026-12-27), so `kardio.Table` cannot simply pass a
   model to it.
 - Exact stable schema for the `kardio check --json` contract envelope vs wrapping Blood's native
@@ -824,8 +828,6 @@ Not yet in Blood, therefore provided by codegen or deferred (see `IMPLEMENTATION
   format for `pkg/verify`.
 - Whether SQL can be generated from the body of an access rule in a package derive; prototype before
   Phase 6. The same question applies to deriving a remote client from a service, before Phase 11.
-- Whether `Entity`, a record that handles one request at a time, is worth adding over a row lock
-  helper plus jobs: prototype after Phase 3, decision after Phase 7.
 - WASM target packaging for pure routes and how much of `kardio.Http` compiles on `wasm32`.
 - Passkeys/WebAuthn conformance vectors and OAuth/OIDC PKCE client scope implemented over
   `kardio.Crypto` (built on Blood cryptography, which is unaudited).

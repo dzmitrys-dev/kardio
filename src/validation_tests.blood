@@ -9,3 +9,111 @@ test "parse_email rejects invalid input" {
     let rejected = try parse_email(move "nope")
     assert rejected.is_err()
 }
+
+test "parse_email sets the stable invalid_email code" {
+    let rejected = try parse_email(move "nope")
+    match rejected {
+        .Ok(_) => assert false,
+        .Err(err) => {
+            assert err.field == "email"
+            assert err.code == "kardio::validation::invalid_email"
+            assert err.message == "must contain @ and be at least 5 bytes"
+        },
+    }
+}
+
+test "validate_email_and_name collects both errors in field order" {
+    let result = try validate_email_and_name("nope", "")
+    match result {
+        .Ok(_) => assert false,
+        .Err(aggregate) => {
+            assert aggregate.errors.len() == 2
+            assert aggregate.errors[0].field == "email"
+            assert aggregate.errors[0].code == "kardio::validation::invalid_email"
+            assert aggregate.errors[1].field == "name"
+            assert aggregate.errors[1].code == "kardio::validation::required"
+        },
+    }
+}
+
+test "validate_email_and_name accepts a valid record" {
+    validate_email_and_name("ada@example.com", "Ada")?
+}
+
+test "fail_if_errors is a no-op for an empty list" {
+    fail_if_errors([])?
+}
+
+test "fail_if_errors fails with the given errors in order" {
+    let errors: Vec<ValidationError> = [
+        ValidationError { field: "email", code: "kardio::validation::invalid_email", message: "bad email" },
+        ValidationError { field: "name", code: "kardio::validation::required", message: "must not be empty" },
+    ]
+    let result = try fail_if_errors(move errors)
+    match result {
+        .Ok(_) => assert false,
+        .Err(aggregate) => {
+            assert aggregate.errors.len() == 2
+            assert aggregate.errors[0].field == "email"
+            assert aggregate.errors[1].field == "name"
+        },
+    }
+}
+
+test "validate_email_and_name is pure and does not touch Db state" {
+    provide { Db.Memory } {
+        let before: u64 = Db.user_count()?
+        let result = try validate_email_and_name("nope", "")
+        assert result.is_err()
+        assert Db.user_count()? == before
+    }
+}
+
+test "constraint mapping assigns the stable kardio::db codes" {
+    let unique = constraint_to_validation_error(.Unique, "email")?
+    assert unique.field == "email"
+    assert unique.code == "kardio::db::unique_violation"
+    assert constraint_to_validation_error(.ForeignKey, "user_id")?.code == "kardio::db::foreign_key_violation"
+    assert constraint_to_validation_error(.NotNull, "name")?.code == "kardio::db::not_null_violation"
+    assert constraint_to_validation_error(.Check, "age")?.code == "kardio::db::check_violation"
+    assert constraint_to_validation_error(.PrimaryKey, "id")?.code == "kardio::db::primary_key_violation"
+    assert constraint_code(.Unique) == "kardio::db::unique_violation"
+}
+
+test "unknown constraint kinds map to DbError, not a field error" {
+    let result = try constraint_to_validation_error(.Other, "email")
+    match result {
+        .Ok(_) => assert false,
+        .Err(err) => {
+            assert err.kind == "unknown_constraint"
+            assert err.message == "unknown constraint on field email"
+        },
+    }
+}
+
+test "collect_constraint_errors aggregates in field order" {
+    try {
+        collect_constraint_errors([
+            (.Unique, "email"),
+            (.ForeignKey, "user_id"),
+        ])?
+        assert false
+    } catch {
+        ValidationErrors { errors } => {
+            assert errors.len() == 2
+            assert errors[0].field == "email"
+            assert errors[0].code == "kardio::db::unique_violation"
+            assert errors[1].field == "user_id"
+            assert errors[1].code == "kardio::db::foreign_key_violation"
+        },
+        DbError { .. } => assert false,
+    }
+    collect_constraint_errors([])?
+    try {
+        collect_constraint_errors([(.Other, "email")])?
+        assert false
+    } catch {
+        ValidationErrors { .. } => assert false,
+        DbError { kind, .. } => assert kind == "unknown_constraint",
+    }
+}

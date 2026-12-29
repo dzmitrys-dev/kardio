@@ -1,0 +1,168 @@
+namespace kardio
+
+// `Db.Postgres`: PostgreSQL through one `sql.pg` pool for the life of
+// the layer. The pool keeps the connection of each open transaction.
+
+/// Server-side limits, sent once when a connection opens. The server
+/// itself then stops a slow statement, a long wait for a lock and an
+/// idle transaction.
+pub fn postgres_session_options(config: DbConfig) -> str {
+    "-c timezone=UTC -c statement_timeout=${config.statement_ms} -c lock_timeout=${config.lock_ms} -c idle_in_transaction_session_timeout=${config.idle_ms}"
+}
+
+/// Open the pool for `config.url`. It connects at the first use.
+pub fn postgres_open_pool(config: DbConfig) -> Option<sql.pg.Pool> fails { DbError } {
+    match config.url {
+        .None => .None,
+        .Some(url) => {
+            let parsed: pg.Config = try { pg.Config.from_url(url)? } catch { _ => fail DbError { message: "the PostgreSQL URL is not valid", kind: "config" } }
+            let own: str = postgres_session_options(config)
+            parsed.options = if parsed.options.is_empty() { own } else { "$own ${parsed.options}" }
+            let pool: sql.pg.Pool = try { sql.pg.Pool.open(sql.pg.PoolConfig.from_pg(parsed))? } catch { e => fail store_sql_error("cannot open the PostgreSQL pool", e) }
+            .Some(move pool)
+        },
+    }
+}
+
+priv fn postgres_close_pool(move pool: Option<sql.pg.Pool>) -> () needs { std.sys.Net, std.sys.Poll } {
+    match move pool {
+        .Some(p) => sql.pg.Pool.close(move p),
+        .None => {},
+    }
+}
+
+priv bundle PgHost = { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+
+priv fn postgres_run(pool: sql.pg.Pool, tx: Option<DbTx>, op: StoreOp) -> StoreOut needs { PgHost } fails { DbError } {
+    let table: str = store_op_table(op)
+    let (kind, query): (sql.BatchKind, sql.Query) = store_op_sql(op, .Postgres)
+    let (text, params): (str, Vec<sql.Val>) = try { query.build(.Postgres)? } catch { e => fail store_sql_error(table, e) }
+    let scope: sql.TxScope = match tx { .Some(t) => .In(t.id), .None => .Auto }
+    let out: sql.BatchOut = try {
+        provide { sql.pg.Pooled(pool) } { sql.Db.run(scope, kind, text, params, 0u64)? }
+    } catch {
+        e => fail store_sql_error(table, e),
+    }
+    store_op_result(op, out)?
+}
+
+/// Run a transaction statement inside `tx`.
+priv fn postgres_control(pool: sql.pg.Pool, tx: DbTx, text: str) -> () needs { PgHost } fails { DbError } {
+    try {
+        provide { sql.pg.Pooled(pool) } { let _ = sql.Db.run(.In(tx.id), .Exec, text, [], 0u64)? }
+    } catch {
+        e => fail store_sql_error("transaction", e),
+    }
+}
+
+priv fn postgres_begin(pool: sql.pg.Pool, parent: Option<DbTx>) -> DbTx needs { PgHost } fails { DbError } {
+    match parent {
+        .Some(outer) => {
+            let inner: DbTx = DbTx { id: outer.id, depth: outer.depth + 1u64 }
+            postgres_control(pool, inner, "SAVEPOINT ${savepoint_name(inner)}")?
+            inner
+        },
+        .None => {
+            let id: u64 = try { provide { sql.pg.Pooled(pool) } { sql.Db.begin(.Deferred)? } } catch { e => fail store_sql_error("begin", e) }
+            DbTx { id }
+        },
+    }
+}
+
+priv fn postgres_commit(pool: sql.pg.Pool, tx: DbTx) -> () needs { PgHost } fails { DbError } {
+    if tx.depth > 0u64 { return postgres_control(pool, tx, "RELEASE SAVEPOINT ${savepoint_name(tx)}")? }
+    try { provide { sql.pg.Pooled(pool) } { sql.Db.commit(tx.id)? } } catch { e => fail store_sql_error("commit", e) }
+}
+
+priv fn postgres_rollback(pool: sql.pg.Pool, tx: DbTx) -> () needs { PgHost } fails { DbError } {
+    if tx.depth > 0u64 {
+        postgres_control(pool, tx, "ROLLBACK TO SAVEPOINT ${savepoint_name(tx)}")?
+        return postgres_control(pool, tx, "RELEASE SAVEPOINT ${savepoint_name(tx)}")?
+    }
+    try { provide { sql.pg.Pooled(pool) } { sql.Db.rollback(tx.id)? } } catch { e => fail store_sql_error("rollback", e) }
+}
+
+priv layer DbStore.Postgres(config: DbConfig, key: [u8; 32], memory: std.sync.Mutex<MemState>, pool: Option<sql.pg.Pool>, clocks: std.sync.Mutex<Vec<TxClock>>): DbStore needs { PgHost } {
+    fn run(tx: Option<DbTx>, op: StoreOp) -> StoreOut fails { DbError } {
+        match tx { .Some(t) => postgres_limit(config, memory, pool, clocks, t)?, .None => {} }
+        match pool {
+            .Some(p) => postgres_run(p, tx, op)?,
+            .None => mem_run(memory, config.lock_ms, tx, op)?,
+        }
+    }
+    fn begin(parent: Option<DbTx>) -> DbTx fails { DbError } {
+        match parent { .Some(t) => postgres_limit(config, memory, pool, clocks, t)?, .None => {} }
+        let tx: DbTx = match pool {
+            .Some(p) => postgres_begin(p, parent)?,
+            .None => mem_begin(memory, config.lock_ms, parent)?,
+        }
+        if tx.depth == 0u64 { tx_clock_start(clocks, tx.id, std.sys.Clock.now()) }
+        tx
+    }
+    fn commit(tx: DbTx) -> () fails { DbError } {
+        postgres_limit(config, memory, pool, clocks, tx)?
+        match pool {
+            .Some(p) => postgres_commit(p, tx)?,
+            .None => mem_end(memory, tx, true)?,
+        }
+        if tx.depth == 0u64 { tx_clock_stop(clocks, tx.id) }
+    }
+    fn rollback(tx: DbTx) -> () fails { DbError } {
+        if tx.depth == 0u64 { tx_clock_stop(clocks, tx.id) }
+        match pool {
+            .Some(p) => postgres_rollback(p, tx)?,
+            .None => mem_end(memory, tx, false)?,
+        }
+    }
+    fn signing_key() -> [u8; 32] { key }
+}
+
+/// Roll a transaction back when it has passed one of its limits.
+priv fn postgres_limit(config: DbConfig, memory: std.sync.Mutex<MemState>, pool: Option<sql.pg.Pool>, clocks: std.sync.Mutex<Vec<TxClock>>, tx: DbTx) -> () needs { PgHost } fails { DbError } {
+    match tx_clock_touch(clocks, tx.id, std.sys.Clock.now(), config)? {
+        .None => (),
+        .Some(kind) => {
+            tx_clock_stop(clocks, tx.id)
+            let whole: DbTx = DbTx { id: tx.id }
+            match pool {
+                .Some(p) => postgres_rollback(p, whole)?,
+                .None => mem_end(memory, whole, false)?,
+            }
+            fail tx_expired_error(kind)
+        },
+    }
+}
+
+/// `Db` over PostgreSQL. `config.url` is the server; without it the
+/// rows stay in memory (`Db.Memory` with the limits of `config`).
+/// The tables come from migrations: this layer never changes a schema.
+pub layer Db.Postgres(config: DbConfig): Db, DbPaged, DbModel, DbStore needs { PgHost } fails { PaginationKeyError, DbError } {
+    let key: [u8; 32] = resolve_pagination_signing_key(config)?
+    let memory: std.sync.Mutex<MemState> = new_mem_state()
+    let clocks: std.sync.Mutex<Vec<TxClock>> = new_tx_clocks()
+    let pool: Option<sql.pg.Pool> = postgres_open_pool(config)?
+    defer postgres_close_pool(move pool)
+
+    fn insert_user(body: NewUser) -> User fails { ValidationErrors, DbError } { provide { DbStore.Postgres(config, key, memory, pool, clocks) } { user_insert(body)? } }
+    fn get_user(id: u64) -> User fails { DbError } { provide { DbStore.Postgres(config, key, memory, pool, clocks) } { user_get(id)? } }
+    fn update_user(id: u64, body: NewUser) -> User fails { ValidationErrors, DbError } { provide { DbStore.Postgres(config, key, memory, pool, clocks) } { user_update(id, body)? } }
+    fn delete_user(id: u64) -> () fails { DbError } { provide { DbStore.Postgres(config, key, memory, pool, clocks) } { user_delete(id)? } }
+    fn query_user(q: QueryUser) -> Vec<User> fails { DbError } { provide { DbStore.Postgres(config, key, memory, pool, clocks) } { user_query(q)? } }
+    fn user_count() -> u64 fails { DbError } { provide { DbStore.Postgres(config, key, memory, pool, clocks) } { user_count()? } }
+    fn query_user_page(q: QueryUser, params: PageParams) -> Page<User> fails { ValidationErrors, DbError } { provide { DbStore.Postgres(config, key, memory, pool, clocks) } { user_page(q, params)? } }
+    fn insert_model(table: str, columns: Vec<str>, values: Vec<sql.Val>) -> u64 fails { ValidationErrors, DbError } { provide { DbStore.Postgres(config, key, memory, pool, clocks) } { model_insert(table, columns, values)? } }
+    fn get_model(table: str, columns: Vec<str>, id: u64) -> Vec<sql.Val> fails { DbError } { provide { DbStore.Postgres(config, key, memory, pool, clocks) } { model_get(table, columns, id_key(id))? } }
+    fn update_model(table: str, columns: Vec<str>, id: u64, values: Vec<sql.Val>) -> () fails { ValidationErrors, DbError } { provide { DbStore.Postgres(config, key, memory, pool, clocks) } { model_update(table, columns, id_key(id), values)? } }
+    fn delete_model(table: str, id: u64) -> () fails { DbError } { provide { DbStore.Postgres(config, key, memory, pool, clocks) } { model_delete(table, [], id_key(id))? } }
+    fn query_model_page(table: str, columns: Vec<str>, fragment: Vec<(str, sql.Val)>, params: PageParams) -> Page<ModelRow> fails { ValidationErrors, DbError } { provide { DbStore.Postgres(config, key, memory, pool, clocks) } { model_page(table, columns, [], fragment, params)? } }
+    fn insert_model_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, values: Vec<sql.Val>) -> () fails { ValidationErrors, DbError } { provide { DbStore.Postgres(config, key, memory, pool, clocks) } { model_insert_keyed(table, columns, key_columns, values)? } }
+    fn get_model_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, key_values: Vec<sql.Val>) -> Vec<sql.Val> fails { DbError } { provide { DbStore.Postgres(config, key, memory, pool, clocks) } { model_get(table, columns, key_pairs(key_columns, key_values)?)? } }
+    fn update_model_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, key_values: Vec<sql.Val>, values: Vec<sql.Val>) -> () fails { ValidationErrors, DbError } { provide { DbStore.Postgres(config, key, memory, pool, clocks) } { model_update(table, columns, key_pairs(key_columns, key_values)?, values)? } }
+    fn delete_model_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, key_values: Vec<sql.Val>) -> () fails { DbError } { provide { DbStore.Postgres(config, key, memory, pool, clocks) } { model_delete(table, columns, key_pairs(key_columns, key_values)?)? } }
+    fn query_model_page_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, fragment: Vec<(str, sql.Val)>, params: PageParams) -> Page<ModelRow> fails { ValidationErrors, DbError } { provide { DbStore.Postgres(config, key, memory, pool, clocks) } { model_page(table, columns, key_columns, fragment, params)? } }
+    fn run(tx: Option<DbTx>, op: StoreOp) -> StoreOut fails { DbError } { provide { DbStore.Postgres(config, key, memory, pool, clocks) } { DbStore.run(tx, op)? } }
+    fn begin(parent: Option<DbTx>) -> DbTx fails { DbError } { provide { DbStore.Postgres(config, key, memory, pool, clocks) } { DbStore.begin(parent)? } }
+    fn commit(tx: DbTx) -> () fails { DbError } { provide { DbStore.Postgres(config, key, memory, pool, clocks) } { DbStore.commit(tx)? } }
+    fn rollback(tx: DbTx) -> () fails { DbError } { provide { DbStore.Postgres(config, key, memory, pool, clocks) } { DbStore.rollback(tx)? } }
+    fn signing_key() -> [u8; 32] { provide { DbStore.Postgres(config, key, memory, pool, clocks) } { DbStore.signing_key() } }
+}

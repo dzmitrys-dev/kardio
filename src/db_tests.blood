@@ -1,0 +1,297 @@
+namespace kardio
+
+test "db config parses defaults, explicit values and prod zero rejection" {
+    let cfg = parse_db_config_text("[db]\ndriver = \"sqlite\"\n")?
+    assert cfg.statement_ms == 30_000
+    assert cfg.lock_ms == 10_000
+    assert cfg.idle_ms == 60_000
+    assert cfg.transaction_ms == 120_000
+    let explicit = parse_db_config_text("[db]\nstatement_timeout_ms = 500\nlock_timeout_ms = 200\nidle_timeout_ms = 300\ntransaction_timeout_ms = 400\n")?
+    assert explicit.statement_ms == 500
+    assert explicit.lock_ms == 200
+    assert explicit.idle_ms == 300
+    assert explicit.transaction_ms == 400
+    let bad = try {
+        validate_db_config_prod(DbConfig { statement_ms: 0 }, "prod")?
+        "ok"
+    } catch {
+        DbConfigError { .. } => "error",
+    }
+    assert bad == "error"
+    let ok_dev = try {
+        validate_db_config_prod(DbConfig { statement_ms: 0 }, "dev")?
+        "ok"
+    } catch {
+        DbConfigError { .. } => "error",
+    }
+    assert ok_dev == "ok"
+    let parsed = try {
+        kardio.cli.parse_db_config("[db]\nstatement_timeout_ms = 0\n", "prod")?
+        "ok"
+    } catch {
+        kardio.cli.CliError { .. } => "error",
+    }
+    assert parsed == "error"
+    let parsed_ok = kardio.cli.parse_db_config("[db]\n", "prod")?
+    assert parsed_ok.statement_ms == 30_000
+}
+
+test "db config prod rejects busy_timeout_ms 0 and dev accepts it" {
+    let bad = try {
+        validate_db_config_prod(DbConfig { busy_timeout_ms: 0 }, "prod")?
+        "ok"
+    } catch {
+        DbConfigError { key, .. } => key,
+    }
+    assert bad == "busy_timeout_ms"
+    let ok_dev = try {
+        validate_db_config_prod(DbConfig { busy_timeout_ms: 0 }, "dev")?
+        "ok"
+    } catch {
+        DbConfigError { .. } => "error",
+    }
+    assert ok_dev == "ok"
+    let parsed = parse_db_config_text("[db]\nbusy_timeout_ms = 5000\n")?
+    assert parsed.busy_timeout_ms == 5000
+    assert parsed.statement_ms == 30_000
+}
+
+test "db config parses driver/url/path into DbConfig path and url" {
+    let sqlite = parse_db_config_text("[db]\ndriver = \"sqlite\"\nurl = \"sqlite://var/dev.db\"\n")?
+    assert sqlite.path == .Some("var/dev.db")
+    assert sqlite.url == .None
+    assert sqlite.statement_ms == 30_000
+    assert sqlite.lock_ms == 10_000
+    assert sqlite.idle_ms == 60_000
+    assert sqlite.transaction_ms == 120_000
+    assert sqlite.busy_timeout_ms == 5_000
+    let sqlite_dot = parse_db_config_text("[db]\ndriver = \"sqlite\"\nurl = \"sqlite:./var/dev.db\"\n")?
+    assert sqlite_dot.path == .Some("var/dev.db")
+    assert sqlite_dot.url == .None
+    let explicit = parse_db_config_text("[db]\ndriver = \"sqlite\"\nurl = \"sqlite://var/dev.db\"\npath = \"other.db\"\n")?
+    assert explicit.path == .Some("other.db")
+    assert explicit.url == .None
+    let postgres = parse_db_config_text("[db]\ndriver = \"postgres\"\nurl = \"postgres://localhost:5432/demo\"\n")?
+    assert postgres.url == .Some("postgres://localhost:5432/demo")
+    assert postgres.path == .None
+    let postgresql = parse_db_config_text("[db]\ndriver = \"postgres\"\nurl = \"postgresql://localhost:5432/demo\"\n")?
+    assert postgresql.url == .Some("postgresql://localhost:5432/demo")
+    assert postgresql.path == .None
+    let memory = parse_db_config_text("[db]\ndriver = \"memory\"\nurl = \"memory://\"\n")?
+    assert memory.path == .None
+    assert memory.url == .None
+    let memory_url = parse_db_config_text("[db]\nurl = \"memory://\"\n")?
+    assert memory_url.path == .None
+    assert memory_url.url == .None
+    let inferred = parse_db_config_text("[db]\nurl = \"sqlite://var/dev.db\"\n")?
+    assert inferred.path == .Some("var/dev.db")
+    assert inferred.url == .None
+    let path_only = parse_db_config_text("[db]\npath = \"var/dev.db\"\n")?
+    assert path_only.path == .Some("var/dev.db")
+    assert path_only.url == .None
+    let cli_cfg = kardio.cli.parse_db_config("[db]\ndriver = \"sqlite\"\nurl = \"sqlite://var/dev.db\"\n", "dev")?
+    assert cli_cfg.path == .Some("var/dev.db")
+    assert cli_cfg.url == .None
+}
+
+test "db select_db_layer maps path to Sqlite, url to Postgres, both .None to Memory" {
+    let sqlite = parse_db_config_text("[db]\ndriver = \"sqlite\"\nurl = \"sqlite://var/dev.db\"\n")?
+    assert select_db_layer(sqlite) == .Sqlite
+    let postgres = parse_db_config_text("[db]\ndriver = \"postgres\"\nurl = \"postgres://localhost:5432/demo\"\n")?
+    assert select_db_layer(postgres) == .Postgres
+    let memory = parse_db_config_text("[db]\ndriver = \"memory\"\nurl = \"memory://\"\n")?
+    assert select_db_layer(memory) == .Memory
+    let hermetic = parse_db_config_text("[db]\n")?
+    assert select_db_layer(hermetic) == .Memory
+    // Precedence when both are set (never produced by the parser): Postgres wins.
+    assert select_db_layer(DbConfig { path: .Some("x.db"), url: .Some("postgres://localhost:5432/demo") }) == .Postgres
+}
+
+test "db config rejects unknown driver and malformed url/path with typed error naming the key" {
+    let unknown = try {
+        parse_db_config_text("[db]\ndriver = \"mysql\"\nurl = \"mysql://localhost/db\"\n")?
+        "ok"
+    } catch {
+        DbConfigError { key, .. } => key,
+    }
+    assert unknown == "driver"
+    let bad_url = try {
+        parse_db_config_text("[db]\ndriver = \"sqlite\"\nurl = \"postgres://localhost:5432/demo\"\n")?
+        "ok"
+    } catch {
+        DbConfigError { key, .. } => key,
+    }
+    assert bad_url == "url"
+    let non_string_url = try {
+        parse_db_config_text("[db]\ndriver = \"postgres\"\nurl = 42\n")?
+        "ok"
+    } catch {
+        DbConfigError { key, .. } => key,
+    }
+    assert non_string_url == "url"
+    let non_string_path = try {
+        parse_db_config_text("[db]\npath = 42\n")?
+        "ok"
+    } catch {
+        DbConfigError { key, .. } => key,
+    }
+    assert non_string_path == "path"
+    let missing_url = try {
+        parse_db_config_text("[db]\ndriver = \"postgres\"\n")?
+        "ok"
+    } catch {
+        DbConfigError { key, .. } => key,
+    }
+    assert missing_url == "url"
+    let cli_err = try {
+        kardio.cli.parse_db_config("[db]\ndriver = \"mysql\"\n", "dev")?
+        "ok"
+    } catch {
+        kardio.cli.CliError { kind, code, .. } => {
+            assert kind == .Config
+            assert code == kardio.cli.CODE_CONFIG_INVALID
+            "error"
+        },
+    }
+    assert cli_err == "error"
+}
+
+priv fn prod_rejects_zero(cfg: DbConfig) -> bool {
+    let result: str = try {
+        validate_db_config_prod(cfg, "prod")?
+        "ok"
+    } catch {
+        DbConfigError { .. } => "error",
+    }
+    result == "error"
+}
+
+test "db prod profile rejects zero for all five timeouts and keeps parsed values in non-prod" {
+    assert prod_rejects_zero(DbConfig { statement_ms: 0 })
+    assert prod_rejects_zero(DbConfig { lock_ms: 0 })
+    assert prod_rejects_zero(DbConfig { idle_ms: 0 })
+    assert prod_rejects_zero(DbConfig { transaction_ms: 0 })
+    assert prod_rejects_zero(DbConfig { busy_timeout_ms: 0 })
+    assert !prod_rejects_zero(DbConfig { statement_ms: 10, lock_ms: 10, idle_ms: 10, transaction_ms: 10, busy_timeout_ms: 10 })
+    validate_db_config_prod(DbConfig { statement_ms: 0, lock_ms: 0, idle_ms: 0, transaction_ms: 0, busy_timeout_ms: 0 }, "dev")?
+    let parsed: DbConfig = parse_db_config_text("[db]\nstatement_timeout_ms = 10\nlock_timeout_ms = 10\nidle_timeout_ms = 10\ntransaction_timeout_ms = 10\nbusy_timeout_ms = 10\n")?
+    assert parsed.statement_ms == 10
+    assert parsed.lock_ms == 10
+    assert parsed.idle_ms == 10
+    assert parsed.transaction_ms == 10
+    assert parsed.busy_timeout_ms == 10
+    validate_db_config_prod(parsed, "prod")?
+}
+
+priv fn renamed(_user: User) -> NewUser {
+    NewUser { email: "ada2@example.com", name: .Some("Ada Lovelace") }
+}
+
+priv fn refused(_user: User) -> NewUser {
+    NewUser { email: "bad", name: .Some("") }
+}
+
+/// The kind of a failed operation, or `ok`.
+priv fn lock_update_kind(id: u64, update: (User) -> NewUser) -> str needs { DbStore } {
+    try { let _ = Db.lock_update_user(id, update)?; "ok" } catch {
+        ValidationErrors { errors } => errors[0].code.clone(),
+        DbError { kind, .. } => kind.clone(),
+    }
+}
+
+test "lock_update validates first, then writes, and frees the row each time" {
+    provide { Db.Memory } {
+        let ada: User = Db.insert_user(NewUser { email: "ada@example.com", name: .Some("Ada") })?
+        let _ = Db.insert_user(NewUser { email: "bob@example.com", name: .None })?
+        assert lock_update_kind(ada.id, refused) != "ok"
+        assert Db.get_user(ada.id)? == ada
+        assert lock_update_kind(ada.id, { _ => NewUser { email: "bob@example.com", name: .None } }) == "kardio::db::unique_violation"
+        assert Db.get_user(ada.id)? == ada
+        assert lock_update_kind(ada.id, renamed) == "ok"
+        assert Db.get_user(ada.id)?.name == .Some("Ada Lovelace")
+        assert lock_update_kind(99, renamed) == "not_found"
+    }
+}
+
+/// Wait inside a transaction, then use it: the kind of the failure.
+priv fn late_use_kind(wait_ms: i64) -> str needs { DbStore, std.sys.Clock } {
+    try {
+        let _ = Db.transaction({ tx =>
+            provide { Db.InTx(tx) } {
+                let _ = Db.insert_user(NewUser { email: "late$wait_ms@example.com", name: .None })?
+                std.sys.Clock.sleep(std.time.millis(wait_ms))
+                Db.user_count()?
+            }
+        })?
+        "ok"
+    } catch {
+        ValidationErrors { .. } => "errors",
+        DbError { kind, .. } => kind.clone(),
+    }
+}
+
+test "a transaction that passes the idle or the total limit is rolled back" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Test, Db.Sqlite(DbConfig { idle_ms: 1_000, transaction_ms: 5_000 }) } {
+            assert late_use_kind(500) == "ok"
+            assert late_use_kind(1_500) == "idle_timeout"
+            assert late_use_kind(6_000) == "transaction_timeout"
+            assert Db.user_count()? == 1
+        }
+    }
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Test, Db.Postgres(DbConfig { idle_ms: 1_000, transaction_ms: 5_000 }) } {
+            assert late_use_kind(1_500) == "idle_timeout"
+            assert Db.user_count()? == 0
+        }
+    }
+}
+
+test "the PostgreSQL URL of the environment replaces the one of the file" {
+    let file: str = "[db]\ndriver = \"postgres\"\nurl = \"postgres://localhost/dev\"\n"
+    assert parse_db_config_with(file, .Some("postgres://db/prod"))?.url == .Some("postgres://db/prod")
+    assert parse_db_config_with(file, .None)?.url == .Some("postgres://localhost/dev")
+    // The URL may be missing from the file, and it never moves a SQLite app.
+    assert parse_db_config_with("[db]\ndriver = \"postgres\"\n", .Some("postgres://db/prod"))?.url == .Some("postgres://db/prod")
+    let sqlite: DbConfig = parse_db_config_with("[db]\ndriver = \"sqlite\"\npath = \"var/dev.db\"\n", .Some("postgres://db/prod"))?
+    assert sqlite.url is .None
+    assert sqlite.path == .Some("var/dev.db")
+}
+
+test "the statements bind values and quote names" {
+    let evil: str = "x'); DROP TABLE users; --"
+    let (_, insert): (sql.BatchKind, sql.Query) = store_op_sql(.Insert { table: "orders", columns: ["title"], key_columns: [], values: [sql.text(evil)], unique: [], skip_existing: false }, .Sqlite)
+    let (text, params): (str, Vec<sql.Val>) = insert.build(.Sqlite)?
+    assert !text.contains("DROP TABLE")
+    assert text.contains("\"title\"")
+    assert params == [sql.text(evil)]
+    // A name that is not an identifier never reaches the database.
+    let (_, named): (sql.BatchKind, sql.Query) = store_op_sql(.Count { table: "users\"; DROP TABLE users; --" }, .Sqlite)
+    let refused_name: Option<(str, Vec<sql.Val>)> = try named.build(.Sqlite)
+    assert refused_name is .None
+    let (_, locked): (sql.BatchKind, sql.Query) = store_op_sql(.Get { table: "users", columns: ["email"], key: id_key(1), lock: true }, .Postgres)
+    let (locked_text, _): (str, Vec<sql.Val>) = locked.build(.Postgres)?
+    assert locked_text.ends_with("FOR UPDATE")
+}
+
+test "a SQLite layer does not start on a path it cannot open" {
+    provide { std.sys.Host } {
+        let started: str = try { provide { Db.Sqlite(DbConfig { path: .Some("/no/such/directory/app.db") }) } { let _ = Db.user_count()? }; "ok" } catch {
+            DbError { message, .. } => message.clone(),
+            PaginationKeyError { .. } => "key",
+        }
+        assert started.contains("/no/such/directory/app.db")
+    }
+}
+
+test "a missing table asks for a migration" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("kardio-db")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { Db.Sqlite(DbConfig { path: .Some(std.r#test.TempDir.join(dir, "app.db")?) }) } {
+            let failed: str = try { let _ = Db.user_count()?; "ok" } catch { DbError { message, kind } => "$kind $message" }
+            assert failed.starts_with("schema_mismatch ")
+            assert failed.contains("kardio db migrate")
+        }
+    }
+}

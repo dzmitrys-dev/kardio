@@ -1,0 +1,414 @@
+namespace kardio
+
+// `Db.Sqlite`: SQLite through `bsqlite`, with one connection for each
+// operation or transaction that runs at the same moment. Connections
+// go back to a small idle list and are used again.
+//
+// `sql.sqlite` offers its pool only as a layer of `sql.Db`, and that
+// service cannot be reached from request workers. So Kardio keeps the
+// connections itself.
+
+priv const SQLITE_MAX_IDLE: u64 = 8
+
+priv linear struct SqliteTx {
+    id: u64,
+    conn: bsqlite.Database,
+}
+
+priv linear struct SqliteConns {
+    next_tx: u64,
+    idle: Vec<bsqlite.Database>,
+    active: Vec<SqliteTx>,
+}
+
+priv fn sqlite_error(e: bsqlite.Error) -> sql.Error {
+    match e {
+        .Io => .Connection,
+        .BrokenPipe => .Connection,
+        .Busy => .Busy,
+        .Constraint => .Constraint,
+        .Sql { at } => .Syntax { at },
+        .NotFound => .NotFound,
+        .Mismatch => .Decode,
+        .IntegerOverflow => .Decode,
+        .Transaction => .Transaction,
+        .Usage => .Usage,
+        .Unsupported => .Usage,
+        .Ambiguous => .Usage,
+        _ => .Internal,
+    }
+}
+
+/// Call it directly after the failed statement: the next one clears
+/// the constraint kind.
+priv fn sqlite_error_on(db: bsqlite.Database, e: bsqlite.Error) -> sql.Error {
+    // "Not found" is a missing table or column here, never a missing row.
+    if e is .NotFound { return .Usage }
+    if !(e is .Constraint) { return sqlite_error(e) }
+    match db.last_constraint_kind() {
+        .Some(.Unique) | .Some(.PrimaryKey) | .Some(.RowId) => .UniqueViolation,
+        .Some(.ForeignKey) => .ForeignKeyViolation,
+        _ => .Constraint,
+    }
+}
+
+priv fn sqlite_param(value: sql.Val) -> bsqlite.OwnedVal fails { sql.Error } {
+    match value {
+        .Null => .Null,
+        .Bool(b) => bsqlite.OwnedVal.bool(b),
+        .Int(i) => .Int(i),
+        .Real(f) => .Real(f),
+        .Text(s) => bsqlite.OwnedVal.text(s),
+        .Bytes(b) => bsqlite.OwnedVal.blob(b.view_of()),
+        .Ext { .. } => fail .Usage,
+    }
+}
+
+priv fn sqlite_value(value: bsqlite.OwnedVal) -> sql.Val fails { sql.Error } {
+    match value {
+        .Null => .Null,
+        .Int(i) => .Int(i),
+        .Real(f) => .Real(f),
+        .Text(b) => .Text(try { std.bytes.to_str(b.view_of())? } catch { std.Malformed { .. } => fail sql.Error.Decode }),
+        .Blob(b) => .Bytes(b.clone()),
+    }
+}
+
+priv fn sqlite_rows(set: bsqlite.RowSet) -> sql.Rows fails { sql.Error } {
+    let items: Vec<sql.Record> = []
+    let width: u64 = set.columns.len()
+    for r in 0..set.len() {
+        let vals: Vec<sql.Val> = []
+        for c in 0..width {
+            match set.cell(r, c) {
+                .Some(cell) => vals.push(sqlite_value(cell)?),
+                .None => fail .Decode,
+            }
+        }
+        items.push(sql.Record { vals })
+    }
+    sql.Rows { columns: [], items }
+}
+
+/// Run one statement on `db`.
+priv fn sqlite_exec(mut db: bsqlite.Database, kind: sql.BatchKind, text: str, params: [sql.Val]) -> sql.BatchOut needs { std.sys.Fs } fails { sql.Error } {
+    let bound: Vec<bsqlite.OwnedVal> = []
+    for p in params { bound.push(sqlite_param(p)?) }
+    match kind {
+        .Exec => .Exec { changes: try { db.exec_params(text, bound)? } catch { e => fail sqlite_error_on(db, e) } },
+        .Query => {
+            let set = try { db.query_params(text, bound)? } catch { e => fail sqlite_error_on(db, e) }
+            .Rows { rows: sqlite_rows(set)? }
+        },
+        .Returning => {
+            let set = try { db.returning_params(text, bound)? } catch { e => fail sqlite_error_on(db, e) }
+            .Rows { rows: sqlite_rows(set)? }
+        },
+    }
+}
+
+priv fn sqlite_script(mut db: bsqlite.Database, text: str) -> () needs { std.sys.Fs } fails { sql.Error } {
+    try { let _ = db.exec(text)? } catch { e => fail sqlite_error_on(db, e) }
+}
+
+/// Open a connection: WAL, so readers do not wait for a writer, and
+/// foreign keys on.
+priv fn sqlite_open(path: str, busy_ms: u64) -> bsqlite.Database needs { std.sys.Fs } fails { sql.Error } {
+    let db = try { bsqlite.Database.open_rw(path)? } catch { e => fail sqlite_error(e) }
+    errdefer bsqlite.Database.close(move db)
+    db.set_busy_timeout(std.time.millis(std.num.min(busy_ms, 2_147_483_647u64).to_i64()))
+    let _mode = try { db.query("PRAGMA journal_mode = WAL")? } catch { e => fail sqlite_error_on(db, e) }
+    sqlite_script(mut db, "PRAGMA synchronous = NORMAL")?
+    sqlite_script(mut db, "PRAGMA foreign_keys = ON")?
+    move db
+}
+
+priv fn sqlite_conns(config: DbConfig) -> std.sync.Mutex<SqliteConns> needs { std.sys.Fs } fails { DbError } {
+    let idle: Vec<bsqlite.Database> = Vec.new_linear<bsqlite.Database>()
+    match config.path {
+        .Some(path) => {
+            // Open the first connection now: a wrong path stops the
+            // start of the application, not the first request.
+            match move (try sqlite_open(path, config.busy_timeout_ms)) {
+                .Ok(db) => idle.push_linear(move db),
+                .Err(err) => {
+                    sqlite_close_all(move idle)
+                    fail store_sql_error("cannot open the SQLite file $path", err)
+                },
+            }
+        },
+        .None => {},
+    }
+    std.sync.Mutex.new(SqliteConns { next_tx: 1, idle: move idle, active: Vec.new_linear<SqliteTx>() })
+}
+
+priv fn sqlite_close_all(move list: Vec<bsqlite.Database>) -> () needs { std.sys.Fs } {
+    for db in move list { bsqlite.Database.close(move db) }
+}
+
+/// Closing a connection rolls its open transaction back.
+priv fn sqlite_close_conns(move conns: std.sync.Mutex<SqliteConns>) -> () needs { std.sys.Fs } {
+    let SqliteConns { idle, active, .. } = std.sync.Mutex.into_inner(move conns)
+    sqlite_close_all(move idle)
+    for tx in move active {
+        let SqliteTx { conn, .. } = move tx
+        bsqlite.Database.close(move conn)
+    }
+}
+
+priv fn sqlite_checkout(conns: std.sync.Mutex<SqliteConns>, path: str, busy_ms: u64) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let ready: Option<bsqlite.Database> = conns.with { mut c =>
+        if c.idle.is_empty_linear() { .None } else { (try c.idle.pop_linear()).ok() }
+    }
+    let db = match move ready {
+        .Some(db) => move db,
+        .None => sqlite_open(path, busy_ms)?,
+    }
+    db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+    move db
+}
+
+priv fn sqlite_checkin(conns: std.sync.Mutex<SqliteConns>, move db: bsqlite.Database) -> () needs { std.sys.Fs } {
+    if db.is_poisoned() || db.is_in_transaction() {
+        bsqlite.Database.close(move db)
+        return ()
+    }
+    let extra: Option<bsqlite.Database> = conns.with { mut c =>
+        if c.idle.len_linear() < SQLITE_MAX_IDLE {
+            c.idle.push_linear(move db)
+            .None
+        } else {
+            .Some(move db)
+        }
+    }
+    match move extra {
+        .Some(unused) => bsqlite.Database.close(move unused),
+        .None => {},
+    }
+}
+
+/// Take the connection of an open transaction out of the list.
+priv fn sqlite_take(conns: std.sync.Mutex<SqliteConns>, id: u64) -> bsqlite.Database fails { DbError } {
+    let found: Option<bsqlite.Database> = conns.with { mut c =>
+        let index: Option<u64> = .None
+        let open: [SqliteTx] = c.active.view_linear()
+        for i in 0..open.len() {
+            if open[i].id == id { index = .Some(i) }
+        }
+        match index {
+            .Some(i) => match move (try c.active.swap_remove(i)) {
+                .Ok(tx) => {
+                    let SqliteTx { conn, .. } = move tx
+                    .Some(move conn)
+                },
+                .Err(_) => .None,
+            },
+            .None => .None,
+        }
+    }
+    match move found {
+        .Some(db) => move db,
+        .None => fail tx_closed_error(),
+    }
+}
+
+priv fn sqlite_put(conns: std.sync.Mutex<SqliteConns>, id: u64, move conn: bsqlite.Database) -> () {
+    conns.with { mut c => c.active.push_linear(SqliteTx { id, conn: move conn }) }
+}
+
+priv fn sqlite_run(conns: std.sync.Mutex<SqliteConns>, path: str, busy_ms: u64, tx: Option<DbTx>, op: StoreOp) -> StoreOut needs { std.sys.Fs, std.sys.Clock } fails { DbError } {
+    let table: str = store_op_table(op)
+    let (kind, query): (sql.BatchKind, sql.Query) = store_op_sql(op, .Sqlite)
+    let (text, params): (str, Vec<sql.Val>) = try { query.build(.Sqlite)? } catch { e => fail store_sql_error(table, e) }
+    let ran: Result<sql.BatchOut, sql.Error> = match tx {
+        .Some(t) => {
+            let db = sqlite_take(conns, t.id)?
+            let out: Result<sql.BatchOut, sql.Error> = try sqlite_exec(mut db, kind, text, params)
+            sqlite_put(conns, t.id, move db)
+            out
+        },
+        .None => {
+            let started_ns: u64 = std.sys.Clock.now()
+            let out: Result<sql.BatchOut, sql.Error> = .Err(.Busy)
+            let tries: u64 = 0
+            while out is .Err(.Busy) && sqlite_wait(started_ns, busy_ms, tries) {
+                tries += 1
+                match move (try sqlite_checkout(conns, path, busy_ms)) {
+                    .Ok(db) => {
+                        out = try sqlite_exec(mut db, kind, text, params)
+                        sqlite_checkin(conns, move db)
+                    },
+                    .Err(err) => out = .Err(err),
+                }
+            }
+            out
+        },
+    }
+    match ran {
+        .Ok(out) => store_op_result(op, out)?,
+        .Err(err) => fail store_sql_error(table, err),
+    }
+}
+
+/// Wait before another try; `false` when `busy_ms` has passed. The driver
+/// waits for a lock by itself, but it also answers "busy" at once while
+/// another connection opens, recovers or checkpoints the WAL. Nothing has
+/// changed then, so the same statement can run again.
+priv fn sqlite_wait(started_ns: u64, busy_ms: u64, tries: u64) -> bool needs { std.sys.Clock } {
+    if tries == 0u64 { return true }
+    let waited_ms: u64 = std.sys.Clock.now().saturating_sub(started_ns) / 1_000_000u64
+    if waited_ms >= busy_ms || tries > busy_ms { return false }
+    std.sys.Clock.sleep(std.time.millis(std.num.min(tries, 20u64).to_i64()))
+    true
+}
+
+/// A connection with an open `BEGIN IMMEDIATE`.
+priv fn sqlite_checkout_begun(conns: std.sync.Mutex<SqliteConns>, path: str, busy_ms: u64) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let started_ns: u64 = std.sys.Clock.now()
+    let tries: u64 = 0
+    while sqlite_wait(started_ns, busy_ms, tries) {
+        tries += 1
+        match move (try sqlite_checkout(conns, path, busy_ms)) {
+            .Ok(db) => {
+                match try sqlite_script(mut db, "BEGIN IMMEDIATE") {
+                    .Ok(_) => return move db,
+                    .Err(err) => {
+                        sqlite_checkin(conns, move db)
+                        if !(err is .Busy) { fail err }
+                    },
+                }
+            },
+            .Err(err) => if !(err is .Busy) { fail err },
+        }
+    }
+    fail .Busy
+}
+
+/// `BEGIN IMMEDIATE` takes the write lock at once, so two transactions
+/// cannot both read a row and then overwrite each other.
+priv fn sqlite_begin(conns: std.sync.Mutex<SqliteConns>, path: str, busy_ms: u64, parent: Option<DbTx>) -> DbTx needs { std.sys.Fs, std.sys.Clock } fails { DbError } {
+    match parent {
+        .Some(outer) => {
+            let inner: DbTx = DbTx { id: outer.id, depth: outer.depth + 1u64 }
+            sqlite_control(conns, inner, "SAVEPOINT ${savepoint_name(inner)}")?
+            inner
+        },
+        .None => {
+            let db = try { sqlite_checkout_begun(conns, path, busy_ms)? } catch { e => fail store_sql_error("begin", e) }
+            let id: u64 = conns.with { mut c =>
+                let id: u64 = c.next_tx
+                c.next_tx += 1
+                id
+            }
+            sqlite_put(conns, id, move db)
+            DbTx { id }
+        },
+    }
+}
+
+/// Run a transaction statement on the connection of `tx`.
+priv fn sqlite_control(conns: std.sync.Mutex<SqliteConns>, tx: DbTx, text: str) -> () needs { std.sys.Fs } fails { DbError } {
+    let db = sqlite_take(conns, tx.id)?
+    let out: Result<(), sql.Error> = try sqlite_script(mut db, text)
+    sqlite_put(conns, tx.id, move db)
+    match out { .Ok(_) => (), .Err(err) => fail store_sql_error("transaction", err) }
+}
+
+priv fn sqlite_commit(conns: std.sync.Mutex<SqliteConns>, tx: DbTx) -> () needs { std.sys.Fs } fails { DbError } {
+    if tx.depth > 0u64 { return sqlite_control(conns, tx, "RELEASE SAVEPOINT ${savepoint_name(tx)}")? }
+    // A failed COMMIT leaves the transaction open: the caller rolls back.
+    sqlite_control(conns, tx, "COMMIT")?
+    sqlite_checkin(conns, move sqlite_take(conns, tx.id)?)
+}
+
+priv fn sqlite_rollback(conns: std.sync.Mutex<SqliteConns>, tx: DbTx) -> () needs { std.sys.Fs } fails { DbError } {
+    if tx.depth > 0u64 {
+        sqlite_control(conns, tx, "ROLLBACK TO SAVEPOINT ${savepoint_name(tx)}")?
+        return sqlite_control(conns, tx, "RELEASE SAVEPOINT ${savepoint_name(tx)}")?
+    }
+    let db = sqlite_take(conns, tx.id)?
+    // A connection that cannot roll back is closed by the check-in,
+    // which has the same effect.
+    let _ = (try sqlite_script(mut db, "ROLLBACK")).ok()
+    sqlite_checkin(conns, move db)
+}
+
+priv fn savepoint_name(tx: DbTx) -> str {
+    "kardio_${tx.depth}"
+}
+
+priv layer DbStore.Sqlite(config: DbConfig, key: [u8; 32], memory: std.sync.Mutex<MemState>, conns: std.sync.Mutex<SqliteConns>, clocks: std.sync.Mutex<Vec<TxClock>>): DbStore needs { std.sys.Fs, std.sys.Clock } {
+    fn run(tx: Option<DbTx>, op: StoreOp) -> StoreOut fails { DbError } {
+        match tx { .Some(t) => sqlite_limit(config, memory, conns, clocks, t)?, .None => {} }
+        match config.path {
+            .Some(path) => sqlite_run(conns, path, config.busy_timeout_ms, tx, op)?,
+            .None => mem_run(memory, config.lock_ms, tx, op)?,
+        }
+    }
+    fn begin(parent: Option<DbTx>) -> DbTx fails { DbError } {
+        match parent { .Some(t) => sqlite_limit(config, memory, conns, clocks, t)?, .None => {} }
+        let tx: DbTx = match config.path {
+            .Some(path) => sqlite_begin(conns, path, config.busy_timeout_ms, parent)?,
+            .None => mem_begin(memory, config.lock_ms, parent)?,
+        }
+        if tx.depth == 0u64 { tx_clock_start(clocks, tx.id, std.sys.Clock.now()) }
+        tx
+    }
+    fn commit(tx: DbTx) -> () fails { DbError } {
+        sqlite_limit(config, memory, conns, clocks, tx)?
+        if config.path is .Some(_) { sqlite_commit(conns, tx)? } else { mem_end(memory, tx, true)? }
+        if tx.depth == 0u64 { tx_clock_stop(clocks, tx.id) }
+    }
+    fn rollback(tx: DbTx) -> () fails { DbError } {
+        if tx.depth == 0u64 { tx_clock_stop(clocks, tx.id) }
+        if config.path is .Some(_) { sqlite_rollback(conns, tx)? } else { mem_end(memory, tx, false)? }
+    }
+    fn signing_key() -> [u8; 32] { key }
+}
+
+/// Roll a transaction back when it has passed one of its limits.
+priv fn sqlite_limit(config: DbConfig, memory: std.sync.Mutex<MemState>, conns: std.sync.Mutex<SqliteConns>, clocks: std.sync.Mutex<Vec<TxClock>>, tx: DbTx) -> () needs { std.sys.Fs, std.sys.Clock } fails { DbError } {
+    match tx_clock_touch(clocks, tx.id, std.sys.Clock.now(), config)? {
+        .None => (),
+        .Some(kind) => {
+            tx_clock_stop(clocks, tx.id)
+            let whole: DbTx = DbTx { id: tx.id }
+            if config.path is .Some(_) { sqlite_rollback(conns, whole)? } else { mem_end(memory, whole, false)? }
+            fail tx_expired_error(kind)
+        },
+    }
+}
+
+/// `Db` over SQLite. `config.path` is the database file; without it
+/// the rows stay in memory (`Db.Memory` with the limits of `config`).
+/// The tables come from migrations: this layer never changes a schema.
+pub layer Db.Sqlite(config: DbConfig): Db, DbPaged, DbModel, DbStore needs { std.sys.Fs, std.sys.Clock } fails { PaginationKeyError, DbError } {
+    let key: [u8; 32] = resolve_pagination_signing_key(config)?
+    let memory: std.sync.Mutex<MemState> = new_mem_state()
+    let clocks: std.sync.Mutex<Vec<TxClock>> = new_tx_clocks()
+    let conns: std.sync.Mutex<SqliteConns> = sqlite_conns(config)?
+    defer sqlite_close_conns(move conns)
+
+    fn insert_user(body: NewUser) -> User fails { ValidationErrors, DbError } { provide { DbStore.Sqlite(config, key, memory, conns, clocks) } { user_insert(body)? } }
+    fn get_user(id: u64) -> User fails { DbError } { provide { DbStore.Sqlite(config, key, memory, conns, clocks) } { user_get(id)? } }
+    fn update_user(id: u64, body: NewUser) -> User fails { ValidationErrors, DbError } { provide { DbStore.Sqlite(config, key, memory, conns, clocks) } { user_update(id, body)? } }
+    fn delete_user(id: u64) -> () fails { DbError } { provide { DbStore.Sqlite(config, key, memory, conns, clocks) } { user_delete(id)? } }
+    fn query_user(q: QueryUser) -> Vec<User> fails { DbError } { provide { DbStore.Sqlite(config, key, memory, conns, clocks) } { user_query(q)? } }
+    fn user_count() -> u64 fails { DbError } { provide { DbStore.Sqlite(config, key, memory, conns, clocks) } { user_count()? } }
+    fn query_user_page(q: QueryUser, params: PageParams) -> Page<User> fails { ValidationErrors, DbError } { provide { DbStore.Sqlite(config, key, memory, conns, clocks) } { user_page(q, params)? } }
+    fn insert_model(table: str, columns: Vec<str>, values: Vec<sql.Val>) -> u64 fails { ValidationErrors, DbError } { provide { DbStore.Sqlite(config, key, memory, conns, clocks) } { model_insert(table, columns, values)? } }
+    fn get_model(table: str, columns: Vec<str>, id: u64) -> Vec<sql.Val> fails { DbError } { provide { DbStore.Sqlite(config, key, memory, conns, clocks) } { model_get(table, columns, id_key(id))? } }
+    fn update_model(table: str, columns: Vec<str>, id: u64, values: Vec<sql.Val>) -> () fails { ValidationErrors, DbError } { provide { DbStore.Sqlite(config, key, memory, conns, clocks) } { model_update(table, columns, id_key(id), values)? } }
+    fn delete_model(table: str, id: u64) -> () fails { DbError } { provide { DbStore.Sqlite(config, key, memory, conns, clocks) } { model_delete(table, [], id_key(id))? } }
+    fn query_model_page(table: str, columns: Vec<str>, fragment: Vec<(str, sql.Val)>, params: PageParams) -> Page<ModelRow> fails { ValidationErrors, DbError } { provide { DbStore.Sqlite(config, key, memory, conns, clocks) } { model_page(table, columns, [], fragment, params)? } }
+    fn insert_model_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, values: Vec<sql.Val>) -> () fails { ValidationErrors, DbError } { provide { DbStore.Sqlite(config, key, memory, conns, clocks) } { model_insert_keyed(table, columns, key_columns, values)? } }
+    fn get_model_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, key_values: Vec<sql.Val>) -> Vec<sql.Val> fails { DbError } { provide { DbStore.Sqlite(config, key, memory, conns, clocks) } { model_get(table, columns, key_pairs(key_columns, key_values)?)? } }
+    fn update_model_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, key_values: Vec<sql.Val>, values: Vec<sql.Val>) -> () fails { ValidationErrors, DbError } { provide { DbStore.Sqlite(config, key, memory, conns, clocks) } { model_update(table, columns, key_pairs(key_columns, key_values)?, values)? } }
+    fn delete_model_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, key_values: Vec<sql.Val>) -> () fails { DbError } { provide { DbStore.Sqlite(config, key, memory, conns, clocks) } { model_delete(table, columns, key_pairs(key_columns, key_values)?)? } }
+    fn query_model_page_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, fragment: Vec<(str, sql.Val)>, params: PageParams) -> Page<ModelRow> fails { ValidationErrors, DbError } { provide { DbStore.Sqlite(config, key, memory, conns, clocks) } { model_page(table, columns, key_columns, fragment, params)? } }
+    fn run(tx: Option<DbTx>, op: StoreOp) -> StoreOut fails { DbError } { provide { DbStore.Sqlite(config, key, memory, conns, clocks) } { DbStore.run(tx, op)? } }
+    fn begin(parent: Option<DbTx>) -> DbTx fails { DbError } { provide { DbStore.Sqlite(config, key, memory, conns, clocks) } { DbStore.begin(parent)? } }
+    fn commit(tx: DbTx) -> () fails { DbError } { provide { DbStore.Sqlite(config, key, memory, conns, clocks) } { DbStore.commit(tx)? } }
+    fn rollback(tx: DbTx) -> () fails { DbError } { provide { DbStore.Sqlite(config, key, memory, conns, clocks) } { DbStore.rollback(tx)? } }
+    fn signing_key() -> [u8; 32] { provide { DbStore.Sqlite(config, key, memory, conns, clocks) } { DbStore.signing_key() } }
+}

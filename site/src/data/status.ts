@@ -1,6 +1,6 @@
 // The single list of what works and what does not. Update it in the same commit as the code.
 export const summary =
-  'You can create, check and test an app, build it with blood build, and serve HTTP, SSE and WebSocket. The database, HTML pages, login, kardio dev and kardio build are planned.';
+  'You can create, check and test an app, build it with blood build, serve HTTP, SSE and WebSocket, and keep data in SQLite or PostgreSQL. HTML pages, login, kardio dev and kardio build are planned.';
 
 export const works = [
   '`blood build` turns an app into a server that answers over HTTP, SSE and WebSocket and finishes open requests on SIGTERM',
@@ -11,13 +11,14 @@ export const works = [
   '`kardio map` and `kardio routes` print the app as text or JSON, including built-in health markers and handler-owned contracts',
   '`kardio test` runs tests, or only the affected ones with `--changed`',
   '`kardio sync` keeps `SKILLS.md` current for agents',
+  '`kardio gen model` writes a model, its migration, typed database operations and a test; `kardio db` applies, undoes and compares migrations on SQLite and PostgreSQL',
   'The library covers routing lowering, middleware, sessions/CSRF, security headers/CORS/Host/Origin, HTTP limits, problem+json, `kardio.Crypto`, health/telemetry, minimal Hub, SSE and WebSocket channel modules, and upload/static primitives',
 ];
 
 export const planned = [
   { name: 'CLI output and questions (Phase 2.1)', what: 'Readable terminal output and a short dialog in kardio new. Pipes, CI and --json stay plain.' },
+  { name: 'Your own services on the server (Phase 2.2)', what: 'Today a service you write works in tests. The generated server cannot use it yet.' },
   { name: 'Upgrades (Phase 2.2)', what: 'kardio upgrade changes an app to the next version and keeps your edits. New defaults wait until you accept them.' },
-  { name: 'Database (Phase 3)', what: 'Models, migrations, generated SQL and transactions for SQLite and PostgreSQL.' },
   { name: 'Local development (Phase 3.1)', what: 'One command checks on save, rebuilds, and starts the databases an app needs. Refused in production.' },
   { name: 'Pages and forms (Phase 5)', what: 'HTML views written in Blood, generated list, show and form pages, components, assets, translations and SEO checks.' },
   { name: 'Interactivity (Phase 5.1)', what: 'Parts of a page update through the same routes with no app script. Web components, React islands and other JavaScript can be added.' },

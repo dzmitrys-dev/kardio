@@ -95,19 +95,38 @@ priv fn startup_main() -> u8
         std.sys.Stdio.eprintln(warning.code)
     }
     let security_settings: kardio.SecuritySettings = kardio.cli.effective_security_settings(eff)
-    provide {
-        app.Routes,
+    let db_config: kardio.DbConfig = match kardio.startup_db_config(".", eff.profile, crypto_boot.material) {
+        .Ok(v) => v,
+        .Err(err) => {
+            std.sys.Stdio.eprintln(err.message)
+            return 2u8
+        },
+    }
+    // A database that cannot be opened stops the start with exit code 2.
+    let stopped: (u8, str) = provide {
         kardio.Crypto.Live(crypto_boot.material),
         kardio.Security.Custom(security_settings),
         kardio.Telemetry.Pretty,
         kardio.Health.Custom(kardio.HealthSettings { details_token: health_details_token }),
         kardio.SessionStore.Memory,
         kardio.Hub.Memory,
-        kardio.Db.Memory,
         kardio.Queue.Inline,
     } {
-        kardio.Http.run(configured.settings)
+        try {
+            match kardio.select_db_layer(db_config) {
+                .Sqlite => provide { app.Routes, kardio.Db.Sqlite(db_config) } { (kardio.Http.run(configured.settings), "") },
+                .Postgres => provide { app.Routes, kardio.Db.Postgres(db_config) } { (kardio.Http.run(configured.settings), "") },
+                .Memory => provide { app.Routes, kardio.Db.Memory } { (kardio.Http.run(configured.settings), "") },
+            }
+        } catch {
+            kardio.PaginationKeyError { message } => (2u8, message.clone()),
+            kardio.DbError { message, .. } => (2u8, message.clone()),
+        }
     }
+    if !stopped.1.is_empty() {
+        std.sys.Stdio.eprintln(stopped.1)
+    }
+    stopped.0
 }
 
 /// Generated server entrypoint (`package.blood` entry in generated mode).

@@ -9,20 +9,25 @@ first; this file lists only project specifics.
 
 Always pass `--json` when calling from an agent.
 
+This demo shows contracts, tests and generated code. It has no server entry and no Kardio dependency, so
+it cannot be started; an app made by `kardio new` can.
+
 Available now:
 
-- `kardio check --json` — types, routes, layout, `needs`/`fails` contracts.
+- `kardio check --json` — types, routes, layout, `needs`/`fails` contracts, route/middleware/channel/security/limits checks.
+- `kardio check --deploy --json` — production security preflight: secrets, crypto layer, cookie/CSP/CSRF, CORS/Host/Origin/proxy CIDRs, and server/route limits.
 - `kardio map --json` — route -> input -> needs -> fails -> tables -> jobs graph.
-- `kardio routes --json` — compiled route table.
+- `kardio routes --json` — compiled route table (including built-in `/health/live` and `/health/ready` markers and DX-01 handler contracts).
 - `kardio gen <action|model|job|channel|resource> <Name> --dry-run --json` — preview codegen.
 - `kardio sync` — refresh the GENERATED blocks of this file.
 - `kardio test [--changed] --json` — run tests (targets forwarded to `blood test`; `--changed` runs only affected tests from the green baseline, plus invariant checks).
 
 Planned, not implemented yet. Do not call these:
 
-- `kardio check --deploy` — production security preflight.
-- `kardio db status --json` — migrations and schema drift; `db seed|validate|diff|squash` for seeding/integrity.
-- `kardio gen auth` — app-owned auth scaffolding.
+- `kardio db migrate`, `kardio db status --json` — apply migrations; list applied, pending and drift. Also
+  `rollback [--to VERSION]`, `validate`, `diff`, `squash`. `seed` is planned. After you change a model, add the
+  migration that `kardio check` proposes; never edit an applied one.
+- `kardio gen auth` — turns on login served by the library; `--eject <screen>` moves one screen into the app.
 - `kardio worker` / `kardio schedule` / `kardio jobs` — durable job runtime and ops.
 - `kardio doctor --profile prod --json` — config/connectivity/migration/deploy preflight.
 - `kardio console` / `kardio query --read-only --json` / `kardio mcp` — app REPL and read-only agent surfaces.
@@ -30,27 +35,101 @@ Planned, not implemented yet. Do not call these:
 - `kardio ci` — local pipeline (`check`, `test --changed`, lint, drift, security audit, seed-smoke).
 - `kardio build --release` — single binary embedding migrations/assets/admin.
 
-The same applies to the HTTP server and to the Auth, Mail, Storage, Cache, RateLimit, Hub and admin
-batteries mentioned below: they describe the target design and are not in the library yet.
+The runtime is in the `kardio` library: routing lowering to a compiled route table,
+`kardio.Http` / `kardio.Http.Memory`, middleware with `kardio.Next`, session/CSRF primitives,
+security headers/Host/Origin/CORS, HTTP limits, `problem+json` and content negotiation,
+`kardio.Crypto` with deterministic `Crypto.Memory`, health/telemetry services, minimal `kardio.Hub`,
+SSE and WebSocket channel modules, and upload/static primitives. The generated
+`app/generated/server.blood` entry starts `kardio.Http.run`. Still planned: the Auth, Mail, Storage,
+Cache, RateLimit, full production Hub, jobs and admin batteries mentioned below, plus `kardio dev`,
+`kardio build` and `kardio db seed`. `std.crypto` remains unaudited; TLS stays at the proxy,
+and direct-dev TLS WebSockets are unsupported in Blood 0.0.26.
 
 ## Layout
 
 ```text
-kardio.toml          app config, environment profiles, capabilities, base_url, [server], [admin]
+kardio.toml          app config: [app] base_url/profile, [server] runtime/limits, [security] secret_refs/crypto,
+                     [channels] mode/adapter, [admin], [capabilities], [profiles.<profile>] overrides
 SKILLS.md            this file
-app/routes.blood     the only route/channel/SSE/middleware table
-app/actions/         one handler scenario per file
+app/routes.blood     the only route/channel/SSE/middleware table (method/kind, path, handler)
+app/actions/         one handler scenario per file; parameters, result, needs and fails live here
+app/channels/        WebSocket channel modules (State, ClientEvent/ServerEvent, lifecycle)
+app/middleware/      named middleware modules used by `middleware "<name>"` blocks
+app/startup.blood    user-owned kardio.Startup extension layer (not manifest-tracked)
+app/generated/       generated runtime entry, routes and Http.Memory helpers (do not edit)
 app/models/          structs, `where` refinements, `@derive` SQL/JSON mapping
 app/jobs/            background jobs and schedules
 app/views/           fullstack only: typed HTML views over `pkg/html`
-app/assets/          fullstack only: static assets + generated browser client
+app/assets/          fullstack only: static assets + generated browser client (app/assets/kardio-client.js)
 app/admin/           fullstack only: admin resource/widget/action config
 migrations/          ordered SQL migrations
 tests/               in-memory integration and property tests
+tests/channels/      realtime mode: <name>_model_tests.blood pkg/verify companion specs
 ```
 
 App mode: `fullstack` (fullstack is the default; `api` omits views/assets/SEO/forms/sessions/admin; auth/authz stay enabled in both modes).
 Data-access style: `mapper` (`mapper` default or optional `active_record`).
+
+Runtime startup: generated mode uses the manifest-tracked `app/generated/server.blood` entry
+(`entry: "app.generated.main"` in `package.blood`) which loads `kardio.toml`, resolves
+`[security] secret_refs` once at startup into `Crypto.Live` (dev may generate one ephemeral key
+with a warning; prod fails closed), provides layers and calls `kardio.Http.run`.
+`[server] runtime = "custom"` selects your own `package.blood` entry instead (the generated
+server is not required). `app/startup.blood` implements the versioned `kardio.Startup` layer
+(`contract_version()` matching `kardio.STARTUP_CONTRACT_VERSION`); it is user-owned, never
+manifest-tracked and injected into the generated server's provide list. `app/generated/routes.blood`
+and `app/generated/http_helpers.blood` are regenerable (`kardio gen`/`sync`); never hand-edit them.
+
+## Routes
+
+`app/routes.blood` is the only route table and names only method/kind, path and handler (DX-01):
+
+```text
+group "/api" {
+    middleware "auth" {
+        get "/users/:id" => get_user
+        post "/users" => create_user
+    }
+}
+
+channel "/rooms/:room_id" => room
+stream "/orders/:id/events" => order_events
+```
+
+- HTTP verbs are lowercase `get`/`post`/`put`/`patch`/`delete`/`head`/`options`; `channel` and
+  `stream` declare WebSocket and SSE routes. `group "/prefix" { ... }` and nested
+  `middleware "<name>" { ... }` blocks accumulate prefixes and middleware in declaration order
+  (outer→inner; never sorted alphabetically).
+- Parameters, result, `needs` and `fails` live once in `app/actions/<handler>.blood` (HTTP/stream;
+  a stream handler returns `kardio.Sse<Event>`) or `app/channels/<handler>.blood` (channel state
+  and lifecycle module). `kardio check`, `routes`, `map` and `kardio gen` read that single
+  signature; `kardio gen` writes no second signature.
+- Legacy `@kardio.<verb>("...") fn ...`, `@kardio.channel(...) fn ...` and
+  `@kardio.stream(...) fn ...` declarations are a `kardio check` error with a verified patch
+  converting them to the arrow form.
+- Channel modules (`app/channels/<name>.blood`) declare `pub struct State`, `@derive(std.Json)`
+  `ClientEvent`/`ServerEvent` enums, and explicit `connect`/`handle_event`/`disconnect`
+  lifecycle functions with their own `needs`/`fails`; `handle_event` returns
+  `kardio.ChannelOutcome<State, ServerEvent>` with direct replies, next state and optional
+  `kardio.ChannelClose`. Broadcasts to other connections require explicit `needs { kardio.Hub }`
+  (no ambient writer). Lifecycle failures map to stable codes/close codes (auth/policy -> 1008,
+  validation -> 4400, internal -> 1011; no stack traces). `[channels] mode = "realtime"` requires
+  a companion `pkg/verify` spec at `tests/channels/<name>_model_tests.blood` bound to the
+  channel's `app.channels.<name>.State`/`ClientEvent`/`ServerEvent` types; `"basic"` allows
+  channels without specs. Absent `mode` resolves to `"basic"`; generated `kardio.toml` selects
+  `mode = "realtime"`.
+- `[server.limits]` holds framework hardening defaults; optional `limits { ... }` blocks inside
+  groups and targeted `limits <verb> "<path>" { ... }` blocks override them per route. For every
+  numeric cap, `0` means explicitly disabled/unbounded (zero timeouts are rejected at config
+  load; spool always needs a positive cap), never a hidden default.
+- Runtime config: `[app] base_url`, `[server] runtime = "generated" | "custom"`,
+  `allowed_hosts`/`allowed_origins`/`trusted_proxy_cidrs`, `[security] secret_refs` (`env:VAR` /
+  `file:/path` references only; literal secrets are rejected; prod references
+  `env:KARDIO_SECRET_KEY`) and `[security] crypto = "live"` (`"memory"` is test-only),
+  `[channels] mode = "basic" | "realtime"` and production `adapter = "postgres"`.
+  `runtime = "custom"` opts out of the generated server and validates the user-owned entry and
+  `app/startup.blood` contract in `kardio check`; deprecated/removed surfaces warn (exit 0) or
+  fail with a verified patch (exit 1).
 
 ## Canonical style
 
@@ -64,7 +143,8 @@ Data-access style: `mapper` (`mapper` default or optional `active_record`).
 - Tests use `provide { kardio.Db.Memory, kardio.Queue.Inline, kardio.Hub.Memory, kardio.Auth.Memory, kardio.SessionStore.Memory, kardio.Mail.Memory, kardio.Storage.Memory, kardio.Cache.Memory, std.sys.Clock.Fixed, std.sys.MemFs }`
   instead of Docker, mocks or network calls.
 - Auth is explicit: `kardio.Auth`/`kardio.SessionStore` with Blood crypto via `kardio.Crypto`, secure
-  cookies, hashed tokens, rotation/revocation, anti-enumeration, and `kardio gen auth` scaffolding.
+  cookies, hashed tokens, rotation/revocation, anti-enumeration; `kardio gen auth` serves login from
+  the library and `--eject <screen>` moves one screen into the app.
   Authorization is pure typed default-deny policy (`kardio.Authz.require`) with explicit actor/session
   values and `Scope<...>` tenant/ownership checks — never an ambient current user.
 - Crypto/security: trust Blood `std.crypto` through `kardio.Crypto` (Argon2id, AEAD, HMAC/HKDF,
@@ -73,8 +153,11 @@ Data-access style: `mapper` (`mapper` default or optional `active_record`).
 - Mail uses `kardio.Mail` + typed HTML/text views; uploads use `kardio.Storage` with signed URLs,
   MIME/magic/size validation and traversal-safe local storage; cache/limits use `kardio.Cache` and
   `kardio.RateLimit` (`429 + Retry-After`).
-- DB: use `kardio.Db.transaction` and enqueue-after-commit/outbox for atomic side effects; use
-  `Page<T>`/`PageParams` for pagination; no dynamic SQL in handlers.
+- DB: call `app.generated.Db.insert_product(...)` and the other operations of `app/generated/db.blood` with
+  the `needs` that the file shows for them. `kardio.DbError` answers 404, 409,
+  503 or 500 by its kind without a mapping. Use `Page<T>`/`PageParams` for lists; no SQL in handlers.
+- Transaction: `kardio.Db.transaction({ tx => provide { kardio.Db.InTx(tx) } { ... } })?` with
+  `needs { kardio.DbStore }`. Without the inner `provide` the operations run outside of the transaction.
 - Broadcast only through explicit `needs { kardio.Hub }`; no ambient hub/server handles. Realtime
   clients handle reconnect/heartbeat; critical events use outbox/catch-up cursors; respect limits.
 - Fullstack HTML routes return typed `kardio.Html` views from `app/views/` over `pkg/html` (no
@@ -114,8 +197,8 @@ app.Receipts
 <!-- END GENERATED: services -->
 
 <!-- BEGIN GENERATED: migrations -->
-0001_init (migrations/0001_init.sql)
-0002_create_orders (migrations/0002_create_orders.sql)
+0001_init (migrations/0001_init.sql) checksum=0c977a0dd36e13a0468effd50ddb085c0e1841f19f9c9e8de4c3e1820db5e068
+0002_create_orders (migrations/0002_create_orders.sql) checksum=221eb89b80d5b37f7b5acfb90f4759d4a3b48fb855878caf414ffdb3a0d4a219
 <!-- END GENERATED: migrations -->
 
 <!-- BEGIN GENERATED: commands -->

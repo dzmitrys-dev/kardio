@@ -108,18 +108,24 @@ priv fn ct_append(root: str, rel: str, extra: str) needs { std.sys.Fs } fails { 
     ct_write(root, rel, current)?
 }
 
-priv fn ct_detach_kardio(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn ct_detach_kardio(root: str) needs { std.sys.Fs } fails { CliError, std.sys.IoError, std.Malformed } {
     let index_unload: str = if std.sys.Fs.exists(std.path.join(root, "app/actions/index.blood"))? { "\"app/actions/index.blood\", " } else { "" }
-    let pkg = "Package {\n    name: \"myapp\"\n    version: \"0.1.0\"\n    entry: \"app.generated.main\"\n    unloaded: [\"app/routes.blood\", \"app/models\", \"app/jobs\", \"app/actions/create_user.blood\", $index_unload\"app/startup.blood\", \"app/generated/routes.blood\", \"app/generated/server.blood\", \"app/generated/http_helpers.blood\", \"tests/smoke_tests.blood\"]\n}\n"
+    let pkg = "Package {\n    name: \"myapp\"\n    version: \"0.1.0\"\n    entry: \"app.generated.main\"\n    unloaded: [\"app/routes.blood\", \"app/models\", \"app/jobs\", \"app/actions/create_user.blood\", $index_unload\"app/startup.blood\", \"app/generated/routes.blood\", \"app/generated/server.blood\", \"app/generated/http_helpers.blood\", \"app/generated/db.blood\", \"tests/smoke_tests.blood\"]\n}\n"
     ct_write(root, "package.blood", pkg)?
     let lock_path = std.path.join(root, "package.lock")
     if std.sys.Fs.exists(lock_path)? {
         std.sys.Fs.remove(lock_path)?
     }
+    // Without the library there is no `kardio.Email`.
+    let user = ct_read(root, "app/models/user.blood")?.replace("email: Email", "email: str")
+    ct_write(root, "app/models/user.blood", user)?
+    let models = lower_models(db_load_models(root)?)
+    ct_write(root, "app/generated/models.blood", models)?
+    save_manifest(root, manifest_upsert(load_manifest(root)?, "app/generated/models.blood", models))?
     ct_write(root, "tests/prelude.blood", "namespace app.tests\n\npub bundle TestEnv = { std.sys.Clock.Fixed, std.sys.MemFs }\n")?
 }
 
-priv fn ct_new_app(tpath: str, mode: AppMode) -> str needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+priv fn ct_new_app(tpath: str, mode: AppMode) -> str needs { std.sys.Fs } fails { CliError, std.sys.IoError, std.Malformed } {
     let root = std.path.join(tpath, "myapp")
     let _ = run_new(root, "myapp", mode, "sqlite", false)?
     ct_detach_kardio(root)?
@@ -246,7 +252,7 @@ test "missing blood maps to env error envelope fields" {
         assert err.code == CODE_ENV_BLOOD_MISSING
         assert err.kind == .Env
         assert err.message == "blood compiler not found on PATH"
-        assert err.hint == "Install Blood 0.0.25 and ensure blood is on PATH, then re-run the command."
+        assert err.hint == "Install Blood 0.0.26 and ensure blood is on PATH, then re-run the command."
         assert exit_code(err.kind) == 2
         // temp dir cleaned by the deferred close above
     }
@@ -365,6 +371,33 @@ test "hand-edited generated file is refused with user edited" {
         assert diag.message == "generated file app/generated/jobs.blood was edited by hand; refusing to overwrite"
         assert diag.hint == .Some("Restore the generated file, delete it, or re-run kardio gen --force.")
         let after = ct_read(root, "app/generated/jobs.blood")?
+        assert after.contains("// hand edit")
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "generated db.blood for a refined model is refreshed and hand edits are refused" {
+    provide { ToolRunner.Live, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-check")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = ct_new_app(t.path(), .Fullstack)?
+        // Refined model: email goes through a parse boundary in generated ops.
+        ct_write(root, "app/models/user.blood", "@derive(std.Json, kardio.Table(name: \"users\"))\nstruct User {\n    pub id: u64,\n    pub email: Email refined=email unique,\n    pub name: str,\n}\n")?
+        let cfg = load_config(root)?
+        let first = run_check(root, cfg, .None, false)?
+        assert ct_count(first.diagnostics, CODE_GENERATED_USER_EDITED) == 0
+        let generated = ct_read(root, "app/generated/db.blood")?
+        assert generated.contains("pub fn Db.insert_user(body: app.User)")
+        assert generated.contains("pub fn Db.query_user(fragment: QueryUser, params: kardio.PageParams)")
+        assert !generated.contains("@kardio.")
+        assert !generated.contains("kardio.Table")
+        ct_append(root, "app/generated/db.blood", "// hand edit\n")?
+        let second = run_check(root, cfg, .None, false)?
+        assert !second.ok
+        let diag = ct_find(second.diagnostics, CODE_GENERATED_USER_EDITED)
+        assert diag.file == "app/generated/db.blood"
+        assert diag.message == "generated file app/generated/db.blood was edited by hand; refusing to overwrite"
+        let after = ct_read(root, "app/generated/db.blood")?
         assert after.contains("// hand edit")
         // temp dir cleaned by the deferred close above
     }
@@ -1797,6 +1830,132 @@ test "phase 2 acceptance gate deploy matrix and rendered template defaults" {
         assert ct_count(mem_res.diagnostics, CODE_SECURITY_CRYPTO_MEMORY_IN_PROD) == 1
         assert ct_find(mem_res.diagnostics, CODE_SECURITY_CRYPTO_MEMORY_IN_PROD).patch.is_some()
         ct_write(root, "kardio.toml", original)?
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "check drift reports a model column missing from the migration as an error" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-check")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = ct_new_app(t.path(), .Fullstack)?
+        let cfg = load_config(root)?
+        ct_write(root, "app/models/widget.blood", "@derive(std.Json, kardio.Table(name: \"widgets\"))\nstruct Widget {\n    pub id: u64,\n    pub title: str,\n    pub total: u64,\n    pub contact: Email,\n}\n")?
+        ct_write(root, "migrations/0002_create_widgets.sql", "CREATE TABLE widgets (id INTEGER PRIMARY KEY, title TEXT NOT NULL);\n")?
+        let diags = own_checks(root, cfg)?
+        assert ct_count(diags, CODE_DB_DRIFT) == 1
+        let drift = ct_find(diags, CODE_DB_DRIFT)
+        assert drift.severity == .Error
+        assert drift.contract.is_some()
+        let contract = ct_contract(drift)
+        assert contract.kind == .Sql
+        assert contract.found == ["id", "title"]
+        assert contract.missing == ["total", "contact"]
+        assert contract.unexpected.is_empty()
+        assert drift.hint == .Some("Add the migration migrations/0003_change_widgets.sql, or change the model.")
+        // The patch is a migration that repairs the drift.
+        match drift.patch.clone() {
+            .Some(patch) => {
+                assert patch.diff.contains("+ALTER TABLE widgets ADD COLUMN total INTEGER NOT NULL DEFAULT 0;")
+                // An empty text would not be readable as an Email.
+                assert patch.diff.contains("+ALTER TABLE widgets ADD COLUMN contact TEXT NOT NULL DEFAULT 'nobody@example.invalid';")
+            },
+            .None => assert false,
+        }
+        ct_write(root, "migrations/0003_change_widgets.sql", "ALTER TABLE widgets ADD COLUMN total INTEGER NOT NULL DEFAULT 0;\nALTER TABLE widgets ADD COLUMN contact TEXT NOT NULL DEFAULT 'nobody@example.invalid';\n")?
+        assert ct_count(own_checks(root, cfg)?, CODE_DB_DRIFT) == 0
+        assert drift.message.contains("widgets")
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "check drift reports a model that no migration creates" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-check")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = ct_new_app(t.path(), .Fullstack)?
+        ct_write(root, "app/models/widget.blood", "@derive(std.Json, kardio.Table(name: \"widgets\"))\nstruct Widget {\n    pub id: u64,\n}\n")?
+        let drift = ct_find(own_checks(root, load_config(root)?)?, CODE_DB_DRIFT)
+        assert drift.file == "app/models/widget.blood"
+        assert drift.message == "schema drift for table widgets: no migration creates it"
+        assert (drift.patch ?? Patch { format: "", diff: "" }).diff.contains("migrations/0002_create_widgets.sql")
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "check drift reports an extra column in the migration as an error" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-check")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = ct_new_app(t.path(), .Fullstack)?
+        let cfg = load_config(root)?
+        ct_write(root, "app/models/widget.blood", "@derive(std.Json, kardio.Table(name: \"widgets\"))\nstruct Widget {\n    pub id: u64,\n    pub title: str,\n}\n")?
+        ct_write(root, "migrations/0002_create_widgets.sql", "CREATE TABLE widgets (id INTEGER PRIMARY KEY, title TEXT NOT NULL, legacy TEXT);\n")?
+        let diags = own_checks(root, cfg)?
+        assert ct_count(diags, CODE_DB_DRIFT) == 1
+        let contract = ct_contract(ct_find(diags, CODE_DB_DRIFT))
+        assert (ct_find(diags, CODE_DB_DRIFT).patch ?? Patch { format: "", diff: "" }).diff.contains("+ALTER TABLE widgets DROP COLUMN legacy;")
+        assert contract.unexpected == ["legacy"]
+        assert contract.missing.is_empty()
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "check drift produces no diagnostic for a matching model and migration" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-check")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = ct_new_app(t.path(), .Fullstack)?
+        let cfg = load_config(root)?
+        ct_write(root, "app/models/widget.blood", "@derive(std.Json, kardio.Table(name: \"widgets\"))\nstruct Widget {\n    pub id: u64,\n    pub title: str,\n    pub total: u64,\n}\n")?
+        ct_write(root, "migrations/0002_create_widgets.sql", "CREATE TABLE widgets (id INTEGER PRIMARY KEY, title TEXT NOT NULL, total INTEGER NOT NULL);\n")?
+        let diags = own_checks(root, cfg)?
+        assert ct_count(diags, CODE_DB_DRIFT) == 0
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "check rejects dynamic SQL string building and sql.Db usage" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-check")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = ct_new_app(t.path(), .Fullstack)?
+        let cfg = load_config(root)?
+        // Single-line dynamic build.
+        ct_write(root, "app/actions/dynamic.blood", "namespace app.actions\n\npub fn dynamic(id: u64) -> str {\n    let q = \"SELECT * FROM users WHERE id = \"\n    q.push(id)\n    q\n}\n")?
+        let diags = own_checks(root, cfg)?
+        assert ct_count(diags, CODE_DB_DYNAMIC_SQL) == 1
+        let diag = ct_find(diags, CODE_DB_DYNAMIC_SQL)
+        assert diag.file == "app/actions/dynamic.blood"
+        assert diag.line == 4
+        // sql.* usage is also rejected.
+        ct_write(root, "app/actions/dynamic.blood", "namespace app.actions\n\npub fn dynamic() -> str {\n    sql.query(\"SELECT 1\")\n}\n")?
+        let diags2 = own_checks(root, cfg)?
+        assert ct_count(diags2, CODE_DB_DYNAMIC_SQL) == 1
+        // Typed Db operations and plain strings are fine.
+        ct_write(root, "app/actions/dynamic.blood", "namespace app.actions\n\npub fn dynamic() -> str {\n    \"SELECT a static label\"\n}\n")?
+        let diags3 = own_checks(root, cfg)?
+        assert ct_count(diags3, CODE_DB_DYNAMIC_SQL) == 0
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "check drift diagnostic fits the check schema shape" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-check")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = ct_new_app(t.path(), .Fullstack)?
+        let cfg = load_config(root)?
+        ct_write(root, "app/models/widget.blood", "@derive(std.Json, kardio.Table(name: \"widgets\"))\nstruct Widget {\n    pub id: u64,\n    pub title: str,\n    pub total: u64,\n}\n")?
+        ct_write(root, "migrations/0002_create_widgets.sql", "CREATE TABLE widgets (id INTEGER PRIMARY KEY, title TEXT NOT NULL);\n")?
+        let diags = own_checks(root, cfg)?
+        let drift = ct_find(diags, CODE_DB_DRIFT)
+        let encoded = std.json.encode(drift)
+        let decoded = std.json.decode<CtMirrorDiag>(encoded)?
+        assert decoded.code == CODE_DB_DRIFT
+        assert decoded.severity == "error"
+        assert decoded.contract.is_some()
+        assert decoded.contract.unwrap_or(CtMirrorContract { kind: "", expected: [], found: [], missing: [], unexpected: [] }).missing == ["total"]
         // temp dir cleaned by the deferred close above
     }
 }

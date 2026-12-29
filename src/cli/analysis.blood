@@ -181,12 +181,16 @@ pub fn build_topic_specs(channels: Vec<ChannelDecl>, streams: Vec<StreamDecl>) -
     out
 }
 
-/// One `migrations/*.sql` file.
+/// One `migrations/*.sql` file. `checksum` is the SHA-256 of the file
+/// content. Which files are applied is a fact of a database, not of the
+/// project: `kardio db status` asks it.
 @derive(Show, Eq)
 pub struct MigrationInfo {
     pub version: str,
     pub name: str,
     pub file: str,
+    pub checksum: str = "",
+    pub down_file: str = "",
 }
 
 /// A static module reference inside the project (internal only).
@@ -255,15 +259,6 @@ pub struct ProjectGraph {
     pub module_deps: Vec<ModuleDep>,
 }
 
-priv fn an_find_or(s: str, needle: str, fallback: u64) -> u64 {
-    let pos = try {
-        s.find(needle)?
-    } catch {
-        NotFound { .. } => fallback,
-    }
-    pos
-}
-
 priv fn an_is_ident_start(b: u8) -> bool {
     (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
 }
@@ -317,61 +312,6 @@ priv fn an_list_blood_files(root: str, rel_dir: str) -> Vec<str> needs { std.sys
     }
     let sorted = sorted_strings(names.clone())
     sorted
-}
-
-priv fn an_list_sql_files(root: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
-    let abs_dir = std.path.join(root, "migrations")
-    if !std.sys.Fs.exists(abs_dir)? {
-        return []
-    }
-    let entries = std.sys.Fs.list(abs_dir)?
-    let names: Vec<str> = []
-    for e in entries {
-        if e.hidden || e.name.starts_with(".") {
-            continue
-        }
-        if e.kind != .File {
-            continue
-        }
-        if !e.name.ends_with(".sql") {
-            continue
-        }
-        let rel = "migrations/"
-        rel.push(e.name)
-        names.push(rel.clone())
-    }
-    let sorted = sorted_strings(names.clone())
-    sorted
-}
-
-priv fn an_migration_info(rel: str) -> MigrationInfo {
-    let base = ""
-    for seg in rel.split("/") {
-        if !seg.is_empty() {
-            base = seg.clone()
-        }
-    }
-    let stem = if base.ends_with(".sql") {
-        base[0..base.len() - 4].clone()
-    } else {
-        base.clone()
-    }
-    let us = an_find_or(stem, "_", 999999999)
-    if us >= stem.len() {
-        MigrationInfo {
-            version: stem.clone(),
-            name: "",
-            file: rel.clone(),
-        }
-    } else {
-        let version_part = stem[0..us].clone()
-        let name_part = stem[us + 1..].clone()
-        MigrationInfo {
-            version: version_part,
-            name: name_part,
-            file: rel.clone(),
-        }
-    }
 }
 
 priv fn an_contains_token(text: str, token: str) -> bool {
@@ -893,11 +833,7 @@ pub fn analyze_project(root: str, config: ProjectConfig) -> ProjectGraph needs {
 
     let topics: Vec<kardio.TopicSpec> = build_topic_specs(scan.channels, scan.streams)
 
-    let migrations: Vec<MigrationInfo> = []
-    for rel in an_list_sql_files(root)? {
-        migrations.push(an_migration_info(rel))
-    }
-    migrations.sort_by { a, b => a.file.cmp(b.file) }
+    let migrations: Vec<MigrationInfo> = [MigrationInfo { version: f.version.clone(), name: f.name.clone(), file: f.file.clone(), checksum: sha256_hex(f.up_content), down_file: f.down_file.clone() } for f in db_load_migration_files(root)?]
 
     let module_deps = an_static_module_deps(root)?
 

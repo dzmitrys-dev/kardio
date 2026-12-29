@@ -1,0 +1,33 @@
+namespace kardio.cli
+
+priv fn dsc_schema(scripts: Vec<str>) -> str {
+    let files: Vec<MigrationFileInfo> = []
+    for i in 0..scripts.len() {
+        files.push(MigrationFileInfo { version: "000${i + 1}", name: "m", file: "migrations/000${i + 1}_m.sql", down_file: "", up_content: scripts[i].clone(), down_content: "", has_down: false })
+    }
+    let out: Vec<str> = []
+    for t in db_schema_of(files) {
+        out.push("${t.table}(${std.text.join(["${c.name} ${c.sql_type}" for c in t.columns], ", ")}) ${t.file[11..15]}")
+    }
+    std.text.join(out, "; ")
+}
+
+test "the schema of the migrations follows every table of a file" {
+    assert dsc_schema(["CREATE TABLE a (id INTEGER PRIMARY KEY);\nCREATE TABLE IF NOT EXISTS \"b\" (id BIGINT, note TEXT DEFAULT 'x, (y); z', PRIMARY KEY (id));"]) == "a(id INTEGER) 0001; b(id BIGINT, note TEXT) 0001"
+    assert dsc_schema(["create table public.a (\n\tid integer,\n\tratio double precision\n);"]) == "a(id integer, ratio DOUBLE PRECISION) 0001"
+}
+
+test "the schema of the migrations follows later changes" {
+    let first = "CREATE TABLE a (id INTEGER, old TEXT, gone TEXT);"
+    assert dsc_schema([first.clone(), "ALTER TABLE a ADD COLUMN note TEXT;\nALTER TABLE a DROP COLUMN gone;\nALTER TABLE a RENAME COLUMN old TO fresh;"]) == "a(id INTEGER, fresh TEXT, note TEXT) 0002"
+    assert dsc_schema([first.clone(), "ALTER TABLE IF EXISTS ONLY a ADD x BIGINT, ALTER COLUMN id SET DATA TYPE BIGINT, ADD CONSTRAINT c CHECK (x > 0), DROP CONSTRAINT IF EXISTS d;"]) == "a(id BIGINT, old TEXT, gone TEXT, x BIGINT) 0002"
+    assert dsc_schema([first.clone(), "ALTER TABLE a RENAME TO b;"]) == "b(id INTEGER, old TEXT, gone TEXT) 0002"
+    assert dsc_schema([first, "DROP TABLE IF EXISTS a;"]) == ""
+}
+
+test "text that only looks like a statement changes nothing" {
+    assert dsc_schema(["-- CREATE TABLE a (id INTEGER);\n/* CREATE TABLE b (id INTEGER); */ CREATE TABLE c (id INTEGER -- the key; not more\n);"]) == "c(id INTEGER) 0001"
+    assert dsc_schema(["CREATE TABLE a (id INTEGER);\nINSERT INTO a VALUES ('; DROP TABLE a; ');\nCREATE FUNCTION f() RETURNS int AS $$body$$ BEGIN; DROP TABLE a; END $$body$$ LANGUAGE plpgsql;"]) == "a(id INTEGER) 0001"
+    assert dsc_schema(["UPDATE a SET x = $$1 WHERE y = $$2; CREATE TABLE d (id INTEGER);"]) == "d(id INTEGER) 0001"
+    assert dsc_schema(["", "CREATE TABLE broken (id INTEGER;"]) == ""
+}

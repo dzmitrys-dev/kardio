@@ -64,6 +64,12 @@ h2_max_buffered = 8388608
 driver = "{{db_driver}}" # sqlite | postgres
 style = "{{db_style}}" # mapper (default) | active_record
 url = "{{db_url}}"
+path = "{{db_path}}" # sqlite file path; ignored for postgres (url selects the live lane)
+statement_timeout_ms = 30000 # statement timeout (DB-06); 0 rejected in prod
+lock_timeout_ms = 10000 # lock acquisition timeout; 0 rejected in prod
+idle_timeout_ms = 60000 # idle-in-transaction timeout; 0 rejected in prod
+transaction_timeout_ms = 120000 # transaction deadline; 0 rejected in prod
+busy_timeout_ms = 5000 # SQLite busy timeout; 0 rejected in prod
 
 [queue]
 driver = "inline" # inline | db
@@ -99,7 +105,6 @@ secret_refs = [] # entries are "env:VAR" or "file:/path"; literal secrets are re
 [admin]
 enabled = {{admin}} # fullstack only; auto-discovery from kardio.Table/migrations/schema
 path = "/admin"
-alpine = "csp" # CSP-safe @alpinejs/csp build, no unsafe-eval
 audit = true # before/after audit in the same transaction
 
 [capabilities]
@@ -188,17 +193,21 @@ Always pass `--json` when calling from an agent.
 
 Available now:
 
-- `kardio check --json` — types, routes, layout, `needs`/`fails` contracts, Phase 2 route/middleware/channel/security/limits checks.
+- `blood pkg fetch` — once in a new app or a new clone; downloads Kardio and Blood packages. Without it `check` and `test` fail with `kardio::env::packages_missing`.
+- `blood build -o ./server` then `./server` — build and start the HTTP server. The address is `[server] bind` in `kardio.toml`, `127.0.0.1:4000` by default. SIGTERM or Ctrl+C stops it after open requests finish. Tests do not need it: they use `kardio.Http.Memory`.
+- `kardio check --json` — types, routes, layout, `needs`/`fails` contracts, route/middleware/channel/security/limits checks.
 - `kardio check --deploy --json` — production security preflight: secrets, crypto layer, cookie/CSP/CSRF, CORS/Host/Origin/proxy CIDRs, and server/route limits.
 - `kardio map --json` — route -> input -> needs -> fails -> tables -> jobs graph.
 - `kardio routes --json` — compiled route table (including built-in `/health/live` and `/health/ready` markers and DX-01 handler contracts).
 - `kardio gen <action|model|job|channel|resource> <Name> --dry-run --json` — preview codegen.
 - `kardio sync` — refresh the GENERATED blocks of this file.
 - `kardio test [--changed] --json` — run tests (targets forwarded to `blood test`; `--changed` runs only affected tests from the green baseline, plus invariant checks).
+- `kardio db migrate`, `kardio db status --json` — apply migrations; list applied, pending and drift. Also
+  `rollback [--to VERSION]`, `validate`, `diff`, `squash`. `seed` is planned. After you change a model, add the
+  migration that `kardio check` proposes; never edit an applied one.
 
 Planned, not implemented yet. Do not call these:
 
-- `kardio db status --json` — migrations and schema drift; `db seed|validate|diff|squash` for seeding/integrity.
 - `kardio gen auth` — turns on login served by the library; `--eject <screen>` moves one screen into the app.
 - `kardio worker` / `kardio schedule` / `kardio jobs` — durable job runtime and ops.
 - `kardio doctor --profile prod --json` — config/connectivity/migration/deploy preflight.
@@ -207,15 +216,15 @@ Planned, not implemented yet. Do not call these:
 - `kardio ci` — local pipeline (`check`, `test --changed`, lint, drift, security audit, seed-smoke).
 - `kardio build --release` — single binary embedding migrations/assets/admin.
 
-The Phase 2 runtime is in the `kardio` library: routing lowering to a compiled route table,
+The runtime is in the `kardio` library: routing lowering to a compiled route table,
 `kardio.Http` / `kardio.Http.Memory`, middleware with `kardio.Next`, session/CSRF primitives,
 security headers/Host/Origin/CORS, HTTP limits, `problem+json` and content negotiation,
 `kardio.Crypto` with deterministic `Crypto.Memory`, health/telemetry services, minimal `kardio.Hub`,
 SSE and WebSocket channel modules, and upload/static primitives. The generated
 `app/generated/server.blood` entry starts `kardio.Http.run`. Still planned: the Auth, Mail, Storage,
 Cache, RateLimit, full production Hub, jobs and admin batteries mentioned below, plus `kardio dev`,
-`kardio build` and the database commands. `std.crypto` remains unaudited; TLS stays at the proxy,
-and direct-dev TLS WebSockets are unsupported in Blood 0.0.25.
+`kardio build` and `kardio db seed`. `std.crypto` remains unaudited; TLS stays at the proxy,
+and direct-dev TLS WebSockets are unsupported in Blood 0.0.26.
 
 ## Layout
 
@@ -325,8 +334,11 @@ stream "/orders/:id/events" => order_events
 - Mail uses `kardio.Mail` + typed HTML/text views; uploads use `kardio.Storage` with signed URLs,
   MIME/magic/size validation and traversal-safe local storage; cache/limits use `kardio.Cache` and
   `kardio.RateLimit` (`429 + Retry-After`).
-- DB: use `kardio.Db.transaction` and enqueue-after-commit/outbox for atomic side effects; use
-  `Page<T>`/`PageParams` for pagination; no dynamic SQL in handlers.
+- DB: call `app.generated.Db.insert_product(...)` and the other operations of `app/generated/db.blood` with
+  the `needs` that the file shows for them. `kardio.DbError` answers 404, 409,
+  503 or 500 by its kind without a mapping. Use `Page<T>`/`PageParams` for lists; no SQL in handlers.
+- Transaction: `kardio.Db.transaction({ tx => provide { kardio.Db.InTx(tx) } { ... } })?` with
+  `needs { kardio.DbStore }`. Without the inner `provide` the operations run outside of the transaction.
 - Broadcast only through explicit `needs { kardio.Hub }`; no ambient hub/server handles. Realtime
   clients handle reconnect/heartbeat; critical events use outbox/catch-up cursors; respect limits.
 - Fullstack HTML routes return typed `kardio.Html` views from `app/views/` over `pkg/html` (no
@@ -372,42 +384,58 @@ stream "/orders/:id/events" => order_events
 /// 3. run `blood pkg lock` in a new app and copy its `package.lock` into `PKG_LOCK`,
 /// 4. commit, and push both commits together. `scripts/smoke-new-app.sh` checks the result.
 pub const KARDIO_GIT_URL: str = "https://github.com/dzmitrys-dev/kardio.git"
-pub const KARDIO_GIT_REV: str = "f0a31a98a1ea9309c8aa32cbdacd7586bc5894f7"
+pub const KARDIO_GIT_REV: str = "de7d0e2f127d5bd6d37ba98e7ceda2ba5f2c70d8"
 
 /// Generated `package.blood`: target declarations stay `unloaded` (D-07);
 /// the thin generated server entry is `app.generated.main` and the
 /// app depends on the `kardio` package through a pinned `.Git` source
 /// (caps/grants cover the runtime's transitive host access and kardio's
-/// own `diff`/`http` dependencies).
+/// own dependencies). `sql` is there for the values in the generated
+/// `app/generated/db.blood`.
 pub const PKG_BLOOD: str = r##"Package {
     name: "{{app_name}}"
     version: "0.1.0"
     entry: "app.generated.main"
     unloaded: ["app/routes.blood", "app/models", "app/jobs"]
     deps: [
-        Dep { name: "kardio", source: .Git { url: "https://github.com/dzmitrys-dev/kardio.git", rev: "f0a31a98a1ea9309c8aa32cbdacd7586bc5894f7" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env, .Stdio, .Tty] }
+        Dep { name: "kardio", source: .Git { url: "https://github.com/dzmitrys-dev/kardio.git", rev: "de7d0e2f127d5bd6d37ba98e7ceda2ba5f2c70d8" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env, .Stdio, .Tty] },
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
     ]
     grants: [
         Grant { via: ["kardio", "diff"], allow_ffi: true, allow_callbacks: ["blood_diff_abi_version", "blood_diff_lines", "blood_diff_patch", "blood_diff_unified", "blood_differ_free", "blood_differ_lines", "blood_differ_new", "blood_differ_unified", "blood_edit_find", "blood_edit_replace"] },
         Grant { via: ["kardio", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
         Grant { via: ["kardio", "http", "schedule"], caps: [.Clock] },
         Grant { via: ["kardio", "http", "tls"], caps: [.Fs] },
-        Grant { via: ["kardio", "http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["kardio", "http", "tls.io"], caps: [.Fs, .Net] },
+        Grant { via: ["kardio", "bsqlite"], caps: [.Clock, .Fs, .Stdio] },
+        Grant { via: ["kardio", "sql.sqlite"], caps: [.Clock, .Fs, .Stdio] },
+        Grant { via: ["kardio", "sql.pg"], caps: [.Clock, .Fs, .Net, .Random] },
+        Grant { via: ["kardio", "pg"], caps: [.Clock, .Fs, .Net, .Random] }
     ]
 }
 "##
 
 /// Generated `package.lock` matching `PKG_BLOOD`'s pinned Kardio `Git` source
-/// and the Blood 0.0.25 package deps.
+/// and the Blood 0.0.26 package deps.
 pub const PKG_LOCK: str = r##"Lock {
   deps: [
+    LockedDep {
+      name: "bsqlite"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.26"
+      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
+      hash: "blake3:bfa154fc1d93e5fe45e89a6c3e4e7de5e4746764765cc8b4b2e58fea6792392b"
+      path: "pkg/bsqlite"
+      caps: [.Clock, .Fs, .Stdio]
+    }
     LockedDep {
       name: "diff"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.25"
-      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
-      hash: "blake3:78f42f11e17cc5a738bf775d8b764e3f5320401738c934917e6a644f53b5e74d"
+      ref: "refs/tags/v0.0.26"
+      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
+      hash: "blake3:d45153fd6584307031c91b483faf353feac60acc47827f19723f26bbe4682e66"
       path: "pkg/diff"
       allow_ffi: true
       allow_callbacks: ["blood_diff_abi_version", "blood_diff_lines", "blood_diff_patch", "blood_diff_unified", "blood_differ_free", "blood_differ_lines", "blood_differ_new", "blood_differ_unified", "blood_edit_find", "blood_edit_replace"]
@@ -416,17 +444,17 @@ pub const PKG_LOCK: str = r##"Lock {
       name: "html"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
-      hash: "blake3:e81883eccacc6e33d32738ae484c0ca77c5849687976d7fe8bc678f8ce5fa0f7"
+      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
+      hash: "blake3:164602169fc9b3b85f1164b3439c19ad9514f593584e7ec2a5356a5707702b20"
       path: "pkg/html"
     }
     LockedDep {
       name: "http"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.25"
-      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
-      hash: "blake3:3b9ff866b1360c009a7e267d965ff1ec76434ab76fa3a07d026cbb3b4ef9ee95"
+      ref: "refs/tags/v0.0.26"
+      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
+      hash: "blake3:4132cdf34e913d486bf2e4bfb5faafd99ff349479eca3b72b574b56288dc4b4b"
       path: "pkg/http"
       deps: ["html", "schedule", "tls", "tls.io"]
       caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
@@ -435,26 +463,77 @@ pub const PKG_LOCK: str = r##"Lock {
       name: "kardio"
       url: "https://github.com/dzmitrys-dev/kardio.git"
       version: "0.1.0"
-      commit: "f0a31a98a1ea9309c8aa32cbdacd7586bc5894f7"
-      hash: "blake3:8ded4d948eaaa05b10f0be8aef934d671acf1d7ee781feb31d8942b99a7d043b"
-      deps: ["diff", "http", "toml"]
+      commit: "de7d0e2f127d5bd6d37ba98e7ceda2ba5f2c70d8"
+      hash: "blake3:53258c8216125a8c3491467364b12efb4204120f5552974c00d3fd35015116d2"
+      deps: ["bsqlite", "diff", "http", "pg", "sql", "sql.pg", "sql.sqlite", "toml"]
       caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    }
+    LockedDep {
+      name: "pg"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.26"
+      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
+      hash: "blake3:22bdfe905358f1315bf705b46f1a4cc3a514f19998c2222fcb45a48373cb6505"
+      path: "pkg/pg"
+      deps: ["tls", "tls.io"]
+      caps: [.Clock, .Fs, .Net, .Random]
+    }
+    LockedDep {
+      name: "pool"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
+      hash: "blake3:9ce12f36af4f3d80dd37431fd7c5f24d68ae0c55bf3a2cff37c7d1f805b652e0"
+      path: "pkg/pool"
     }
     LockedDep {
       name: "schedule"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
-      hash: "blake3:71475867d16c16313a0f1c44bb218c9dc122c06cdbe75127ba80346b8b6c7c6b"
+      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
+      hash: "blake3:6c4a18901093f6877cc41058199ca413ae592f0f141721b7e60f6efac0acd288"
       path: "pkg/schedule"
       caps: [.Clock]
+    }
+    LockedDep {
+      name: "sql"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.26"
+      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
+      hash: "blake3:5074926454aa0900626932471f7507b23b9199cf91fd931eaf8a64c43e6b935e"
+      path: "pkg/sql"
+      caps: [.Clock]
+    }
+    LockedDep {
+      name: "sql.pg"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.26"
+      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
+      hash: "blake3:4cf99976543f5711339c612c97bf133e320763ab3b623ccfb8a5b00f3f236444"
+      path: "pkg/sql/pg"
+      deps: ["pg", "pool", "sql", "tls"]
+      caps: [.Clock, .Fs, .Net, .Random]
+    }
+    LockedDep {
+      name: "sql.sqlite"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.26"
+      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
+      hash: "blake3:2bbdfe041f56178571f762276bed48801dc29a8426848869c890bb64817b4531"
+      path: "pkg/sql/sqlite"
+      deps: ["bsqlite", "sql"]
+      caps: [.Clock, .Fs, .Stdio]
     }
     LockedDep {
       name: "tls"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
-      hash: "blake3:d93e44a6d2fa149207fed7d2b40b3f12e86bec681b75b3934ff607aa8d1a4136"
+      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
+      hash: "blake3:51a776daeb370556ffca449b970638b07023084b3a419c43ab3a1abe1dbda80f"
       path: "pkg/tls"
       caps: [.Fs]
     }
@@ -462,8 +541,8 @@ pub const PKG_LOCK: str = r##"Lock {
       name: "tls.io"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
-      hash: "blake3:3fcfe5968dffca7ee721e4322cd84e04cbe50f74a805190272bb7936d453d69c"
+      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
+      hash: "blake3:0c1048d39067478bd68c443b072b155c0ec3a120415415a8251bda7cf7b6f929"
       path: "pkg/tls/io"
       deps: ["tls"]
       caps: [.Fs, .Net]
@@ -472,9 +551,9 @@ pub const PKG_LOCK: str = r##"Lock {
       name: "toml"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.25"
-      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
-      hash: "blake3:8544f6e7adf1b4ea304352f605ac062907ce7dd3cbe77fc09ad2acaf732c179c"
+      ref: "refs/tags/v0.0.26"
+      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
+      hash: "blake3:8a6e9b4319d2960b54e8b4e28c98e7ed8ea0cc2a61a0a713363bc9de0174becc"
       path: "pkg/toml"
     }
   ]
@@ -535,11 +614,12 @@ struct Health {
 "##
 
 /// User model declaration (unloaded target surface) used by the JSON create
-/// scaffold smoke route.
+/// scaffold smoke route. Phase 3 shape: `email` is the refined `Email`
+/// type (parse boundary, unique index), not a bare `str`.
 pub const USER_MODEL: str = r##"@derive(std.Json, kardio.Table(name: "users"))
 struct User {
     pub id: u64,
-    pub email: str,
+    pub email: Email refined=email unique,
     pub name: str,
 }
 "##
@@ -553,29 +633,9 @@ pub fn create_user(body: kardio.Json<app.User>) -> kardio.Created<app.User>
     fails { kardio.ValidationError }
 {
     if body.value.name.len() == 0u64 {
-        fail kardio.ValidationError { field: "name", message: "required" }
+        fail kardio.ValidationError { field: "name", code: "kardio::validation::required", message: "required" }
     }
     kardio.Created { value: app.User { id: 1u64, email: body.value.email.clone(), name: body.value.name.clone() } }
-}
-"##
-
-/// Lowered plain-Blood health model (loaded).
-pub const GENERATED_MODELS: str = r##"namespace app
-
-// kardio:generated generated_by=kardio kardio_version=0.1.0 template_version=1
-// Generated by `kardio gen`. Do not edit; re-run `kardio gen` to refresh.
-
-@derive(Show, Eq, std.Json)
-pub struct Health {
-    pub id: u64,
-    pub status: str,
-}
-
-@derive(Show, Eq, std.Json)
-pub struct User {
-    pub id: u64,
-    pub email: str,
-    pub name: str,
 }
 "##
 
@@ -647,7 +707,7 @@ priv fn route_3_dispatch(req: kardio.Request) -> kardio.HttpOutcome {
                     let result = app.actions.create_user(p0)?
                     kardio.HttpOutcome.Reply(kardio.response_from_created(result))
                 } catch {
-                kardio.ValidationError { field, message } => kardio.HttpOutcome.Reply(kardio.problem_response_for_mapping(kardio.default_problem_profile(), "kardio.ValidationError", 422u16, "validation_error", message, .Some(field), .None, .None, .Some("app/actions/create_user.blood"), .None)),
+                kardio.ValidationError { field, code, message } => kardio.HttpOutcome.Reply(kardio.problem_response_for_mapping(kardio.default_problem_profile(), "kardio.ValidationError", 422u16, "validation_error", message, .Some(field), .None, .None, .Some("app/actions/create_user.blood"), .None)),
                 }
                 outcome
 }
@@ -737,7 +797,7 @@ priv fn route_2_dispatch(req: kardio.Request) -> kardio.HttpOutcome {
                     let result = app.actions.create_user(p0)?
                     kardio.HttpOutcome.Reply(kardio.response_from_created(result))
                 } catch {
-                kardio.ValidationError { field, message } => kardio.HttpOutcome.Reply(kardio.problem_response_for_mapping(kardio.default_problem_profile(), "kardio.ValidationError", 422u16, "validation_error", message, .Some(field), .None, .None, .Some("app/actions/create_user.blood"), .None)),
+                kardio.ValidationError { field, code, message } => kardio.HttpOutcome.Reply(kardio.problem_response_for_mapping(kardio.default_problem_profile(), "kardio.ValidationError", 422u16, "validation_error", message, .Some(field), .None, .None, .Some("app/actions/create_user.blood"), .None)),
                 }
                 outcome
 }
@@ -779,10 +839,6 @@ pub const GENERATED_JOBS: str = r##"namespace app
 pub const JOBS_PLACEHOLDER: str = r##"namespace app.jobs
 
 // Job declarations live in this directory; add one with `kardio gen job <Name>`.
-"##
-
-/// Initial health migration.
-pub const MIGRATION_0001_INIT_SQL: str = r##"CREATE TABLE health_reports (id INTEGER PRIMARY KEY, status TEXT NOT NULL);
 "##
 
 /// Deterministic test prelude: in-memory kardio layers and host services so
@@ -911,6 +967,11 @@ pub layer Layers: kardio.Startup {
 }
 "##
 
+/// `blood-lint.json` of a new app. `kardio gen` writes every operation of a
+/// model and a test of them, so the lint would name each one that no action
+/// calls yet.
+pub const BLOOD_LINT_JSON: str = "{\n    \"allow\": [\"unwired_export\"]\n}\n"
+
 /// Generated `app/generated/server.blood` template (manifest-tracked, D-31):
 /// thin entry that loads the selected profile/config once, resolves startup
 /// secrets into `Crypto.Live` key material through `src/http/bootstrap.blood`,
@@ -1016,19 +1077,38 @@ priv fn startup_main() -> u8
         std.sys.Stdio.eprintln(warning.code)
     }
     let security_settings: kardio.SecuritySettings = kardio.cli.effective_security_settings(eff)
-    provide {
-        app.Routes,
+    let db_config: kardio.DbConfig = match kardio.startup_db_config(".", eff.profile, crypto_boot.material) {
+        .Ok(v) => v,
+        .Err(err) => {
+            std.sys.Stdio.eprintln(err.message)
+            return 2u8
+        },
+    }
+    // A database that cannot be opened stops the start with exit code 2.
+    let stopped: (u8, str) = provide {
         kardio.Crypto.Live(crypto_boot.material),
         kardio.Security.Custom(security_settings),
         kardio.Telemetry.Pretty,
         kardio.Health.Custom(kardio.HealthSettings { details_token: health_details_token }),
         kardio.SessionStore.Memory,
         kardio.Hub.Memory,
-        kardio.Db.Memory,
         kardio.Queue.Inline,
     } {
-        kardio.Http.run(configured.settings)
+        try {
+            match kardio.select_db_layer(db_config) {
+                .Sqlite => provide { app.Routes, kardio.Db.Sqlite(db_config) } { (kardio.Http.run(configured.settings), "") },
+                .Postgres => provide { app.Routes, kardio.Db.Postgres(db_config) } { (kardio.Http.run(configured.settings), "") },
+                .Memory => provide { app.Routes, kardio.Db.Memory } { (kardio.Http.run(configured.settings), "") },
+            }
+        } catch {
+            kardio.PaginationKeyError { message } => (2u8, message.clone()),
+            kardio.DbError { message, .. } => (2u8, message.clone()),
+        }
     }
+    if !stopped.1.is_empty() {
+        std.sys.Stdio.eprintln(stopped.1)
+    }
+    stopped.0
 }
 
 /// Generated server entrypoint (`package.blood` entry in generated mode).
@@ -1233,6 +1313,9 @@ pub fn render_template(template: str, app_name: str, mode: str, profile: str, db
     } else {
         db_url.push("sqlite://var/dev.db")
     }
+    // Single sqlite path fact; postgres ignores `path` (its `url`
+    // selects the live lane), so the same value is safe for both.
+    let db_path = "var/dev.db"
     let out = template.clone()
     out = out.replace("{{app_name}}", app_name)
     out = out.replace("{{mode}}", mode)
@@ -1240,6 +1323,7 @@ pub fn render_template(template: str, app_name: str, mode: str, profile: str, db
     out = out.replace("{{db_driver}}", db_driver)
     out = out.replace("{{db_style}}", db_style)
     out = out.replace("{{db_url}}", db_url)
+    out = out.replace("{{db_path}}", db_path)
     out = out.replace("{{views}}", bool_token(views))
     out = out.replace("{{assets}}", bool_token(assets))
     out = out.replace("{{seo}}", bool_token(seo))

@@ -324,3 +324,30 @@ test "custom mapping overrides canonical status in problem_for_fail" {
     assert body.code == "conflict"
     assert body.request_id == .Some("req-custom")
 }
+
+test "a database error answers by its kind" {
+    assert canonical_status("kardio.DbError") == .Some(500u16)
+    // An error of the application with the same name is not the library's one.
+    assert canonical_status("app.DbError") is .None
+    let expected: Vec<(str, u16, str)> = [
+        ("not_found", 404u16, "not_found"),
+        ("unique_violation", 409u16, "conflict"),
+        ("foreign_key_violation", 409u16, "conflict"),
+        ("constraint_violation", 409u16, "conflict"),
+        ("connection", 503u16, "unavailable"),
+        ("lock_timeout", 503u16, "unavailable"),
+        ("statement_timeout", 503u16, "unavailable"),
+        ("transaction_timeout", 503u16, "unavailable"),
+        ("schema_mismatch", 500u16, "internal_error"),
+        ("decode_error", 500u16, "internal_error"),
+        ("transaction", 500u16, "internal_error"),
+    ]
+    for (kind, status, code) in expected {
+        let mapping = db_error_mapping(kind)
+        assert (mapping.status, mapping.code.clone()) == (status, code.clone())
+        let sent = db_error_response(.Prod, kind, "secret detail", "app/actions/a.blood")
+        assert sent.status == status
+        let assert .Text(body) = sent.body
+        assert !body.contains("secret detail")
+    }
+}

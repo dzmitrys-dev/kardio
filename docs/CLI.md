@@ -36,7 +36,7 @@ Defaults to `--mode fullstack`. Creates in `<app>/`:
   `docs/IMPLEMENTATION-NOTES.md`; the `kardio` dependency comes from GitHub at
   one exact commit until the first release, so run `blood pkg fetch` once in the new app; without it
   `check` and `test` fail with `kardio::env::packages_missing`, exit `2`);
-- `package.lock` (matching locked Kardio and Blood 0.0.25 dependencies);
+- `package.lock` (matching locked Kardio and Blood 0.0.26 dependencies);
 - `.gitignore` (`.blood/`, `var/`, build artifacts, `.kardio/test-state.json`);
 - `SKILLS.md` tailored to the selected mode;
 - app tree (`app/routes.blood`, `app/actions/`, `app/models/`, `app/jobs/`), including a JSON
@@ -46,7 +46,9 @@ Defaults to `--mode fullstack`. Creates in `<app>/`:
   `app/middleware/`, `app/channels/`, `tests/channels/` markers;
 - in fullstack mode: `app/views/`, `app/assets/`, an HTML smoke route (`GET /` ->
   `app/actions/index.blood` -> `app/views/index.blood`), and SEO/forms capabilities;
-- initial migration in `migrations/`;
+- the first migration in `migrations/`, made from the two models of the app for the chosen database, with its `.down.sql`;
+- `blood-lint.json`, which turns off `unwired_export`: Kardio writes every operation of a model, also those that
+  no handler calls yet;
 - deterministic `tests/prelude.blood` (Phase 2 `kardio.*.Memory` layers + `Http.Memory`) and
   `tests/smoke_tests.blood` exercising health, fullstack view (fullstack only) and JSON
   create 201 / validation 422 through `kardio.Http.Memory`.
@@ -145,9 +147,9 @@ Scope behavior:
   mode, security, TLS, deploy) and commands analyse only the files reachable from the requested
   `PATH` or project root, keeping output deterministic and sorted by `(file, line, column, code)`.
 
-Phase 2 scope boundary: the SQL-fragment, data-access-style, and schema-vs-`migrations/` checks
-above are planned with Phases 3/5; the current `check` covers types, route/layout validity,
-`needs`/`fails` contracts, mode artifacts, view/SEO scaffolds, Phase 2 route/middleware/channel/
+The data-access-style check above is planned (Phase 4). The current `check` covers types, SQL in handlers, models against
+the migration files (`kardio::db::schema_drift`, with a patch that adds a new migration), route/layout validity,
+`needs`/`fails` contracts, mode artifacts, view/SEO scaffolds, route/middleware/channel/
 security/limits checks and TLS warnings. Diagnostics are
 normalized per `docs/IMPLEMENTATION-NOTES.md` (known cases get stable codes with
 contract/hint/patch; other Blood errors keep file/line/column/message under `kardio::blood::error`
@@ -272,8 +274,9 @@ Zero-match error envelope (exit `2`, still a single JSON object on stdout):
 Kinds:
 
 - `action <Name>` — handler in `app/actions/`;
-- `model <Name> --fields "title:str,total:u64"` — model in `app/models/` + migration + test; in
-  `active_record` style also generates the model's typed query/save operations;
+- `model <Name> --fields "title:str,total:u64"` — model in `app/models/`, migration with its `.down.sql`, typed
+  operations in `app/generated/db.blood` and a test. Types: `str`, `u64`, `i64`, `f64`, `bool`, `Email`, `Uuid`, `Decimal`,
+  `Timestamp`, `JsonValue`, and `Option<T>` and `Vec<T>` of them. The `active_record` style is planned (Phase 4);
 - `job <Name>` — job in `app/jobs/`;
 - `channel <Name>` — `channel "/<name>" => <name>` route marker plus manifest-tracked
   `app/channels/<name>.blood` module (`State`/`ClientEvent`/`ServerEvent`, explicit lifecycle
@@ -288,15 +291,25 @@ Always safe for agents with `--dry-run --json`. Output shape:
 
 Writes atomically. Refuses to overwrite files the user edited since generation unless `--force`.
 
-### `kardio db <migrate|rollback|status> [--json]`
+### `kardio db <migrate|rollback|status|validate|diff|squash> [--db sqlite|postgres] [--json]`
 
-- `migrate` — apply pending migrations in order.
-- `rollback [--to VERSION]` — revert the latest (or down to) migration.
-- `status` — list applied/pending migrations and compare the live schema with
-  `@derive(kardio.Table)` model definitions and `migrations/`.
+Works on the database of `[db]` in `kardio.toml`. The variable `KARDIO_PG_URL` replaces the PostgreSQL `url`. `--db` only
+confirms the driver: another one than in `kardio.toml` exits `2`.
 
-Migrations are shared by both `[db] style` values (`mapper` and `active_record`) and run through
-Blood's `sql.migrate`/`sql.Migration`.
+- `migrate` — apply the pending migrations in order, each in its own transaction. A failed one changes nothing, the
+  ones before it stay applied, and the message names it. It also creates the table `kardio_outbox`, and for SQLite the
+  database file.
+- `rollback [--to VERSION]` — undo the newest migration, or every one above `VERSION`, with its `.down.sql`.
+- `status` — list applied and pending migrations and the drift between models, migration files and the
+  database. A model that has neither a migration nor a table misses all of its columns. Drift exits `1`.
+- `validate` — compare each applied migration with its file. A changed or missing file, or a pending file that is
+  older than an applied one, exits `1`. `migrate` refuses to run in these cases too. An edit of a `.down.sql` file is not noticed.
+- `diff` — list added, removed and changed columns. A difference exits `1`.
+- `squash [--force]` — replace all migrations by one `0001_baseline.sql` made from the models. The file names the
+  migrations that it replaces, so a database that has them does not run it again. Data that the models no longer
+  hold needs `--force`.
+
+Which migrations are applied is recorded only in the database, in the table `schema_migrations`.
 
 `status --json`:
 
@@ -306,13 +319,16 @@ Blood's `sql.migrate`/`sql.Migration`.
   "command": "db.status",
   "ok": false,
   "driver": "sqlite",
-  "applied": ["0001_init"],
+  "applied": ["0001"],
   "pending": [],
   "drift": [
     { "table": "users", "model": "app.User", "missing_columns": ["name"], "extra_columns": [] }
   ]
 }
 ```
+
+`validate --json` prints `ok` and `errors`. `diff --json` prints `added`, `removed`, `changed`, `destructive` and
+`destructive_changes`.
 
 ### `kardio map [--json]`
 
@@ -321,8 +337,9 @@ schema: [`../schemas/map.schema.json`](../schemas/map.schema.json). Human mode p
 The primary data is Kardio's own static analysis; `blood map --json` (outline/deps) is treated as
 optional supplementary compiler data and may be absent when `blood` fails.
 
-`map --json` is **schema-strict** against `schemas/map.schema.json` (version `"1"`, unchanged):
-it does not add `builtin`, `route_kind`, route `limits` or channel lifecycle fields. Routes and
+`map --json` is **schema-strict** against `schemas/map.schema.json` (version `"1"`). Models carry their keys,
+indexes, enum values, defaults and relations when they have them, and a fullstack app also gets `admin_resources`,
+the data for the planned admin panel. The output does not add `builtin`, `route_kind`, route `limits` or channel lifecycle fields. Routes and
 streams are sorted by `(path, method, handler)`; channels by `(path, handler)`; graph nodes by `id`
 and edges by `(from, to, kind)`; summary counts include the two built-in health routes
 (`GET /health/live` and `GET /health/ready`, listed as ordinary schema route objects with
@@ -525,12 +542,9 @@ modes and uses `kardio.Auth`/`kardio.SessionStore`/`kardio.Crypto`
 over Blood cryptography. `kardio gen client ts` generates a typed TypeScript client aligned with
 declared routes/channels/streams and OpenAPI.
 
-### `kardio db <seed|validate|diff|squash>`
+### `kardio db seed`
 
-- `seed [--reset]` — idempotent seeds + generated factories/fixtures (seedable RNG, deterministic).
-- `validate` — migration checksum/integrity validation.
-- `diff` — schema diff between migrations/models and live schema.
-- `squash` — baseline/squash migrations with destructive-change warnings and rollback guidance.
+`seed [--reset]` — repeatable seeds, factories and fixtures with a fixed random seed (Phase 7).
 
 ### `kardio worker` / `kardio schedule` / `kardio jobs`
 
@@ -584,8 +598,7 @@ and resources/widgets/actions in `app/admin/`. `kardio new`/`kardio gen` scaffol
 `kardio map --json` and `kardio sync` include admin resources/widgets/actions; `kardio check` reports
 missing auth/authz guards, unsafe masking/raw SQL, or admin artifacts in API-mode apps;
 `kardio build --release` embeds admin assets. Admin uses the same views,
-components, transactions and audit as the app, and no Alpine.js. The generated `kardio.toml` still has an
-`alpine` key from an earlier plan; nothing reads it, and it will be removed.
+components, transactions and audit as the app, and no Alpine.js.
 
 ## Local state files
 

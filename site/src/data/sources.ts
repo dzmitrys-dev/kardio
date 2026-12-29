@@ -1,6 +1,7 @@
 // Every code sample and command output on the site comes from here:
 // files of the demo app (checked by `kardio check`) or recordings of the real CLI.
 import contract from '../recorded/contract.json';
+import db from '../recorded/db.json';
 import help from '../recorded/help.json';
 import created from '../recorded/new.json';
 import { planned, works } from './status';
@@ -46,6 +47,10 @@ export function sample(props: Record<string, string>): Sample {
   if (props.help) {
     const texts = help.commands as Record<string, string>;
     return { title: '', lang: 'text', code: need(texts[props.help], `help ${props.help}`).trimEnd() };
+  }
+  if (props.db) {
+    const step = props.db as keyof typeof db;
+    return { title: '', lang: step === 'patch' ? 'diff' : 'text', code: need(db[step], `db ${step}`).trimEnd() };
   }
   if (props.without) {
     return { title: 'kardio check --json', lang: 'json', code: JSON.stringify(checkWithout(...props.without.split(' ')), null, 2) };
