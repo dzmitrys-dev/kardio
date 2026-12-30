@@ -4,10 +4,10 @@ milestone: v0.4.1
 current_phase: "02.2"
 current_phase_name: Releases and Upgrades
 status: executing
-stopped_at: Phase 02.2 plan 03 complete (live orders recording + home page block)
-last_updated: "2026-12-30T18:30:00Z"
+stopped_at: Phase 02.2 plan 07 complete (kardio upgrade CLI command, verify, exit codes)
+last_updated: "2026-12-30T19:30:00Z"
 last_activity: 2026-12-30
-last_activity_desc: Plan 02.2-03 complete — record.mjs --only orders, orders.json, sources.ts export, home page block
+last_activity_desc: Plan 02.2-07 complete — Command.Upgrade parsing/help, run_upgrade_command plan/apply/verify, upgrade schema verify fields, docs/CLI.md upgrade section
 state_head: c1b6f60
 progress:
   total_phases: 17
