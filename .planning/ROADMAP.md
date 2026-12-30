@@ -268,7 +268,7 @@ Plans:
 
 **Wave 8** *(blocked on Wave 7 completion)*
 - [x] 02.2-04-PLAN.md — DOCS-02 quickstart empty-HOME runner and docs
-- [ ] 02.2-13-PLAN.md — REL-07 API/CLI snapshot gate and upgrade-last-release fixtures
+- [x] 02.2-13-PLAN.md — REL-07 API/CLI snapshot gate and upgrade-last-release fixtures
 
 **Wave 9** *(blocked on Wave 8 completion)*
 - [ ] 02.2-14-PLAN.md — REL-08 release-notes script and draft release workflow
