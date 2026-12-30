@@ -128,7 +128,7 @@ const recordings = {
     return steps;
   },
   async help() {
-    const names = ['new', 'gen', 'check', 'map', 'routes', 'sync', 'test', 'db'];
+    const names = ['new', 'gen', 'check', 'map', 'routes', 'sync', 'test', 'db', 'upgrade'];
     const texts = await Promise.all([run(['--help'], work), ...names.map((n) => run([n, '--help'], work))]);
     return { main: texts[0], commands: Object.fromEntries(names.map((n, i) => [n, texts[i + 1]])) };
   },
