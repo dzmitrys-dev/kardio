@@ -250,7 +250,7 @@ Plans:
 
 **Wave 3** *(blocked on Wave 2 completion)*
 - [x] 02.2-10-PLAN.md — REL-05/REL-06 config key warnings and deprecation diagnostics
-- [ ] 02.2-11-PLAN.md — 500 handler diagnostics, profile responses, sanitized log event
+- [x] 02.2-11-PLAN.md — 500 handler diagnostics, profile responses, sanitized log event
 
 **Wave 4** *(blocked on Wave 3 completion)*
 - [ ] 02.2-12-PLAN.md — Db probe and `Health.Database` readiness

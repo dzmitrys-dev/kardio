@@ -490,6 +490,16 @@ environment error envelope with exit `2`.
     count and length bounds) before enqueue. Runtime lifecycle events never
     include headers, cookies or bodies; handlers that emit custom telemetry
     declare `needs { kardio.Telemetry }`.
+  - Handler 500 telemetry (Plan 02.2-11, OBS-01): `kardio.handler_error_event(code, error_type,
+    handler, request_id)` builds a sanitized structured error event with kind
+    `error`, name `handler_error`, level `error`, message `handler error`,
+    stable code `kardio::http::handler_error`, and fields `code`, `error_type`,
+    `handler` (`file:line`). It is emitted from generated catch arms on every
+    handler 500 (declared fails mapped to >=500, `DbError` whose kind maps to
+    500, middleware unexpected). The generated server selects the telemetry sink
+    by effective profile (`telemetry_sink_for_profile`: dev Pretty, test Memory,
+    prod Json). `HandlerSig.line` (and `MiddlewareSig.line`) carry the handler's
+    1-based line so catch arms use `location = "<file>:<line>"`.
   - IDs/trace: `generate_request_id` draws 16 CSPRNG bytes via
     `kardio.Crypto` as 32 lowercase hex chars (deterministic under
     `Crypto.Memory`; clock-hex fallback if the CSPRNG errors);

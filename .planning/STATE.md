@@ -4,10 +4,10 @@ milestone: v0.4.1
 current_phase: "02.2"
 current_phase_name: Releases and Upgrades
 status: executing
-stopped_at: Phase 02.2 plan 10 complete (REL-05/REL-06 config keys + deprecation)
+stopped_at: Phase 02.2 plan 11 complete (500 handler diagnostics, profile responses, sanitized log event)
 last_updated: "2026-12-30T00:00:00Z"
 last_activity: 2026-12-30
-last_activity_desc: Plan 02.2-10 complete — canonical config-key table, unknown-key warnings, deprecation completeness
+last_activity_desc: Plan 02.2-11 complete — HandlerSig.line, profile-aware problem responses, handler_error_event, profile-aware telemetry sink
 state_head: 88c4b3c
 progress:
   total_phases: 17

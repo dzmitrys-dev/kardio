@@ -353,6 +353,15 @@ fn create_user(body: kardio.Json<User>) -> kardio.Created<User>
   without a deterministic mapping; custom mappings are declared once in group-level mapping blocks
   in `app/routes.blood`, never on route entries.
 - Middleware is declared in `app/routes.blood` around route groups, not ad hoc inside handlers.
+- 500 handling: a handler 500 (declared `fails` mapped to a 5xx status, `kardio.DbError` whose kind is
+  internal/unknown, or an unexpected middleware failure) always emits a structured, sanitized telemetry
+  event with kind `error`, name `handler_error`, level `error`, stable code `kardio::http::handler_error`,
+  the sanitized error type and the handler's `file:line` location, plus the request id when available.
+  The HTTP response uses the effective `ProblemProfile`: development exposes sanitized `error_type` and
+  `location` (`file:line`) alongside the message; test and production expose only the stable
+  `code: "internal_error"` and request id, with no detail, error type, location or hint. `ProblemBody.code`
+  stays `internal_error` in all profiles; the namespaced code lives on the log/telemetry event only.
+  The generated server selects the telemetry sink by effective profile (dev Pretty, test Memory, prod JSON).
 
 ### 4.4 Routes and channels
 
