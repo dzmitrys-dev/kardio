@@ -675,11 +675,16 @@ excluded. Absent manifest reads as an empty version-1 manifest; malformed JSON f
 ```json
 {
   "schema_version": "1",
+  "kardio_version": "0.1.0",
   "files": [
     { "path": "app/actions/health.blood", "sha256": "<64-hex sha256 of the generated content>" }
   ]
 }
 ```
+
+`kardio_version` records the Kardio CLI version that generated the app (REL-01). A missing
+or empty stamp is preserved as `""` and never guessed from `package.lock`; `kardio upgrade
+--apply` stops on an empty stamp unless `--from <version>` is given.`
 
 Before writing, `gen` compares the stored hash: match = update allowed, user-edited = skip/refuse
 without `--force`; `--dry-run` writes nothing.
