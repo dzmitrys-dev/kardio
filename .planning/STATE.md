@@ -4,17 +4,16 @@ milestone: v0.4.1
 current_phase: "02.2"
 current_phase_name: Releases and Upgrades
 status: executing
-stopped_at: Phase 02.2 plan 07 complete (kardio upgrade CLI command, verify, exit codes)
-last_updated: "2026-12-30T19:30:00Z"
+stopped_at: Completed 02.2-04-PLAN.md (quickstart runner, demo section, docs drift check)
+last_updated: "2026-12-30T19:02:55.362Z"
 last_activity: 2026-12-30
 last_activity_desc: Plan 02.2-07 complete — Command.Upgrade parsing/help, run_upgrade_command plan/apply/verify, upgrade schema verify fields, docs/CLI.md upgrade section
-state_head: c1b6f60
+state_head: faa013641c1385f8e28e9bf66b386cb123e65edd
 progress:
   total_phases: 17
   completed_phases: 3
-  total_plans: 67
-  completed_plans: 71
-  percent: 18
+  total_plans: 84
+  completed_plans: 79
 ---
 
 # Project State
@@ -95,6 +94,7 @@ Also planned: Phase 3 (Models, Migrations, and Database) — 6 plans
 | Phase 02.1 P02 | 8 min | 3 tasks | 17 files |
 | Phase 02.1 P03 | 15m | 3 tasks | 21 files |
 | Phase 02.1 P04 | 6 min | 3 tasks | 3 files |
+| Phase 02.2 P04 | 17 min | 2 tasks | 5 files |
 
 ## Accumulated Context
 
@@ -220,6 +220,7 @@ Recent decisions affecting current work:
 - [Phase 02.1]: Plan 07 complete (CLI-15/17): inline pkg/tui new dialog missing-only asks, equal-command echo, cancel Esc/Ctrl-C exit 2 no writes plain line; star hint marker-first once per user stderr; pty proof exit 2/terminal sane; new_dialog_tests 6 + star_hint_tests 5 passed
 - [Phase 02.1]: Plan 06 complete (CLI-13/14): Facts/Mode/mode_of pure decision; --plain/--no-input everywhere; print.blood pkg/tui C16 blocks with raw patches, sanitize, real width, check excerpt; contract matrix + full suite 746 passed, lint 0
 - [Phase 02.1]: Plan 05 complete (CLI-12): workspace.blood members [".","cli"], cli/package.blood kardio_cli entry kardio_cli.cli.main with tui/terminal/ffi only; root library keeps shared kardio.cli modules and no tui/terminal; single 20-dep root lock, 14-dep app fixture lock; CI builds both, named CLI test lane, budget gate, extended smoke green
+- [Phase 02.2]: Quickstart Blood install pinned to --version 0.0.26; unpinned installer pulled 0.0.28 and broke package.blood Grant parsing
 
 ### Roadmap Evolution
 
@@ -253,9 +254,9 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-29T11:00:00Z
-Stopped at: Plan 05 complete; Plan 06 next (CLI-13/14 mode decision, flags, printed blocks)
-Resume file: .planning/phases/02.1-cli-output-and-questions/02.1-06-PLAN.md
+Last session: 2026-12-30T19:02:55.022Z
+Stopped at: Completed 02.2-04-PLAN.md (quickstart runner, demo section, docs drift check)
+Resume file: None
 
 ## Rebuild Log
 

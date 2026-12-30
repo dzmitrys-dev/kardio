@@ -240,10 +240,10 @@ Plans:
 **Do first**: DX-05, because the main example of the site cannot be started without it, then DOCS-02. REL-01 before the first tag: an app without a version record cannot be upgraded by a tool later.
 **Known before planning** (tried on `cdb7650`, 2026-12-27): the generated `provide` list in `app/generated/server.blood` is fixed, so an app with its own service is refused with `missing_provider`. Adding the layers there by hand works, and `POST /orders` answers 200, but `kardio check` then fails with `kardio::generated::user_edited`. A prototype with `pub bundle Services = { app.Orders.Memory, app.Receipts.Memory }` in `app/startup.blood` and `app.startup.Services` in the generated list builds. Blood 0.0.25 did not parse an empty bundle, so the generator adds the line only when the app has one. The test prelude needs the same layers: state them once if possible.
 **Owner approves**: the text of the home page before the push.
-**Plans**: 17 plans
+**Plans**: 12/17 plans executed
 **Wave 1**
-- [ ] 02.2-01-PLAN.md — DX-05 own-services startup bundle (tracer)
-- [ ] 02.2-09-PLAN.md — REL-04 JSON schema evolution (versioned URLs, open schemas, fixtures)
+- [x] 02.2-01-PLAN.md — DX-05 own-services startup bundle (tracer)
+- [x] 02.2-09-PLAN.md — REL-04 JSON schema evolution (versioned URLs, open schemas, fixtures)
 
 **Wave 2** *(blocked on Wave 1 completion)*
 - [x] 02.2-08-PLAN.md — REL-03 `[app] defaults` pin, registry, check notes
@@ -267,7 +267,7 @@ Plans:
 - [x] 02.2-07-PLAN.md — REL-02 `kardio upgrade` CLI command, verify, exit codes
 
 **Wave 8** *(blocked on Wave 7 completion)*
-- [ ] 02.2-04-PLAN.md — DOCS-02 quickstart empty-HOME runner and docs
+- [x] 02.2-04-PLAN.md — DOCS-02 quickstart empty-HOME runner and docs
 - [ ] 02.2-13-PLAN.md — REL-07 API/CLI snapshot gate and upgrade-last-release fixtures
 
 **Wave 9** *(blocked on Wave 8 completion)*
@@ -582,7 +582,7 @@ Phases execute in numeric order: 1 → 2 → 2.1 → 2.2 → 3 → 3.1 → 4 →
 | 1. CLI and Agent Contract | 7/7 | Complete    | 2026-12-26 |
 | 2. HTTP, Routing, and Channels | 30/30 | Complete    | 2026-12-27 |
 | 2.1. CLI Output and Questions | 4/8 | In Progress | - |
-| 2.2. Releases and Upgrades | 0/0 | Not started | - |
+| 2.2. Releases and Upgrades | 12/17 | In Progress | - |
 | 3. Models, Migrations, and Database | 22/22 | Complete    | 2026-12-29 |
 | 3.1. Local Development | 0/0 | Not started | - |
 | 4. Optional ActiveRecord-Style Query Layer | 0/0 | Not started | - |
