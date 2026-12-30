@@ -351,8 +351,8 @@ Plans:
 ### Phase 3.1: Local Development (INSERTED)
 **Goal**: After cloning an app, one command gives a running app with its database. The author writes no container files, and nothing of this can reach production.
 **Depends on**: Phase 2, Phase 3
-**Requirements**: DEV-01, DEV-02, DEV-03, DEV-04, DEV-05, DEV-06, CLI-16, DB-05, CLI-10
-**Research inputs**: `docs/research/local-development.md` (.NET Aspire, Quarkus Dev Services, Spring Boot, Encore, Kamal, Compose).
+**Requirements**: DEV-01, DEV-02, DEV-03, DEV-04, DEV-05, DEV-06, CLI-16, DB-05, CLI-10, CONF-02, CONF-03, CONF-04, OBS-06
+**Research inputs**: `docs/research/local-development.md` (.NET Aspire, Quarkus Dev Services, Spring Boot, Encore, Kamal, Compose), `docs/research/twelve-factor.md`.
 **Success Criteria** (what must be TRUE):
   1. A new PostgreSQL app runs with `kardio dev` and no edits; a SQLite app runs with no container engine installed.
   2. A configured `url` means that no container starts and no migration runs by itself.
@@ -366,6 +366,9 @@ Plans:
   10. `kardio dev` prints a line log by default; `--tui` opens a screen with check, server, database, worker and log from the same events, and `--tui` without a terminal exits 2.
   11. After quit, Ctrl-C and SIGTERM the terminal is restored, no child process remains and the last log lines are visible.
   12. `kardio db seed [--reset]` runs idempotent seeds, factories and fixtures with the same result each time; `kardio console`, `run` and `eval` use the real layers and profiles of the app, with read-only and JSON modes and no ambient globals.
+  13. One built binary runs with another port, database, host list and profile through environment variables alone, and the start names the profile and where each changed setting came from, without secret values.
+  14. A key under `[profiles.*]` that nothing reads is an error with its line, proved with `[profiles.prod.db]`.
+  15. Log events go to stdout at the configured level; the change from stderr has an entry in `docs/upgrade/`.
 **Prototype first**: start, health wait and port discovery through Docker and Podman; clean shutdown of child processes from Blood.
 **Plans**: TBD
 **UI hint**: no
@@ -373,7 +376,7 @@ Plans:
 ### Phase 3.2: Production Foundations (INSERTED)
 **Goal**: Passwords, cookies and tokens use AWS-LC, database connections can be tuned and pooled without losing their time limits, and the first load numbers exist.
 **Depends on**: Phase 3, Phase 3.1, Blood 0.0.28 in `package.blood`
-**Requirements**: CRYPTO-03, DB-07, DB-08, LOAD-01
+**Requirements**: CRYPTO-03, DB-07, DB-08, LOAD-01, CONF-05, CONF-06
 **Research inputs**: `docs/research/load-and-production-readiness.md`, `docs/research/database-connections.md`.
 **Success Criteria** (what must be TRUE):
   1. `kardio.Crypto` asks for Blood's `crypto.Crypto` for Argon2id, HMAC and AES-GCM. The generated `main` provides AWS-LC, tests can provide the layer without C code, and the library itself links no C code for cryptography.
@@ -385,6 +388,8 @@ Plans:
   7. In an opt-in lane an app works through a transaction pooler: a slow statement still ends at `statement_timeout`, and a pooler setting that drops the limits fails the test.
   8. One script gives the first baseline with a constant arrival rate, one overload run and one slow-client run, and records versions, hardware and raw data. A second tool confirms the numbers.
   9. It is known whether `blood profile` works on a free GitHub runner. If it does, CI fails on an unapproved rise in instructions or allocations of request parsing and routing.
+  10. `kardio check --deploy` fails for a new app whose `profile` is `dev` or whose `base_url` is loopback, and a production start refuses the same.
+  11. Two processes that spool request bodies in one directory never touch each other's files, and files left after SIGKILL are gone after the next start.
 **Plans**: TBD
 **UI hint**: no
 
@@ -550,7 +555,7 @@ Plans:
 ### Phase 9: Realtime Hub and Broadcasts
 **Goal**: Kardio provides an Action Cable-style realtime hub: typed topics/streams, subscriptions, broadcasts from actions/jobs/channels, presence and authorization, memory and PostgreSQL adapters, reliability limits/catch-up, notifications, a generated browser client, and model-checked channel/hub state machines.
 **Depends on**: Phase 2, Phase 5.1, Phase 6, Phase 7
-**Requirements**: HUB-01, HUB-02, HUB-03, HUB-04, HUB-05, NOTIF-01, HUB-06
+**Requirements**: HUB-01, HUB-02, HUB-03, HUB-04, HUB-05, NOTIF-01, HUB-06, SCALE-01
 **Research inputs**: `docs/research/views-and-interactivity.md` (live regions); Phoenix Channels/Presence security lessons, Solid Cable/Postgres NOTIFY at-most-once and 8 KB limits, Reverb lifecycle, Laravel Notifications.
 **Success Criteria** (what must be TRUE):
   1. `kardio.Hub` exposes typed topics/streams with subscribe/unsubscribe/broadcast; channels, actions, and jobs broadcast only through explicit `needs { kardio.Hub }` with errors in `fails`, and `kardio check` rejects undeclared hub usage.
@@ -561,6 +566,7 @@ Plans:
   6. Typed `Notification` delivers `db`/`hub`/`mail` channels via queue with read/unread state and action links; other transports stay optional packages.
   7. A change appears in a second browser without app JavaScript: the hub sends only a topic signal, and each browser fetches the page again with its own access rights. A burst of 100 changes causes a bounded number of fetches.
   8. The hub refuses `LISTEN` through a transaction pooler and names `direct_url`. Under fan-out load slow consumers are disconnected, and memory per connection and delivery p99 are recorded (Phase 7.1 method).
+  9. Two processes of one release share login, jobs and broadcasts in one test (`docs/research/twelve-factor.md`).
 **Plans**: TBD
 **UI hint**: no
 

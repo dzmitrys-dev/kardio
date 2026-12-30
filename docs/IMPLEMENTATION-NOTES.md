@@ -117,6 +117,16 @@ database and no secret is committed to the repo. `scripts/check-pg-lane.mjs` fai
 - **Not there yet:** relations in queries, joins and aggregates (Phase 4), seeds (Phase 7), typed
   migrations, and the reason of a `500` in the server log.
 
+## Known limits of deploy settings (measured 2026-12-31)
+
+- `kardio check --deploy` tests the production profile, but the server takes its profile from `[app] profile`. An app left at
+  `dev` passes the check and starts in `dev`. Set `profile = "prod"` on the server.
+- A loopback `base_url` passes too. In production other host names then get 400, unless they are in `allowed_hosts`.
+- `[profiles.<profile>.db]` is accepted and ignored. The server reads only `[db]`.
+- `PORT` and `DATABASE_URL` are not read. Log events go to stderr.
+
+Planned: Phases 3.1 and 3.2 (`docs/research/twelve-factor.md`).
+
 ## Supported today (used by the seed)
 
 - **Refinement types** — `type Email = str where <pure total bool>`; construction traps on violation.

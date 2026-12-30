@@ -117,6 +117,13 @@ The ideology in `PROJECT.md`, as testable requirements. Research: `docs/research
 - [ ] **SEC-03**: Secrets/config are read at startup into layer state (never via `std.sys.Env` in handlers), support key rotation with previous keys, redact secrets in logs/errors, and provide an explicit encrypted-field wrapper with opt-in deterministic mode and documented rotation
 - [ ] **SEC-04**: Security defaults shared across HTTP/views/Hub/Admin: security headers with nonce CSP, CORS/trusted proxy/Host/Origin allowlists, CSRF/Origin checks, secure cookie/session settings, and CSP-safe UI defaults; deviations require explicit config and are reported by `kardio check --deploy`
 - [ ] **CONF-01**: `[settings]` in `kardio.toml` becomes a typed value at build time and is validated at start; the error names the key
+- [ ] **CONF-02**: Every framework setting can be set with an environment variable whose name is derived from its key; `PORT` and `DATABASE_URL` work too. Order: variable, file, default
+- [ ] **CONF-03**: The profile can be set from outside, and the start names the profile and the source of each changed setting, without secret values
+- [ ] **CONF-04**: A key under `[profiles.*]` is applied or refused with its line, never ignored; the template names no driver that the server does not use
+- [ ] **CONF-05**: `kardio check --deploy` is not green for an app that would start in `dev`, has a loopback `base_url` or names a driver that does not exist; a production start refuses the same
+- [ ] **CONF-06**: The folder for spooled bodies is a setting, two processes never share a file name in it, and files left by a killed process are removed
+- [ ] **SCALE-01**: Two processes of one release share login, jobs and broadcasts, proved by one test
+- [ ] **OBS-06**: Log events go to stdout, and the level is a setting
 
 ### Auth & Account Security
 
@@ -521,6 +528,13 @@ Which phases cover which requirements. Updated during roadmap creation.
 | DB-06 | Phase 3 | Complete |
 | HTTP-14 | Phase 5.2 | Pending |
 | CONF-01 | Phase 5.2 | Pending |
+| CONF-02 | Phase 3.1 | Pending |
+| CONF-03 | Phase 3.1 | Pending |
+| CONF-04 | Phase 3.1 | Pending |
+| CONF-05 | Phase 3.2 | Pending |
+| CONF-06 | Phase 3.2 | Pending |
+| SCALE-01 | Phase 9 | Pending |
+| OBS-06 | Phase 3.1 | Pending |
 | CACHE-03 | Phase 5.2 | Pending |
 | OUT-01 | Phase 5.2 | Pending |
 | I18N-01 | Phase 5 | Pending |
@@ -589,11 +603,11 @@ Which phases cover which requirements. Updated during roadmap creation.
 | EXT-01 | Phase 10 | Pending |
 
 **Coverage:**
-- v1 requirements: 217 total
-- Mapped to phases: 217
+- v1 requirements: 224 total
+- Mapped to phases: 224
 - Unmapped: 0 ✓
 
 ---
 
 *Requirements defined: 2026-12-26*
-*Last updated: 2026-12-31: added Phases 3.2 and 7.1 (CRYPTO-03, DB-07..09, LOAD-01..05) and DX-06, TEST-02, AUTH-09, DOCS-03, EXT-01; moved DB-05 and CLI-10 to Phase 3.1; earlier, 2026-12-27: added DX-05 and DOCS-02 to Phase 2.2 (own services on the server, a demo that starts); earlier the same day added Phase 2.2 (releases and upgrades, REL); earlier the same day split Phase 5 into 5, 5.1 and 5.2, added Phase 2.1 (CLI output) and the view, interactivity and admin requirements; earlier the same day added Phase 3.1 (local development) and the missing batteries from `docs/research/cloud-patterns.md`; earlier the same day the ideology (DX), login providers and SSO, access rules, Redis, events and brokers, microservices; phases 6-9 became 7, 9, 10 and 12*
+*Last updated: 2026-12-31: added twelve-factor requirements (CONF-02..06, SCALE-01, OBS-06); the same day added Phases 3.2 and 7.1 (CRYPTO-03, DB-07..09, LOAD-01..05) and DX-06, TEST-02, AUTH-09, DOCS-03, EXT-01; moved DB-05 and CLI-10 to Phase 3.1; earlier, 2026-12-27: added DX-05 and DOCS-02 to Phase 2.2 (own services on the server, a demo that starts); earlier the same day added Phase 2.2 (releases and upgrades, REL); earlier the same day split Phase 5 into 5, 5.1 and 5.2, added Phase 2.1 (CLI output) and the view, interactivity and admin requirements; earlier the same day added Phase 3.1 (local development) and the missing batteries from `docs/research/cloud-patterns.md`; earlier the same day the ideology (DX), login providers and SSO, access rules, Redis, events and brokers, microservices; phases 6-9 became 7, 9, 10 and 12*

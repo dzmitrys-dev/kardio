@@ -79,12 +79,14 @@ Phase 2 is implemented and accepted on Blood 0.0.25: repo, verify fixture and ge
 - [ ] `kardio dev --tui`: one screen for check, server, database, worker and log.
 - [ ] Refused in production: `kardio gen deploy` (Phase 7) writes ordinary systemd files there instead.
 - [ ] Seeds and factories, `kardio console`/`run`/`eval`.
+- [ ] Every framework setting from the environment, also `PORT`, `DATABASE_URL` and the profile; logs on stdout.
 
 ## Phase 3.2 — Production foundations
 
 - [ ] `kardio.Crypto` over AWS-LC through Blood's `crypto.Crypto`; values made earlier still verify.
 - [ ] Pool size and `direct_url` in `[db]`; migrations that are safe to start twice; time limits that hold behind a connection pooler.
 - [ ] First load numbers, with the script, the hardware and the raw data.
+- [ ] `kardio check --deploy` refuses an app that would start in `dev` or only answers to a loopback host.
 
 ## Phase 4 — Optional ActiveRecord-style query layer
 

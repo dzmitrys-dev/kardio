@@ -27,6 +27,7 @@ Code samples are sketches and have not been compiled, unless a note marks them a
 | [Agent playbooks](agent-playbooks.md) | How to write rules and skills that coding agents really follow |
 | [Load tests and "production-ready"](load-and-production-readiness.md) | How to test load and failure, and what we may claim at each step |
 | [Database connections](database-connections.md) | When an app needs a connection pooler, which one, and what Kardio must change first |
+| [Twelve-factor](twelve-factor.md) | Which of the twelve factors an app meets, and what we change or refuse |
 | [Next to Laravel and Rails](laravel-rails-parity.md) | What is missing for a complete framework, and how to compare honestly |
 | [Microservices](microservices.md) | Moving a module out of the monolith by configuration |
 

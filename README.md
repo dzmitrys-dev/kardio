@@ -113,6 +113,7 @@ it ([`scripts/smoke-new-app.sh`](scripts/smoke-new-app.sh)). The app also contai
 The library covers routing, middleware, sessions/CSRF primitives,
 security headers/Host/Origin/CORS, HTTP limits, `problem+json`, `kardio.Crypto`, health/telemetry,
 minimal in-process `kardio.Hub`, SSE and WebSocket channel modules, and upload/static primitives.
+Middleware does not work yet around handlers that use a service, such as the database.
 `/health/ready` probes the database, and `api/public.txt` / `api/cli.txt` pin the public API
 and CLI surface.
 `std.crypto` is unaudited, and TLS stays at the proxy. We have not tested Kardio behind a real proxy or

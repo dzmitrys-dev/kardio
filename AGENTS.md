@@ -23,7 +23,7 @@ A user-visible change is done when every text about it is true again, in the sam
 
 - Do not describe planned behavior as working. Write "planned" and the phase.
 - Do not make a claim without proof: a command you ran, a test or a recording.
-- "Production-ready", "high load" and "audited" need the evidence in
+- What may be said about load and security, and after which evidence:
   `docs/research/load-and-production-readiness.md`. Blood's cryptography bindings are unaudited.
 - Do not edit generated files: `site/src/recorded/`, `llms.txt`, `GENERATED` blocks in `SKILLS.md`.
 - If a file in the table needs no change, say so in your summary.
@@ -51,6 +51,8 @@ A user-visible change is done when every text about it is true again, in the sam
 - Judge every feature by how much code the author of an app must write. State each fact once, derive
   the rest at build time, and let any piece be inspected and overridden (`docs/SPEC.md` §2.0). A
   convenience that costs speed is opt-in.
+- Apps follow the twelve factors, with the differences in `docs/research/twelve-factor.md`: a value that differs between
+  deploys is a setting read at start, never a constant or a rebuild, and a setting that nothing reads is an error.
 - Keep one canonical style: explicit `needs` / `fails`, validation through `where` refinements,
   services/layers instead of global state, tests through `provide { ... }`.
 - Do not put `@kardio.*` or `@derive(kardio.Table)` in `src/`; those are target-surface examples in
