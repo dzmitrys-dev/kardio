@@ -112,6 +112,13 @@ Incremental, scope-aware check:
   app services whose layers use only `std.sync.Mutex`/`Shared`/`Atomic`/`Channel`/`Semaphore` state;
   `std.sys.Env`, `std.sys.Process`, `sql.Db`, non-shareable or unknown services emit
   `kardio::needs::not_shareable`;
+- startup bundle (`app/startup.blood`): in generated mode, `pub bundle Services` must name at least
+  one app-owned shareable layer (starting with the scaffolded `Placeholder`); framework layers,
+  extra declarations and non-shareable layers emit `kardio::startup::invalid_bundle` /
+  `kardio::startup::not_shareable`, and a handler needing a service with no bundle layer emits
+  `kardio::startup::missing_layer` at the handler file:line with a hint to `app/startup.blood`.
+  A missing generated server or wrong entry emits `kardio::startup::invalid_entry`; custom mode
+  validates the `kardio.Startup` `Layers` contract (`kardio::startup::invalid_contract`);
 - SQL fragments, data-access style, and schema against `migrations/` (planned for Phases 3/5);
 - `needs` / `fails` contracts of handlers, jobs and models;
 - layout conventions (handlers in `app/actions/`, middleware in `app/middleware/`, channels in
@@ -691,6 +698,17 @@ and resources/widgets/actions in `app/admin/`. `kardio new`/`kardio gen` scaffol
 missing auth/authz guards, unsafe masking/raw SQL, or admin artifacts in API-mode apps;
 `kardio build --release` embeds admin assets. Admin uses the same views,
 components, transactions and audit as the app, and no Alpine.js.
+
+## Health and 500 responses
+
+The generated server provides `kardio.Health.Database` in its database branch, so
+`/health/ready` runs a bounded `Db.probe` (`SELECT 1`) and answers 503 while the database is
+away or the probe times out; `/health/live` stays 200 while serving. Details need the
+`[server] health_details_token` (`X-Health-Token` header); without it both routes answer
+status-only. A handler 500 always emits a structured, sanitized telemetry event
+(`kardio::http::handler_error` with the error type and handler `file:line`). The HTTP response
+follows the effective `ProblemProfile`: `dev` exposes sanitized `error_type` and `location`
+alongside the message; `test` and `prod` expose only `code: "internal_error"` and the request id.
 
 ## Local state files
 

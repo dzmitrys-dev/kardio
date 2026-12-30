@@ -104,6 +104,8 @@ The [quickstart](https://dzmitrys-dev.github.io/kardio/docs/quickstart/) install
 | `kardio map`, `kardio routes` | Print the routes, models, channels, streams and jobs, and how they are connected (built-in health markers and handler-owned contracts) |
 | `kardio test` | Runs the tests, or with `--changed` only the affected ones |
 | `kardio sync` | Updates the generated part of `SKILLS.md`, a guide for coding agents |
+| `kardio upgrade` | Plans or applies one version step against `.kardio/generated.json`, keeping your edits; `[app] defaults` pins behaviour defaults and `kardio check` warns on unknown keys and deprecated forms |
+| Own services | Name a layer once in `pub bundle Services` in `app/startup.blood`; the generated server and tests use it, and `kardio check` names a missing layer |
 
 `blood build` turns an app into a server. CI creates a new app, builds it, sends it requests and stops
 it ([`scripts/smoke-new-app.sh`](scripts/smoke-new-app.sh)). The app also contains generated
@@ -111,6 +113,8 @@ it ([`scripts/smoke-new-app.sh`](scripts/smoke-new-app.sh)). The app also contai
 The library covers routing, middleware, sessions/CSRF primitives,
 security headers/Host/Origin/CORS, HTTP limits, `problem+json`, `kardio.Crypto`, health/telemetry,
 minimal in-process `kardio.Hub`, SSE and WebSocket channel modules, and upload/static primitives.
+`/health/ready` probes the database, and `api/public.txt` / `api/cli.txt` pin the public API
+and CLI surface.
 `std.crypto` is unaudited, and TLS stays at the proxy. We have not tested Kardio behind a real proxy or
 measured its speed yet, and the start page of a new app is served as `text/html`.
 
@@ -131,8 +135,8 @@ See the [roadmap](ROADMAP.md) and the [design](docs/SPEC.md).
 
 ## When to use something else
 
-- **You want a production server today.** Kardio's HTTP server is pre-alpha, and its live PostgreSQL, build
-  and dev commands are still planned. [Plasma](https://github.com/hlix-ai/plasma) and
+- **You want a production server today.** Kardio's HTTP server is pre-alpha, and its build and dev
+  commands are still planned. Live PostgreSQL is covered by the conformance lane on main pushes. [Plasma](https://github.com/hlix-ai/plasma) and
   [Heme](https://github.com/carlosxfelipe/heme) are web frameworks for Blood too. On 27 December 2026
   their READMEs describe a working HTTP server and OpenAPI. We have not tested them.
 - **You go to production soon.** Blood itself is pre-alpha. Use a framework in a stable language.

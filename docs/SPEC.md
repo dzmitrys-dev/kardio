@@ -152,16 +152,20 @@ without async/await syntax, colored functions or thread-management boilerplate i
 - **Startup.** The manifest-tracked generated entry `app/generated/server.blood` (the `package.blood`
   entry in generated mode) loads the selected profile from `kardio.toml`, provides host and
   application layers (`kardio.Http`, `kardio.Db`, `kardio.Queue`, `kardio.Hub`, ...), and starts
-  `kardio.Http`. Users write no server bootstrap code: `app/routes.blood`, the handler modules and
-  the user-owned `app/startup.blood` extension layer are the whole HTTP surface.
-  `[server] runtime = "generated" | "custom"` selects the generated entry (default) or an explicit
-  custom runtime where the app owns the `package.blood` entry and `app/generated/server.blood` is
-  not required. `app/startup.blood` holds the user-owned `pub bundle Services` of shareable app service
-  layers (starting with a zero-op `Placeholder` layer so the bundle is never empty on Blood 0.0.26);
-  `app.startup.Services` is injected into the generated server and test `provide { ... }` lists, so
-  the app author names layers once. It is never manifest-tracked. `[server]`
-  also configures `workers` (`auto` = logical cores by default; raise it for blocking database
-  drivers), `max_conns`, `max_in_flight`, and `drain_ms`.
+  `kardio.Http`. Its `main()` provides the pass-through `kardio.Startup.Default`, and each database
+  branch provides `app.startup.Services` alongside the selected `kardio.Db` layer and
+  `kardio.Health.Database`, so readiness probes the database. Users write no server bootstrap code:
+  `app/routes.blood`, the handler modules and the user-owned `app/startup.blood` bundle are the
+  whole HTTP surface. `[server] runtime = "generated" | "custom"` selects the generated entry
+  (default) or an explicit custom runtime where the app owns the `package.blood` entry and
+  `app/generated/server.blood` is not required; custom mode still uses the `kardio.Startup` layer
+  contract (`pub layer Layers: kardio.Startup` with `contract_version()`/`configure()` in
+  `app/startup.blood`). In generated mode `app/startup.blood` holds the user-owned
+  `pub bundle Services` of shareable app service layers (starting with a zero-op `Placeholder`
+  layer so the bundle is never empty on Blood 0.0.26); `app.startup.Services` is injected into the
+  generated server and test `provide { ... }` lists, so the app author names layers once. It is
+  never manifest-tracked. `[server]` also configures `workers` (`auto` = logical cores by
+  default; raise it for blocking database drivers), `max_conns`, `max_in_flight`, and `drain_ms`.
 - **Configuration and profiles.** `[app]` sets `base_url` (canonical/SEO URLs and the production
   Host/Origin allowlist source) and `profile`. `[server]` adds `runtime`, `allowed_hosts = []`,
   `allowed_origins = []` and `trusted_proxy_cidrs = []` (empty by default; production derives

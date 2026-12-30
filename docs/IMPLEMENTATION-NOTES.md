@@ -1019,7 +1019,8 @@ All three must pass before a commit.
     `STARTUP_CONTRACT_VERSION` and follow the deprecation policy (D-32). Generated
     `app/generated/server.blood` embeds `STARTUP_CONTRACT_VERSION`, checks
     `kardio.Startup.contract_version() == kardio.STARTUP_CONTRACT_VERSION` fail-closed (exit 2),
-    and injects `app.startup.Layers` into its outer `provide { ... }`.
+    and provides `kardio.Startup.Default` in `main()` and `app.startup.Services` in the database
+    branches (Phase 2.2, DX-05).
   - **User-owned `app/startup.blood` template (Phase 2.2, DX-05).** `namespace app.startup` with a
     zero-op `Placeholder` app service/layer and `pub bundle Services = { Placeholder.Default }`;
     the generator always emits `app.startup.Services` into the generated server and test provide
@@ -1083,7 +1084,9 @@ All three must pass before a commit.
     `kardio.Startup.configure`, resolves secrets through `kardio.bootstrap_crypto_material`,
     provides `app.Routes`, `Crypto.Live`, `Security.Custom`, `Telemetry.Pretty`,
     `SessionStore.Memory`, `Hub.Memory`, `Db.Memory`, `Queue.Inline` under
-    `std.sys.Host`/`std.tasks.PoolTasks`/`app.startup.Layers`, and calls `kardio.Http.run`. It
+    `std.sys.Host`/`std.tasks.PoolTasks`/`kardio.Startup.Default` in `main()`, and
+    `app.startup.Services` plus the selected `kardio.Db` and `kardio.Health.Database` layers in the
+    database branches, and calls `kardio.Http.run`. It
     contains no project logic or hardcoded secrets. All generated files carry the versioned
     header `// kardio:generated generated_by=kardio kardio_version=0.1.0 template_version=1`
     (`GENERATED_MARKER`/`KARDIO_TEMPLATE_VERSION` in `templates.blood`). `tests/prelude.blood`
@@ -1253,11 +1256,11 @@ All three must pass before a commit.
       continuation chains currently compile only with an empty `needs { }` row for middleware
       (the fixture auth middleware declares `needs { }` + `fails { kardio.Unauthorized }`);
       non-empty middleware needs require a continuation redesign and remain a disclosed gap.
-    - An app cannot give the server its own services yet. The `provide` list in the generated
-      `app/generated/server.blood` is fixed, so a handler with `needs { app.Orders }` is refused by
-      `blood build` and `kardio check` (`missing_provider`). Adding the layer there by hand builds
-      and serves, but `kardio check` then reports `kardio::generated::user_edited`. Tests are not
-      affected: they choose their layers with `provide`. Planned for Phase 2.2 (DX-05).
+    - An app gives the server its own services through `app/startup.blood`: name the layer once in
+      `pub bundle Services` and the generated server and tests provide `app.startup.Services`. A
+      handler needing a service with no bundle layer is refused by `kardio check` with
+      `kardio::startup::missing_layer` at the handler file:line (DX-05, Phase 2.2). Hand-editing
+      `app/generated/server.blood` still reports `kardio::generated::user_edited`.
     - `kardio dev`, `kardio build --release`, `kardio doctor`, `kardio ci` and the manager
       commands are planned (Phases 3.1/7/12); generated apps include the server entry that calls
       `kardio.Http.run`. `scripts/smoke-new-app.sh` runs in CI: it builds a new app, sends requests to
