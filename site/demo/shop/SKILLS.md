@@ -13,21 +13,30 @@ Always pass `--json` when calling from an agent.
 
 This demo is a normal Kardio app: it starts with the same commands as `kardio new` output.
 
+For people: `--plain` disables colour and questions; `--no-input` never asks and exits `2` when a
+value is missing. On a terminal, bare `kardio new` asks for missing name, mode and database (Esc
+cancels with exit `2` and no files) and prints `kardio new <name> --mode <mode> --db <db>` before
+creating the app. After the first passing human `kardio test`, one star hint goes to stderr unless
+`KARDIO_NO_HINTS` is non-empty; it never appears in CI, pipes or `--json`.
+
 Available now:
 
+- `blood pkg fetch` — once in a new app or a new clone; downloads Kardio and Blood packages. Without it `check` and `test` fail with `kardio::env::packages_missing`.
+- `blood build -o ./server` then `./server` — build and start the HTTP server. The address is `[server] bind` in `kardio.toml`, `127.0.0.1:4000` by default. SIGTERM or Ctrl+C stops it after open requests finish. Tests do not need it: they use `kardio.Http.Memory`.
 - `kardio check --json` — types, routes, layout, `needs`/`fails` contracts, route/middleware/channel/security/limits checks.
-- `kardio check --deploy --json` — production security preflight: secrets, crypto layer, cookie/CSP/CSRF, CORS/Host/Origin/proxy CIDRs, and server/route limits.
+- `KARDIO_PROFILE=prod kardio check --deploy --json` — production preflight: profile, public `base_url`, settings without effect, secrets, crypto layer, cookie/CSP/CSRF, CORS/Host/Origin/proxy CIDRs, and server/route limits.
 - `kardio map --json` — route -> input -> needs -> fails -> tables -> jobs graph.
 - `kardio routes --json` — compiled route table (including built-in `/health/live` and `/health/ready` markers and DX-01 handler contracts).
 - `kardio gen <action|model|job|channel|resource> <Name> --dry-run --json` — preview codegen.
 - `kardio sync` — refresh the GENERATED blocks of this file.
+- `kardio upgrade` — plan or apply one version step against `.kardio/generated.json`, keeping your edits; `--apply` takes exactly one step, `--verify` runs check, lint and test without writing.
 - `kardio test [--changed] --json` — run tests (targets forwarded to `blood test`; `--changed` runs only affected tests from the green baseline, plus invariant checks).
-
-Planned, not implemented yet. Do not call these:
-
 - `kardio db migrate`, `kardio db status --json` — apply migrations; list applied, pending and drift. Also
   `rollback [--to VERSION]`, `validate`, `diff`, `squash`. `seed` is planned. After you change a model, add the
   migration that `kardio check` proposes; never edit an applied one.
+
+Planned, not implemented yet. Do not call these:
+
 - `kardio gen auth` — turns on login served by the library; `--eject <screen>` moves one screen into the app.
 - `kardio worker` / `kardio schedule` / `kardio jobs` — durable job runtime and ops.
 - `kardio doctor --profile prod --json` — config/connectivity/migration/deploy preflight.
@@ -37,7 +46,7 @@ Planned, not implemented yet. Do not call these:
 - `kardio build --release` — single binary embedding migrations/assets/admin.
 
 The runtime is in the `kardio` library: routing lowering to a compiled route table,
-`kardio.Http` / `kardio.Http.Memory`, middleware with `kardio.Next`, session/CSRF primitives,
+`kardio.Http` / `kardio.Http.Memory`, middleware, session/CSRF primitives,
 security headers/Host/Origin/CORS, HTTP limits, `problem+json` and content negotiation,
 `kardio.Crypto` with deterministic `Crypto.Memory`, health/telemetry services, minimal `kardio.Hub`,
 SSE and WebSocket channel modules, and upload/static primitives. The generated
@@ -50,13 +59,13 @@ and direct-dev TLS WebSockets are unsupported in Blood 0.0.28.
 
 ```text
 kardio.toml          app config: [app] base_url/profile, [server] runtime/limits, [security] secret_refs/crypto,
-                     [channels] mode/adapter, [admin], [capabilities], [profiles.<profile>] overrides
+                     [channels] mode, [admin], [capabilities], [profiles.<profile>] overrides
 SKILLS.md            this file
 app/routes.blood     the only route/channel/SSE/middleware table (method/kind, path, handler)
 app/actions/         one handler scenario per file; parameters, result, needs and fails live here
 app/channels/        WebSocket channel modules (State, ClientEvent/ServerEvent, lifecycle)
 app/middleware/      named middleware modules used by `middleware "<name>"` blocks
-app/startup.blood    user-owned kardio.Startup extension layer (not manifest-tracked)
+app/startup.blood    user-owned bundle of shareable app service layers (not manifest-tracked)
 app/generated/       generated runtime entry, routes and Http.Memory helpers (do not edit)
 app/models/          structs, `where` refinements, `@derive` SQL/JSON mapping
 app/jobs/            background jobs and schedules
@@ -76,9 +85,9 @@ Runtime startup: generated mode uses the manifest-tracked `app/generated/server.
 `[security] secret_refs` once at startup into `Crypto.Live` (dev may generate one ephemeral key
 with a warning; prod fails closed), provides layers and calls `kardio.Http.run`.
 `[server] runtime = "custom"` selects your own `package.blood` entry instead (the generated
-server is not required). `app/startup.blood` implements the versioned `kardio.Startup` layer
-(`contract_version()` matching `kardio.STARTUP_CONTRACT_VERSION`); it is user-owned, never
-manifest-tracked and injected into the generated server's provide list. `app/generated/routes.blood`
+server is not required). `app/startup.blood` holds `pub bundle Services` of shareable app service layers
+(starting with the zero-op `Placeholder` layer); it is user-owned, never manifest-tracked,
+and `app.startup.Services` is provided in the generated server and tests. `app/generated/routes.blood`
 and `app/generated/http_helpers.blood` are regenerable (`kardio gen`/`sync`); never hand-edit them.
 
 ## Routes
@@ -100,7 +109,10 @@ stream "/orders/:id/events" => order_events
 - HTTP verbs are lowercase `get`/`post`/`put`/`patch`/`delete`/`head`/`options`; `channel` and
   `stream` declare WebSocket and SSE routes. `group "/prefix" { ... }` and nested
   `middleware "<name>" { ... }` blocks accumulate prefixes and middleware in declaration order
-  (outer→inner; never sorted alphabetically).
+  (outer→inner; never sorted alphabetically). A middleware is one function in
+  `app/middleware/<name>.blood`: `pub fn run(req: kardio.Request, next: kardio.Request -> kardio.HttpOutcome)
+  -> kardio.HttpOutcome needs { .. } fails { .. }`. Call `next(req)` once to go on, or return another outcome
+  to stop. It and the handler behind it each name only their own services.
 - Parameters, result, `needs` and `fails` live once in `app/actions/<handler>.blood` (HTTP/stream;
   a stream handler returns `kardio.Sse<Event>`) or `app/channels/<handler>.blood` (channel state
   and lifecycle module). `kardio check`, `routes`, `map` and `kardio gen` read that single
@@ -127,7 +139,10 @@ stream "/orders/:id/events" => order_events
   `allowed_hosts`/`allowed_origins`/`trusted_proxy_cidrs`, `[security] secret_refs` (`env:VAR` /
   `file:/path` references only; literal secrets are rejected; prod references
   `env:KARDIO_SECRET_KEY`) and `[security] crypto = "live"` (`"memory"` is test-only),
-  `[channels] mode = "basic" | "realtime"` and production `adapter = "postgres"`.
+  `[channels] mode = "basic" | "realtime"`. `KARDIO_PROFILE` replaces `[app] profile` at start, and
+  `[profiles.<name>.db]` replaces `[db]`. Write only settings that work: `kardio check` names the others.
+- Logs: events go to stdout (text in `dev`, JSON in `prod`), start messages and errors to stderr.
+- `[app] defaults = "0.1"` pins behavior defaults; security defaults (`cookie_secure`, `cookie_same_site`, `csp`, `csrf`, `csrf_allow_same_site`, `crypto`, `secret_refs`) always follow the framework.
   `runtime = "custom"` opts out of the generated server and validates the user-owned entry and
   `app/startup.blood` contract in `kardio check`; deprecated/removed surfaces warn (exit 0) or
   fail with a verified patch (exit 1).
