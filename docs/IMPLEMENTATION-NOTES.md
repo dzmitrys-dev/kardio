@@ -1260,7 +1260,9 @@ All three must pass before a commit.
       0.0.28 stored `fn` pointers (`kardio.Next`) cannot carry `needs`, generated middleware
       continuation chains currently compile only with an empty `needs { }` row for middleware
       (the fixture auth middleware declares `needs { }` + `fails { kardio.Unauthorized }`);
-      non-empty middleware needs require a continuation redesign and remain a disclosed gap.
+      catch arms read the problem profile from the request and never emit telemetry, so
+      `fails`-only middleware works; non-empty middleware needs (and handlers needing
+      services behind middleware) require a continuation redesign and remain a disclosed gap.
     - An app gives the server its own services through `app/startup.blood`: name the layer once in
       `pub bundle Services` and the generated server and tests provide `app.startup.Services`. A
       handler needing a service with no bundle layer is refused by `kardio check` with
