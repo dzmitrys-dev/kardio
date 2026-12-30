@@ -1,7 +1,7 @@
 # Upgrade guides
 
 One file for each version that breaks something: `0.2.md` leads from 0.1 to 0.2. If you skip versions, read the
-guides in order. There is no release yet, so there is no guide. [STABILITY.md](../../STABILITY.md) says what can break
+guides in order. `0.1.md` is the baseline for the first release (0.1.0). [STABILITY.md](../../STABILITY.md) says what can break
 and when.
 
 People and coding agents read the same text. `kardio upgrade` plans or applies one version step;
@@ -9,6 +9,8 @@ a guide names each step it cannot apply automatically.
 
 ## Guides
 
+- [0.1.0 first release (baseline)](0.1.md) — the breaking changes carried by the first release,
+  with links to the detailed guides.
 - [CLI output environment hardening (Phase 2.1)](cli-output-env.md) —
   shard-qualified trace keys, fail-closed profiles, long placeholder secrets, `NO_COLOR` empty-value
   behaviour, and real terminal width without the old clamp.
