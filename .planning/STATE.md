@@ -4,7 +4,7 @@ milestone: v0.4.1
 current_phase: "02.2"
 current_phase_name: Releases and Upgrades
 status: executing
-stopped_at: Phase 02.2 plan 12 complete (DB readiness probe via Health.Database)
+stopped_at: Phase 02.2 plan 05 complete (REL-01 version record and embedded release template table)
 last_updated: "2026-12-30T00:00:00Z"
 last_activity: 2026-12-30
 last_activity_desc: Plan 02.2-12 complete — Db.probe, Health.Database, generated server wiring, docs
