@@ -11,6 +11,7 @@ pub enum Command {
     Sync,
     Test,
     Db,
+    Upgrade,
     Help,
 }
 
@@ -38,6 +39,11 @@ pub struct ParsedCommand {
     pub targets: Vec<str>,
     pub db_action: Option<str>,
     pub db_to: Option<str>,
+    pub apply: bool,
+    pub verify: bool,
+    pub allow_dirty: bool,
+    pub from_version: Option<str>,
+    pub to_version: Option<str>,
 }
 
 /// Stable command name used in envelopes, hints, and help.
@@ -51,6 +57,7 @@ pub fn command_name(cmd: Command) -> str {
         .Sync => "sync",
         .Test => "test",
         .Db => "db",
+        .Upgrade => "upgrade",
         .Help => "help",
     }
 }
@@ -65,6 +72,7 @@ priv fn command_from_name(name: str) -> Option<Command> {
         "sync" => .Some(.Sync),
         "test" => .Some(.Test),
         "db" => .Some(.Db),
+        "upgrade" => .Some(.Upgrade),
         "help" => .Some(.Help),
         _ => .None,
     }
@@ -93,6 +101,11 @@ priv fn blank_parsed(command: Command, json: bool, help: bool, help_topic: Optio
         targets: [],
         db_action: .None,
         db_to: .None,
+        apply: false,
+        verify: false,
+        allow_dirty: false,
+        from_version: .None,
+        to_version: .None,
     }
 }
 
@@ -262,6 +275,11 @@ pub fn parse_args(args: Vec<str>) -> ParsedCommand fails { CliError } {
     let targets: Vec<str> = []
     let db_action: Option<str> = .None
     let db_to: Option<str> = .None
+    let apply = false
+    let verify = false
+    let allow_dirty = false
+    let from_version: Option<str> = .None
+    let to_version: Option<str> = .None
     while idx < args.len() {
         let tok = args.get_cloned(idx) ?? ""
         idx += 1
@@ -313,11 +331,40 @@ pub fn parse_args(args: Vec<str>) -> ParsedCommand fails { CliError } {
                     force = true
                 },
                 "--to" => {
-                    if cmd != .Db {
+                    if cmd != .Db && cmd != .Upgrade {
                         fail unknown_flag_error(tok, usage_hint(cmd))
                     }
                     let pair = take_value(args, idx, "--to", "pass --to VERSION, for example --to 0001", has_eq, eq_val)?
-                    db_to = .Some(pair.0)
+                    if cmd == .Db {
+                        db_to = .Some(pair.0.clone())
+                    }
+                    to_version = .Some(pair.0)
+                    idx = pair.1
+                },
+                "--apply" => {
+                    if has_eq || cmd != .Upgrade {
+                        fail unknown_flag_error(tok, usage_hint(cmd))
+                    }
+                    apply = true
+                },
+                "--verify" => {
+                    if has_eq || cmd != .Upgrade {
+                        fail unknown_flag_error(tok, usage_hint(cmd))
+                    }
+                    verify = true
+                },
+                "--allow-dirty" => {
+                    if has_eq || cmd != .Upgrade {
+                        fail unknown_flag_error(tok, usage_hint(cmd))
+                    }
+                    allow_dirty = true
+                },
+                "--from" => {
+                    if cmd != .Upgrade {
+                        fail unknown_flag_error(tok, usage_hint(cmd))
+                    }
+                    let pair = take_value(args, idx, "--from", "pass --from VERSION, for example --from 0.1.0", has_eq, eq_val)?
+                    from_version = .Some(pair.0)
                     idx = pair.1
                 },
                 "--check" => {
@@ -438,6 +485,7 @@ pub fn parse_args(args: Vec<str>) -> ParsedCommand fails { CliError } {
                 .Map => fail extra_argument_error(cmd, tok),
                 .Routes => fail extra_argument_error(cmd, tok),
                 .Sync => fail extra_argument_error(cmd, tok),
+                .Upgrade => fail extra_argument_error(cmd, tok),
                 .Help => fail extra_argument_error(cmd, tok),
             }
         }
@@ -523,6 +571,16 @@ pub fn parse_args(args: Vec<str>) -> ParsedCommand fails { CliError } {
                     }
                 }
             },
+            .Upgrade => {
+                if apply && verify {
+                    fail CliError {
+                        kind: .Usage,
+                        code: "kardio::upgrade::conflicting_flags".clone(),
+                        message: "--apply and --verify cannot be used together".clone(),
+                        hint: "run kardio upgrade --apply first, then kardio upgrade --verify".clone(),
+                    }
+                }
+            },
             _ => {},
         }
     }
@@ -549,6 +607,11 @@ pub fn parse_args(args: Vec<str>) -> ParsedCommand fails { CliError } {
         targets,
         db_action,
         db_to,
+        apply,
+        verify,
+        allow_dirty,
+        from_version,
+        to_version,
     }
 }
 
@@ -590,6 +653,7 @@ priv fn global_commands() -> Vec<HelpEntry> {
         HelpEntry { label: "sync", desc: "Regenerate the managed sections of SKILLS.md" },
         HelpEntry { label: "test [TARGET...]", desc: "Run reachable tests and invariant specs" },
         HelpEntry { label: "db <subcommand>", desc: "Apply, roll back, inspect and validate ordered SQL migrations" },
+        HelpEntry { label: "upgrade [--apply|--verify]", desc: "Plan or apply one Kardio version step" },
     ]
 }
 
@@ -606,7 +670,11 @@ priv fn global_options() -> Vec<HelpEntry> {
         HelpEntry { label: "--changed", desc: "Run tests affected since the last green run" },
         HelpEntry { label: "--deploy", desc: "Evaluate the production profile for check" },
         HelpEntry { label: "--force", desc: "Overwrite user-edited generated files" },
-        HelpEntry { label: "--to VERSION", desc: "Roll back down to VERSION (db rollback only)" },
+        HelpEntry { label: "--to VERSION", desc: "Roll back down to VERSION (db rollback) or set the upgrade target version" },
+        HelpEntry { label: "--apply", desc: "Apply one upgrade step (upgrade only)" },
+        HelpEntry { label: "--verify", desc: "Run check, lint and test and list remaining manual entries (upgrade only)" },
+        HelpEntry { label: "--allow-dirty", desc: "Allow upgrade apply on a dirty working tree (upgrade only)" },
+        HelpEntry { label: "--from VERSION", desc: "Supply the source Kardio version when the stamp is missing (upgrade only)" },
         HelpEntry { label: "--help", desc: "Show help for a command" },
     ]
 }
@@ -626,6 +694,8 @@ priv fn global_examples() -> Vec<str> {
         "kardio db migrate --json",
         "kardio db rollback --to 0001 --json",
         "kardio db status --json",
+        "kardio upgrade --json",
+        "kardio upgrade --apply --json",
     ]
 }
 
@@ -643,6 +713,7 @@ priv fn command_examples(cmd: Command) -> Vec<str> {
         .Sync => ["kardio sync --check"],
         .Test => ["kardio test --changed --json"],
         .Db => ["kardio db migrate --json", "kardio db rollback --to 0001 --json", "kardio db status --json"],
+        .Upgrade => ["kardio upgrade --json", "kardio upgrade --apply --json", "kardio upgrade --verify --json"],
         .Help => [],
     }
 }
@@ -657,6 +728,7 @@ priv fn command_description(cmd: Command) -> str {
         .Sync => "Regenerate the managed sections of SKILLS.md.",
         .Test => "Run reachable tests and invariant specs.",
         .Db => "Apply, roll back, inspect and validate ordered SQL migrations.",
+        .Upgrade => "Plan or apply one Kardio version step.",
         .Help => "Show help for a command.",
     }
 }
@@ -671,6 +743,7 @@ priv fn command_signature(cmd: Command) -> str {
         .Sync => "",
         .Test => " [TARGET...]",
         .Db => " <subcommand> [--to VERSION]",
+        .Upgrade => " [--apply] [--verify] [--allow-dirty] [--from VERSION] [--to VERSION]",
         .Help => "",
     }
 }
@@ -685,6 +758,7 @@ priv fn allowed_option_labels(cmd: Command) -> Vec<str> {
         .Sync => ["--json", "--plain", "--no-input", "--check", "--help"],
         .Test => ["--json", "--plain", "--no-input", "--changed", "--help"],
         .Db => ["--json", "--plain", "--no-input", "--db sqlite|postgres", "--force", "--to VERSION", "--help"],
+        .Upgrade => ["--json", "--plain", "--no-input", "--apply", "--verify", "--allow-dirty", "--from VERSION", "--to VERSION", "--help"],
         .Help => ["--json", "--plain", "--no-input", "--help"],
     }
 }

@@ -29,6 +29,25 @@ pub struct UpgradeOptions {
     pub to_version: Option<str>,
 }
 
+/// One command status inside `--verify` (D-13).
+@derive(std.Json, Copy)
+pub struct UpgradeVerifyCommandStatus {
+    pub ok: bool,
+    pub exit_code: u8,
+    @std.Json(omit_empty)
+    pub count: Option<u64>,
+}
+
+/// Verify result for `kardio upgrade --verify` (D-13).
+@derive(std.Json)
+pub struct UpgradeVerifyResult {
+    pub check: UpgradeVerifyCommandStatus,
+    pub lint: UpgradeVerifyCommandStatus,
+    @std.Json(rename: "test")
+    pub r#test: UpgradeVerifyCommandStatus,
+    pub manual_entries: Vec<str>,
+}
+
 /// JSON result shape for `kardio upgrade --json` (D-14).
 @derive(std.Json)
 pub struct UpgradeResult {
@@ -39,6 +58,8 @@ pub struct UpgradeResult {
     pub to: str,
     pub next: str,
     pub steps: Vec<UpgradeStep>,
+    @std.Json(omit_empty)
+    pub verify: Option<UpgradeVerifyResult>,
 }
 
 /// Summary of an applied upgrade step.
@@ -431,4 +452,212 @@ pub fn upgrade_apply(root: str, plan: UpgradePlan, options: UpgradeOptions) -> U
     manifest = manifest_set_version(manifest, plan.to)
     save_manifest(root, manifest)?
     UpgradeApplyResult { applied, merged, conflicts, kept, deleted, manual }
+}
+
+pub fn run_upgrade_command(pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.Stdio, std.sys.Fs, ToolRunner, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } fails { std.sys.IoError } {
+    let root = try { find_project_root("")? } catch {
+        CliError { kind, code, message, hint } => {
+            let err = CliError { kind, code, message, hint }
+            return emit_failure_json(pc.json, "upgrade", err, facts)?
+        },
+        _ => ?,
+    }
+    let opts = UpgradeOptions {
+        allow_dirty: pc.allow_dirty,
+        from_version: pc.from_version.clone(),
+        to_version: pc.to_version.clone(),
+    }
+    let style = style_of(facts)
+
+    // Default: read-only plan.
+    if !pc.apply && !pc.verify {
+        let plan = try { upgrade_plan(root, opts)? } catch {
+            CliError { kind, code, message, hint } => {
+                let err = CliError { kind, code, message, hint }
+                return emit_failure_json(pc.json, "upgrade", err, facts)?
+            },
+            _ => ?,
+        }
+        let up_to_date = plan.steps.is_empty()
+        if pc.json {
+            let res = UpgradeResult {
+                schema_version: "1",
+                command: "upgrade",
+                ok: up_to_date,
+                from: plan.from.clone(),
+                to: plan.to.clone(),
+                next: plan.next.clone(),
+                steps: plan.steps.clone(),
+                verify: .None,
+            }
+            emit_json(res)?
+            return if up_to_date { 0 } else { 1 }
+        }
+        if up_to_date {
+            std.sys.Stdio.write_out("Already up to date.\n")?
+            return 0
+        }
+        let out = ""
+        out.push("Upgrade plan: ")
+        out.push(plan.from.clone())
+        out.push(" -> ")
+        out.push(plan.to.clone())
+        out.push("\n")
+        for s in plan.steps {
+            out.push("- ")
+            out.push(print_clean(s.id.clone()))
+            out.push(" (")
+            out.push(s.kind.clone())
+            out.push(") ")
+            out.push(s.fix.clone())
+            out.push("\n")
+            for f in s.files {
+                out.push("    ")
+                out.push(print_clean(f.clone()))
+                out.push("\n")
+            }
+            match s.patch.clone() {
+                .Some(p) => {
+                    out.push(print_raw(p))
+                    out.push("\n")
+                },
+                .None => {},
+            }
+        }
+        out.push("Next: ")
+        out.push(plan.next.clone())
+        out.push("\n")
+        std.sys.Stdio.write_out(print_document(out, style))?
+        return 1
+    }
+
+    // --verify: read-only checks.
+    if pc.verify {
+        let plan = try { upgrade_plan(root, opts)? } catch {
+            CliError { .. } => UpgradePlan { from: "".clone(), to: "".clone(), next: "".clone(), steps: [] },
+            std.sys.IoError { .. } => UpgradePlan { from: "".clone(), to: "".clone(), next: "".clone(), steps: [] },
+        }
+        let check_out = try { run_tool(root, "blood", ["check", "--json"])? } catch {
+            CliError { .. } => ToolOutput { code: 3, stdout: "".clone(), stderr: "".clone() },
+        }
+        let lint_out = try { run_tool(root, "blood", ["lint", "--json"])? } catch {
+            CliError { .. } => ToolOutput { code: 3, stdout: "".clone(), stderr: "".clone() },
+        }
+        let test_out = try { run_tool(root, "blood", ["test", "--json"])? } catch {
+            CliError { .. } => ToolOutput { code: 3, stdout: "".clone(), stderr: "".clone() },
+        }
+        let lint_count: u64 = 0
+        let lr = try { std.json.decode<LintReport>(lint_out.stdout.clone())? } catch {
+            std.json.Bad { .. } => LintReport { schema_version: 0, count: 0, errors: 0, warnings: 0, advice: 0, findings: [] },
+        }
+        lint_count = lr.count
+        let check_ok = check_out.code == 0
+        let lint_ok = lint_out.code == 0 && lint_count == 0
+        let test_ok = test_out.code == 0
+        let manual_entries: Vec<str> = []
+        let vres = UpgradeVerifyResult {
+            check: UpgradeVerifyCommandStatus { ok: check_ok, exit_code: check_out.code, count: .None },
+            lint: UpgradeVerifyCommandStatus { ok: lint_ok, exit_code: lint_out.code, count: .Some(lint_count) },
+            r#test: UpgradeVerifyCommandStatus { ok: test_ok, exit_code: test_out.code, count: .None },
+            manual_entries: manual_entries.clone(),
+        }
+        let ok = check_ok && lint_ok && test_ok && manual_entries.is_empty()
+        if pc.json {
+            let res = UpgradeResult {
+                schema_version: "1",
+                command: "upgrade",
+                ok: ok,
+                from: plan.from.clone(),
+                to: plan.to.clone(),
+                next: plan.next.clone(),
+                steps: plan.steps.clone(),
+                verify: .Some(vres),
+            }
+            emit_json(res)?
+            return if ok { 0 } else { 1 }
+        }
+        let out = ""
+        out.push("check: ")
+        out.push(if check_ok { "ok" } else { "fail" })
+        out.push("\n")
+        out.push("lint: ")
+        out.push(if lint_ok { "ok" } else { "fail" })
+        out.push("\n")
+        out.push("test: ")
+        out.push(if test_ok { "ok" } else { "fail" })
+        out.push("\n")
+        if !manual_entries.is_empty() {
+            out.push("manual entries:\n")
+            for m in manual_entries {
+                out.push("  ")
+                out.push(print_clean(m.clone()))
+                out.push("\n")
+            }
+        }
+        std.sys.Stdio.write_out(print_document(out, style))?
+        return if ok { 0 } else { 1 }
+    }
+
+    // --apply
+    let plan = try { upgrade_plan(root, opts)? } catch {
+        CliError { kind, code, message, hint } => {
+            let err = CliError { kind, code, message, hint }
+            return emit_failure_json(pc.json, "upgrade", err, facts)?
+        },
+        _ => ?,
+    }
+    let apply_result = try { upgrade_apply(root, plan, opts)? } catch {
+        CliError { kind, code, message, hint } => {
+            let err = CliError { kind, code, message, hint }
+            return emit_failure_json(pc.json, "upgrade", err, facts)?
+        },
+        _ => ?,
+    }
+    let ok = apply_result.conflicts.is_empty() && apply_result.manual.is_empty()
+    if pc.json {
+        let res = UpgradeResult {
+            schema_version: "1",
+            command: "upgrade",
+            ok: ok,
+            from: plan.from.clone(),
+            to: plan.to.clone(),
+            next: plan.next.clone(),
+            steps: plan.steps.clone(),
+            verify: .None,
+        }
+        emit_json(res)?
+        return if ok { 0 } else { 1 }
+    }
+    let out = ""
+    out.push("Applied upgrade: ")
+    out.push(plan.from.clone())
+    out.push(" -> ")
+    out.push(plan.to.clone())
+    out.push("\n")
+    if !apply_result.applied.is_empty() {
+        out.push("applied:\n")
+        for p in apply_result.applied { out.push("  "); out.push(print_clean(p)); out.push("\n") }
+    }
+    if !apply_result.merged.is_empty() {
+        out.push("merged:\n")
+        for p in apply_result.merged { out.push("  "); out.push(print_clean(p)); out.push("\n") }
+    }
+    if !apply_result.conflicts.is_empty() {
+        out.push("conflicts:\n")
+        for p in apply_result.conflicts { out.push("  "); out.push(print_clean(p)); out.push("\n") }
+    }
+    if !apply_result.kept.is_empty() {
+        out.push("kept:\n")
+        for p in apply_result.kept { out.push("  "); out.push(print_clean(p)); out.push("\n") }
+    }
+    if !apply_result.deleted.is_empty() {
+        out.push("deleted:\n")
+        for p in apply_result.deleted { out.push("  "); out.push(print_clean(p)); out.push("\n") }
+    }
+    if !apply_result.manual.is_empty() {
+        out.push("manual:\n")
+        for p in apply_result.manual { out.push("  "); out.push(print_clean(p)); out.push("\n") }
+    }
+    std.sys.Stdio.write_out(print_document(out, style))?
+    return if ok { 0 } else { 1 }
 }

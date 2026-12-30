@@ -4,8 +4,9 @@ Status: **implemented** for the Phase 1 and Phase 2 commands below. This file is
 implementation follows it.
 
 - **Implemented (Phase 1 and Phase 2):** `new`, `gen` (action, model, job, channel, resource),
-  `check` (including `--deploy`), `map`, `routes`, `sync`, `test` (including `--changed`).
-- **Planned:** `db`, `dev`, `build` and the remaining entries under
+  `check` (including `--deploy`), `map`, `routes`, `sync`, `test` (including `--changed`), `db`,
+  `upgrade`.
+- **Planned:** `dev`, `build` and the remaining entries under
   [Later-phase commands and flags](#later-phase-commands-and-flags-phase-2) except the Phase 2
   `check --deploy` preflight. A planned command does not run yet.
 
@@ -393,6 +394,27 @@ Which migrations are applied is recorded only in the database, in the table `sch
 `destructive_changes`; schema:
 [`../schemas/db-diff.schema.json`](../schemas/db-diff.schema.json). A test compares each of these
 outputs with its schema file.
+
+### `kardio upgrade [--apply] [--verify] [--allow-dirty] [--from VERSION] [--to VERSION] [--json]`
+
+Plans or applies one Kardio version step against `.kardio/generated.json` (REL-02):
+
+- Without `--apply`/`--verify`: prints the plan (steps with id/kind/silent/fix/files/guide/patch)
+  and writes nothing. Exit `1` when work remains, `0` when already up to date.
+- `--apply`: applies exactly one step on a clean tree (or with `--allow-dirty`). Refuses a dirty
+  tree with exit `2` (`kardio::upgrade::dirty_tree`) unless `--allow-dirty`; refuses a missing
+  version stamp unless `--from VERSION` is given (`kardio::upgrade::missing_version`); refuses
+  multi-step targets with exit `2` (`kardio::upgrade::multi_step`). Exit `0` when applied with
+  no conflicts/manual entries, `1` when conflicts or manual entries remain.
+- `--verify`: runs `blood check`, `blood lint --json` and `blood test` and lists manual entries
+  still found. Exit `0` only when all three pass and no manual entry remains, else `1`. Never
+  modifies the app.
+- `--from VERSION` / `--to VERSION`: supply the source version or select the target version.
+- `--json` emits one object following
+  [`../schemas/upgrade.schema.json`](../schemas/upgrade.schema.json) (`schema_version: "1"`,
+  `command: "upgrade"`, `ok`, `from`, `to`, `next`, `steps`, optional `verify`).
+- One-step rule: before 1.0 the next target is the next minor boundary; after 1.0 the next major.
+  User edits are merged (never overwritten); conflicts remain as git conflict markers.
 
 ### `kardio map [--json]`
 
