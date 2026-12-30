@@ -6,7 +6,7 @@ propose options. They are not decisions and do not describe what Kardio does tod
 
 The notes use the phase numbers of the time. On 2026-12-27 login and access rules moved from Phase 5
 to Phase 6, and old Phases 6, 7, 8 and 9 became 7, 9, 10 and 12. Later that day Phase 5 was split into 5, 5.1 and 5.2,
-and Phases 2.1 and 2.2 were added.
+and Phases 2.1 and 2.2 were added. On 2026-12-31 Phases 3.2 and 7.1 were added, and Phases 8 and 11 moved to the end of the order.
 
 Code samples are sketches and have not been compiled, unless a note marks them as compiled.
 
@@ -25,13 +25,16 @@ Code samples are sketches and have not been compiled, unless a note marks them a
 | [Upgrades and releases](upgrades-and-releases.md) | Upgrade guides for people and agents, `kardio upgrade`, changelog, releases and CI checks |
 | [Star invitations](star-invitations.md) | Where and how we may ask for a GitHub star, also through coding agents, and what we never do |
 | [Agent playbooks](agent-playbooks.md) | How to write rules and skills that coding agents really follow |
+| [Load tests and "production-ready"](load-and-production-readiness.md) | How to test load and failure, and what we may claim at each step |
+| [Database connections](database-connections.md) | When an app needs a connection pooler, which one, and what Kardio must change first |
+| [Next to Laravel and Rails](laravel-rails-parity.md) | What is missing for a complete framework, and how to compare honestly |
 | [Microservices](microservices.md) | Moving a module out of the monolith by configuration |
 
 ## Reports from the research blocks
 
 The block reports and the cross-index synthesize the notes in `research_notes/`. They are research
 inputs, not decisions: none of the new requirement IDs they propose is approved
-(`.planning/REQUIREMENTS.md`: 201 v1 requirements, 0 unmapped).
+(`.planning/REQUIREMENTS.md`: 217 v1 requirements, 0 unmapped).
 
 | Report | Question |
 |---|---|

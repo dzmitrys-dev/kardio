@@ -10,7 +10,7 @@ last_activity: 2026-12-30
 last_activity_desc: "Plan 02.2-17 complete — Phase Gate: 15 criteria proven, corpus 12/12 Caught, verdict PASS_WITH_DISCLOSED_DEBT (owner approvals + live PG pending, 2 workspace-fixture tests)"
 state_head: d4b9da5
 progress:
-  total_phases: 17
+  total_phases: 19
   completed_phases: 3
   total_plans: 84
   completed_plans: 84
@@ -230,6 +230,7 @@ Recent decisions affecting current work:
 - 2026-12-27: Phase 5 split into 5 (views, forms, SEO), 5.1 (interactivity, drop-in JavaScript) and 5.2 (mail, storage, cache, limits); Phase 2.1 (CLI output over `pkg/tui`) added; the admin panel no longer uses Alpine.js. Phase 2 plans that name Alpine are history.
 - 2026-12-27: Phase 2.2 (releases and upgrades) added with REL-01..10; `STABILITY.md` holds the policy. D-32 says that already deprecated APIs give an error; the policy and plan 02-19 say warning, exit 0. The policy wins. Plan 02-19 should also store `deprecated_on` and `remove_not_before`.
 - 2026-12-27: Phase 2 gained DX-01 (a handler signature is written only in the handler) and TOOL-01 (Blood 0.0.24 before Phase 3).
+- 2026-12-31, approved by the owner: Phase 3.2 (AWS-LC, pool settings, load baseline) and Phase 7.1 (load and failure) added; seeds and console moved from Phase 7 to 3.1; Phases 8 and 11 now come after 12 and keep their numbers. An outside security review is not a condition for 1.0.
 
 ### Pending Todos
 

@@ -86,6 +86,9 @@ All of these, not a date:
 - Three apps of other people run in production for three months.
 - CI upgrades apps made by the last three minor releases with the documented steps only.
 - An upgrade and a rollback are tested with waiting jobs and live sessions.
+- The load and failure tests of Phase 7.1 pass on the release candidate, and their results are public.
+
+An outside security review is not on this list, so 1.0 will not mean that Kardio was audited.
 
 ## Is a break worth it?
 

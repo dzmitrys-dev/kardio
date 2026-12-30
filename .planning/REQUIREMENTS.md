@@ -20,6 +20,7 @@ The ideology in `PROJECT.md`, as testable requirements. Research: `docs/research
 - [ ] **DX-03**: `kardio explain <symbol>` shows the convention that applies, its source and how to override it; a default can be changed by config, by replacing one function or layer, or by ejecting one unit, without taking over the rest
 - [ ] **DX-04**: Reference tasks measure hand-written lines, files touched and repeated facts per feature; CI fails on an unapproved increase
 - [ ] **DX-05**: An app names the layers of its own services once, in a file the user owns; the generated server and the tests use them, and `kardio check` names a missing layer and where to add it
+- [ ] **DX-06**: A development error page shows the error, the source, the request, the SQL and a suggested fix, without secrets and never in production
 - [x] **TOOL-01**: Kardio, its templates and docs target Blood 0.0.24 before Phase 3 starts (D-35)
 
 ### CLI & Agent Contract
@@ -57,6 +58,7 @@ The ideology in `PROJECT.md`, as testable requirements. Research: `docs/research
 
 - [x] **DOCS-01**: Before later generators multiply contract drift, reconcile `docs/SPEC.md`, `docs/CLI.md`, `README.md`, `ROADMAP.md`, `.planning/*`, and `templates/*` (D-33; after TOOL-01 and before runtime API work): include the admin contract in SPEC/CLI/README/templates and root ROADMAP; define `kardio.Mail`/`kardio.MailError`; fix SPEC §4.3 `fails`; define `kardio sync` browser-client scope/paths (`app/assets/kardio-client.js`, Phase 9); add `[app] base_url`, `[admin]`, capability keys, consistent profile keys, and production `channels.adapter = "postgres"`; name the TLS override flag (`--allow-direct-tls`) and unify WASM flag naming (`--target wasm32`); make `kardio check` scope-aware; link the research report from affected docs; keep `templates/SKILLS.md` library-served auth + `--eject <screen>` wording
 - [ ] **DOCS-02**: The demo of the site is a normal app that starts, and the home page shows a recorded request and response from it; CI follows the quickstart as printed, with an empty home folder
+- [ ] **DOCS-03**: A tutorial from an empty folder to a deployed app with backup and restore, run by CI
 
 ### App Modes
 
@@ -72,6 +74,7 @@ The ideology in `PROJECT.md`, as testable requirements. Research: `docs/research
 ### Testing
 
 - [x] **TEST-01**: `kardio new` and generators ship a deterministic test prelude (`kardio.Db.Memory`, `kardio.Queue.Inline`, `kardio.Hub.Memory`, `std.sys.Clock.Fixed`, `std.sys.MemFs`) and smoke test, so integration tests run with fixed time, in-memory files, inline queues, in-memory hub, and no Docker, ports, or network
+- [ ] **TEST-02**: Tests in a real browser are an opt-in lane outside the default hermetic tests
 
 ### HTTP & Routing
 
@@ -109,6 +112,7 @@ The ideology in `PROJECT.md`, as testable requirements. Research: `docs/research
 
 - [x] **CRYPTO-01**: `kardio.Crypto` is a narrow `shareable service` adapter over Blood's cryptography primitives (`std.crypto`: Argon2id, CSPRNG, HMAC/HKDF, AES-GCM/ChaCha20-Poly1305, constant-time compare, key derivation/rotation); Blood cryptography is the trusted backend (no custom algorithms); secrets load once at startup; deterministic test layer via `provide`
 - [ ] **CRYPTO-02**: Passwords and tokens use Blood cryptography: Argon2id hashing with rehash-on-login, CSPRNG tokens ≥128 bits, hashed/expiring reset/verify/API tokens, key rotation, timing-safe comparisons; passphrases allow Unicode/long input with no composition rules or forced rotation and an optional breached-password hook
+- [ ] **CRYPTO-03**: `kardio.Crypto` runs on Blood's `crypto.Crypto`, with AWS-LC in a real app; values made earlier still verify, and a target without AWS-LC is refused
 - [ ] **SEC-02**: `kardio check --deploy` / `kardio doctor --profile prod` fail closed on insecure production defaults (placeholder/missing secrets, insecure cookie/TLS/proxy settings, missing CSP/rate limits on auth, weak crypto settings) with stable codes and patch hints
 - [ ] **SEC-03**: Secrets/config are read at startup into layer state (never via `std.sys.Env` in handlers), support key rotation with previous keys, redact secrets in logs/errors, and provide an explicit encrypted-field wrapper with opt-in deterministic mode and documented rotation
 - [ ] **SEC-04**: Security defaults shared across HTTP/views/Hub/Admin: security headers with nonce CSP, CORS/trusted proxy/Host/Origin allowlists, CSRF/Origin checks, secure cookie/session settings, and CSP-safe UI defaults; deviations require explicit config and are reported by `kardio check --deploy`
@@ -124,6 +128,7 @@ The ideology in `PROJECT.md`, as testable requirements. Research: `docs/research
 - [ ] **AUTH-06**: Deterministic auth test layers (`Auth.Memory`, `SessionStore.Memory`, `Mail.Memory`, `Clock.Fixed`) and conformance tests cover register/verify/login/reset/2FA/passkey/session revocation/anti-enumeration; `kardio check` rejects auth mutations/routes missing a default-deny guard
 - [ ] **AUTH-07**: Login providers are configured in `kardio.toml`: Google and GitHub need an id and a secret, any other OIDC provider also an issuer; this covers company SSO over OIDC and SAML through an external broker, with no SAML code in Kardio; identities are keyed by connection, issuer and subject, never linked by email alone; RS256/ES256 verification passes published test vectors
 - [ ] **AUTH-08**: Password hashing has its own concurrency limit so a login flood cannot exhaust request workers; sessions live in the database with an optional short cache whose lifetime bounds revocation delay
+- [ ] **AUTH-09**: Optional teams with invitations and a role in each team, visible to the access rules
 
 ### Authorization & Scoping
 
@@ -218,6 +223,9 @@ The ideology in `PROJECT.md`, as testable requirements. Research: `docs/research
 - [x] **DB-04**: Typed pagination primitives `Page<T>`/`PageParams` support limit/offset and cursor modes with a mandatory max limit, deterministic ordering, JSON envelope, and a typed view component
 - [ ] **DB-05**: `kardio db seed [--reset]` offers idempotent seeds, generated factories with seedable RNG, and fixtures/snapshots that run deterministically against memory and SQL layers
 - [x] **DB-06**: Statement, lock, idle and transaction timeouts have safe defaults and end with a typed error
+- [ ] **DB-07**: The pool size and the wait for a free connection are settings, and time limits also hold behind a transaction pooler
+- [ ] **DB-08**: `direct_url` gives migrations a direct connection, and two migrations at the same time apply each file once
+- [ ] **DB-09**: `check --deploy` and `doctor` derive the advice about a connection pooler from facts of the driver and the deployment, without a product name in the code
 
 ### Background Jobs & Queue
 
@@ -270,6 +278,14 @@ The ideology in `PROJECT.md`, as testable requirements. Research: `docs/research
 - [ ] **DEPLOY-03**: `kardio gen deploy` writes user-owned systemd and web server files that match `kardio.toml`
 - [ ] **DEPLOY-04**: A release app refuses to start with missing URLs, development credentials or memory drivers
 
+### Load and Failure
+
+- [ ] **LOAD-01**: One script records a baseline with a constant arrival rate, an overload run and a slow-client run, with versions, hardware and raw data
+- [ ] **LOAD-02**: Under overload and slow clients an app sheds load with 503, stays alive and recovers without a restart
+- [ ] **LOAD-03**: A slow, absent or exhausted database, or one busy route, does not slow the other routes past their limit and leaves no partial write
+- [ ] **LOAD-04**: Hours of load leak no memory, threads or file descriptors, and a rolling restart loses no short request
+- [ ] **LOAD-05**: CI fails on an unapproved rise in instructions, allocations or copies
+
 ### Admin Panel
 
 - [ ] **ADMIN-01**: Before implementation, a research/design artifact compares ActiveAdmin (Rails), Django Admin, Administrate, Filament/Nova-style analogues, and `sqlx-admin`; it decides and records the automatic resource-discovery contract, configuration DSL, widget/action/view extension model, authentication/authorization and auditing defaults, asset-embedding approach, and what is borrowed from `sqlx-admin` (license-compatible)
@@ -283,6 +299,7 @@ The ideology in `PROJECT.md`, as testable requirements. Research: `docs/research
 - [ ] **AUDIT-01**: The audit log also covers marked models changed by app code
 - [ ] **DATA-01**: CSV import and export stream rows, reuse model validation and report errors by row
 - [ ] **ADMIN-09**: The admin uses the shared components and browser script, without Alpine.js or a second UI library
+- [ ] **EXT-01**: A documented contract lets packages of other authors add and remove migrations, routes, settings and admin pages
 
 ### Hardening & Ecosystem
 
@@ -339,6 +356,7 @@ Explicitly excluded. Documented to prevent scope creep.
 | Dynamic SQL in handlers | Typed per-model generated methods only (SPEC §4.3) |
 | Active Record magic (lazy loading, implicit callbacks/observers, dynamic finders) | The optional `active_record` style stays explicit: preloads, joins, transactions, and effects are declared (SPEC §4.6) |
 | SAML inside Kardio | XML signature handling keeps producing login bypasses; an external OIDC broker covers it (`docs/research/authentication.md`) |
+| An outside security review as a condition for 1.0 | Not required (owner, 2026-12-31). Kardio therefore never says that it was audited (`docs/research/load-and-production-readiness.md`) |
 | Actor model, cluster membership and in-memory state shared between servers | Not needed in the framework (owner, 2026-12-29); PostgreSQL row locks give per-record ordering |
 | A separate HTML template DSL | Fullstack views are typed Blood functions over `pkg/html` (SPEC §4.7) |
 | Multiple route/model DSLs or alternative project layouts | One canonical style enforced by `kardio check` (SPEC §2.3) |
@@ -361,7 +379,7 @@ Which phases cover which requirements. Updated during roadmap creation.
 | CLI-07 | Phase 1 | Complete |
 | CLI-08 | Phase 1 | Complete |
 | CLI-09 | Phase 1 | Complete |
-| CLI-10 | Phase 7 | Pending |
+| CLI-10 | Phase 3.1 | Pending |
 | CLI-11 | Phase 12 | Pending |
 | DOCS-01 | Phase 2 | Complete |
 | DOCS-02 | Phase 2.2 | Pending |
@@ -453,7 +471,7 @@ Which phases cover which requirements. Updated during roadmap creation.
 | MIG-02 | Phase 3 | Complete |
 | DB-03 | Phase 3 | Complete |
 | DB-04 | Phase 3 | Complete |
-| DB-05 | Phase 7 | Pending |
+| DB-05 | Phase 3.1 | Pending |
 | JOB-01 | Phase 7 | Pending |
 | JOB-02 | Phase 7 | Pending |
 | JOB-03 | Phase 7 | Pending |
@@ -555,13 +573,27 @@ Which phases cover which requirements. Updated during roadmap creation.
 | REL-08 | Phase 2.2 | Pending |
 | REL-09 | Phase 7 | Pending |
 | REL-10 | Phase 12 | Pending |
+| CRYPTO-03 | Phase 3.2 | Pending |
+| DB-07 | Phase 3.2 | Pending |
+| DB-08 | Phase 3.2 | Pending |
+| LOAD-01 | Phase 3.2 | Pending |
+| DX-06 | Phase 5 | Pending |
+| TEST-02 | Phase 5.1 | Pending |
+| AUTH-09 | Phase 6 | Pending |
+| DB-09 | Phase 7 | Pending |
+| DOCS-03 | Phase 7 | Pending |
+| LOAD-02 | Phase 7.1 | Pending |
+| LOAD-03 | Phase 7.1 | Pending |
+| LOAD-04 | Phase 7.1 | Pending |
+| LOAD-05 | Phase 7.1 | Pending |
+| EXT-01 | Phase 10 | Pending |
 
 **Coverage:**
-- v1 requirements: 203 total
-- Mapped to phases: 203
+- v1 requirements: 217 total
+- Mapped to phases: 217
 - Unmapped: 0 ✓
 
 ---
 
 *Requirements defined: 2026-12-26*
-*Last updated: 2026-12-27: added DX-05 and DOCS-02 to Phase 2.2 (own services on the server, a demo that starts); earlier the same day added Phase 2.2 (releases and upgrades, REL); earlier the same day split Phase 5 into 5, 5.1 and 5.2, added Phase 2.1 (CLI output) and the view, interactivity and admin requirements; earlier the same day added Phase 3.1 (local development) and the missing batteries from `docs/research/cloud-patterns.md`; earlier the same day the ideology (DX), login providers and SSO, access rules, Redis, events and brokers, microservices; phases 6-9 became 7, 9, 10 and 12*
+*Last updated: 2026-12-31: added Phases 3.2 and 7.1 (CRYPTO-03, DB-07..09, LOAD-01..05) and DX-06, TEST-02, AUTH-09, DOCS-03, EXT-01; moved DB-05 and CLI-10 to Phase 3.1; earlier, 2026-12-27: added DX-05 and DOCS-02 to Phase 2.2 (own services on the server, a demo that starts); earlier the same day added Phase 2.2 (releases and upgrades, REL); earlier the same day split Phase 5 into 5, 5.1 and 5.2, added Phase 2.1 (CLI output) and the view, interactivity and admin requirements; earlier the same day added Phase 3.1 (local development) and the missing batteries from `docs/research/cloud-patterns.md`; earlier the same day the ideology (DX), login providers and SSO, access rules, Redis, events and brokers, microservices; phases 6-9 became 7, 9, 10 and 12*

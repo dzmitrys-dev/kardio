@@ -1,6 +1,6 @@
 # Roadmap
 
-Status: **WIP**. Order may change as Blood's pre-1.0 compiler evolves.
+Status: **WIP**. Order may change as Blood's pre-1.0 compiler evolves. Phases 8 and 11 come last, after Phase 12.
 
 Detailed GSD roadmap with requirement IDs, dependencies, research links, and success criteria:
 [`.planning/ROADMAP.md`](.planning/ROADMAP.md). Requirements:
@@ -70,7 +70,7 @@ Phase 2 is implemented and accepted on Blood 0.0.25: repo, verify fixture and ge
 - [x] One call that locks a row, applies a function and saves it.
 - [x] `kardio db migrate|rollback|status|validate|diff|squash` for SQLite and PostgreSQL; schema drift.
 - [x] Time limits for statements, locks and transactions.
-- [ ] Later: relations in queries (Phase 4), the page component (Phase 5), the outbox worker and seeds (Phase 7).
+- [ ] Later: relations in queries (Phase 4), the page component (Phase 5), seeds (Phase 3.1), the outbox worker (Phase 7).
 
 ## Phase 3.1 — Local development
 
@@ -78,6 +78,13 @@ Phase 2 is implemented and accepted on Blood 0.0.25: repo, verify fixture and ge
 - [ ] Separate data, ports and passwords for every project and worktree; SQLite apps need no containers.
 - [ ] `kardio dev --tui`: one screen for check, server, database, worker and log.
 - [ ] Refused in production: `kardio gen deploy` (Phase 7) writes ordinary systemd files there instead.
+- [ ] Seeds and factories, `kardio console`/`run`/`eval`.
+
+## Phase 3.2 — Production foundations
+
+- [ ] `kardio.Crypto` over AWS-LC through Blood's `crypto.Crypto`; values made earlier still verify.
+- [ ] Pool size and `direct_url` in `[db]`; migrations that are safe to start twice; time limits that hold behind a connection pooler.
+- [ ] First load numbers, with the script, the hardware and the raw data.
 
 ## Phase 4 — Optional ActiveRecord-style query layer
 
@@ -91,12 +98,14 @@ Phase 2 is implemented and accepted on Blood 0.0.25: repo, verify fixture and ge
 - [ ] Inputs and errors come from the model; `kardio gen field` needs no view edit. One component at a time can be ejected.
 - [ ] Fingerprinted assets, sessions and CSRF in forms, typed page metadata, sitemap; the return type picks server, static or client rendering.
 - [ ] One file per language for all visible text.
+- [ ] An error page in development: source, request, SQL and a suggested fix.
 - [ ] `kardio explain`: which convention applies, where it comes from, how to override it.
 
 ## Phase 5.1 — Interactivity and drop-in JavaScript
 
 - [ ] Links and forms update a region of the page through the same routes: search, filters, live validation, dialogs, sorting.
 - [ ] Web components, islands (React, Vue, Svelte) and any JavaScript module from local files, under a strict CSP.
+- [ ] Tests in a real browser, as an opt-in lane.
 
 ## Phase 5.2 — Mail, storage, cache, limits
 
@@ -110,16 +119,24 @@ Phase 2 is implemented and accepted on Blood 0.0.25: repo, verify fixture and ge
 - [ ] Google, GitHub and any OIDC provider from `kardio.toml`; company SSO over OIDC, SAML through an external broker.
 - [ ] TOTP, recovery codes, API tokens, magic links; passkeys once ES256 is proven.
 - [ ] Access rules: one Blood function checks a record and filters a list; default deny; `kardio map` shows who can do what.
+- [ ] Optional teams with invitations and roles.
 
 ## Phase 7 — Jobs, runtime ops, deploy, dev loop, build
 
 - [ ] `kardio.Queue` durable DB layer + `kardio worker`/`schedule`/`jobs` ops (failed jobs, retries, timeouts, pause/resume, leader cron, continuations).
 - [ ] PostgreSQL and SQLite backends behind one API; a job is one function in one file.
 - [ ] Unique/idempotency/routing, outbox delivery, queued mail, job ops metrics/admin replay.
-- [ ] Seeds/factories, `kardio console`/`run`/`eval`, `kardio doctor`, OTel export/trace propagation.
+- [ ] `kardio doctor`, OTel export/trace propagation.
 - [ ] `kardio ci`, deploy artifacts (non-root Docker/systemd/Caddy, migrate step, SRI, reproducible builds), zero-downtime recipe; `kardio build --release --allow-direct-tls` is the explicit direct-TLS override.
 - [ ] `kardio build --release` single binary / pure-handler WASM via `--target wasm32` (artifact `wasm32-unknown-unknown`).
 - [ ] Webhooks in both directions, feature flags, metrics, error reports, one-off data tasks, `kardio gen deploy`.
+- [ ] `kardio check --deploy` says whether your stack needs a connection pooler, and why.
+- [ ] A tutorial from an empty folder to a deployed app, with backup and restore.
+
+## Phase 7.1 — Load and failure
+
+- [ ] Overload, slow clients, a slow or absent database, hours of load, and restarts behind Caddy and nginx.
+- [ ] Published results with raw data; CI blocks growth of instructions and allocations.
 
 ## Phase 8 — Redis, events, and message brokers (optional modules)
 
@@ -140,6 +157,7 @@ Phase 2 is implemented and accepted on Blood 0.0.25: repo, verify fixture and ge
 - [ ] Auth/authz default-deny, CSRF, allowlisted identifiers/bound values, masking/read-only, audit in same transaction.
 - [ ] Strict CSP, form errors after a field is touched, jobs/mail/metrics cards, `kardio.Debug` panel.
 - [ ] Audit log for app writes; CSV import and export.
+- [ ] A contract for packages of other authors.
 
 ## Phase 11 — Microservices (optional module)
 
@@ -153,7 +171,7 @@ Phase 2 is implemented and accepted on Blood 0.0.25: repo, verify fixture and ge
 - [ ] OpenAPI 3.1, problem+json/content negotiation, `kardio gen client ts`, read-only `kardio query --json`, `kardio mcp`, `AGENTS.md`/`llms.txt`.
 - [ ] Cross-cutting static checks (including scope-aware `kardio check`), `pkg/verify` invariant stories, security/deploy audits.
 - [ ] Benchmark suite (zero-copy parsing, check loop, binary size).
-- [ ] Reference tasks measure how much code an app author writes; CI blocks growth.
+- [ ] Reference tasks measure how much code an app author writes; CI blocks growth. The same tasks run on Rails and Laravel.
 - [ ] Package publish and HOL listing.
 - [ ] A Vite app inside the release binary; Inertia as an optional package.
 
