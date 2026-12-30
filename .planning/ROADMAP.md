@@ -271,7 +271,7 @@ Plans:
 - [x] 02.2-13-PLAN.md — REL-07 API/CLI snapshot gate and upgrade-last-release fixtures
 
 **Wave 9** *(blocked on Wave 8 completion)*
-- [ ] 02.2-14-PLAN.md — REL-08 release-notes script and draft release workflow
+- [x] 02.2-14-PLAN.md — REL-08 release-notes script and draft release workflow
 
 **Wave 10** *(blocked on Wave 9 completion)*
 - [ ] 02.2-15-PLAN.md — CI quickstart, API/upgrade gates, live PostgreSQL job

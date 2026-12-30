@@ -4,16 +4,16 @@ milestone: v0.4.1
 current_phase: "02.2"
 current_phase_name: Releases and Upgrades
 status: executing
-stopped_at: Completed 02.2-13-PLAN.md (REL-07 API/CLI snapshot gate and upgrade-last-release fixtures)
-last_updated: "2026-12-30T23:00:00.000Z"
+stopped_at: Completed 02.2-14-PLAN.md (REL-08 release-notes script and draft release workflow)
+last_updated: "2026-12-30T23:30:00.000Z"
 last_activity: 2026-12-30
-last_activity_desc: Plan 02.2-13 complete — api-snapshot.mjs with guide gate, upgrade-last-release.mjs with 0.1.0 fixtures, no-tag handling
-state_head: 368b1ce
+last_activity_desc: Plan 02.2-14 complete — release-notes.mjs with guide gate and Unreleased pre-release path, release.yml verify + draft jobs, STABILITY/AGENTS release-policy updates
+state_head: 4961c56
 progress:
   total_phases: 17
   completed_phases: 3
   total_plans: 84
-  completed_plans: 80
+  completed_plans: 81
 ---
 
 # Project State
