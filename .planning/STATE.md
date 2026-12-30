@@ -1,13 +1,13 @@
 ---
 gsd_state_version: "1.0"
 milestone: v0.4.1
-current_phase: "02.1"
-current_phase_name: CLI Output and Questions
+current_phase: "02.2"
+current_phase_name: Releases and Upgrades
 status: executing
-stopped_at: Phase 2.1 plans 01-08 complete; ready for /gsd-verify-work
-last_updated: "2026-12-29T11:00:00Z"
-last_activity: 2026-12-29
-last_activity_desc: Plan 02.1-08 complete — recordings, docs/upgrade disclosure, Phase Gate evidence; presentation/record/blood/budget/smoke/site gates green
+stopped_at: Phase 02.2 plan 09 complete (REL-04 schema versioning)
+last_updated: "2026-12-30T00:00:00Z"
+last_activity: 2026-12-30
+last_activity_desc: Plan 02.2-09 complete — versioned \$id URLs, open published schemas, old-release fixtures, check-schemas.mjs
 state_head: 88c4b3c
 progress:
   total_phases: 17
