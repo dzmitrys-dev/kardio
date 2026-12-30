@@ -454,6 +454,48 @@ pub fn upgrade_apply(root: str, plan: UpgradePlan, options: UpgradeOptions) -> U
     UpgradeApplyResult { applied, merged, conflicts, kept, deleted, manual }
 }
 
+/// Files still needing manual work for `plan`: the files of steps whose
+/// `fix` is `manual`, deduplicated and sorted (D-13). Deterministic and
+/// pure, so `--verify` reports the same list on every run.
+pub fn upgrade_manual_entries(plan: UpgradePlan) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in plan.steps {
+        if s.fix != "manual" {
+            continue
+        }
+        for f in s.files {
+            if !out.contains(f.clone()) {
+                out.push(f.clone())
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+/// Run `blood check`, `blood lint --json` and `blood test` through the
+/// `ToolRunner` seam and report each status plus the manual entries still
+/// found in `plan` (D-13). Read-only: never writes to the app.
+pub fn upgrade_verify(root: str, plan: UpgradePlan) -> UpgradeVerifyResult needs { ToolRunner } fails { CliError } {
+    let check_out = run_tool(root, "blood", ["check", "--json"])?
+    let lint_out = run_tool(root, "blood", ["lint", "--json"])?
+    let test_out = run_tool(root, "blood", ["test", "--json"])?
+    let lint_count: u64 = 0
+    let lint_decoded = try { std.json.decode<LintReport>(lint_out.stdout.clone())?; true } catch { std.json.Bad { .. } => false }
+    if lint_decoded {
+        lint_count = try { std.json.decode<LintReport>(lint_out.stdout.clone())?.count } catch { std.json.Bad { .. } => 0u64 }
+    }
+    let check_ok = check_out.code == 0
+    let lint_ok = lint_out.code == 0 && lint_decoded && lint_count == 0
+    let test_ok = test_out.code == 0
+    UpgradeVerifyResult {
+        check: UpgradeVerifyCommandStatus { ok: check_ok, exit_code: check_out.code, count: .None },
+        lint: UpgradeVerifyCommandStatus { ok: lint_ok, exit_code: lint_out.code, count: .Some(lint_count) },
+        r#test: UpgradeVerifyCommandStatus { ok: test_ok, exit_code: test_out.code, count: .None },
+        manual_entries: upgrade_manual_entries(plan),
+    }
+}
+
 pub fn run_upgrade_command(pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.Stdio, std.sys.Fs, ToolRunner, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } fails { std.sys.IoError } {
     let root = try { find_project_root("")? } catch {
         CliError { kind, code, message, hint } => {
@@ -462,6 +504,10 @@ pub fn run_upgrade_command(pc: ParsedCommand, facts: Facts) -> u8 needs { std.sy
         },
         _ => ?,
     }
+    run_upgrade_command_at(root, pc, facts)?
+}
+
+pub fn run_upgrade_command_at(root: str, pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.Stdio, std.sys.Fs, ToolRunner, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } fails { std.sys.IoError } {
     let opts = UpgradeOptions {
         allow_dirty: pc.allow_dirty,
         from_version: pc.from_version.clone(),
@@ -499,17 +545,17 @@ pub fn run_upgrade_command(pc: ParsedCommand, facts: Facts) -> u8 needs { std.sy
         }
         let out = ""
         out.push("Upgrade plan: ")
-        out.push(plan.from.clone())
+        out.push(print_clean(plan.from.clone()))
         out.push(" -> ")
-        out.push(plan.to.clone())
+        out.push(print_clean(plan.to.clone()))
         out.push("\n")
         for s in plan.steps {
             out.push("- ")
             out.push(print_clean(s.id.clone()))
             out.push(" (")
-            out.push(s.kind.clone())
+            out.push(print_clean(s.kind.clone()))
             out.push(") ")
-            out.push(s.fix.clone())
+            out.push(print_clean(s.fix.clone()))
             out.push("\n")
             for f in s.files {
                 out.push("    ")
@@ -525,7 +571,7 @@ pub fn run_upgrade_command(pc: ParsedCommand, facts: Facts) -> u8 needs { std.sy
             }
         }
         out.push("Next: ")
-        out.push(plan.next.clone())
+        out.push(print_clean(plan.next.clone()))
         out.push("\n")
         std.sys.Stdio.write_out(print_document(out, style))?
         return 1
@@ -534,33 +580,22 @@ pub fn run_upgrade_command(pc: ParsedCommand, facts: Facts) -> u8 needs { std.sy
     // --verify: read-only checks.
     if pc.verify {
         let plan = try { upgrade_plan(root, opts)? } catch {
-            CliError { .. } => UpgradePlan { from: "".clone(), to: "".clone(), next: "".clone(), steps: [] },
-            std.sys.IoError { .. } => UpgradePlan { from: "".clone(), to: "".clone(), next: "".clone(), steps: [] },
+            CliError { kind, code, message, hint } => {
+                let err = CliError { kind, code, message, hint }
+                return emit_failure_json(pc.json, "upgrade", err, facts)?
+            },
+            _ => ?,
         }
-        let check_out = try { run_tool(root, "blood", ["check", "--json"])? } catch {
-            CliError { .. } => ToolOutput { code: 3, stdout: "".clone(), stderr: "".clone() },
+        let vres = try { upgrade_verify(root, plan)? } catch {
+            CliError { kind, code, message, hint } => {
+                let err = CliError { kind, code, message, hint }
+                return emit_failure_json(pc.json, "upgrade", err, facts)?
+            },
         }
-        let lint_out = try { run_tool(root, "blood", ["lint", "--json"])? } catch {
-            CliError { .. } => ToolOutput { code: 3, stdout: "".clone(), stderr: "".clone() },
-        }
-        let test_out = try { run_tool(root, "blood", ["test", "--json"])? } catch {
-            CliError { .. } => ToolOutput { code: 3, stdout: "".clone(), stderr: "".clone() },
-        }
-        let lint_count: u64 = 0
-        let lr = try { std.json.decode<LintReport>(lint_out.stdout.clone())? } catch {
-            std.json.Bad { .. } => LintReport { schema_version: 0, count: 0, errors: 0, warnings: 0, advice: 0, findings: [] },
-        }
-        lint_count = lr.count
-        let check_ok = check_out.code == 0
-        let lint_ok = lint_out.code == 0 && lint_count == 0
-        let test_ok = test_out.code == 0
-        let manual_entries: Vec<str> = []
-        let vres = UpgradeVerifyResult {
-            check: UpgradeVerifyCommandStatus { ok: check_ok, exit_code: check_out.code, count: .None },
-            lint: UpgradeVerifyCommandStatus { ok: lint_ok, exit_code: lint_out.code, count: .Some(lint_count) },
-            r#test: UpgradeVerifyCommandStatus { ok: test_ok, exit_code: test_out.code, count: .None },
-            manual_entries: manual_entries.clone(),
-        }
+        let check_ok = vres.check.ok
+        let lint_ok = vres.lint.ok
+        let test_ok = vres.r#test.ok
+        let manual_entries = vres.manual_entries.clone()
         let ok = check_ok && lint_ok && test_ok && manual_entries.is_empty()
         if pc.json {
             let res = UpgradeResult {
@@ -630,9 +665,9 @@ pub fn run_upgrade_command(pc: ParsedCommand, facts: Facts) -> u8 needs { std.sy
     }
     let out = ""
     out.push("Applied upgrade: ")
-    out.push(plan.from.clone())
+    out.push(print_clean(plan.from.clone()))
     out.push(" -> ")
-    out.push(plan.to.clone())
+    out.push(print_clean(plan.to.clone()))
     out.push("\n")
     if !apply_result.applied.is_empty() {
         out.push("applied:\n")

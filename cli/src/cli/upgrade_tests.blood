@@ -162,3 +162,237 @@ test "multi-step apply rejected" {
         assert !r
     }
 }
+
+priv fn ug_pc(json: bool, apply: bool, verify: bool, allow_dirty: bool, from_version: Option<str>, to_version: Option<str>) -> ParsedCommand {
+    ParsedCommand {
+        command: .Upgrade,
+        json: json,
+        plain: false,
+        no_input: false,
+        dry_run: false,
+        check_flag: false,
+        changed: false,
+        force: false,
+        deploy: false,
+        help: false,
+        help_topic: .None,
+        app_name: .None,
+        path: .None,
+        kind: .None,
+        name: .None,
+        fields: .None,
+        mode: .None,
+        db: .None,
+        targets: [],
+        db_action: .None,
+        db_to: .None,
+        apply: apply,
+        verify: verify,
+        allow_dirty: allow_dirty,
+        from_version: from_version.clone(),
+        to_version: to_version.clone(),
+    }
+}
+
+priv fn ug_facts(json: bool) -> Facts {
+    Facts {
+        json: json,
+        plain: false,
+        no_input: false,
+        stdout_tty: false,
+        stdin_tty: false,
+        ci: false,
+        dumb: false,
+        no_color_nonempty: false,
+        force_color: false,
+        color: false,
+        cols: 80u64,
+    }
+}
+
+priv fn ug_setup(root: str, version: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _ = std.sys.Fs.remove_tree(root)?
+    std.sys.Fs.make_dir_all(std.path.join(root, ".kardio"))?
+    ug_write(root, ".kardio/generated.json", "{\"schema_version\":\"1\",\"kardio_version\":\"${version}\",\"files\":[]}")?
+}
+
+priv fn ug_lint_json(count: u64) -> str {
+    "{\"schema_version\":1,\"count\":${count},\"errors\":0,\"warnings\":0,\"advice\":0,\"findings\":[]}"
+}
+
+test "manual entries are the sorted deduped files of manual steps" {
+    let plan = UpgradePlan {
+        from: "0.1.0",
+        to: "0.2.0",
+        next: "0.3.0",
+        steps: [
+            UpgradeStep { id: "a", kind: "default", silent: false, fix: "manual", files: ["z.blood", "a.blood"], guide: "g", patch: .None },
+            UpgradeStep { id: "b", kind: "output", silent: false, fix: "automatic", files: ["x.blood"], guide: "g", patch: .None },
+            UpgradeStep { id: "c", kind: "default", silent: false, fix: "manual", files: ["a.blood", "m.blood"], guide: "g", patch: .None },
+        ],
+    }
+    assert upgrade_manual_entries(plan) == ["a.blood", "m.blood", "z.blood"]
+    assert upgrade_manual_entries(UpgradePlan { from: "0.1.0", to: "0.1.0", next: "0.2.0", steps: [] }).is_empty()
+}
+
+test "verify helper passes clean tools and lists manual entries" {
+    provide { ToolRunner.Fake, std.sys.Host } {
+        let root = "/tmp/ug_verify"
+        ug_setup(root, "0.1.0")?
+        let plan = upgrade_plan(root, UpgradeOptions { allow_dirty: false, from_version: .None, to_version: .None })?
+        ToolScript.queue(root, "blood", ["check", "--json"], ToolOutput { code: 0, stdout: "{}", stderr: "" })
+        ToolScript.queue(root, "blood", ["lint", "--json"], ToolOutput { code: 0, stdout: ug_lint_json(0), stderr: "" })
+        ToolScript.queue(root, "blood", ["test", "--json"], ToolOutput { code: 0, stdout: "{}", stderr: "" })
+        let vres = upgrade_verify(root, plan)?
+        assert vres.check.ok
+        assert vres.lint.ok
+        assert vres.lint.count == .Some(0u64)
+        assert vres.r#test.ok
+        assert vres.manual_entries == ["kardio.toml"]
+    }
+}
+
+test "verify helper fails on a failing tool or lint count" {
+    provide { ToolRunner.Fake, std.sys.Host } {
+        let root = "/tmp/ug_verify_fail"
+        ug_setup(root, "0.1.0")?
+        let plan = upgrade_plan(root, UpgradeOptions { allow_dirty: false, from_version: .None, to_version: .None })?
+        ToolScript.queue(root, "blood", ["check", "--json"], ToolOutput { code: 1, stdout: "{}", stderr: "" })
+        ToolScript.queue(root, "blood", ["lint", "--json"], ToolOutput { code: 0, stdout: ug_lint_json(1), stderr: "" })
+        ToolScript.queue(root, "blood", ["test", "--json"], ToolOutput { code: 0, stdout: "{}", stderr: "" })
+        let vres = upgrade_verify(root, plan)?
+        assert !vres.check.ok
+        assert vres.check.exit_code == 1u8
+        assert !vres.lint.ok
+        assert vres.lint.count == .Some(1u64)
+        assert vres.r#test.ok
+        assert vres.manual_entries == ["kardio.toml"]
+    }
+}
+
+test "command default plan writes nothing, JSON exit 1; up to date exits 0" {
+    provide { std.sys.Host, ToolRunner.Fake, std.os.Libc } {
+        provide { std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+            provide { std.sys.Stdio.Capture } {
+                let root = "/tmp/ug_cmd_plan"
+                ug_setup(root, "0.1.0")?
+                let before = ug_read(root, ".kardio/generated.json")?
+                let code = run_upgrade_command_at(root, ug_pc(true, false, false, false, .None, .None), ug_facts(true))?
+                assert code == 1
+                let dec = std.json.decode<UgMirrorResult>(std.sys.Stdio.Capture.stdout_text()?)?
+                assert dec.schema_version == "1"
+                assert dec.command == "upgrade"
+                assert !dec.ok
+                assert dec.from == "0.1.0"
+                assert dec.to == "0.2.0"
+                assert dec.steps.len() == 1u64
+                assert dec.verify.is_none()
+                assert ug_read(root, ".kardio/generated.json")? == before
+
+                std.sys.Stdio.Capture.clear_stdout()
+                std.sys.Stdio.Capture.clear_stderr()
+                let code = run_upgrade_command_at(root, ug_pc(true, false, false, false, .None, .Some("0.1.0")), ug_facts(true))?
+                assert code == 0
+                let dec = std.json.decode<UgMirrorResult>(std.sys.Stdio.Capture.stdout_text()?)?
+                assert dec.ok
+                assert dec.steps.is_empty()
+            }
+        }
+    }
+}
+
+test "command apply clean exits 0, dirty and multi-step exit 2" {
+    provide { std.sys.Host, ToolRunner.Fake, std.os.Libc } {
+        provide { std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+            provide { std.sys.Stdio.Capture } {
+                let root = "/tmp/ug_cmd_apply"
+                ug_setup(root, "0.1.0")?
+                ToolScript.queue(root, "git", ["status", "--porcelain", "--untracked-files=all"], ToolOutput { code: 0, stdout: "", stderr: "" })
+                let code = run_upgrade_command_at(root, ug_pc(true, true, false, false, .None, .None), ug_facts(true))?
+                assert code == 0
+                assert ug_read(root, ".kardio/generated.json")?.contains("0.2.0")
+
+                std.sys.Stdio.Capture.clear_stdout()
+                std.sys.Stdio.Capture.clear_stderr()
+                ug_setup(root, "0.1.0")?
+                ToolScript.queue(root, "git", ["status", "--porcelain", "--untracked-files=all"], ToolOutput { code: 0, stdout: " M app/x.blood\n", stderr: "" })
+                let code = run_upgrade_command_at(root, ug_pc(true, true, false, false, .None, .None), ug_facts(true))?
+                assert code == 2
+                let env = std.json.decode<ErrorEnvelope>(std.sys.Stdio.Capture.stdout_text()?)?
+                assert env.command == "upgrade"
+                assert env.error.code == "kardio::upgrade::dirty_tree"
+                assert !ug_read(root, ".kardio/generated.json")?.contains("0.2.0")
+
+                std.sys.Stdio.Capture.clear_stdout()
+                std.sys.Stdio.Capture.clear_stderr()
+                ug_setup(root, "0.1.0")?
+                ToolScript.queue(root, "git", ["status", "--porcelain", "--untracked-files=all"], ToolOutput { code: 0, stdout: "", stderr: "" })
+                let code = run_upgrade_command_at(root, ug_pc(true, true, false, false, .None, .Some("0.3.0")), ug_facts(true))?
+                assert code == 2
+                let env = std.json.decode<ErrorEnvelope>(std.sys.Stdio.Capture.stdout_text()?)?
+                assert env.error.code == "kardio::upgrade::multi_step"
+            }
+        }
+    }
+}
+
+test "command verify JSON lists manual entries and exits 1, clean exits 0" {
+    provide { std.sys.Host, ToolRunner.Fake, std.os.Libc } {
+        provide { std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+            provide { std.sys.Stdio.Capture } {
+                let root = "/tmp/ug_cmd_verify"
+                ug_setup(root, "0.1.0")?
+                ToolScript.queue(root, "blood", ["check", "--json"], ToolOutput { code: 0, stdout: "{}", stderr: "" })
+                ToolScript.queue(root, "blood", ["lint", "--json"], ToolOutput { code: 0, stdout: ug_lint_json(0), stderr: "" })
+                ToolScript.queue(root, "blood", ["test", "--json"], ToolOutput { code: 0, stdout: "{}", stderr: "" })
+                let code = run_upgrade_command_at(root, ug_pc(true, false, true, false, .None, .None), ug_facts(true))?
+                assert code == 1
+                let dec = std.json.decode<UgMirrorResult>(std.sys.Stdio.Capture.stdout_text()?)?
+                assert !dec.ok
+                match dec.verify {
+                    .Some(vres) => {
+                        assert vres.check.ok
+                        assert vres.lint.ok
+                        assert vres.r#test.ok
+                        assert vres.manual_entries == ["kardio.toml"]
+                    },
+                    .None => assert false,
+                }
+                assert std.sys.Stdio.Capture.stderr_text()? == ""
+
+                std.sys.Stdio.Capture.clear_stdout()
+                std.sys.Stdio.Capture.clear_stderr()
+                ug_setup(root, "0.1.0")?
+                ToolScript.queue(root, "blood", ["check", "--json"], ToolOutput { code: 0, stdout: "{}", stderr: "" })
+                ToolScript.queue(root, "blood", ["lint", "--json"], ToolOutput { code: 0, stdout: ug_lint_json(0), stderr: "" })
+                ToolScript.queue(root, "blood", ["test", "--json"], ToolOutput { code: 0, stdout: "{}", stderr: "" })
+                let code = run_upgrade_command_at(root, ug_pc(true, false, true, false, .None, .Some("0.1.0")), ug_facts(true))?
+                assert code == 0
+                let dec = std.json.decode<UgMirrorResult>(std.sys.Stdio.Capture.stdout_text()?)?
+                assert dec.ok
+                match dec.verify {
+                    .Some(vres) => assert vres.manual_entries.is_empty(),
+                    .None => assert false,
+                }
+            }
+        }
+    }
+}
+
+test "command human plan output has no ANSI escapes" {
+    provide { std.sys.Host, ToolRunner.Fake, std.os.Libc } {
+        provide { std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+            provide { std.sys.Stdio.Capture } {
+                let root = "/tmp/ug_cmd_human"
+                ug_setup(root, "0.1.0")?
+                let code = run_upgrade_command_at(root, ug_pc(false, false, false, false, .None, .None), ug_facts(false))?
+                assert code == 1
+                let out = std.sys.Stdio.Capture.stdout_text()?
+                assert !out.contains("\x1b")
+                assert out.contains("Upgrade plan:")
+                assert out.contains("kardio-defaults-pending")
+                assert std.sys.Stdio.Capture.stderr_text()? == ""
+            }
+        }
+    }
+}
