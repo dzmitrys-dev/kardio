@@ -4,16 +4,16 @@ milestone: v0.4.1
 current_phase: "02.2"
 current_phase_name: Releases and Upgrades
 status: executing
-stopped_at: Phase 02.2 plan 09 complete (REL-04 schema versioning)
+stopped_at: Phase 02.2 plan 08 complete (REL-03 defaults pin)
 last_updated: "2026-12-30T00:00:00Z"
 last_activity: 2026-12-30
-last_activity_desc: Plan 02.2-09 complete — versioned \$id URLs, open published schemas, old-release fixtures, check-schemas.mjs
+last_activity_desc: Plan 02.2-08 complete — [app] defaults pin, resolver routing, pending notes
 state_head: 88c4b3c
 progress:
   total_phases: 17
   completed_phases: 3
   total_plans: 67
-  completed_plans: 67
+  completed_plans: 68
   percent: 18
 ---
 

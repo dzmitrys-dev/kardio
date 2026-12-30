@@ -246,7 +246,7 @@ Plans:
 - [ ] 02.2-09-PLAN.md — REL-04 JSON schema evolution (versioned URLs, open schemas, fixtures)
 
 **Wave 2** *(blocked on Wave 1 completion)*
-- [ ] 02.2-08-PLAN.md — REL-03 `[app] defaults` pin, registry, check notes
+- [x] 02.2-08-PLAN.md — REL-03 `[app] defaults` pin, registry, check notes
 
 **Wave 3** *(blocked on Wave 2 completion)*
 - [ ] 02.2-10-PLAN.md — REL-05/REL-06 config key warnings and deprecation diagnostics

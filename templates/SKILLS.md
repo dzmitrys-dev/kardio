@@ -132,6 +132,7 @@ stream "/orders/:id/events" => order_events
   `file:/path` references only; literal secrets are rejected; prod references
   `env:KARDIO_SECRET_KEY`) and `[security] crypto = "live"` (`"memory"` is test-only),
   `[channels] mode = "basic" | "realtime"` and production `adapter = "postgres"`.
+- `[app] defaults = "0.1"` pins behavior defaults; security defaults (`cookie_secure`, `cookie_same_site`, `csp`, `csrf`, `csrf_allow_same_site`, `crypto`, `secret_refs`) always follow the framework.
   `runtime = "custom"` opts out of the generated server and validates the user-owned entry and
   `app/startup.blood` contract in `kardio check`; deprecated/removed surfaces warn (exit 0) or
   fail with a verified patch (exit 1).

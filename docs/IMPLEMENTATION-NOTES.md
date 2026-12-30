@@ -1318,3 +1318,11 @@ landed fail-first. Break classification and upgrade entries:
   a genuinely slow live check runs off the reactor needs a live-lane probe
   (Phase 2.1 Plan 04 ledger/manual item); the hermetic lane proves zero
   virtual-time advance and unchanged statuses only.
+
+## Defaults pin (REL-03, Phase 2.2)
+
+- `[app] defaults = "x.y"` pins behavior defaults; only `0.1` is a supported set today.
+  `src/defaults.blood` owns the sets and pure diff/lookup helpers; the resolver routes
+  non-security fallbacks through the selected set and security defaults through the latest set.
+- Unknown/newer/invalid `[app] defaults` values fail config load with `kardio::config::invalid_defaults` (exit 2).
+- `kardio check` emits `kardio::defaults::pending` notes (exit 0) for pinned apps when a newer set changes a non-security default.

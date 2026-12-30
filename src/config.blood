@@ -22,6 +22,7 @@ pub struct ProjectConfig {
     pub name: str,
     pub mode: AppMode,
     pub profile: str,
+    pub defaults: str = "0.1",
     pub db_driver: str,
     pub db_style: str,
     pub queue_driver: str,
@@ -323,6 +324,13 @@ pub fn load_config(root: str) -> ProjectConfig needs { std.sys.Fs } fails { CliE
     let name = if mut_name.is_empty() { base_name(root) } else { mut_name }
     let admin_enabled = opt_bool(cap_table, "admin", opt_bool(admin_table, "enabled", fullstack_default))
     let channels_mode = opt_str(channels_table, "mode", "basic")
+    let defaults_raw = opt_str(app_table, "defaults", DEFAULTS_OLDEST)
+    if !supports_defaults_set(defaults_raw) {
+        let m = "invalid [app] defaults \""
+        m.push(defaults_raw)
+        m.push("\"; expected a supported major.minor set such as \"0.1\"")
+        fail config_invalid_error(m)
+    }
     if channels_mode != "basic" && channels_mode != "realtime" {
         fail config_invalid_error("`channels.mode` must be \"basic\" or \"realtime\"")
     }
@@ -335,6 +343,7 @@ pub fn load_config(root: str) -> ProjectConfig needs { std.sys.Fs } fails { CliE
         name,
         mode,
         profile: opt_str(app_table, "profile", "dev"),
+        defaults: defaults_raw.clone(),
         db_driver: opt_str(db_table, "driver", "sqlite"),
         db_style: opt_str(db_table, "style", "mapper"),
         queue_driver: opt_str(queue_table, "driver", "inline"),
@@ -834,6 +843,7 @@ pub struct SecurityConfig {
 pub struct EffectiveConfig {
     pub app_name: str,
     pub profile: str,
+    pub defaults: str = "0.1",
     pub base_url: str,
     pub server: ServerSettingsConfig,
     pub limits: kardio.ServerLimits,
@@ -970,9 +980,9 @@ priv fn eff_read_str_list(val: Option<toml.Value>, key: str, fallback: Vec<str>)
     }
 }
 
-priv fn eff_read_workers(val: Option<toml.Value>) -> kardio.Workers fails { CliError } {
+priv fn eff_read_workers(val: Option<toml.Value>, fallback: kardio.Workers) -> kardio.Workers fails { CliError } {
     match val {
-        .None => kardio.Workers.Auto,
+        .None => fallback,
         .Some(toml.Value.Str { v }) => {
             let text: str = v.trim().clone()
             if text == "auto" {
@@ -1058,16 +1068,36 @@ priv fn eff_read_limits(
 /// profiles (`dev`/`test`/`prod`) stay isolated. Explicit zero timeouts are
 /// rejected by name.
 pub fn resolve_effective_config(parsed: toml.Value, profile_override: Option<str>) -> EffectiveConfig fails { CliError } {
-    resolve_effective_config_mode(parsed, profile_override, false)?
+    let defaults_str = eff_read_str(eff_get(parsed.get_table("app"), "defaults"), "defaults", DEFAULTS_OLDEST)?
+    if !supports_defaults_set(defaults_str.clone()) {
+        let m = "invalid [app] defaults \""
+        m.push(defaults_str.clone())
+        m.push("\"; expected a supported major.minor set such as \"0.1\"")
+        fail config_invalid_error(m)
+    }
+    let sel = defaults_table(defaults_str.clone())
+    let lat = defaults_table(DEFAULTS_LATEST)
+    resolve_effective_config_with_tables(parsed, profile_override, false, sel, lat)?
+}
+/// Back-compat alias: resolve with explicit selected/latest tables.
+pub fn resolve_effective_config_pinned(parsed: toml.Value, profile_override: Option<str>, selected_table: Vec<DefaultValue>, latest_table: Vec<DefaultValue>) -> EffectiveConfig fails { CliError } {
+    resolve_effective_config_with_tables(parsed, profile_override, false, selected_table, latest_table)?
 }
 
-priv fn resolve_effective_config_mode(parsed: toml.Value, profile_override: Option<str>, allow_zero_timeouts: bool) -> EffectiveConfig fails { CliError } {
+/// Back-compat alias with zero-timeout control.
+pub fn resolve_effective_config_pinned_mode(parsed: toml.Value, profile_override: Option<str>, allow_zero_timeouts: bool, selected_table: Vec<DefaultValue>, latest_table: Vec<DefaultValue>) -> EffectiveConfig fails { CliError } {
+    resolve_effective_config_with_tables(parsed, profile_override, allow_zero_timeouts, selected_table, latest_table)?
+}
+
+
+pub fn resolve_effective_config_with_tables(parsed: toml.Value, profile_override: Option<str>, allow_zero_timeouts: bool, selected_table: Vec<DefaultValue>, latest_table: Vec<DefaultValue>) -> EffectiveConfig fails { CliError } {
     let app_table: Option<toml.Value> = parsed.get_table("app")
+    let defaults_str: str = eff_read_str(eff_get(app_table, "defaults"), "defaults", DEFAULTS_OLDEST)?
     let base_server: Option<toml.Value> = parsed.get_table("server")
     let base_limits: Option<toml.Value> = eff_get(base_server, "limits")
     let base_channels: Option<toml.Value> = parsed.get_table("channels")
     let base_security: Option<toml.Value> = parsed.get_table("security")
-    let base_profile: str = eff_read_str(eff_get(app_table, "profile"), "profile", "dev")?
+    let base_profile: str = eff_read_str(eff_get(app_table, "profile"), "profile", default_str(selected_table.clone(), "app.profile", "dev"))?
     let selected_profile: str = match profile_override {
         .Some(p) => if p.trim().len() > 0u64 { p.trim().clone() } else { base_profile.clone() },
         .None => base_profile,
@@ -1092,26 +1122,26 @@ priv fn resolve_effective_config_mode(parsed: toml.Value, profile_override: Opti
     let bind: str = eff_read_str(
         eff_pick3(profile_server, profile_root, base_server, "bind"),
         "bind",
-        "127.0.0.1:4000",
+        default_str(selected_table.clone(), "server.bind", "127.0.0.1:4000"),
     )?
     let tls: str = eff_read_str(
         eff_pick3(profile_server, profile_root, base_server, "tls"),
         "tls",
-        "proxy",
+        default_str(selected_table.clone(), "server.tls", "proxy"),
     )?
     let runtime: str = eff_read_str(
         eff_pick3(profile_server, profile_root, base_server, "runtime"),
         "runtime",
-        "generated",
+        default_str(selected_table.clone(), "server.runtime", "generated"),
     )?
     if runtime != "generated" && runtime != "custom" {
         fail eff_invalid("`runtime` must be \"generated\" or \"custom\"")
     }
-    let workers: kardio.Workers = eff_read_workers(eff_pick3(profile_server, profile_root, base_server, "workers"))?
+    let workers: kardio.Workers = eff_read_workers(eff_pick3(profile_server, profile_root, base_server, "workers"), default_workers(selected_table.clone()))?
     let max_conns: u64 = eff_read_u64(
         eff_pick3(profile_server, profile_root, base_server, "max_conns"),
         "max_conns",
-        10_000u64,
+        default_u64(selected_table.clone(), "server.max_conns", 10000u64),
     )?
     if max_conns == 0u64 {
         fail eff_invalid("`max_conns` must be positive")
@@ -1119,7 +1149,7 @@ priv fn resolve_effective_config_mode(parsed: toml.Value, profile_override: Opti
     let max_in_flight: u64 = eff_read_u64(
         eff_pick3(profile_server, profile_root, base_server, "max_in_flight"),
         "max_in_flight",
-        64u64,
+        default_u64(selected_table.clone(), "server.max_in_flight", 64u64),
     )?
     if max_in_flight == 0u64 {
         fail eff_invalid("`max_in_flight` must be positive")
@@ -1127,7 +1157,7 @@ priv fn resolve_effective_config_mode(parsed: toml.Value, profile_override: Opti
     let drain_ms: u64 = eff_read_u64(
         eff_pick3(profile_server, profile_root, base_server, "drain_ms"),
         "drain_ms",
-        5_000u64,
+        default_u64(selected_table.clone(), "server.drain_ms", 5000u64),
     )?
     let allowed_hosts: Vec<str> = eff_read_str_list(
         eff_pick3(profile_server, profile_root, base_server, "allowed_hosts"),
@@ -1152,12 +1182,12 @@ priv fn resolve_effective_config_mode(parsed: toml.Value, profile_override: Opti
     let channels_adapter: str = eff_read_str(
         eff_pick2(profile_channels, base_channels, "adapter"),
         "channels.adapter",
-        "memory",
+        default_str(selected_table.clone(), "channels.adapter", "memory"),
     )?
     let channels_mode: str = eff_read_str(
         eff_pick2(profile_channels, base_channels, "mode"),
         "channels.mode",
-        "basic",
+        default_str(selected_table.clone(), "channels.mode", "basic"),
     )?
     if channels_mode != "basic" && channels_mode != "realtime" {
         fail eff_invalid("`channels.mode` must be \"basic\" or \"realtime\"")
@@ -1166,12 +1196,12 @@ priv fn resolve_effective_config_mode(parsed: toml.Value, profile_override: Opti
     let cookie_secure: bool = eff_read_bool(
         eff_pick2(profile_security, base_security, "cookie_secure"),
         "security.cookie_secure",
-        true,
+        default_bool(latest_table.clone(), "security.cookie_secure", true),
     )?
     let cookie_same_site: str = eff_read_str(
         eff_pick2(profile_security, base_security, "cookie_same_site"),
         "security.cookie_same_site",
-        "lax",
+        default_str(latest_table.clone(), "security.cookie_same_site", "lax"),
     )?
     if cookie_same_site != "lax" && cookie_same_site != "strict" && cookie_same_site != "none" {
         fail eff_invalid("`security.cookie_same_site` must be \"lax\", \"strict\" or \"none\"")
@@ -1179,7 +1209,7 @@ priv fn resolve_effective_config_mode(parsed: toml.Value, profile_override: Opti
     let csp: str = eff_read_str(
         eff_pick2(profile_security, base_security, "csp"),
         "security.csp",
-        "nonce",
+        default_str(latest_table.clone(), "security.csp", "nonce"),
     )?
     if csp != "nonce" && csp != "off" {
         fail eff_invalid("`security.csp` must be \"nonce\" or \"off\"")
@@ -1187,7 +1217,7 @@ priv fn resolve_effective_config_mode(parsed: toml.Value, profile_override: Opti
     let csrf: str = eff_read_str(
         eff_pick2(profile_security, base_security, "csrf"),
         "security.csrf",
-        "token_origin",
+        default_str(latest_table.clone(), "security.csrf", "token_origin"),
     )?
     if csrf != "token_origin" && csrf != "off" {
         fail eff_invalid("`security.csrf` must be \"token_origin\" or \"off\"")
@@ -1195,12 +1225,12 @@ priv fn resolve_effective_config_mode(parsed: toml.Value, profile_override: Opti
     let csrf_allow_same_site: bool = eff_read_bool(
         eff_pick2(profile_security, base_security, "csrf_allow_same_site"),
         "security.csrf_allow_same_site",
-        false,
+        default_bool(latest_table.clone(), "security.csrf_allow_same_site", false),
     )?
     let crypto: str = eff_read_str(
         eff_pick2(profile_security, base_security, "crypto"),
         "security.crypto",
-        "live",
+        default_str(latest_table.clone(), "security.crypto", "live"),
     )?
     if crypto != "live" && crypto != "memory" {
         fail eff_invalid("`security.crypto` must be \"live\" or \"memory\"")
@@ -1208,7 +1238,7 @@ priv fn resolve_effective_config_mode(parsed: toml.Value, profile_override: Opti
     let secret_refs: Vec<str> = eff_read_str_list(
         eff_pick2(profile_security, base_security, "secret_refs"),
         "security.secret_refs",
-        [],
+        default_str_list(latest_table.clone(), "security.secret_refs", []),
     )?
     let trust_inbound_ids: bool = eff_read_bool(
         eff_pick2(profile_security, base_security, "trust_inbound_ids"),
@@ -1223,13 +1253,14 @@ priv fn resolve_effective_config_mode(parsed: toml.Value, profile_override: Opti
     let base_url: str = eff_read_str(
         eff_pick2(profile_root, app_table, "base_url"),
         "base_url",
-        "http://127.0.0.1:4000",
+        default_str(selected_table.clone(), "app.base_url", "http://127.0.0.1:4000"),
     )?
     let app_name: str = eff_read_str(eff_get(app_table, "name"), "name", "")?
 
     EffectiveConfig {
         app_name,
         profile: selected_profile,
+        defaults: defaults_str.clone(),
         base_url,
         server: ServerSettingsConfig {
             bind,
@@ -1276,7 +1307,16 @@ priv fn parse_effective_config_mode(text: str, profile_override: Option<str>, al
     } catch {
         toml.Error { .. } => fail eff_invalid("kardio.toml is not valid TOML"),
     }
-    resolve_effective_config_mode(parsed, profile_override, allow_zero_timeouts)?
+    let defaults_str = eff_read_str(eff_get(parsed.get_table("app"), "defaults"), "defaults", DEFAULTS_OLDEST)?
+    if !supports_defaults_set(defaults_str.clone()) {
+        let m = "invalid [app] defaults \""
+        m.push(defaults_str.clone())
+        m.push("\"; expected a supported major.minor set such as \"0.1\"")
+        fail config_invalid_error(m)
+    }
+    let sel = defaults_table(defaults_str.clone())
+    let lat = defaults_table(DEFAULTS_LATEST)
+    resolve_effective_config_with_tables(parsed, profile_override, allow_zero_timeouts, sel, lat)?
 }
 
 /// Loads `kardio.toml` under `root` and resolves the effective config for the

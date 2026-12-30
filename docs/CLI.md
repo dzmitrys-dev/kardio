@@ -130,6 +130,11 @@ Scope behavior:
   (`@kardio.<verb>("...") fn ...`, `@kardio.channel(...) fn ...`, `@kardio.stream(...) fn ...`) are
   a stable error `kardio::route::legacy_signature` (exit `1`) with a verified unified-diff patch
   rewriting the entry to the DX-01 arrow form.
+- `kardio::defaults::pending` — `severity: "note"` entries (exit `0`) listing behavior
+  defaults that would change if `[app] defaults` were raised to the latest set; notes do not
+  affect `ok` or the error/warning counts. Security defaults (`security.cookie_secure`,
+  `cookie_same_site`, `csp`, `csrf`, `csrf_allow_same_site`, `crypto`, `secret_refs`) always
+  follow the framework and are never pending. On the current set there are zero pending notes.
 - **`kardio check --deploy`** forces the effective production profile (base tables plus
   `[profiles.prod]` nested overrides for `server`, `server.limits`, `security`, `channels` and
   `app.base_url`) regardless of `[app] profile`, and fails closed with `severity: "error"`
