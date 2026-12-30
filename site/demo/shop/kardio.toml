@@ -5,27 +5,69 @@ name = "shop"
 mode = "fullstack" # fullstack (default) | api
 profile = "dev" # dev | test | prod
 base_url = "http://127.0.0.1:4000" # absolute URLs for canonical/sitemap/SEO
+defaults = "0.1" # pins behavior defaults; security defaults always follow framework
 
 [server]
 # Default: local HTTP for a reverse proxy (Caddy, nginx, HAProxy or Cloudflare).
 bind = "127.0.0.1:4000"
 tls = "proxy" # "proxy" (default) | "direct-dev" (local only; warned in prod)
+runtime = "generated" # "generated" (default) | "custom" (app-owned package.blood entry)
 # Runtime: one process with sharded pkg/http reactors + bounded worker pool (SPEC §2.6).
 workers = "auto" # "auto" (logical cores) | N (raise for blocking DB drivers)
 max_conns = 10000 # max open connections
 max_in_flight = 64 # max handler jobs; excess returns 503 + Retry-After
 drain_ms = 5000 # graceful drain deadline on SIGTERM/SIGINT
+# Host/Origin/CORS allowlists (empty = deny/derive; prod derives Host/Origin from [app] base_url
+# plus these explicit lists; CORS is deny-by-default and never wildcard by default).
+allowed_hosts = []
+allowed_origins = []
+# Trust X-Forwarded-* only from these explicitly configured proxy CIDRs (empty by default).
+trusted_proxy_cidrs = []
+
+[server.limits]
+# HTTP hardening defaults; every key is overridable per profile ([profiles.<profile>.server.limits])
+# and per route/group via `limits` blocks in app/routes.blood (D-19).
+# Zero-meaning contract: 0 for a byte/count cap means unbounded/disabled at the Kardio mapping
+# layer (never a hidden default); timeouts (idle_ms/read_progress_ms/write_ms/linger_ms) must
+# be positive — 0 is rejected at config load; this template never uses 0 and check --deploy
+# rejects zero/weakened prod values.
+max_head = 8192
+max_headers = 32
+max_body = 1048576
+max_chunked_wire = 16384
+idle_ms = 60000
+read_progress_ms = 30000
+write_ms = 30000
+linger_ms = 2000
+body_buffer_bytes = 65536
+body_spool_bytes = 1048576
+compress_max_ratio = 100
+ws_max_frame_bytes = 1048576
+ws_max_message_bytes = 4194304
+ws_max_queue_bytes = 262144
+sse_max_queue_bytes = 262144
+sse_heartbeat_ms = 15000
+h2_max_streams = 256
+h2_max_body = 1048576
+h2_max_buffered = 8388608
 
 [db]
 driver = "sqlite" # sqlite | postgres
 style = "mapper" # mapper (default) | active_record
 url = "sqlite://var/dev.db"
+path = "var/dev.db" # sqlite file path; ignored for postgres (url selects the live lane)
+statement_timeout_ms = 30000 # statement timeout (DB-06); 0 rejected in prod
+lock_timeout_ms = 10000 # lock acquisition timeout; 0 rejected in prod
+idle_timeout_ms = 60000 # idle-in-transaction timeout; 0 rejected in prod
+transaction_timeout_ms = 120000 # transaction deadline; 0 rejected in prod
+busy_timeout_ms = 5000 # SQLite busy timeout; 0 rejected in prod
 
 [queue]
 driver = "inline" # inline | db
 
 [channels]
 adapter = "memory" # memory (tests/single process) | postgres (LISTEN/NOTIFY)
+mode = "realtime" # "basic" | "realtime" (realtime requires tests/channels/<name>_model_tests.blood)
 
 [mail]
 driver = "log" # log | smtp | api (tests use kardio.Mail.Memory)
@@ -42,11 +84,14 @@ driver = "memory" # memory | inmem | db
 driver = "cache" # cache | db
 
 [security]
-# Secrets are loaded at startup into layer state; never read std.sys.Env in handlers.
-# secret = "..." lives in the environment/credentials store, not in committed config.
+# Secrets are referenced, never stored: entries are "env:VAR" or "file:/path" references resolved
+# once at startup into layer state; literal secrets are rejected. Dev may run with an empty list
+# (ephemeral key + warning); prod requires an explicit reference. Never read std.sys.Env in handlers.
 cookie_secure = true
 csp = "nonce" # "nonce" (default) | "off" (dev only)
 csrf = "token_origin" # token + Origin/Sec-Fetch-Site checks
+crypto = "live" # "live" (default) | "memory" (test only; rejected in prod)
+secret_refs = [] # entries are "env:VAR" or "file:/path"; literal secrets are rejected
 
 [admin]
 enabled = true # fullstack only; auto-discovery from kardio.Table/migrations/schema
@@ -117,3 +162,9 @@ driver = "db"
 
 [profiles.prod.queue]
 driver = "db"
+
+[profiles.prod.security]
+# Required production reference: set KARDIO_SECRET_KEY in the environment to a non-placeholder
+# value (32+ bytes) before production startup or `kardio check --deploy`; an unset or placeholder
+# value fails closed with `kardio::security::secret_missing`.
+secret_refs = ["env:KARDIO_SECRET_KEY"]

@@ -10,9 +10,15 @@ pub struct MailError {
     pub message: str,
 }
 
+@derive(Show, Eq)
+pub struct NotFound {
+    pub message: str,
+}
+
 /// Where orders are kept. Worker-reachable: thread-safe Mutex state.
 pub shareable service Orders {
     fn save(order: app.Order) -> app.Order fails { StoreError }
+    fn get(id: u64) -> Option<app.Order>
     fn count() -> u64
 }
 
@@ -23,24 +29,37 @@ pub shareable service Receipts {
 }
 
 /// Keeps orders in memory. No database, no Docker.
-pub layer Orders.Memory: Orders {
-    let saved: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+pub layer app.Orders.Memory: app.Orders {
+    let saved: std.sync.Mutex<Vec<app.Order>> = std.sync.Mutex.new([])
 
     fn save(order: app.Order) -> app.Order fails { StoreError } {
-        let id = saved.with { mut n =>
-            n += 1
-            n
+        saved.with { mut orders =>
+            let id = orders.len() + 1u64
+            let stored = app.Order { id, title: order.title.clone(), total: order.total }
+            orders.push(stored.clone())
+            stored
         }
-        app.Order { id, title: order.title.clone(), total: order.total }
+    }
+
+    fn get(id: u64) -> Option<app.Order> {
+        saved.with { mut orders =>
+            let found: Option<app.Order> = .None
+            for o in orders {
+                if o.id == id {
+                    found = .Some(o.clone())
+                }
+            }
+            found
+        }
     }
 
     fn count() -> u64 {
-        saved.with { mut n => n }
+        saved.with { mut orders => orders.len() }
     }
 }
 
 /// Counts receipts instead of sending them.
-pub layer Receipts.Memory: Receipts {
+pub layer app.Receipts.Memory: app.Receipts {
     let count: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
 
     fn send(order_id: u64) fails { MailError } {

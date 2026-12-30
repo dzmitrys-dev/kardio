@@ -26,8 +26,76 @@ test "a mail outage reaches the caller as MailError" {
     }
 }
 
-test "get_order answers with the id from the path" {
+test "get_order returns NotFound for an unknown id" {
     provide { TestEnv } {
-        assert app.actions.get_order(7).id == 7
+        let reported = try {
+            let _ = app.actions.get_order(999999)?
+            false
+        } catch {
+            app.NotFound { .. } => true,
+        }
+        assert reported
+    }
+}
+
+test "POST /orders saves and returns an order" {
+    provide { TestEnv } {
+        let client = kardio.Http.client("localhost", true)
+        let body = app.Order { id: 0, title: "Tea", total: 4 }
+        let res = app.generated.post_create_order(client, body)
+        assert res.status == 200u16
+        match res.value {
+            .Some(order) => {
+                assert order.title == "Tea"
+                assert order.total == 4u64
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "GET /orders/:id returns the saved order" {
+    provide { TestEnv } {
+        let client = kardio.Http.client("localhost", true)
+        let body = app.Order { id: 0, title: "Tea", total: 4 }
+        let created = app.generated.post_create_order(client, body)
+        assert created.status == 200u16
+        let saved_id = match created.value {
+            .Some(order) => order.id,
+            .None => 0u64,
+        }
+        let fetched = app.generated.get_get_order(client, saved_id)
+        assert fetched.status == 200u16
+        match fetched.value {
+            .Some(order) => assert order.title == "Tea",
+            .None => assert false,
+        }
+    }
+}
+
+test "GET /orders/999999 returns 404" {
+    provide { TestEnv } {
+        let res: kardio.TestResponse = kardio.Http.call("GET", "/orders/999999", [], [])
+        assert res.status == 404u16
+    }
+}
+
+test "GET / returns an HTML page" {
+    provide { TestEnv } {
+        let res: kardio.TestResponse = kardio.Http.call("GET", "/", [], [])
+        assert res.status == 200u16
+        let ct = kardio.TestResponse.header(res, "content-type")
+        match ct {
+            .Some(v) => assert v.contains("text/html"),
+            .None => assert false,
+        }
+    }
+}
+
+test "mail outage makes POST /orders return 502 and still saves the order" {
+    provide { app.Routes, app.Orders.Memory, app.Receipts.Down, kardio.Security.Default, kardio.Db.Memory, kardio.Queue.Inline, kardio.Hub.Memory, kardio.SessionStore.Memory, kardio.Crypto.Memory, kardio.Telemetry.Memory, kardio.Health.Memory, kardio.Http.Memory, std.sys.Clock.Fixed, std.sys.MemFs } {
+        let res: kardio.TestResponse = kardio.Http.call("POST", "/orders", [("Content-Type", "application/json")], std.bytes.of_str("{\"id\":0,\"title\":\"Tea\",\"total\":4}"))
+        assert res.status == 502u16
+        assert app.Orders.count() == 1u64
     }
 }
