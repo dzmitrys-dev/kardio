@@ -253,7 +253,7 @@ Plans:
 - [x] 02.2-11-PLAN.md — 500 handler diagnostics, profile responses, sanitized log event
 
 **Wave 4** *(blocked on Wave 3 completion)*
-- [ ] 02.2-12-PLAN.md — Db probe and `Health.Database` readiness
+- [x] 02.2-12-PLAN.md — Db probe and `Health.Database` readiness
 
 **Wave 5** *(blocked on Wave 4 completion)*
 - [ ] 02.2-05-PLAN.md — REL-01 version record and embedded release templates
