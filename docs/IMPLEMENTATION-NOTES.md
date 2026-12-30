@@ -66,8 +66,8 @@ database and run its own tests. The PostgreSQL part runs only when `KARDIO_TEST_
   rows it names and nothing else.
 - **Configuration.** `[db]` in `kardio.toml` names the driver. `KARDIO_PG_URL` replaces the PostgreSQL `url`, for the
   server and for `kardio db`, so a password stays out of the file. A PostgreSQL pool opens its connections on first
-  use: a server starts while the database is away, and answers 503 until it is back. `/health/ready` does not ask
-  the database yet.
+  use: a server starts while the database is away, and answers 503 until it is back. `/health/ready` asks the
+  database through a bounded `Db.probe` (via `Health.Database`); `/health/live` stays independent.
 - **Timeouts.** PostgreSQL gets the statement, lock, idle and transaction limits with the first message of a session.
   SQLite cannot stop a running statement, so there only the wait for locks and the whole transaction are limited.
   `kardio db migrate` runs without a statement limit, because building an index may take long.
@@ -561,6 +561,17 @@ environment error envelope with exit `2`.
     `snapshot().checks`) so probes answer fast. `live()` is true while serving
     (no dependency evaluation) and false after `mark_stopped()`.
     `set_draining`/`mark_stopped` are idempotent.
+  - Database readiness (D-27, Plan 02.2-12): `Health.Database(settings)` is a
+    separate `Health` layer that needs `{ Db, std.sys.Clock }` and evaluates the
+    registered checks plus a bounded `Db.probe(timeout_ms)` (runs `SELECT 1`;
+    `Db.Memory` passes immediately, `Db.Sqlite`/`Db.Postgres` run a bounded
+    probe, `Db.InTx` delegates). When the probe fails or times out, `/health/ready`
+    returns 503 with `ready` false; `/health/live` stays 200 independent of the
+    database. `Health.Memory` and `Health.Custom` remain DB-free so existing
+    providers keep working. The generated server provides `Health.Database` inside
+    the DB branch (alongside `app.Routes`, `app.startup.Services`, `kardio.Db.*`)
+    and no longer provides an outer `Health.Custom`. `Db.probe` is bounded and
+    never blocks the reactor indefinitely.
   - Built-in routes: `builtin_route_specs()` exposes `GET /health/live`
     (`health_live`, id `HEALTH_LIVE_ROUTE_ID = 4294967294`) and
     `GET /health/ready` (`health_ready`, id `HEALTH_READY_ROUTE_ID = 4294967293`)

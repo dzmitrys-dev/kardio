@@ -640,7 +640,7 @@ mandatory OTel dependency. `kardio.Debug` is an opt-in development ring buffer/a
 exceptions, job/mail failures, hub metrics, slow queries) that stays off by default in production.
 `kardio.Http` auto-registers built-in `/health/live` (no dependencies, 200 while serving) and
 `/health/ready` (200/503, `no-store`, protected detail opt-in; readiness flips to 503 while
-draining); `kardio routes --json` lists both with `builtin: true`, and duplicate user declarations
+draining or when the configured database probe fails or times out); `kardio routes --json` lists both with `builtin: true`, and duplicate user declarations
 are rejected by `kardio check`. `kardio doctor [--environment|--profile]`
 validates config/profile merge, DB/migrations, storage/mail/queue/hub connectivity, asset manifest,
 and deploy preflight with stable JSON diagnostics.
