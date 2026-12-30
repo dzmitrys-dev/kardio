@@ -396,3 +396,83 @@ test "command human plan output has no ANSI escapes" {
         }
     }
 }
+
+test "command JSON is one deterministic object and verify repeats identically" {
+    provide { std.sys.Host, ToolRunner.Fake, std.os.Libc } {
+        provide { std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+            provide { std.sys.Stdio.Capture } {
+                let root = "/tmp/ug_cmd_json"
+                ug_setup(root, "0.1.0")?
+                let code = run_upgrade_command_at(root, ug_pc(true, false, false, false, .None, .None), ug_facts(true))?
+                assert code == 1
+                let first = std.sys.Stdio.Capture.stdout_text()?
+                assert first.starts_with("{")
+                assert first.ends_with("}\n")
+                assert !first.contains("\x1b")
+                assert std.sys.Stdio.Capture.stderr_text()? == ""
+                let dec = std.json.decode<UgMirrorResult>(first)?
+                assert dec.schema_version == "1"
+                assert dec.command == "upgrade"
+
+                std.sys.Stdio.Capture.clear_stdout()
+                std.sys.Stdio.Capture.clear_stderr()
+                let code = run_upgrade_command_at(root, ug_pc(true, false, false, false, .None, .None), ug_facts(true))?
+                assert code == 1
+                assert std.sys.Stdio.Capture.stdout_text()? == first
+
+                // --verify: two runs with identical tool replies are byte-identical.
+                let verify_first: str = ""
+                for i in 0..2u64 {
+                    std.sys.Stdio.Capture.clear_stdout()
+                    std.sys.Stdio.Capture.clear_stderr()
+                    ToolScript.queue(root, "blood", ["check", "--json"], ToolOutput { code: 0, stdout: "{}", stderr: "" })
+                    ToolScript.queue(root, "blood", ["lint", "--json"], ToolOutput { code: 0, stdout: ug_lint_json(0), stderr: "" })
+                    ToolScript.queue(root, "blood", ["test", "--json"], ToolOutput { code: 0, stdout: "{}", stderr: "" })
+                    let code = run_upgrade_command_at(root, ug_pc(true, false, true, false, .None, .None), ug_facts(true))?
+                    assert code == 1
+                    let vout = std.sys.Stdio.Capture.stdout_text()?
+                    let vdec = std.json.decode<UgMirrorResult>(vout)?
+                    match vdec.verify {
+                        .Some(vres) => {
+                            assert vres.manual_entries == ["kardio.toml"]
+                            assert vres.check.ok && vres.lint.ok && vres.r#test.ok
+                        },
+                        .None => assert false,
+                    }
+                    if i == 0u64 {
+                        verify_first = vout.clone()
+                    } else {
+                        assert vout == verify_first
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "missing stamp exits 2 with JSON envelope and human error" {
+    provide { std.sys.Host, ToolRunner.Fake, std.os.Libc } {
+        provide { std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+            provide { std.sys.Stdio.Capture } {
+                let root = "/tmp/ug_cmd_stamp"
+                let _ = std.sys.Fs.remove_tree(root)?
+                std.sys.Fs.make_dir_all(std.path.join(root, ".kardio"))?
+                ug_write(root, ".kardio/generated.json", "{\"schema_version\":\"1\",\"files\":[]}")?
+
+                let code = run_upgrade_command_at(root, ug_pc(true, false, false, false, .None, .None), ug_facts(true))?
+                assert code == 2
+                let env = std.json.decode<ErrorEnvelope>(std.sys.Stdio.Capture.stdout_text()?)?
+                assert env.command == "upgrade"
+                assert env.error.code == "kardio::upgrade::missing_version"
+                assert std.sys.Stdio.Capture.stderr_text()? == ""
+
+                std.sys.Stdio.Capture.clear_stdout()
+                std.sys.Stdio.Capture.clear_stderr()
+                let code = run_upgrade_command_at(root, ug_pc(false, false, false, false, .None, .None), ug_facts(false))?
+                assert code == 2
+                assert std.sys.Stdio.Capture.stdout_text()? == ""
+                assert std.sys.Stdio.Capture.stderr_text()?.contains("kardio::upgrade::missing_version")
+            }
+        }
+    }
+}

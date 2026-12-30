@@ -1375,3 +1375,16 @@ landed fail-first. Break classification and upgrade entries:
   the `0.1.0` entry.
 
 - `kardio upgrade --json` result follows `schemas/upgrade.schema.json` (schema_version "1", open consumer schema): top-level `schema_version`, `command`, `ok`, `from`, `to`, `next`, `steps[]`; each step has `id`, `kind`, `silent`, `fix`, `files`, `guide`, `patch`.
+- The `kardio upgrade` command (Plan 02.2-07) parses `--apply`, `--verify`, `--allow-dirty`,
+  `--from VERSION` and `--to VERSION` on the post-2.1 CLI contract (`Command.Upgrade`,
+  `ParsedCommand` fields, help/allowed-option tables; `--apply` + `--verify` rejected with
+  `kardio::upgrade::conflicting_flags`). Default prints the plan and writes nothing (exit `1`
+  when steps remain, `0` when up to date); `--apply` does one step with the dirty-tree,
+  missing-stamp and multi-step guards (exit `2`), reporting conflicts/manual entries as exit `1`;
+  `--verify` runs `blood check --json`, `blood lint --json` and `blood test --json` through
+  `ToolRunner`, lists the sorted deduped files of `fix: "manual"` plan steps as
+  `verify.manual_entries` (exit `0` only when all three pass and none remain), and never writes.
+  `--json` emits the one deterministic `UpgradeResult` object (optional `verify` object with
+  `check`/`lint`/`test` `{ok, exit_code}` statuses, `lint.count` and `manual_entries`); human
+  output goes through `print_document`/`print_clean` with patches only through `print_raw`, and
+  failures use the standard error envelope with exit codes `0/1/2/3`.

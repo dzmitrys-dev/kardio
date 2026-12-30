@@ -395,7 +395,7 @@ Which migrations are applied is recorded only in the database, in the table `sch
 [`../schemas/db-diff.schema.json`](../schemas/db-diff.schema.json). A test compares each of these
 outputs with its schema file.
 
-### `kardio upgrade [--apply] [--verify] [--allow-dirty] [--from VERSION] [--to VERSION] [--json]`
+### `kardio upgrade [--apply] [--verify] [--allow-dirty] [--from VERSION] [--to VERSION] [--json] [--plain] [--no-input]`
 
 Plans or applies one Kardio version step against `.kardio/generated.json` (REL-02):
 
@@ -406,13 +406,19 @@ Plans or applies one Kardio version step against `.kardio/generated.json` (REL-0
   version stamp unless `--from VERSION` is given (`kardio::upgrade::missing_version`); refuses
   multi-step targets with exit `2` (`kardio::upgrade::multi_step`). Exit `0` when applied with
   no conflicts/manual entries, `1` when conflicts or manual entries remain.
-- `--verify`: runs `blood check`, `blood lint --json` and `blood test` and lists manual entries
-  still found. Exit `0` only when all three pass and no manual entry remains, else `1`. Never
-  modifies the app.
+- `--verify`: runs `blood check --json`, `blood lint --json` and `blood test --json` and lists
+  manual entries still found. Exit `0` only when all three pass and no manual entry remains, else
+  `1`. Never modifies the app. `--apply` and `--verify` cannot be used together
+  (`kardio::upgrade::conflicting_flags`, exit `2`).
 - `--from VERSION` / `--to VERSION`: supply the source version or select the target version.
 - `--json` emits one object following
   [`../schemas/upgrade.schema.json`](../schemas/upgrade.schema.json) (`schema_version: "1"`,
-  `command: "upgrade"`, `ok`, `from`, `to`, `next`, `steps`, optional `verify`).
+  `command: "upgrade"`, `ok`, `from`, `to`, `next`, `steps`, optional `verify` with
+  `check`/`lint`/`test` statuses and `manual_entries`). `--plain` and `--no-input` behave like
+  every other command.
+- Exit codes: `0` done/up to date, `1` work remains (plan, conflicts, manual entries, or a
+  failing `--verify`), `2` usage/config (unknown flag or positional argument, dirty tree,
+  missing version stamp, multi-step target, conflicting flags), `3` internal error.
 - One-step rule: before 1.0 the next target is the next minor boundary; after 1.0 the next major.
   User edits are merged (never overwritten); conflicts remain as git conflict markers.
 
