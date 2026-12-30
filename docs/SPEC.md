@@ -156,9 +156,10 @@ without async/await syntax, colored functions or thread-management boilerplate i
   the user-owned `app/startup.blood` extension layer are the whole HTTP surface.
   `[server] runtime = "generated" | "custom"` selects the generated entry (default) or an explicit
   custom runtime where the app owns the `package.blood` entry and `app/generated/server.blood` is
-  not required. `app/startup.blood` implements the stable, versioned `kardio.Startup` extension
-  layer injected into the generated `provide { ... }` list; it is never manifest-tracked, so users
-  can wrap layers, swap adapters or add lifecycle hooks without editing generated files. `[server]`
+  not required. `app/startup.blood` holds the user-owned `pub bundle Services` of shareable app service
+  layers (starting with a zero-op `Placeholder` layer so the bundle is never empty on Blood 0.0.26);
+  `app.startup.Services` is injected into the generated server and test `provide { ... }` lists, so
+  the app author names layers once. It is never manifest-tracked. `[server]`
   also configures `workers` (`auto` = logical cores by default; raise it for blocking database
   drivers), `max_conns`, `max_in_flight`, and `drain_ms`.
 - **Configuration and profiles.** `[app]` sets `base_url` (canonical/SEO URLs and the production
@@ -236,7 +237,7 @@ app/
   actions/             handlers, one scenario per file; parameter/result/needs/fails live here
   channels/            WebSocket channel modules (State, ClientEvent/ServerEvent, lifecycle)
   middleware/          named middleware modules used by `middleware "<name>"` blocks
-  startup.blood        user-owned `kardio.Startup` extension layer (never manifest-tracked)
+  startup.blood        user-owned `pub bundle Services` of shareable app layers (never manifest-tracked)
   generated/           generated server.blood, routes.blood and http_helpers.blood
   models/              data structures, refinement rules, SQL mapping via @derive
   jobs/                background tasks and schedules
@@ -481,15 +482,21 @@ both styles: `kardio db` and `sql.migrate`/`sql.Migration` operate from `kardio.
 needing full SQL semantics may use `sql.sqlite.Memory`, and a shared conformance suite runs the
 documented subset across SQLite, PostgreSQL, and memory.
 
-Typed query composition is planned to reuse the separate Blood package `linq` (LINQ-style
-method-chain DSL and typed `pkg/sql` builder) as the single query DSL once its API is pinned, rather
-than inventing a Kardio-specific query language. `kardio.Table` models lower to `sql.Table`/`sql.Row`
+Typed query composition is planned to reuse the separate Blood package `linq` v0.4.1 (LINQ-style
+method-chain DSL and typed `pkg/sql` builder; released 2026-12-27 for Blood 0.0.24 with a frozen
+v0.3.0 API baseline and 592 public names, pin candidate, not yet a Kardio dependency) as the single
+query DSL, rather than inventing a Kardio-specific query language. `kardio.Table` models lower to `sql.Table`/`sql.Row`
 so `linq` can use model columns and rows; generated model wrappers delegate filters, ordering,
 joins, and aggregates to `linq`; explicit preloads/joins remain Kardio-generated. `linq` runner
 functions declare `needs { sql.Db }` while Kardio handlers declare `needs { kardio.Db }`, so a
 `kardio.Db`/`sql.Db` bridge (or generated wrappers hiding `linq`) must be resolved before Phase 4.
 `linq`'s eager/lazy in-memory operators may serve domain collections but are not a replacement for
-`kardio.Db.Memory` relational parity, and `linq` is pinned with conformance tests.
+`kardio.Db.Memory` relational parity, and `linq` is pinned with conformance tests. In v0.4.1 the
+typed SQL surface includes `join`/`left_join`, `select_joined`, `into<T,R>`, `load_by`/`load_by_opt`,
+`keyset()`, `versioned()`, `exec_chunked`, fail-closed `where_required` on `SelectQ`, `KeysetQ`,
+`UpdateQ` and `DeleteQ`, and an explicit raw-SQL escape hatch (`sql.frag`, `sql.unsafe_raw`, trusted
+`sql.Query` positions). None of the Kardio-side integration (pin, effect bridge, model lowering,
+`Db.Memory` parity) is implemented yet.
 
 ### 4.7 Fullstack views, assets, forms, and SEO
 
@@ -821,9 +828,12 @@ Not yet in Blood, therefore provided by codegen or deferred (see `IMPLEMENTATION
   model to it.
 - Exact stable schema for the `kardio check --json` contract envelope vs wrapping Blood's native
   diagnostics.
-- Pin the `linq` package version/API and resolve the `kardio.Db` vs `sql.Db` effect bridge before
-  Phase 4; confirm its join/preload primitives, raw-SQL escape-hatch shape, and the documented
-  `kardio.Db.Memory` parity subset.
+- Approve the `linq` v0.4.1 pin (`blood pkg lock`, 592-name API baseline frozen since v0.3.0;
+  `KeysetQ.where_required` fixed via [linq#1](https://github.com/dzmitrys-dev/linq-blood-lang/issues/1))
+  and resolve the `kardio.Db` vs `sql.Db` effect bridge before Phase 4. Join/preload
+  (`join`, `left_join`, `select_joined`, `into<T,R>`, `load_by`) and raw-SQL escape-hatch shape
+  (`sql.frag`, `sql.unsafe_raw`, trusted `sql.Query` positions) are confirmed in v0.4.1; still open:
+  refined fields vs `@derive(sql.Table)` and the documented `kardio.Db.Memory` parity subset.
 - Hub browser-client packaging, presence semantics, and the channel/hub state-machine model spec
   format for `pkg/verify`.
 - Whether SQL can be generated from the body of an access rule in a package derive; prototype before
@@ -833,5 +843,6 @@ Not yet in Blood, therefore provided by codegen or deferred (see `IMPLEMENTATION
   `kardio.Crypto` (built on Blood cryptography, which is unaudited).
 - Concrete `kardio.Debug`/admin ops cards, OTel exporter dependency policy, and `kardio mcp`
   authentication/transport scope.
-- Fallback for the pinned `linq` dependency in Phase 4 if its API/join/preload coverage is not
-  ready: explicit typed-query core plan B.
+- Fallback in Phase 4 if the `kardio.Db`/`sql.Db` bridge or refined-field lowering cannot be
+  proven on Blood 0.0.24: explicit typed-query core plan B. API/join/preload coverage and
+  fail-closed keyset scoping are no longer the blocker (`linq` v0.4.1).

@@ -242,7 +242,7 @@ app/routes.blood     the only route/channel/SSE/middleware table (method/kind, p
 app/actions/         one handler scenario per file; parameters, result, needs and fails live here
 app/channels/        WebSocket channel modules (State, ClientEvent/ServerEvent, lifecycle)
 app/middleware/      named middleware modules used by `middleware "<name>"` blocks
-app/startup.blood    user-owned kardio.Startup extension layer (not manifest-tracked)
+app/startup.blood    user-owned bundle of shareable app service layers (not manifest-tracked)
 app/generated/       generated runtime entry, routes and Http.Memory helpers (do not edit)
 app/models/          structs, `where` refinements, `@derive` SQL/JSON mapping
 app/jobs/            background jobs and schedules
@@ -262,9 +262,9 @@ Runtime startup: generated mode uses the manifest-tracked `app/generated/server.
 `[security] secret_refs` once at startup into `Crypto.Live` (dev may generate one ephemeral key
 with a warning; prod fails closed), provides layers and calls `kardio.Http.run`.
 `[server] runtime = "custom"` selects your own `package.blood` entry instead (the generated
-server is not required). `app/startup.blood` implements the versioned `kardio.Startup` layer
-(`contract_version()` matching `kardio.STARTUP_CONTRACT_VERSION`); it is user-owned, never
-manifest-tracked and injected into the generated server's provide list. `app/generated/routes.blood`
+server is not required). `app/startup.blood` holds `pub bundle Services` of shareable app service layers
+(starting with the zero-op `Placeholder` layer); it is user-owned, never manifest-tracked,
+and `app.startup.Services` is provided in the generated server and tests. `app/generated/routes.blood`
 and `app/generated/http_helpers.blood` are regenerable (`kardio gen`/`sync`); never hand-edit them.
 
 ## Routes
@@ -855,6 +855,7 @@ pub const TESTS_PRELUDE: str = r##"namespace app.tests
 // Deterministic memory prelude: no Docker, ports, network or wall clock.
 pub bundle TestEnv = {
     app.Routes,
+    app.startup.Services,
     kardio.Security.Default,
     kardio.Db.Memory,
     kardio.Queue.Inline,
@@ -947,30 +948,26 @@ test "create user returns 201 and invalid body 422 through Http.Memory" {
 }
 "##
 
-/// User-owned `app/startup.blood` template (never manifest-tracked). Implements
-/// the stable versioned `kardio.Startup` contract from `src/http/startup.blood`
-/// with a pass-through `configure`; advanced users edit this file instead of
-/// generated files.
+/// User-owned `app/startup.blood` template (never manifest-tracked). Holds the
+/// app's `pub bundle Services` of shareable app service layers; the generator
+/// always emits `app.startup.Services` into the generated server and test
+/// provide lists. The bundle starts with the D-32 zero-op placeholder app
+/// layer so Blood 0.0.26 accepts the always-present bundle; the user adds
+/// their own layers alongside it. Never rewritten after scaffolding.
 pub const STARTUP_BLOOD: str = r##"namespace app.startup
 
-// User-owned kardio.Startup extension layer (never manifest-tracked).
-// Advanced users edit this file to wrap/replace layers or add lifecycle hooks;
-// files under app/generated/ are regenerable and never hand-edited.
+// User-owned bundle of shareable app service layers (never manifest-tracked).
+// The generator always provides `app.startup.Services` in the server and tests;
+// add your own app layers to this bundle. Files under app/generated/ are
+// regenerable and never hand-edited.
 
-/// Startup contract marker; must match `kardio.STARTUP_CONTRACT_VERSION` ("1").
-pub const CONTRACT_VERSION: str = kardio.STARTUP_CONTRACT_VERSION
+// Zero-op placeholder app service/layer (D-32): keeps the bundle non-empty so
+// Blood 0.0.26 accepts it before the app declares its own services.
+pub service Placeholder {}
 
-pub layer Layers: kardio.Startup {
-    fn contract_version() -> str {
-        kardio.STARTUP_CONTRACT_VERSION
-    }
+pub layer Placeholder.Default: Placeholder {}
 
-    fn configure(move spec: kardio.ServerSpec) -> kardio.ServerSpec {
-        // Pass-through default. Wrap services by editing the generated server's
-        // provide list through this layer, not by editing app/generated/.
-        spec
-    }
-}
+pub bundle Services = { Placeholder.Default }
 "##
 
 /// `blood-lint.json` of a new app. `kardio gen` writes every operation of a
@@ -1102,9 +1099,9 @@ priv fn startup_main() -> u8
     } {
         try {
             match kardio.select_db_layer(db_config) {
-                .Sqlite => provide { app.Routes, kardio.Db.Sqlite(db_config) } { (kardio.Http.run(configured.settings), "") },
-                .Postgres => provide { app.Routes, kardio.Db.Postgres(db_config) } { (kardio.Http.run(configured.settings), "") },
-                .Memory => provide { app.Routes, kardio.Db.Memory } { (kardio.Http.run(configured.settings), "") },
+                .Sqlite => provide { app.Routes, app.startup.Services, kardio.Db.Sqlite(db_config) } { (kardio.Http.run(configured.settings), "") },
+                .Postgres => provide { app.Routes, app.startup.Services, kardio.Db.Postgres(db_config) } { (kardio.Http.run(configured.settings), "") },
+                .Memory => provide { app.Routes, app.startup.Services, kardio.Db.Memory } { (kardio.Http.run(configured.settings), "") },
             }
         } catch {
             kardio.PaginationKeyError { message } => (2u8, message.clone()),
@@ -1122,7 +1119,7 @@ pub fn main() -> u8 {
     provide {
         std.sys.Host,
         std.tasks.Tasks = std.tasks.PoolTasks,
-        app.startup.Layers,
+        kardio.Startup.Default,
     } {
         startup_main()
     }

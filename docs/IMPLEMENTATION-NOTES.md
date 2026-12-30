@@ -992,12 +992,18 @@ All three must pass before a commit.
     `app/generated/server.blood` embeds `STARTUP_CONTRACT_VERSION`, checks
     `kardio.Startup.contract_version() == kardio.STARTUP_CONTRACT_VERSION` fail-closed (exit 2),
     and injects `app.startup.Layers` into its outer `provide { ... }`.
-  - **User-owned `app/startup.blood` template.** `namespace app.startup`, `pub layer Layers:
-    kardio.Startup` with `contract_version()` returning `kardio.STARTUP_CONTRACT_VERSION` (or the
-    literal `"1"`) and pass-through `configure`. Never manifest-tracked or overwritten;
-    `kardio check` validates the layer/contract version marker: missing/partial/mismatched
-    version emits `kardio::startup::invalid_contract` (error, hint; stale literal version gets a
-    verified patch updating the return line to `kardio.STARTUP_CONTRACT_VERSION`). Generated
+  - **User-owned `app/startup.blood` template (Phase 2.2, DX-05).** `namespace app.startup` with a
+    zero-op `Placeholder` app service/layer and `pub bundle Services = { Placeholder.Default }`;
+    the generator always emits `app.startup.Services` into the generated server and test provide
+    lists, so the app author names layers once. Never manifest-tracked or overwritten. Generated
+    mode validates the bundle: `pub bundle Services` with at least one app-owned shareable layer;
+    framework layers (`kardio.*`/`std.*`), extra declarations, and non-shareable layers are rejected
+    with `kardio::startup::invalid_bundle` / `kardio::startup::not_shareable` at file:line. A
+    handler needing an app service with no bundle layer emits `kardio::startup::missing_layer` at
+    the handler file:line with a hint pointing at `app/startup.blood:<bundle_line>`; compiler
+    `missing_provider` copies are retargeted/deduped so no diagnostic points into `app/generated/`.
+    Custom mode still uses the `kardio.Startup` contract (`Layers`/`contract_version`/`configure`)
+    and `kardio::startup::invalid_contract`. Generated
     `package.blood` uses `entry: "app.generated.main"` and
     `unloaded: ["app/routes.blood", "app/models", "app/jobs"]`; the `kardio` dependency is a
     pinned `.Git` source (`KARDIO_GIT_URL`/`KARDIO_GIT_REV` in `src/templates.blood`, one

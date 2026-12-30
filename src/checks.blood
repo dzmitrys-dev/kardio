@@ -18,6 +18,7 @@ priv struct CkServiceDecl {
 
 /// One app-declared `layer` with its direct state field type safety.
 priv struct CkLayerDecl {
+    name: str,
     service_qualified: str,
     file: str,
     line: u64,
@@ -1953,6 +1954,8 @@ priv fn ck_collect_layers(file: str, text: str, ns: str) -> Vec<CkLayerDecl> {
         if colon >= after.len() {
             continue
         }
+        let layer_raw = after[..colon].trim().clone()
+        let layer_name = ck_qualify(ns, layer_raw)
         let target_raw = after[colon + 1u64..].trim().clone()
         let target = ck_ident_run(target_raw)
         if target.is_empty() {
@@ -1999,6 +2002,7 @@ priv fn ck_collect_layers(file: str, text: str, ns: str) -> Vec<CkLayerDecl> {
             idx += 1
         }
         out.push(CkLayerDecl {
+            name: layer_name,
             service_qualified,
             file: file.clone(),
             line: line_no,
@@ -3428,62 +3432,79 @@ priv fn ck_startup_runtime_diags(root: str, config: ProjectConfig) -> Vec<Diagno
 
     match startup_opt.clone() {
         .Some(text) => {
-            let has_layer: bool = text.contains("kardio.Startup") && text.contains("layer Layers")
-            let has_version: bool = text.contains("fn contract_version")
-            let has_configure: bool = text.contains("fn configure")
-            if !has_layer || !has_version || !has_configure {
-                diags.push(ck_startup_diag(
-                    CODE_STARTUP_INVALID_CONTRACT.clone(),
-                    "app/startup.blood does not implement the kardio.Startup contract",
-                    "app/startup.blood",
-                    1u64,
-                    expected_startup,
-                    ["incomplete kardio.Startup layer"],
-                    ["pub layer Layers: kardio.Startup with contract_version() and configure()"],
-                    "Implement `pub layer Layers: kardio.Startup` with `contract_version()` and pass-through `configure(move spec: kardio.ServerSpec) -> kardio.ServerSpec`.",
-                    .None,
-                ))
-            } else {
-                let info = ck_startup_version_info(text)
-                if info.uses_constant {
-                    // Fresh template marker matches kardio.STARTUP_CONTRACT_VERSION.
-                } else if info.literal.len() == 0u64 {
+            if runtime == "custom" {
+                let has_layer: bool = text.contains("kardio.Startup") && text.contains("layer Layers")
+                let has_version: bool = text.contains("fn contract_version")
+                let has_configure: bool = text.contains("fn configure")
+                if !has_layer || !has_version || !has_configure {
                     diags.push(ck_startup_diag(
                         CODE_STARTUP_INVALID_CONTRACT.clone(),
-                        "app/startup.blood contract_version() has no readable version marker",
+                        "app/startup.blood does not implement the kardio.Startup contract",
                         "app/startup.blood",
-                        if info.line == 0u64 { 1u64 } else { info.line },
-                        expected_version,
-                        ["unreadable"],
-                        ["1"],
-                        "Return kardio.STARTUP_CONTRACT_VERSION from contract_version().",
+                        1u64,
+                        expected_startup,
+                        ["incomplete kardio.Startup layer"],
+                        ["pub layer Layers: kardio.Startup with contract_version() and configure()"],
+                        "Implement `pub layer Layers: kardio.Startup` with `contract_version()` and pass-through `configure(move spec: kardio.ServerSpec) -> kardio.ServerSpec`.",
                         .None,
                     ))
-                } else if info.literal != kardio.STARTUP_CONTRACT_VERSION {
-                    let edited_opt = ck_replace_span(text, info.line, info.line, "kardio.STARTUP_CONTRACT_VERSION")
-                    let patch: Option<Patch> = match edited_opt {
-                        .Some(edited) => make_verified_patch(text, edited, "app/startup.blood"),
-                        .None => .None,
+                } else {
+                    let info = ck_startup_version_info(text)
+                    if info.uses_constant {
+                        // Fresh template marker matches kardio.STARTUP_CONTRACT_VERSION.
+                    } else if info.literal.len() == 0u64 {
+                        diags.push(ck_startup_diag(
+                            CODE_STARTUP_INVALID_CONTRACT.clone(),
+                            "app/startup.blood contract_version() has no readable version marker",
+                            "app/startup.blood",
+                            if info.line == 0u64 { 1u64 } else { info.line },
+                            expected_version,
+                            ["unreadable"],
+                            ["1"],
+                            "Return kardio.STARTUP_CONTRACT_VERSION from contract_version().",
+                            .None,
+                        ))
+                    } else if info.literal != kardio.STARTUP_CONTRACT_VERSION {
+                        let edited_opt = ck_replace_span(text, info.line, info.line, "kardio.STARTUP_CONTRACT_VERSION")
+                        let patch: Option<Patch> = match edited_opt {
+                            .Some(edited) => make_verified_patch(text, edited, "app/startup.blood"),
+                            .None => .None,
+                        }
+                        let message = "app/startup.blood contract_version() is stale; expected "
+                        message.push(kardio.STARTUP_CONTRACT_VERSION)
+                        let message2 = message.clone()
+                        message2.push(" but found \"")
+                        message2.push(info.literal)
+                        message2.push("\"")
+                        let hint = "Update contract_version() to return kardio.STARTUP_CONTRACT_VERSION or \""
+                        hint.push(kardio.STARTUP_CONTRACT_VERSION)
+                        hint.push("\".")
+                        diags.push(ck_startup_diag(
+                            CODE_STARTUP_INVALID_CONTRACT.clone(),
+                            message2,
+                            "app/startup.blood",
+                            info.line,
+                            expected_version,
+                            [info.literal.clone()],
+                            [kardio.STARTUP_CONTRACT_VERSION.clone()],
+                            hint,
+                            patch,
+                        ))
                     }
-                    let message = "app/startup.blood contract_version() is stale; expected "
-                    message.push(kardio.STARTUP_CONTRACT_VERSION)
-                    let message2 = message.clone()
-                    message2.push(" but found \"")
-                    message2.push(info.literal)
-                    message2.push("\"")
-                    let hint = "Update contract_version() to return kardio.STARTUP_CONTRACT_VERSION or \""
-                    hint.push(kardio.STARTUP_CONTRACT_VERSION)
-                    hint.push("\".")
+                }
+            } else if managed {
+                // Generated runtime: bundle-shape acceptance (D-01/D-32).
+                if !text.contains("pub bundle Services") {
                     diags.push(ck_startup_diag(
-                        CODE_STARTUP_INVALID_CONTRACT.clone(),
-                        message2,
+                        CODE_STARTUP_INVALID_BUNDLE.clone(),
+                        "generated runtime requires app/startup.blood to declare pub bundle Services",
                         "app/startup.blood",
-                        info.line,
-                        expected_version,
-                        [info.literal.clone()],
-                        [kardio.STARTUP_CONTRACT_VERSION.clone()],
-                        hint,
-                        patch,
+                        1u64,
+                        ["pub bundle Services = { ... }"],
+                        ["missing pub bundle Services"],
+                        ["pub bundle Services"],
+                        "Add `pub bundle Services = { Placeholder.Default }` (and your app layers) to app/startup.blood.",
+                        .None,
                     ))
                 }
             }
@@ -4052,6 +4073,150 @@ pub fn own_checks(root: str, config: ProjectConfig) -> Vec<Diagnostic> needs { s
             layers.push(l.clone())
         }
     }
+    // Parse the user-owned `pub bundle Services` in app/startup.blood (D-01/D-32).
+    let bundle_members: Vec<str> = []
+    let bundle_line: u64 = 0u64
+    match ck_read(root, "app/startup.blood")? {
+        .Some(stext) => {
+            let blines = stext.lines()
+            let found_bundle: bool = false
+            let bundle_idx: u64 = 0u64
+            while bundle_idx < blines.len() && !found_bundle {
+                let bline = blines.get_cloned(bundle_idx).unwrap_or("").trim()
+                if bline.contains("pub bundle Services") {
+                    bundle_line = bundle_idx + 1u64
+                    found_bundle = true
+                } else {
+                    bundle_idx += 1u64
+                }
+            }
+            if found_bundle {
+                // accumulate lines until closing brace
+                let full: str = blines.get_cloned(bundle_idx).unwrap_or("").clone()
+                let bj: u64 = bundle_idx
+                while !full.contains("}") && bj + 1u64 < blines.len() {
+                    bj += 1u64
+                    full.push(" ")
+                    full.push(blines.get_cloned(bj).unwrap_or(""))
+                }
+                let open = try { full.find("{")? } catch { NotFound { .. } => 999999999u64 }
+                let close = try { full.find("}")? } catch { NotFound { .. } => 0u64 }
+                if open < full.len() && close > open {
+                    let inner = full[open + 1..close].clone()
+                    for part in inner.split(",") {
+                        let m = part.trim()
+                        if !m.is_empty() {
+                            bundle_members.push(m.clone())
+                        }
+                    }
+                }
+            }
+        },
+        .None => {},
+    }
+    // Provided app services = services whose layers are bundle members.
+    let provided_services: Vec<str> = []
+    for m in bundle_members.clone() {
+        for l in layers.clone() {
+            if l.name == m {
+                if !provided_services.contains(l.service_qualified.clone()) {
+                    provided_services.push(l.service_qualified.clone())
+                }
+            }
+        }
+    }
+    // Bundle validation (D-04, D-05, D-06).
+    // (a)+(c) framework/non-app member rejection + (e) shareability.
+    for m in bundle_members.clone() {
+        let found_layer: bool = false
+        let layer_decl: Option<CkLayerDecl> = .None
+        for l in layers.clone() {
+            if l.name == m {
+                found_layer = true
+                layer_decl = .Some(l.clone())
+                break
+            }
+        }
+        if !found_layer {
+            // member not resolved to any layer declaration -> invalid bundle
+            diags.push(ck_diag(
+                CODE_STARTUP_INVALID_BUNDLE.clone(),
+                "pub bundle Services member is not a declared layer",
+                "app/startup.blood",
+                bundle_line,
+                .Some(ck_contract(.Needs, [m.clone()], [], [m.clone()], [])),
+                .Some("Declare the layer in an app/*.blood file, or remove it from pub bundle Services."),
+            ))
+            continue
+        }
+        match layer_decl {
+            .Some(l) => {
+                // framework/app ownership: service must be an app service declared in app/
+                let svc = l.service_qualified.clone()
+                // app-owned: service declared in app/ or the placeholder
+                let app_owned = svc.starts_with("app.") || svc == "app.startup.Placeholder"
+                if !app_owned {
+                    diags.push(ck_diag(
+                        CODE_STARTUP_INVALID_BUNDLE.clone(),
+                        "pub bundle Services may only contain app-owned layers, not framework layers",
+                        "app/startup.blood",
+                        bundle_line,
+                        .Some(ck_contract(.Needs, [m.clone()], [], [m.clone()], [])),
+                        .Some("Remove framework layers from pub bundle Services; they stay in the generated provide."),
+                    ))
+                }
+                // shareability
+                if !ck_service_shareable(svc, services, layers) && !ck_known_shareable(svc) {
+                    // only flag app services
+                    if app_owned {
+                        let msg = "layer "
+                        msg.push(m)
+                        msg.push(" provides non-shareable service ")
+                        msg.push(svc)
+                        diags.push(ck_diag(
+                            CODE_STARTUP_NOT_SHAREABLE.clone(),
+                            msg,
+                            l.file,
+                            l.line,
+                            .Some(ck_contract(.Needs, [svc.clone()], [], [svc.clone()], [])),
+                            .Some("Make the service shareable or keep only std.sync.Mutex/Shared/Atomic/Channel/Semaphore state in its layers; see app/startup.blood membership line."),
+                        ))
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+    // (d) extra declarations in app/startup.blood
+    match ck_read(root, "app/startup.blood")? {
+        .Some(stext) => {
+            let slines = stext.lines()
+            let li: u64 = 0u64
+            while li < slines.len() {
+                li += 1u64
+                let raw = slines.get_cloned(li - 1u64).unwrap_or("")
+                let trimmed = raw.trim()
+                if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with("namespace") {
+                    continue
+                }
+                if trimmed.contains("pub service Placeholder") || trimmed.contains("pub layer Placeholder.Default") || trimmed.contains("pub bundle Services") {
+                    continue
+                }
+                // any other declaration is an extra declaration
+                if trimmed.starts_with("pub ") || trimmed.starts_with("fn ") || trimmed.starts_with("let ") || trimmed.starts_with("const ") {
+                    diags.push(ck_diag(
+                        CODE_STARTUP_INVALID_BUNDLE.clone(),
+                        "app/startup.blood may only declare the Placeholder service/layer and pub bundle Services",
+                        "app/startup.blood",
+                        li,
+                        .Some(ck_contract(.Mode, ["placeholder + bundle only"], [trimmed.clone()], [], [trimmed.clone()])),
+                        .Some("Remove extra declarations from app/startup.blood."),
+                    ))
+                }
+            }
+        },
+        .None => {},
+    }
     let expected_shareable = ck_shareable_expected(services, layers)
     for handler in handler_names.clone() {
         let actions_rel = "app/actions/"
@@ -4078,6 +4243,46 @@ pub fn own_checks(root: str, config: ProjectConfig) -> Vec<Diagnostic> needs { s
                     expected_shareable,
                     mut diags,
                 )
+                // Missing-layer diagnostic (D-02): app service needed but no
+                // bundle layer provides it.
+                for svc in sig.needs.clone() {
+                    if !svc.starts_with("app.") {
+                        continue
+                    }
+                    if provided_services.contains(svc.clone()) {
+                        continue
+                    }
+                    let hint = "add a layer for "
+                    hint.push(svc)
+                    hint.push(" to pub bundle Services in app/startup.blood:")
+                    std.text.push_u64(mut hint, bundle_line)
+                    // find a candidate app layer for this service
+                    let candidate: str = ""
+                    for l in layers.clone() {
+                        if l.service_qualified == svc {
+                            candidate = l.name.clone()
+                            break
+                        }
+                    }
+                    if !candidate.is_empty() {
+                        hint.push(" (for example ")
+                        hint.push(candidate)
+                        hint.push(")")
+                    }
+                    let message = "handler "
+                    message.push(handler)
+                    message.push(" needs ")
+                    message.push(svc)
+                    message.push(" which no layer in pub bundle Services provides")
+                    diags.push(ck_diag(
+                        CODE_STARTUP_MISSING_LAYER.clone(),
+                        message,
+                        actions_rel,
+                        fn_line,
+                        .Some(ck_contract(.Needs, [svc.clone()], [], [svc.clone()], [])),
+                        .Some(hint),
+                    ))
+                }
             },
             .None => {},
         }

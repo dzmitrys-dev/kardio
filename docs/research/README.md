@@ -26,3 +26,20 @@ Code samples are sketches and have not been compiled, unless a note marks them a
 | [Star invitations](star-invitations.md) | Where and how we may ask for a GitHub star, also through coding agents, and what we never do |
 | [Agent playbooks](agent-playbooks.md) | How to write rules and skills that coding agents really follow |
 | [Microservices](microservices.md) | Moving a module out of the monolith by configuration |
+
+## Reports from the research blocks
+
+The block reports and the cross-index synthesize the notes in `research_notes/`. They are research
+inputs, not decisions: none of the new requirement IDs they propose is approved
+(`.planning/REQUIREMENTS.md`: 201 v1 requirements, 0 unmapped).
+
+| Report | Question |
+|---|---|
+| [Borrowing from Rails, Laravel, Phoenix and Loco](../../reports/Заимствования у Rails Laravel Phoenix Loco.md) | What Kardio borrows from mature frameworks, and what it rejects |
+| [Validation, pipes, interceptors and guards](../../reports/Валидация пайпы перехватчики гарды.md) | Where validation and request boundaries live in Blood |
+| [Blazor approaches for Kardio](../../reports/Подходы из Blazor для Kardio.md) | What Kardio borrows from Blazor components, forms and WASM, and why no server circuit |
+| [State management for Blood views](../../reports/Стейт менеджмент для Blood views.md) | Who owns view state without a client store or server-held UI state |
+| [Multitenancy, annotations, i18n, CMS and ABP](../../reports/Мультитенантность аннотации i18n CMS ABP.md) | Tenant scope, model descriptors, SEO-aware i18n and CMS boundaries |
+| [ORM over linq-blood-lang](../../reports/ORM на базе linq-blood-lang.md) | What `linq` v0.4.1 gives Phase 4 and the remaining Kardio-side gaps |
+| [Resolving ID collisions](../../reports/Разрешение коллизий идентификаторов.md) | One canonical register for the proposed IDs and resolved design conflicts |
+| [Sceptical phase verification](../../reports/Дисциплина проверки каждой фазы.md) | How each phase is checked on a realistic app with adverse paths, architecture and agent gates |

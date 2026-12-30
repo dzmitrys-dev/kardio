@@ -53,6 +53,19 @@ A user-visible change is done when every text about it is true again, in the sam
   codegen for `kardio.Table` is an open decision (`docs/SPEC.md` §9): do not switch without approval.
 - JSON schemas in `schemas/` are stable contracts; bump `schema_version` for breaking changes.
 
+## Sceptical phase verification
+
+Every phase criterion is a hypothesis: try to break it on one realistic `site/demo/shop` path before closing the phase. Record the command, exit code and `file:line` proof in `<NN>-VERIFICATION.md` under `## Phase Gate`.
+
+- Cover happy, boundary, invalid multi-error, authz/tenant isolation, timeout/cancellation, downstream outage, concurrency, dialect parity, upgrade/rollback and contract/budget paths; `N/A` needs one-line justification.
+- Prove checks fail on a real defect: use Blood 0.0.24 `verify.breaks` (`BreakOptions{op, kind}`) with the seeded 12-defect corpus, and log TP/FP/FN plus patch rechecks under `.planning/gate-evidence/<phase>/`.
+- Fail each added `needs` service with a down layer; assert the `fails` error and no partial write escapes.
+- Keep the default `provide { ... }` prelude hermetic: no Docker, ports, network or wall-clock; live SQL and chaos stay opt-in lanes.
+- Review `src/` and generated `app/` with hard contract checks, a diff ratchet and negative fixtures: one handler per file, routes only in `app/routes.blood`, `where` refinements, explicit `needs`/`fails`, no repeated facts or hand-edited `app/generated/`.
+- Express SOLID through those seams: one fact owner, config to override to eject ladder, conformance-substitutable layers, narrow services, static inversion by `needs`/`provide`; no inheritance or DI container.
+- Check the agent surface: stable `--json`, exit codes 0/1/2/3, `kardio explain`/`map`/`routes`, zero `blood lint` findings, no drift in `SKILLS.md` or frozen schemas.
+- Verdict is `PASS`, `PASS_WITH_DISCLOSED_DEBT` or `BLOCK`; debt needs owner approval and an issue/ADR link. Mark unimplemented items `planned (Phase N)`.
+
 ## Verify
 
 ```sh

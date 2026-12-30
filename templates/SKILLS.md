@@ -60,7 +60,7 @@ app/routes.blood     the only route/channel/SSE/middleware table (method/kind, p
 app/actions/         one handler scenario per file; parameters, result, needs and fails live here
 app/channels/        WebSocket channel modules (State, ClientEvent/ServerEvent, lifecycle)
 app/middleware/      named middleware modules used by `middleware "<name>"` blocks
-app/startup.blood    user-owned kardio.Startup extension layer (not manifest-tracked)
+app/startup.blood    user-owned bundle of shareable app service layers (not manifest-tracked)
 app/generated/       generated runtime entry, routes and Http.Memory helpers (do not edit)
 app/models/          structs, `where` refinements, `@derive` SQL/JSON mapping
 app/jobs/            background jobs and schedules
@@ -80,9 +80,9 @@ Runtime startup: generated mode uses the manifest-tracked `app/generated/server.
 `[security] secret_refs` once at startup into `Crypto.Live` (dev may generate one ephemeral key
 with a warning; prod fails closed), provides layers and calls `kardio.Http.run`.
 `[server] runtime = "custom"` selects your own `package.blood` entry instead (the generated
-server is not required). `app/startup.blood` implements the versioned `kardio.Startup` layer
-(`contract_version()` matching `kardio.STARTUP_CONTRACT_VERSION`); it is user-owned, never
-manifest-tracked and injected into the generated server's provide list. `app/generated/routes.blood`
+server is not required). `app/startup.blood` holds `pub bundle Services` of shareable app service layers
+(starting with the zero-op `Placeholder` layer); it is user-owned, never manifest-tracked,
+and `app.startup.Services` is provided in the generated server and tests. `app/generated/routes.blood`
 and `app/generated/http_helpers.blood` are regenerable (`kardio gen`/`sync`); never hand-edit them.
 
 ## Routes

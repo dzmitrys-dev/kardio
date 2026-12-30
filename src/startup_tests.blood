@@ -61,15 +61,19 @@ priv fn su_base_project(root: str, runtime: str) -> () needs { std.sys.Fs } fail
     su_write(root, "kardio.toml", toml_text)?
     su_write(root, "package.blood", "Package {\n    name: \"stapp\"\n    version: \"0.1.0\"\n    entry: \"app.generated.main\"\n    unloaded: [\"app/routes.blood\", \"app/models\", \"app/jobs\"]\n}\n")?
     su_write(root, "app/routes.blood", ROUTES_BLOOD)?
-    su_write(root, "app/startup.blood", STARTUP_BLOOD)?
+    if runtime == "custom" {
+        su_write(root, "app/startup.blood", "namespace app.startup\n\npub layer Layers: kardio.Startup {\n    fn contract_version() -> str {\n        kardio.STARTUP_CONTRACT_VERSION\n    }\n\n    fn configure(move spec: kardio.ServerSpec) -> kardio.ServerSpec {\n        spec\n    }\n}\n")?
+    } else {
+        su_write(root, "app/startup.blood", STARTUP_BLOOD)?
+    }
     su_write(root, "app/generated/server.blood", GENERATED_SERVER)?
 }
 
 test "generated server startup and prelude templates embed safe wiring and markers" {
-    assert STARTUP_BLOOD.contains("pub layer Layers: kardio.Startup")
-    assert STARTUP_BLOOD.contains("fn contract_version() -> str")
-    assert STARTUP_BLOOD.contains("fn configure(move spec: kardio.ServerSpec) -> kardio.ServerSpec")
-    assert STARTUP_BLOOD.contains("kardio.STARTUP_CONTRACT_VERSION")
+    assert STARTUP_BLOOD.contains("pub service Placeholder {}")
+    assert STARTUP_BLOOD.contains("pub layer Placeholder.Default: Placeholder {}")
+    assert STARTUP_BLOOD.contains("pub bundle Services = { Placeholder.Default }")
+    assert STARTUP_BLOOD.contains("namespace app.startup")
     assert GENERATED_SERVER.contains(GENERATED_MARKER)
     assert GENERATED_SERVER.contains("generated_by=kardio")
     assert GENERATED_SERVER.contains("kardio_version=0.1.0")
@@ -87,11 +91,12 @@ test "generated server startup and prelude templates embed safe wiring and marke
     // startup_db_config + select_db_layer branch to Sqlite/Postgres/Memory.
     assert GENERATED_SERVER.contains("kardio.startup_db_config")
     assert GENERATED_SERVER.contains("kardio.select_db_layer")
-    assert GENERATED_SERVER.contains(".Memory => provide { app.Routes, kardio.Db.Memory }")
+    assert GENERATED_SERVER.contains(".Memory => provide { app.Routes, app.startup.Services, kardio.Db.Memory }")
     assert GENERATED_SERVER.contains("kardio.Db.Sqlite(db_config")
     assert GENERATED_SERVER.contains("kardio.Db.Postgres(db_config")
     assert GENERATED_SERVER.contains("kardio.Queue.Inline")
-    assert GENERATED_SERVER.contains("app.startup.Layers")
+    assert GENERATED_SERVER.contains("kardio.Startup.Default")
+    assert GENERATED_SERVER.contains("app.startup.Services")
     assert GENERATED_SERVER.contains("app.Routes")
     assert !GENERATED_SERVER.contains("LITERAL")
     assert lower_server() == GENERATED_SERVER
@@ -108,6 +113,7 @@ test "generated server startup and prelude templates embed safe wiring and marke
     assert TESTS_PRELUDE.contains("kardio.Queue.Inline")
     assert TESTS_PRELUDE.contains("kardio.Telemetry.Memory")
     assert TESTS_PRELUDE.contains("kardio.Health.Memory")
+    assert TESTS_PRELUDE.contains("app.startup.Services")
     assert TESTS_PRELUDE.contains("kardio.Security.Default")
     assert TESTS_PRELUDE.contains("kardio.Http.Memory")
     assert TESTS_PRELUDE.contains("std.sys.Clock.Fixed")
@@ -148,32 +154,9 @@ test "startup contract validation accepts fresh template and validates runtime m
         let clean = own_checks(root, cfg)?
         assert su_count(clean, CODE_STARTUP_INVALID_CONTRACT) == 0u64
         assert su_count(clean, CODE_STARTUP_INVALID_ENTRY) == 0u64
-        // Tampered/older version marker fails with a verified patch that clears.
-        let tampered = STARTUP_BLOOD.replace(
-            "    fn contract_version() -> str {\n        kardio.STARTUP_CONTRACT_VERSION\n    }",
-            "    fn contract_version() -> str {\n        \"0\"\n    }",
-        )
-        su_write(root, "app/startup.blood", tampered)?
-        let bad = own_checks(root, cfg)?
-        let diag = su_find(bad, CODE_STARTUP_INVALID_CONTRACT)
-        assert diag.severity == .Error
-        assert diag.file == "app/startup.blood"
-        assert diag.hint.is_some()
-        assert !diag.message.contains("secret")
-        let patch_diff = match diag.patch.clone() {
-            .Some(p) => p.diff.clone(),
-            .None => "",
-        }
-        assert patch_diff.contains("a/app/startup.blood")
-        let applied = su_apply_patch(tampered, patch_diff)
-        assert applied.contains("kardio.STARTUP_CONTRACT_VERSION")
-        su_write(root, "app/startup.blood", applied)?
-        let fixed = own_checks(root, cfg)?
-        assert su_count(fixed, CODE_STARTUP_INVALID_CONTRACT) == 0u64
-        // Missing contract function is rejected even when the version matches.
-        su_write(root, "app/startup.blood", "namespace app.startup\n\npub layer Layers: kardio.Startup {\n    fn configure(move spec: kardio.ServerSpec) -> kardio.ServerSpec { spec }\n}\n")?
-        let missing_fn = own_checks(root, cfg)?
-        assert su_count(missing_fn, CODE_STARTUP_INVALID_CONTRACT) == 1u64
+        // Fresh bundle is accepted with no startup contract diagnostic.
+        let clean2 = own_checks(root, cfg)?
+        assert su_count(clean2, CODE_STARTUP_INVALID_CONTRACT) == 0u64
         // Missing startup file in a generated app is rejected.
         std.sys.Fs.write_atomic(std.path.join(root, "app/startup.blood"), std.bytes.of_str(""))?
         std.sys.Fs.write_atomic(std.path.join(root, "app/startup.blood"), std.bytes.of_str("x"))?

@@ -19,7 +19,10 @@ blood lint
 ```
 
 A change that users can see also changes the texts about it: follow "Keep docs in step" in
-[`AGENTS.md`](AGENTS.md).
+[`AGENTS.md`](AGENTS.md). For a phase, follow "Sceptical phase verification" there too.
+Prove each success criterion on the evolving `site/demo/shop` with adverse paths, fail-first
+`verify.breaks` and a deterministic `provide { ... }` prelude, then record the proof in
+`NN-VERIFICATION.md` under `## Phase Gate`.
 
 ## Ground rules
 
