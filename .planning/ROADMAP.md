@@ -240,7 +240,7 @@ Plans:
 **Do first**: DX-05, because the main example of the site cannot be started without it, then DOCS-02. REL-01 before the first tag: an app without a version record cannot be upgraded by a tool later.
 **Known before planning** (tried on `cdb7650`, 2026-12-27): the generated `provide` list in `app/generated/server.blood` is fixed, so an app with its own service is refused with `missing_provider`. Adding the layers there by hand works, and `POST /orders` answers 200, but `kardio check` then fails with `kardio::generated::user_edited`. A prototype with `pub bundle Services = { app.Orders.Memory, app.Receipts.Memory }` in `app/startup.blood` and `app.startup.Services` in the generated list builds. Blood 0.0.25 did not parse an empty bundle, so the generator adds the line only when the app has one. The test prelude needs the same layers: state them once if possible.
 **Owner approves**: the text of the home page before the push.
-**Plans**: 16/17 plans executed
+**Plans**: 17/17 plans complete
 **Wave 1**
 - [x] 02.2-01-PLAN.md — DX-05 own-services startup bundle (tracer)
 - [x] 02.2-09-PLAN.md — REL-04 JSON schema evolution (versioned URLs, open schemas, fixtures)
@@ -280,7 +280,7 @@ Plans:
 - [x] 02.2-16-PLAN.md — Docs, status, changelog, recordings, generated sync
 
 **Wave 12** *(blocked on Wave 11 completion)*
-- [ ] 02.2-17-PLAN.md — Phase gate verification and evidence
+- [x] 02.2-17-PLAN.md — Phase gate verification and evidence
 
 **UI hint**: yes (home page: the recorded request and response)
 

@@ -4,16 +4,16 @@ milestone: v0.4.1
 current_phase: "02.2"
 current_phase_name: Releases and Upgrades
 status: executing
-stopped_at: Completed 02.2-16-PLAN.md (docs, status, changelog, recordings, generated sync)
+stopped_at: Completed 02.2-17-PLAN.md (Phase Gate, verdict PASS_WITH_DISCLOSED_DEBT)
 last_updated: "2026-12-30T22:57:00.000Z"
 last_activity: 2026-12-30
-last_activity_desc: "Plan 02.2-16 complete — docs reconciled, upgrade guide, status/changelog, SKILLS template, recordings regenerated"
-state_head: 70a24ebd1ead781c3fd9402641ba107876bb94ef
+last_activity_desc: "Plan 02.2-17 complete — Phase Gate: 15 criteria proven, corpus 12/12 Caught, verdict PASS_WITH_DISCLOSED_DEBT (owner approvals + live PG pending, 2 workspace-fixture tests)"
+state_head: d4b9da5
 progress:
   total_phases: 17
   completed_phases: 3
   total_plans: 84
-  completed_plans: 83
+  completed_plans: 84
 ---
 
 # Project State
