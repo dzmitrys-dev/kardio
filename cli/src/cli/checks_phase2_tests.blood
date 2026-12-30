@@ -142,6 +142,14 @@ priv fn p2_base_project(tpath: str, with_spec: bool) -> str needs { std.sys.Fs }
     p2_write(root, "app/channels/room.blood", p2_channel_module("kardio.Hub"))?
     p2_write(root, "app/middleware/auth.blood", "namespace app.middleware.auth\n\npub fn run(req: kardio.Request, next: kardio.Next) -> kardio.HttpOutcome\n    needs { std.sys.Clock }\n    fails { kardio.ValidationError }\n{\n    next.run(req)\n}\n")?
     p2_write(root, "app/effects.blood", p2_effects_text())?
+    // Phase 2.2 D-01/D-32: handlers needing app services require their layers
+    // in the user-owned pub bundle Services; list the shareable layers only
+    // (PlainUnsafe/NoLayer stay unlisted so shareability tests still reject them).
+    let startup_text = p2_read(root, "app/startup.blood")?
+    p2_write(root, "app/startup.blood", startup_text.replace(
+        "pub bundle Services = { Placeholder.Default }",
+        "pub bundle Services = { Placeholder.Default, app.Items.Memory, app.PlainSafe.Memory, app.SharedSafe.Memory, app.AtomicSafe.Memory, app.ChannelSafe.Memory, app.SemaphoreSafe.Memory }",
+    ))?
     if with_spec {
         p2_write(root, "tests/channels/room_model_tests.blood", gen_channel_model_spec_content("room"))?
     }
@@ -149,7 +157,7 @@ priv fn p2_base_project(tpath: str, with_spec: bool) -> str needs { std.sys.Fs }
 }
 
 priv fn p2_effects_text() -> str {
-    "namespace app\n\n@derive(Show, Eq)\npub struct Item {\n    pub id: u64,\n}\n\n@derive(Show, Eq)\npub struct ItemEvent {\n    pub message: str,\n}\n\npub shareable service Items {\n    fn list() -> str\n}\n\npub service PlainSafe {\n    fn count() -> u64\n}\n\npub service PlainUnsafe {\n    fn get() -> str\n}\n\npub service NoLayer {\n    fn load() -> str\n}\n\npub service SharedSafe {\n    fn get() -> u64\n}\n\npub service AtomicSafe {\n    fn get() -> u64\n}\n\npub service ChannelSafe {\n    fn get() -> u64\n}\n\npub service SemaphoreSafe {\n    fn get() -> u64\n}\n\npub layer Items.Memory: Items {\n    let state: std.sync.Mutex<u64> = std.sync.Mutex.new(0)\n    fn list() -> str {\n        \"ok\"\n    }\n}\n\npub layer PlainSafe.Memory: PlainSafe {\n    let state: std.sync.Mutex<u64> = std.sync.Mutex.new(0)\n    fn count() -> u64 {\n        0\n    }\n}\n\npub layer PlainUnsafe.Memory: PlainUnsafe {\n    let cache: str = \"\"\n    fn get() -> str {\n        cache\n    }\n}\n\npub layer SharedSafe.Memory: SharedSafe {\n    let state: std.sync.Shared<u64> = std.sync.Shared.new(0)\n    fn get() -> u64 {\n        0\n    }\n}\n\npub layer AtomicSafe.Memory: AtomicSafe {\n    let state: std.sync.Atomic<u64> = std.sync.Atomic.new(0)\n    fn get() -> u64 {\n        0\n    }\n}\n\npub layer ChannelSafe.Memory: ChannelSafe {\n    let state: std.sync.Channel<u64> = std.sync.Channel.new(8)\n    fn get() -> u64 {\n        0\n    }\n}\n\npub layer SemaphoreSafe.Memory: SemaphoreSafe {\n    let state: std.sync.Semaphore = std.sync.Semaphore.new(1)\n    fn get() -> u64 {\n        0\n    }\n}\n"
+    "namespace app\n\n@derive(Show, Eq)\npub struct Item {\n    pub id: u64,\n}\n\n@derive(Show, Eq)\npub struct ItemEvent {\n    pub message: str,\n}\n\npub shareable service Items {\n    fn list() -> str\n}\n\npub service PlainSafe {\n    fn count() -> u64\n}\n\npub service PlainUnsafe {\n    fn get() -> str\n}\n\npub service NoLayer {\n    fn load() -> str\n}\n\npub service SharedSafe {\n    fn get() -> u64\n}\n\npub service AtomicSafe {\n    fn get() -> u64\n}\n\npub service ChannelSafe {\n    fn get() -> u64\n}\n\npub service SemaphoreSafe {\n    fn get() -> u64\n}\n\npub layer app.Items.Memory: app.Items {\n    let state: std.sync.Mutex<u64> = std.sync.Mutex.new(0)\n    fn list() -> str {\n        \"ok\"\n    }\n}\n\npub layer app.PlainSafe.Memory: app.PlainSafe {\n    let state: std.sync.Mutex<u64> = std.sync.Mutex.new(0)\n    fn count() -> u64 {\n        0\n    }\n}\n\npub layer app.PlainUnsafe.Memory: app.PlainUnsafe {\n    let cache: str = \"\"\n    fn get() -> str {\n        cache\n    }\n}\n\npub layer app.SharedSafe.Memory: app.SharedSafe {\n    let state: std.sync.Shared<u64> = std.sync.Shared.new(0)\n    fn get() -> u64 {\n        0\n    }\n}\n\npub layer app.AtomicSafe.Memory: app.AtomicSafe {\n    let state: std.sync.Atomic<u64> = std.sync.Atomic.new(0)\n    fn get() -> u64 {\n        0\n    }\n}\n\npub layer app.ChannelSafe.Memory: app.ChannelSafe {\n    let state: std.sync.Channel<u64> = std.sync.Channel.new(8)\n    fn get() -> u64 {\n        0\n    }\n}\n\npub layer app.SemaphoreSafe.Memory: app.SemaphoreSafe {\n    let state: std.sync.Semaphore = std.sync.Semaphore.new(1)\n    fn get() -> u64 {\n        0\n    }\n}\n"
 }
 
 priv fn p2_set_secret_refs(root: str, entry: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
@@ -669,7 +677,9 @@ test "phase2 normal check validates secret refs syntax without echoing literals"
         let cfg_invalid = load_config(root)?
         let invalid = run_check(root, cfg_invalid, .None, false)?
         assert !invalid.ok
-        assert p2_count(invalid.diagnostics, CODE_CONFIG_INVALID_SECRET_REF) == 2u64
+        // run_check deduplicates identical redacted diagnostics (same code,
+        // file, line and message), so two invalid entries on one line yield one.
+        assert p2_count(invalid.diagnostics, CODE_CONFIG_INVALID_SECRET_REF) == 1u64
         for d in invalid.diagnostics.clone() {
             if d.code == CODE_CONFIG_INVALID_SECRET_REF {
                 let enc = std.json.encode(d)
@@ -1026,3 +1036,4 @@ test "phase2 legacy declaration patch applies and rechecks clean" {
         // temp dir cleaned by the deferred close above
     }
 }
+
