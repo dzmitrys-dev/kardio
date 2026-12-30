@@ -74,6 +74,7 @@ blood build kardio_cli.cli.main -o ./kardio-bin
 ./kardio-bin new shop
 cd shop
 blood pkg fetch
+../kardio-bin gen resource Order --fields "title:str,total:u64"
 ../kardio-bin check
 ../kardio-bin test
 blood build -o ./shop-server
@@ -111,7 +112,7 @@ The library covers routing, middleware, sessions/CSRF primitives,
 security headers/Host/Origin/CORS, HTTP limits, `problem+json`, `kardio.Crypto`, health/telemetry,
 minimal in-process `kardio.Hub`, SSE and WebSocket channel modules, and upload/static primitives.
 `std.crypto` is unaudited, and TLS stays at the proxy. We have not tested Kardio behind a real proxy or
-measured its speed yet, and the start page of a new app is still sent as plain text.
+measured its speed yet, and the start page of a new app is served as `text/html`.
 
 With `--json` each command prints one object that follows a schema in [`schemas/`](schemas). All flags
 and exit codes are in [`docs/CLI.md`](docs/CLI.md).
