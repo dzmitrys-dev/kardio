@@ -31,7 +31,7 @@ A user-visible change is done when every text about it is true again, in the sam
   `.agents/skills/release-and-break/SKILL.md`. `STABILITY.md` says what is public and what is allowed now.
 - A break needs an entry in `docs/upgrade/` and a `**Breaking:**` line in `CHANGELOG.md` in the same push.
 - Code that compiles and then behaves differently is a break. Mark it as silent.
-- There is no API baseline and no rules file yet: they come with the first release (Phase 2.2).
+- The API baseline is `api/public.txt` and `api/cli.txt`, checked by `scripts/api-snapshot.mjs --check`; `scripts/upgrade-last-release.mjs` checks the last release. `STABILITY.md` is the rules file. A break needs a `docs/upgrade/` entry and a `**Breaking:**` line in `CHANGELOG.md`.
 - Never move or delete a published tag. The owner approves each version, tag and release.
 
 ## Workflow

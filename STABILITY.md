@@ -38,7 +38,7 @@ Kardio follows [Semantic Versioning](https://semver.org/). A major release comes
 
 A warning names the old form, the new form, the version and the date of removal, and the way to change it.
 `kardio check` prints it with exit code 0. A removed form is an error with exit code 1 and a patch.
-(Planned for Phase 2.2. Today `kardio check` knows no deprecated forms.)
+Deprecation warnings and removed-form errors are implemented by `kardio check`.
 
 ## What is public
 

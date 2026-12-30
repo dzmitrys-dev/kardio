@@ -1,0 +1,58 @@
+name: Release
+
+# A pushed version tag runs all checks and then creates a draft GitHub
+# Release from CHANGELOG.md notes, with STABILITY.md and the upgrade
+# guides attached. Nothing is published automatically: the owner reads
+# the draft and publishes it. Tag signing stays the owner's process;
+# --verify-tag only confirms that the tag exists (see docs/upgrade/README.md).
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false, fetch-depth: 0 }
+      - uses: ./.github/actions/setup-blood
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with: { node-version: 24, cache: npm, cache-dependency-path: site/package-lock.json }
+      - run: blood check
+      - run: blood lint
+      - run: blood test
+      - run: blood build kardio_cli.cli.main -o ./kardio-bin
+      - run: KARDIO_URL=file://$PWD scripts/smoke-new-app.sh ./kardio-bin
+      - run: npm ci --prefix site
+      - run: npm run record:check --prefix site
+      - run: (cd site/demo/shop && ../../../kardio-bin check && blood lint && ../../../kardio-bin sync --check)
+      - run: npm run build --prefix site
+      - run: node scripts/check-presentation.mjs origin/main
+      - run: node scripts/release-notes.mjs --check --tag "$GITHUB_REF_NAME"
+      - run: node scripts/api-snapshot.mjs --check
+      - run: node scripts/upgrade-last-release.mjs
+      - run: node scripts/check-schemas.mjs
+
+  release:
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false, fetch-depth: 0 }
+      - run: node scripts/release-notes.mjs --tag "$GITHUB_REF_NAME" --notes-file release-notes.md
+      # docs/upgrade/*.md expands in bash because guides exist today
+      # (README.md and cli-output-env.md); attach STABILITY.md as the rules file.
+      - run: gh release create "$GITHUB_REF_NAME" --verify-tag --draft --title "$GITHUB_REF_NAME" --notes-file release-notes.md STABILITY.md docs/upgrade/*.md
+        env:
+          GH_TOKEN: ${{ github.token }}
