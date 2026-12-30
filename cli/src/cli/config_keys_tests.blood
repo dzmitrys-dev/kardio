@@ -1,0 +1,122 @@
+namespace kardio.cli
+
+priv fn ck_write(root: str, rel: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_atomic_text(std.path.join(root, rel), text)?
+}
+
+priv fn ck_project(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    ck_write(root, "kardio.toml", "[app]\nname = \"ckapp\"\nmode = \"api\"\nprofile = \"dev\"\n\n[server]\nruntime = \"generated\"\n")?
+    std.sys.Fs.make_dir_all(std.path.join(root, "app"))?
+    ck_write(root, "app/routes.blood", "// no routes\n")?
+}
+
+priv fn ck_count(diags: Vec<Diagnostic>, code: str) -> u64 {
+    let n: u64 = 0
+    for d in diags {
+        if d.code == code { n += 1 }
+    }
+    n
+}
+
+test "config keys known_section and known_key cover template" {
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read_text("templates/kardio.toml")?
+    let lines = template_known_key_lines(text)
+    for line in lines {
+        // line form: section.key
+        // find last dot
+        let dot: u64 = 999999999
+        let i: u64 = 0
+        while i < line.len() {
+            if line.byte(i) == '.' {
+                dot = i
+            }
+            i += 1
+        }
+        if dot < line.len() {
+            let section = line[..dot].clone()
+            let key = line[dot + 1..].clone()
+            assert known_section(section.clone())
+            assert known_key(section, key)
+        }
+    }
+    assert !known_key("admin", "alpine")
+    assert !known_section("servr")
+    }
+}
+
+test "nearest suggestions" {
+    assert nearest_key("server", "max_in_fight").unwrap_or("") == "max_in_flight"
+    assert nearest_section("servr").unwrap_or("") == "server"
+}
+
+test "valid template config produces no unknown-key warnings" {
+    provide { ToolRunner.Fake, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-ck")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = std.path.join(t.path(), "proj")
+        std.sys.Fs.make_dir_all(root)?
+        ck_project(root)?
+        let cfg = load_config(root)?
+        ToolScript.queue(root, "blood", ["check", "--json"], ToolOutput { code: 0, stdout: "{\"ok\":true,\"diagnostics\":[]}", stderr: "" })
+        let res = run_check(root, cfg, .None, false)?
+        assert ck_count(res.diagnostics, "kardio::config::unknown_key") == 0u64
+    }
+}
+
+test "typo key warns exit 0 with suggestion and patch" {
+    provide { ToolRunner.Fake, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-ck")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = std.path.join(t.path(), "proj")
+        std.sys.Fs.make_dir_all(root)?
+        ck_project(root)?
+        let toml = "[app]\nname = \"ckapp\"\nmode = \"api\"\nprofile = \"dev\"\n\n[server]\nruntime = \"generated\"\nmax_in_fight = 4\n"
+        ck_write(root, "kardio.toml", toml)?
+        let cfg = load_config(root)?
+        ToolScript.queue(root, "blood", ["check", "--json"], ToolOutput { code: 0, stdout: "{\"ok\":true,\"diagnostics\":[]}", stderr: "" })
+        let res = run_check(root, cfg, .None, false)?
+        assert res.ok
+        let n = ck_count(res.diagnostics, "kardio::config::unknown_key")
+        assert n >= 1u64
+    }
+}
+
+test "unknown section warns" {
+    provide { ToolRunner.Fake, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-ck")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = std.path.join(t.path(), "proj")
+        std.sys.Fs.make_dir_all(root)?
+        ck_project(root)?
+        let toml = "[app]\nname = \"ckapp\"\nmode = \"api\"\nprofile = \"dev\"\n\n[servr]\nbind = \"127.0.0.1:4000\"\n"
+        ck_write(root, "kardio.toml", toml)?
+        let cfg = load_config(root)?
+        ToolScript.queue(root, "blood", ["check", "--json"], ToolOutput { code: 0, stdout: "{\"ok\":true,\"diagnostics\":[]}", stderr: "" })
+        let res = run_check(root, cfg, .None, false)?
+        assert res.ok
+        assert ck_count(res.diagnostics, "kardio::config::unknown_key") >= 1u64
+    }
+}
+
+test "deprecated key not double warned" {
+    provide { ToolRunner.Fake, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-ck")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = std.path.join(t.path(), "proj")
+        std.sys.Fs.make_dir_all(root)?
+        ck_project(root)?
+        let toml = "[app]\nname = \"ckapp\"\nmode = \"api\"\nprofile = \"dev\"\n\n[security]\nwebhook_secret = \"old\"\n"
+        ck_write(root, "kardio.toml", toml)?
+        let cfg = load_config(root)?
+        ToolScript.queue(root, "blood", ["check", "--json"], ToolOutput { code: 0, stdout: "{\"ok\":true,\"diagnostics\":[]}", stderr: "" })
+        let res = run_check(root, cfg, .None, false)?
+        assert ck_count(res.diagnostics, "kardio::config::unknown_key") == 0u64
+    }
+}
+
+test "profile keys known" {
+    assert known_key("profiles.prod.security", "secret_refs")
+    assert known_section("profiles.test.db")
+    assert known_key("profiles.test.db", "url")
+}

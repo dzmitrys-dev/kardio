@@ -22,6 +22,7 @@ pub struct DeprecationEntry {
     pub replacement: str,
     pub message: str,
     pub patch_hint: Option<str>,
+    pub guide: Option<str>,
 }
 
 /// Small initial registry table: surfaces that are deprecated/removed today or
@@ -37,10 +38,11 @@ pub fn default_deprecation_registry() -> Vec<DeprecationEntry> {
             deprecated_since: "0.1.0",
             deprecated_on: "2026-12-27",
             remove_not_before: "2027-06-27",
-            removed_in: .None,
+            removed_in: .Some("0.2.0"),
             replacement: "secret_refs",
             message: "[security] webhook_secret is deprecated; use [security] secret_refs",
             patch_hint: .Some("replace webhook_secret with a [security] secret_refs reference"),
+            guide: .None,
         },
         DeprecationEntry {
             surface: "config_key",
@@ -53,6 +55,7 @@ pub fn default_deprecation_registry() -> Vec<DeprecationEntry> {
             replacement: "runtime",
             message: "[server] legacy_router_v0 was removed; use [server] runtime = \"generated\" | \"custom\"",
             patch_hint: .Some("replace legacy_router_v0 with runtime"),
+            guide: .None,
         },
     ]
 }
@@ -72,6 +75,7 @@ pub fn sample_deprecation_registry() -> Vec<DeprecationEntry> {
             replacement: "new_api_call",
             message: "legacy_api_call is deprecated; use new_api_call",
             patch_hint: .Some("replace legacy_api_call with new_api_call"),
+            guide: .None,
         },
         DeprecationEntry {
             surface: "config_key",
@@ -84,6 +88,7 @@ pub fn sample_deprecation_registry() -> Vec<DeprecationEntry> {
             replacement: "modern_flag",
             message: "legacy_flag was removed; use modern_flag",
             patch_hint: .Some("replace legacy_flag with modern_flag"),
+            guide: .None,
         },
     ]
 }
@@ -103,7 +108,7 @@ priv fn dep_slug_ok(slug: str) -> bool {
 }
 
 priv fn dep_surface_ok(surface: str) -> bool {
-    surface == "symbol" || surface == "config_key" || surface == "template" || surface == "generated_file"
+    surface == "symbol" || surface == "config_key" || surface == "template" || surface == "generated_file" || surface == "route"
 }
 
 /// Whether a registry entry is structurally usable (safe slug for the stable
@@ -195,46 +200,7 @@ pub fn config_key_status(section: str, key: str) -> str {
 }
 
 priv fn dep_known_key(section: str, key: str) -> bool {
-    if section == "app" {
-        return key == "name" || key == "mode" || key == "profile" || key == "base_url"
-    }
-    if section == "server" {
-        return key == "bind" || key == "tls" || key == "runtime" || key == "workers" || key == "max_conns" || key == "max_in_flight" || key == "drain_ms" || key == "allowed_hosts" || key == "allowed_origins" || key == "trusted_proxy_cidrs" || key == "health_details_token"
-    }
-    if section == "server.limits" {
-        return key == "max_head" || key == "max_headers" || key == "max_body" || key == "max_chunked_wire" || key == "idle_ms" || key == "read_progress_ms" || key == "write_ms" || key == "linger_ms" || key == "body_buffer_bytes" || key == "body_spool_bytes" || key == "compress_max_ratio" || key == "ws_max_frame_bytes" || key == "ws_max_message_bytes" || key == "ws_max_queue_bytes" || key == "sse_max_queue_bytes" || key == "sse_heartbeat_ms" || key == "h2_max_streams" || key == "h2_max_body" || key == "h2_max_buffered"
-    }
-    if section == "channels" {
-        return key == "adapter" || key == "mode"
-    }
-    if section == "security" {
-        return key == "cookie_secure" || key == "cookie_same_site" || key == "csp" || key == "csrf" || key == "csrf_allow_same_site" || key == "crypto" || key == "secret_refs" || key == "trust_inbound_ids" || key == "trace_response_header"
-    }
-    if section == "db" {
-        return key == "driver" || key == "style" || key == "url"
-    }
-    if section == "queue" {
-        return key == "driver"
-    }
-    if section == "mail" {
-        return key == "driver" || key == "from"
-    }
-    if section == "storage" {
-        return key == "driver" || key == "root"
-    }
-    if section == "cache" {
-        return key == "driver"
-    }
-    if section == "rate_limit" {
-        return key == "driver"
-    }
-    if section == "admin" {
-        return key == "enabled" || key == "path" || key == "alpine" || key == "audit"
-    }
-    if section == "capabilities" {
-        return key == "http" || key == "channels" || key == "jobs" || key == "views" || key == "assets" || key == "seo" || key == "forms" || key == "sessions" || key == "auth" || key == "authz" || key == "mail" || key == "storage" || key == "cache" || key == "rate_limit" || key == "observability" || key == "health" || key == "admin" || key == "ai"
-    }
-    false
+    known_key(section, key)
 }
 
 priv fn dep_first_index(s: str, needle: str) -> Option<u64> {
@@ -291,21 +257,28 @@ priv fn dep_diag(
 ) -> Diagnostic {
     let severity: Severity = if removed { .Error } else { .Warning }
     let message = entry.message.clone()
-    message.push(" (deprecated since ")
+    message.push(" (old form: ")
+    message.push(entry.token)
+    message.push("; new form: ")
+    message.push(entry.replacement)
+    message.push("; deprecated since ")
     message.push(entry.deprecated_since)
     message.push(" on ")
     message.push(entry.deprecated_on)
-    message.push("; remove not before ")
-    message.push(entry.remove_not_before)
+    message.push("; earliest removal ")
     match entry.removed_in.clone() {
-        .Some(v) => {
-            message.push("; removed in ")
-            message.push(v)
+        .Some(v) => message.push(v),
+        .None => message.push("none scheduled"),
+    }
+    message.push(" on ")
+    message.push(entry.remove_not_before)
+    match entry.guide.clone() {
+        .Some(g) => {
+            message.push("; guide: ")
+            message.push(g)
         },
         .None => {},
     }
-    message.push("; replacement: ")
-    message.push(entry.replacement)
     message.push(")")
     let hint = "Replace `"
     hint.push(entry.token)
@@ -323,6 +296,13 @@ priv fn dep_diag(
         .Some(ph) => {
             hint.push("; ")
             hint.push(ph)
+        },
+        .None => {},
+    }
+    match entry.guide.clone() {
+        .Some(g) => {
+            hint.push("; guide: ")
+            hint.push(g)
         },
         .None => {},
     }
@@ -559,6 +539,168 @@ priv fn dep_generated_marker_diags(root: str, rel: str) -> Vec<Diagnostic> needs
     out
 }
 
+/// Unknown/renamed `kardio.toml` key/section warnings (REL-05/D-18). Reads
+/// raw lines, tracks `[section]` headers (including profile-nested paths),
+/// ignores comments/blanks, and warns (exit 0) on unknown keys/sections with
+/// the nearest known name. Deprecated registry keys are left to deprecation
+/// diagnostics. Never emits an error.
+pub fn config_unknown_key_diagnostics(root: str, config: ProjectConfig) -> Vec<Diagnostic> needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+    let _ = config
+    let out: Vec<Diagnostic> = []
+    let path = std.path.join(root, "kardio.toml")
+    let text = try {
+        (std.sys.Fs.read_text(path)?, true)
+    } catch {
+        std.sys.IoError { .. } => ("", false),
+        std.Malformed { .. } => ("", false),
+    }
+    if !text.1 {
+        return out
+    }
+    let registry = default_deprecation_registry()
+    let section = ""
+    let unknown_sections: Vec<str> = []
+    let line_no: u64 = 0
+    for raw in text.0.split("\n") {
+        line_no += 1u64
+        let trimmed = raw.trim()
+        if trimmed.len() == 0u64 || trimmed.starts_with("#") {
+            continue
+        }
+        // section header
+        if trimmed.starts_with("[") && trimmed.ends_with("]") {
+            section = trimmed[1..trimmed.len() - 1].trim().clone()
+            if !known_section(section) {
+                // dedupe per section name
+                if !unknown_sections.contains(section) {
+                    unknown_sections.push(section.clone())
+                    let nearest = match nearest_section(section) {
+                        .Some(s) => s,
+                        .None => "",
+                    }
+                    let message = "unknown section ["
+                    message.push(section)
+                    message.push("] in kardio.toml")
+                    if nearest.len() > 0u64 && nearest != section {
+                        message.push("; did you mean [")
+                        message.push(nearest)
+                        message.push("]?")
+                    }
+                    let hint = "Use the documented section name"
+                    if nearest.len() > 0u64 && nearest != section {
+                        hint.push("; did you mean ")
+                        hint.push(nearest)
+                        hint.push("?")
+                    }
+                    out.push(Diagnostic {
+                        code: CODE_CONFIG_UNKNOWN_KEY.clone(),
+                        severity: .Warning,
+                        message,
+                        file: "kardio.toml".clone(),
+                        line: line_no,
+                        column: 1u64,
+                        symbol: .None,
+                        contract: .None,
+                        hint: .Some(hint.clone()),
+                        patch: .None,
+                    })
+                }
+            }
+            continue
+        }
+        // key = value
+        let eq: u64 = 999999999
+        let i: u64 = 0
+        while i < trimmed.len() {
+            if trimmed.byte(i) == '=' {
+                eq = i
+                break
+            }
+            i += 1
+        }
+        if eq >= trimmed.len() {
+            continue
+        }
+        let key = trimmed[..eq].trim().clone()
+        if key.len() == 0u64 {
+            continue
+        }
+        // if section unknown, skip key-level (section warning already)
+        if !known_section(section) {
+            continue
+        }
+        if known_key(section, key) {
+            continue
+        }
+        // deprecation registry owns it?
+        let covered = false
+        let full_key = section.clone()
+        if full_key.len() > 0u64 {
+            full_key.push(".")
+            full_key.push(key)
+        } else {
+            full_key = key.clone()
+        }
+        for e in registry {
+            if e.surface == "config_key" && (e.token == key || e.token == full_key) {
+                covered = true
+            }
+        }
+        if covered {
+            continue
+        }
+        let nearest = match nearest_key(section, key) {
+            .Some(s) => s,
+            .None => "",
+        }
+        let at = match dep_first_index(raw, key) {
+            .Some(a) => a,
+            .None => 0u64,
+        }
+        let col = if at == 0u64 { 1u64 } else { at + 1u64 }
+        let message = "unknown key `"
+        message.push(key)
+        message.push("` in section [")
+        message.push(section)
+        message.push("] in kardio.toml")
+        if nearest.len() > 0u64 && nearest != key {
+            message.push("; did you mean `")
+            message.push(nearest)
+            message.push("`?")
+        }
+        // patch
+        let patch: Option<Patch> = .None
+        if nearest.len() > 0u64 && nearest != key && dep_simple_replacement(nearest) {
+            let new_line = raw[0..at].clone()
+            new_line.push(nearest)
+            new_line.push(raw[at + key.len()..].clone())
+            match dep_replace_span(text.0, line_no, new_line) {
+                .Some(edited) => patch = make_verified_patch(text.0, edited, "kardio.toml"),
+                .None => {},
+            }
+        }
+        let hint = "Fix the key name in kardio.toml"
+        if nearest.len() > 0u64 && nearest != key {
+            hint.push("; did you mean ")
+            hint.push(nearest)
+            hint.push("?")
+        }
+        out.push(Diagnostic {
+            code: CODE_CONFIG_UNKNOWN_KEY.clone(),
+            severity: .Warning,
+            message,
+            file: "kardio.toml".clone(),
+            line: line_no,
+            column: col,
+            symbol: .None,
+            contract: .None,
+            hint: .Some(hint.clone()),
+            patch: patch.clone(),
+        })
+    }
+    out
+}
+
 /// Deprecation diagnostics for `root` using the default registry: scans
 /// user source (`app/**/*.blood`), `kardio.toml` config keys and
 /// `app/generated/*.blood` version markers. Deprecated usage is a warning
@@ -595,6 +737,22 @@ pub fn deprecation_diagnostics_with_registry(
             if config_ok {
                 for d in dep_scan_config(entry, removed, config_text.0) {
                     out.push(d.clone())
+                }
+            }
+            continue
+        }
+        if entry.surface == "route" {
+            if files.contains("app/routes.blood") {
+                let rtext = try {
+                    (std.sys.Fs.read_text(std.path.join(root, "app/routes.blood"))?, true)
+                } catch {
+                    std.sys.IoError { .. } => ("", false),
+                    std.Malformed { .. } => ("", false),
+                }
+                if rtext.1 {
+                    for d in dep_scan_lines(entry, removed, "app/routes.blood", rtext.0, true) {
+                        out.push(d.clone())
+                    }
                 }
             }
             continue

@@ -1,0 +1,285 @@
+namespace kardio.cli
+
+/// Canonical known `kardio.toml` sections and keys (REL-05/D-18). This module
+/// is the single source of truth used by `config_key_status`/`dep_known_key`
+/// (in `cli/src/cli/deprecation.blood`) and the unknown-key scanner.
+priv fn ck_base_sections() -> Vec<str> {
+    [
+        "app",
+        "server",
+        "server.limits",
+        "db",
+        "queue",
+        "channels",
+        "mail",
+        "storage",
+        "cache",
+        "rate_limit",
+        "security",
+        "admin",
+        "capabilities",
+    ]
+}
+
+priv fn ck_section_keys(section: str) -> Vec<str> {
+    if section == "app" {
+        return ["name", "mode", "profile", "base_url", "defaults"]
+    }
+    if section == "server" {
+        return ["bind", "tls", "runtime", "workers", "max_conns", "max_in_flight", "drain_ms", "allowed_hosts", "allowed_origins", "trusted_proxy_cidrs", "health_details_token"]
+    }
+    if section == "server.limits" {
+        return ["max_head", "max_headers", "max_body", "max_chunked_wire", "idle_ms", "read_progress_ms", "write_ms", "linger_ms", "body_buffer_bytes", "body_spool_bytes", "compress_max_ratio", "ws_max_frame_bytes", "ws_max_message_bytes", "ws_max_queue_bytes", "sse_max_queue_bytes", "sse_heartbeat_ms", "h2_max_streams", "h2_max_body", "h2_max_buffered"]
+    }
+    if section == "db" {
+        return ["driver", "style", "url", "path", "statement_timeout_ms", "lock_timeout_ms", "idle_timeout_ms", "transaction_timeout_ms", "busy_timeout_ms"]
+    }
+    if section == "queue" {
+        return ["driver"]
+    }
+    if section == "channels" {
+        return ["adapter", "mode"]
+    }
+    if section == "mail" {
+        return ["driver", "from"]
+    }
+    if section == "storage" {
+        return ["driver", "root"]
+    }
+    if section == "cache" {
+        return ["driver"]
+    }
+    if section == "rate_limit" {
+        return ["driver"]
+    }
+    if section == "security" {
+        return ["cookie_secure", "cookie_same_site", "csp", "csrf", "csrf_allow_same_site", "crypto", "secret_refs", "trust_inbound_ids", "trace_response_header"]
+    }
+    if section == "admin" {
+        return ["enabled", "path", "audit"]
+    }
+    if section == "capabilities" {
+        return ["http", "channels", "jobs", "views", "assets", "seo", "forms", "sessions", "auth", "authz", "mail", "storage", "cache", "rate_limit", "observability", "health", "admin", "ai"]
+    }
+    if section == "profiles.root" {
+        let out: Vec<str> = ["log"]
+        // profile roots may flatten app/server/limits keys (resolver supports it)
+        for k in ck_section_keys("app") { if !out.contains(k.clone()) { out.push(k.clone()) } }
+        for k in ck_section_keys("server") { if !out.contains(k.clone()) { out.push(k.clone()) } }
+        for k in ck_section_keys("server.limits") { if !out.contains(k.clone()) { out.push(k.clone()) } }
+        return out
+    }
+    []
+}
+
+/// Effective base section for a (possibly profile-nested) section path.
+priv fn ck_effective_section(section: str) -> str {
+    if !section.starts_with("profiles.") {
+        return section.clone()
+    }
+    // strip "profiles.<name>"
+    let rest = section["profiles.".len()..].clone()
+    // find first dot in rest
+    let dot: u64 = 999999999
+    let i: u64 = 0
+    while i < rest.len() {
+        if rest.byte(i) == '.' {
+            dot = i
+            break
+        }
+        i += 1
+    }
+    if dot >= rest.len() {
+        return "profiles.root"
+    }
+    rest[dot + 1..].clone()
+}
+
+pub fn known_section(section: str) -> bool {
+    if section.is_empty() {
+        return false
+    }
+    if ck_base_sections().contains(section) {
+        return true
+    }
+    if section.starts_with("profiles.") {
+        let rest = section["profiles.".len()..].clone()
+        // need at least profile name
+        if rest.len() == 0u64 {
+            return false
+        }
+        let dot: u64 = 999999999
+        let i: u64 = 0
+        while i < rest.len() {
+            if rest.byte(i) == '.' {
+                dot = i
+                break
+            }
+            i += 1
+        }
+        if dot >= rest.len() {
+            return true // profile root
+        }
+        let nested = rest[dot + 1..].clone()
+        return known_section(nested)
+    }
+    false
+}
+
+pub fn known_key(section: str, key: str) -> bool {
+    if key.is_empty() {
+        return false
+    }
+    let eff = ck_effective_section(section)
+    let keys = ck_section_keys(eff)
+    keys.contains(key)
+}
+
+priv fn ck_to_lower(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push(s[i..i + 1].clone())
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn ck_levenshtein(a: str, b: str) -> u64 {
+    let la = a.len()
+    let lb = b.len()
+    if la == 0u64 { return lb }
+    if lb == 0u64 { return la }
+    let prev: Vec<u64> = []
+    let cur: Vec<u64> = []
+    let i: u64 = 0
+    while i <= lb {
+        prev.push(i)
+        cur.push(0u64)
+        i += 1
+    }
+    let ia: u64 = 1
+    while ia <= la {
+        cur[0] = ia
+        let ib: u64 = 1
+        while ib <= lb {
+            let cost: u64 = if a.byte(ia - 1u64) == b.byte(ib - 1u64) { 0u64 } else { 1u64 }
+            let del = prev[ib] + 1u64
+            let ins = cur[ib - 1u64] + 1u64
+            let sub = prev[ib - 1u64] + cost
+            let min = del
+            if ins < min { min = ins }
+            if sub < min { min = sub }
+            cur[ib] = min
+            ib += 1
+        }
+        i = 0
+        while i <= lb {
+            prev[i] = cur[i]
+            i += 1
+        }
+        ia += 1
+    }
+    prev[lb]
+}
+
+priv fn ck_nearest_index(candidates: Vec<str>, target: str) -> Option<u64> {
+    if candidates.is_empty() {
+        return .None
+    }
+    let tl = ck_to_lower(target)
+    let best_idx: u64 = 0
+    let best_dist: u64 = 999999999
+    let i: u64 = 0
+    while i < candidates.len() {
+        let c = candidates.get_cloned(i) ?? ""
+        let d = ck_levenshtein(ck_to_lower(c.clone()), tl)
+        if d < best_dist {
+            best_dist = d
+            best_idx = i
+        }
+        i += 1
+    }
+    .Some(best_idx)
+}
+
+pub fn nearest_key(section: str, key: str) -> Option<str> {
+    let eff = ck_effective_section(section)
+    let keys = ck_section_keys(eff)
+    if keys.is_empty() && !known_section(section) {
+        // fall back to nearest section's keys
+        match nearest_section(section) {
+            .Some(ns) => {
+                let neff = ck_effective_section(ns)
+                keys = ck_section_keys(neff)
+            },
+            .None => {},
+        }
+    }
+    if keys.is_empty() {
+        return .None
+    }
+    // threshold check: still return closest always per plan (closest in section)
+    match ck_nearest_index(keys.clone(), key) {
+        .Some(idx) => .Some(keys.get_cloned(idx) ?? ""),
+        .None => .None,
+    }
+}
+
+pub fn nearest_section(section: str) -> Option<str> {
+    if known_section(section) {
+        return .Some(section.clone())
+    }
+    let cands = ck_base_sections()
+    // threshold none: return closest
+    match ck_nearest_index(cands.clone(), section) {
+        .Some(idx) => .Some(cands.get_cloned(idx) ?? ""),
+        .None => .None,
+    }
+}
+
+/// Helper for drift tests: parse `kardio.toml` text and return "section.key"
+/// lines (section path + key) for every key found, ignoring comments/strings.
+pub fn template_known_key_lines(template: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let section = ""
+    for raw in template.split("\n") {
+        let trimmed = raw.trim()
+        if trimmed.len() == 0u64 || trimmed.starts_with("#") {
+            continue
+        }
+        // section header
+        if trimmed.starts_with("[") && trimmed.ends_with("]") {
+            section = trimmed[1..trimmed.len() - 1].trim().clone()
+            continue
+        }
+        // key = value
+        let eq = 999999999
+        let i: u64 = 0
+        while i < trimmed.len() {
+            if trimmed.byte(i) == '=' {
+                eq = i
+                break
+            }
+            i += 1
+        }
+        if eq >= trimmed.len() {
+            continue
+        }
+        let key = trimmed[..eq].trim().clone()
+        if key.len() == 0u64 {
+            continue
+        }
+        // ignore profile sections? still collect
+        let line = section.clone()
+        line.push(".")
+        line.push(key)
+        out.push(line)
+    }
+    out
+}

@@ -135,6 +135,20 @@ Scope behavior:
   affect `ok` or the error/warning counts. Security defaults (`security.cookie_secure`,
   `cookie_same_site`, `csp`, `csrf`, `csrf_allow_same_site`, `crypto`, `secret_refs`) always
   follow the framework and are never pending. On the current set there are zero pending notes.
+- `kardio::config::unknown_key` — `severity: "warning"` (exit `0`) for an unknown or renamed
+  `kardio.toml` key or section. The diagnostic names the unknown key/section, the nearest known
+  name (`did you mean ...?`), file `kardio.toml`, line/column, and an optional verified
+  rename patch. Valid template configs produce zero unknown-key warnings. Keys covered by the
+  deprecation registry are left to `kardio::deprecation::*` diagnostics. Empty/comment-only
+  sections and files produce no warnings.
+- Deprecation surfaces (`kardio::deprecation::<slug>`) — `severity: "warning"` (exit `0`) for
+  deprecated config keys, public symbols and route forms; `severity: "error"` (exit `1`) with a
+  verified patch once `removed_in` is reached. Every warning names the old form, the new form
+  (`replacement`), the deprecated version (`deprecated_since`) and date (`deprecated_on`),
+  the earliest removal version (`removed_in`) and date (`remove_not_before`), and a patch or
+  `guide` reference. Registry entries carry `deprecated_since`/`deprecated_on`/
+  `removed_in`/`remove_not_before` plus an optional `guide`. Route-form scanning reads
+  `app/routes.blood` and does not duplicate `kardio::route::legacy_signature`.
 - **`kardio check --deploy`** forces the effective production profile (base tables plus
   `[profiles.prod]` nested overrides for `server`, `server.limits`, `security`, `channels` and
   `app.base_url`) regardless of `[app] profile`, and fails closed with `severity: "error"`

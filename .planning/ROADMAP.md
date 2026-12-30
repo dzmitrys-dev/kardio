@@ -249,7 +249,7 @@ Plans:
 - [x] 02.2-08-PLAN.md — REL-03 `[app] defaults` pin, registry, check notes
 
 **Wave 3** *(blocked on Wave 2 completion)*
-- [ ] 02.2-10-PLAN.md — REL-05/REL-06 config key warnings and deprecation diagnostics
+- [x] 02.2-10-PLAN.md — REL-05/REL-06 config key warnings and deprecation diagnostics
 - [ ] 02.2-11-PLAN.md — 500 handler diagnostics, profile responses, sanitized log event
 
 **Wave 4** *(blocked on Wave 3 completion)*

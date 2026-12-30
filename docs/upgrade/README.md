@@ -16,7 +16,9 @@ People and coding agents read the same text. `kardio upgrade` is planned (Phase 
 
 - An entry comes in the same push as the change.
 - A new file gets a link under "Guides" above.
-- An id is `kardio-<version>-<what>` with hyphens only, because it is also the link. It never changes.
+- An id is `kardio-<version-or-area>-<what>` with hyphens only, because it is also the link. It never changes
+  and is never reused. Use `kardio-cli-<what>` for the pre-release CLI area and `kardio-0-2-<what>` for a
+  later 0.2 release; existing anchors such as `cli-output-env.md` keep their published ids.
 - Inside a group of the same impact, silent changes come first. Silent: it compiles and then behaves differently.
 - State a time only if you measured it, with the name of the app.
 
