@@ -131,3 +131,36 @@ jobs:
         working-directory: site
       - run: node scripts/check-presentation.mjs "$BASE"
         env: { BASE: "${{ github.event.pull_request.base.sha || github.event.before }}" }
+
+  # Live PostgreSQL lane (criterion 15): main pushes only, in a separate
+  # service-container job. The default `framework` lane stays hermetic
+  # (no Docker, no network). The credential below is the ephemeral
+  # service-container password for the test database only; the URL is
+  # passed to the tests through the environment, never committed as a
+  # secret. check-pg-lane.mjs fails the job if any PG test was skipped.
+  postgres:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:17.12
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: kardio_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d kardio_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: ./.github/actions/setup-blood
+      - name: run PostgreSQL conformance subset
+        run: |
+          KARDIO_TEST_PG_URL=postgres://postgres:postgres@localhost:5432/kardio_test blood test --json tests/conformance/conformance_tests.blood src/dbstate_tests.blood cli/src/cli/new_tests.blood -k Postgres > pg-lane.json || true
+          node scripts/check-pg-lane.mjs pg-lane.json

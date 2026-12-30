@@ -58,7 +58,14 @@ how the seed works around gaps. Kardio, its templates, CI and fixtures target Bl
 Checked on Blood 0.0.26 with `Db.Memory`, a SQLite file and PostgreSQL 17.12. The tests are
 `tests/conformance/conformance_tests.blood` (one suite for the three layers) and the tests
 "models of every field type work in a new app" in `cli/src/cli/new_tests.blood`, which create an app, migrate its
-database and run its own tests. The PostgreSQL part runs only when `KARDIO_TEST_PG_URL` is set. CI does not set it.
+database and run its own tests. The PostgreSQL part runs only when `KARDIO_TEST_PG_URL` is set. CI sets it only in the separate `postgres` job
+in `.github/workflows/ci.yml`, which runs on `main` pushes only against a pinned `postgres:17.12`
+service container (`pg_isready` healthcheck, database `kardio_test`). The job passes `KARDIO_TEST_PG_URL`
+through the environment only — the credential is the ephemeral service-container password for the test
+database and no secret is committed to the repo. `scripts/check-pg-lane.mjs` fails the job unless
+`picked > 0`, `skipped == 0` and `failed == 0`, so a skipped green cannot pass. The default hermetic
+`blood test` lane stays Docker-free. `KARDIO_PG_URL` remains the real-app override for the server and
+`kardio db` (below).
 
 - **One store, three layers.** `Db.Memory`, `Db.Sqlite` and `Db.Postgres` give the same services:
   `kardio.Db` (users, transactions, row locks), `DbPaged`, `DbModel` (generated models) and `DbStore`. The shared code is
