@@ -256,10 +256,10 @@ Plans:
 - [x] 02.2-12-PLAN.md — Db probe and `Health.Database` readiness
 
 **Wave 5** *(blocked on Wave 4 completion)*
-- [ ] 02.2-05-PLAN.md — REL-01 version record and embedded release templates
+- [x] 02.2-05-PLAN.md — REL-01 version record and embedded release templates
 
 **Wave 6** *(blocked on Wave 5 completion)*
-- [ ] 02.2-02-PLAN.md — DOCS-02 demo normalized app (app.Orders, 404, HTML, 502)
+- [x] 02.2-02-PLAN.md — DOCS-02 demo normalized app (app.Orders, 404, HTML, 502)
 - [ ] 02.2-06-PLAN.md — REL-02 upgrade engine, merge rules, upgrade schema
 
 **Wave 7** *(blocked on Wave 6 completion)*
