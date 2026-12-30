@@ -89,3 +89,8 @@ A test can use `crypto.Unaudited` and `tls.Disabled` instead. They are written i
 - Blood says that its bindings to AWS-LC are unaudited, and it claims no FIPS validation for this build.
 - TLS for your visitors stays the job of the web server in front of Kardio.
 - There is no AWS-LC build for musl Linux, Windows on ARM and WASM. An app does not link there.
+
+## Changed without a break
+
+- `kardio.Crypto` and `kardio.HttpWorkerHandler.SpoolingSse`: only the Blood version in their comments changed.
+- Asset files: Blood now answers 404 for hidden files by default. Kardio still serves `/.well-known`.
