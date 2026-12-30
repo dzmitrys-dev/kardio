@@ -118,12 +118,12 @@ The ideology in `PROJECT.md`, as testable requirements. Research: `docs/research
 - [ ] **SEC-04**: Security defaults shared across HTTP/views/Hub/Admin: security headers with nonce CSP, CORS/trusted proxy/Host/Origin allowlists, CSRF/Origin checks, secure cookie/session settings, and CSP-safe UI defaults; deviations require explicit config and are reported by `kardio check --deploy`
 - [ ] **CONF-01**: `[settings]` in `kardio.toml` becomes a typed value at build time and is validated at start; the error names the key
 - [ ] **CONF-02**: Every framework setting can be set with an environment variable whose name is derived from its key; `PORT` and `DATABASE_URL` work too. Order: variable, file, default
-- [ ] **CONF-03**: The profile can be set from outside, and the start names the profile and the source of each changed setting, without secret values
-- [ ] **CONF-04**: A key under `[profiles.*]` is applied or refused with its line, never ignored; the template names no driver that the server does not use
-- [ ] **CONF-05**: `kardio check --deploy` is not green for an app that would start in `dev`, has a loopback `base_url` or names a driver that does not exist; a production start refuses the same
+- [ ] **CONF-03**: The profile can be set from outside, and the start names the profile and the source of each changed setting, without secret values. Done 2026-12-31: `KARDIO_PROFILE` and the profile at start; the sources come with CONF-02
+- [x] **CONF-04**: A key under `[profiles.*]` is applied or refused with its line, never ignored; the template names no driver that the server does not use. Done 2026-12-31
+- [ ] **CONF-05**: `kardio check --deploy` is not green for an app that would start in `dev`, has a loopback `base_url` or names a driver that does not exist; a production start refuses the same. Done 2026-12-31 for the check; the start only warns
 - [ ] **CONF-06**: The folder for spooled bodies is a setting, two processes never share a file name in it, and files left by a killed process are removed
 - [ ] **SCALE-01**: Two processes of one release share login, jobs and broadcasts, proved by one test
-- [ ] **OBS-06**: Log events go to stdout, and the level is a setting
+- [ ] **OBS-06**: Log events go to stdout, and the level is a setting. Done 2026-12-31: stdout
 
 ### Auth & Account Security
 
@@ -529,12 +529,12 @@ Which phases cover which requirements. Updated during roadmap creation.
 | HTTP-14 | Phase 5.2 | Pending |
 | CONF-01 | Phase 5.2 | Pending |
 | CONF-02 | Phase 3.1 | Pending |
-| CONF-03 | Phase 3.1 | Pending |
-| CONF-04 | Phase 3.1 | Pending |
-| CONF-05 | Phase 3.2 | Pending |
+| CONF-03 | Phase 3.1 | Partly done |
+| CONF-04 | Phase 3.1 | Complete |
+| CONF-05 | Phase 3.2 | Partly done |
 | CONF-06 | Phase 3.2 | Pending |
 | SCALE-01 | Phase 9 | Pending |
-| OBS-06 | Phase 3.1 | Pending |
+| OBS-06 | Phase 3.1 | Partly done |
 | CACHE-03 | Phase 5.2 | Pending |
 | OUT-01 | Phase 5.2 | Pending |
 | I18N-01 | Phase 5 | Pending |

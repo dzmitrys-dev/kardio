@@ -120,3 +120,38 @@ test "profile keys known" {
     assert known_section("profiles.test.db")
     assert known_key("profiles.test.db", "url")
 }
+
+test "a setting that nothing reads is named with the reason, and a true value is fine" {
+    let text = "[app]\nname = \"a\"\n\n[queue]\ndriver = \"inline\"\n\n[channels]\nadapter = \"memory\"\nmode = \"basic\"\n\n[mail]\n# a comment\ndriver = \"smtp\"\nfrom = \"a@b.test\"\n\n[capabilities]\nviews = true\nauth = true\n\n[profiles.prod]\nbind = \"0.0.0.0:80\"\nlog = \"json\"\nmax_body = 5\n\n[profiles.prod.queue]\ndriver = \"db\"\n\n[profiles.prod.limits]\nmax_body = 5\n"
+    let found = unused_settings(text)
+    assert found.len() == 5u64
+    assert found[0].section == "mail" && found[0].keys == ["driver", "from"] && found[0].line == 13u64
+    assert found[1].section == "capabilities" && found[1].keys == ["auth"]
+    assert found[2].keys == ["log"]
+    assert found[3].reason.contains("[profiles.<name>.server.limits]")
+    assert unused_setting_message(found[4]) == "[profiles.prod.queue] driver: not used by this version; jobs run inline, there is no durable queue yet"
+    // The resolver looks up only the three profile names, in lower case.
+    assert known_section("profiles.prod.limits") && known_key("profiles.prod.limits", "max_body")
+    assert !known_section("profiles.Prod") && !known_section("profiles.staging.db")
+}
+
+test "an unused setting warns in check and stops a deploy" {
+    provide { ToolRunner.Fake, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-ck")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = std.path.join(t.path(), "proj")
+        std.sys.Fs.make_dir_all(root)?
+        ck_project(root)?
+        ck_write(root, "kardio.toml", "[app]\nname = \"ckapp\"\nmode = \"api\"\nprofile = \"dev\"\n\n[server]\nruntime = \"generated\"\n\n[cache]\ndriver = \"db\"\n")?
+        let cfg = load_config(root)?
+        for deploy in [false, true] {
+            ToolScript.queue(root, "blood", ["check", "--json"], ToolOutput { code: 0, stdout: "{\"ok\":true,\"diagnostics\":[]}", stderr: "" })
+            let found: Vec<Diagnostic> = []
+            for d in run_check_with_lookups(root, cfg, .None, deploy, empty_deploy_lookups())?.diagnostics {
+                if d.code == CODE_CONFIG_UNUSED { found.push(d.clone()) }
+            }
+            assert found.len() == 1u64 && found[0].line == 10u64
+            assert found[0].severity == (if deploy { Severity.Error } else { Severity.Warning })
+        }
+    }
+}

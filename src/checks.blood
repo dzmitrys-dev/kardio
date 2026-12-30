@@ -1476,6 +1476,48 @@ priv fn ck_mw_type_is(type_name: str, leaf: str) -> bool {
     ck_channel_leaf(text) == leaf
 }
 
+/// An app service in a `needs` row that no layer in `pub bundle Services`
+/// provides (D-02). Handlers, channels and middleware all run in the
+/// generated server, so the rule is the same for them.
+priv fn ck_missing_layer_diags(
+    kind: str,
+    name: str,
+    file: str,
+    line: u64,
+    needs: Vec<str>,
+    provided: Vec<str>,
+    layers: Vec<CkLayerDecl>,
+    bundle_line: u64,
+    mut diags: Vec<Diagnostic>,
+) {
+    for svc in needs {
+        if !svc.starts_with("app.") || provided.contains(svc) {
+            continue
+        }
+        let hint = "add a layer for $svc to pub bundle Services in app/startup.blood:$bundle_line"
+        for l in layers {
+            if l.service_qualified == svc {
+                hint.push(" (for example ${l.name})")
+                break
+            }
+        }
+        diags.push(ck_diag(
+            CODE_STARTUP_MISSING_LAYER.clone(),
+            "$kind $name needs $svc which no layer in pub bundle Services provides",
+            file,
+            line,
+            .Some(ck_contract(.Needs, [svc.clone()], [], [svc.clone()], [])),
+            .Some(hint),
+        ))
+    }
+}
+
+/// Whether a parameter type is `kardio.Request -> kardio.HttpOutcome`.
+priv fn ck_mw_next_ok(type_name: str) -> bool {
+    let parts: Vec<str> = type_name.split("->")
+    parts.len() == 2u64 && ck_mw_type_is(parts[0].trim(), "Request") && ck_mw_type_is(parts[1].trim(), "HttpOutcome")
+}
+
 priv fn ck_middleware_diags(root: str, files: Vec<str>, mw: CkMiddlewareRef) -> Vec<Diagnostic> needs { std.sys.Fs } fails { std.sys.IoError } {
     let out: Vec<Diagnostic> = []
     let rel = "app/middleware/"
@@ -1486,7 +1528,7 @@ priv fn ck_middleware_diags(root: str, files: Vec<str>, mw: CkMiddlewareRef) -> 
         message.push(mw.name)
         message.push("\" has no module at ")
         message.push(rel)
-        let hint = "Create app/middleware/<name>.blood with `pub fn run(req: kardio.Request, next: kardio.Next) -> kardio.HttpOutcome needs { .. } fails { .. }`, or remove the middleware block from app/routes.blood."
+        let hint = "Create app/middleware/<name>.blood with `pub fn run(req: kardio.Request, next: kardio.Request -> kardio.HttpOutcome) -> kardio.HttpOutcome needs { .. } fails { .. }`, or remove the middleware block from app/routes.blood."
         let expected: Vec<str> = [rel.clone()]
         let missing: Vec<str> = [rel.clone()]
         out.push(ck_diag(
@@ -1542,11 +1584,11 @@ priv fn ck_middleware_diags(root: str, files: Vec<str>, mw: CkMiddlewareRef) -> 
         .None => {
             let message = "middleware module "
             message.push(rel)
-            message.push(" is missing pub fn run(req: kardio.Request, next: kardio.Next) -> kardio.HttpOutcome")
-            let expected_fn = "pub fn run(req: kardio.Request, next: kardio.Next) -> kardio.HttpOutcome"
+            message.push(" is missing pub fn run(req: kardio.Request, next: kardio.Request -> kardio.HttpOutcome) -> kardio.HttpOutcome")
+            let expected_fn = "pub fn run(req: kardio.Request, next: kardio.Request -> kardio.HttpOutcome) -> kardio.HttpOutcome"
             let expected: Vec<str> = [expected_fn]
             let missing: Vec<str> = ["run"]
-            let hint = "Declare pub fn run(req: kardio.Request, next: kardio.Next) -> kardio.HttpOutcome needs { .. } fails { .. } in the middleware module."
+            let hint = "Declare pub fn run(req: kardio.Request, next: kardio.Request -> kardio.HttpOutcome) -> kardio.HttpOutcome needs { .. } fails { .. } in the middleware module."
             out.push(ck_diag(
                 CODE_MIDDLEWARE_INVALID_CONTRACT.clone(),
                 message,
@@ -1558,7 +1600,7 @@ priv fn ck_middleware_diags(root: str, files: Vec<str>, mw: CkMiddlewareRef) -> 
         },
         .Some(sig) => {
             let run_line = ck_fn_line(text, "run")
-            let expected_sig: Vec<str> = ["req: kardio.Request", "next: kardio.Next", "-> kardio.HttpOutcome"]
+            let expected_sig: Vec<str> = ["req: kardio.Request", "next: kardio.Request -> kardio.HttpOutcome", "-> kardio.HttpOutcome"]
             let found_sig: Vec<str> = []
             let missing_sig: Vec<str> = []
             let unexpected_sig: Vec<str> = []
@@ -1566,7 +1608,7 @@ priv fn ck_middleware_diags(root: str, files: Vec<str>, mw: CkMiddlewareRef) -> 
             let p0 = sig.params.get_cloned(0) ?? dummy_param.clone()
             let p1 = sig.params.get_cloned(1) ?? dummy_param.clone()
             let p0_ok = sig.params.len() >= 1u64 && ck_mw_type_is(p0.type_name, "Request")
-            let p1_ok = sig.params.len() >= 2u64 && ck_mw_type_is(p1.type_name, "Next")
+            let p1_ok = sig.params.len() >= 2u64 && ck_mw_next_ok(p1.type_name)
             let ret_ok = ck_mw_type_is(sig.output_type, "HttpOutcome")
             if sig.params.len() > 0u64 {
                 found_sig.push(p0.type_name.clone())
@@ -1588,9 +1630,9 @@ priv fn ck_middleware_diags(root: str, files: Vec<str>, mw: CkMiddlewareRef) -> 
                 }
             }
             if p1_ok {
-                found_sig.push("next: kardio.Next")
+                found_sig.push("next: kardio.Request -> kardio.HttpOutcome")
             } else {
-                missing_sig.push("next: kardio.Next")
+                missing_sig.push("next: kardio.Request -> kardio.HttpOutcome")
                 if sig.params.len() > 1u64 {
                     unexpected_sig.push((sig.params.get_cloned(1) ?? HandlerParam { name: "", type_name: "" }).type_name.clone())
                 }
@@ -1606,8 +1648,8 @@ priv fn ck_middleware_diags(root: str, files: Vec<str>, mw: CkMiddlewareRef) -> 
             if !p0_ok || !p1_ok || !ret_ok {
                 let message = "middleware module "
                 message.push(rel)
-                message.push(" must declare pub fn run(req: kardio.Request, next: kardio.Next) -> kardio.HttpOutcome")
-                let hint = "Use the kardio.Next continuation signature: pub fn run(req: kardio.Request, next: kardio.Next) -> kardio.HttpOutcome needs { .. } fails { .. }."
+                message.push(" must declare pub fn run(req: kardio.Request, next: kardio.Request -> kardio.HttpOutcome) -> kardio.HttpOutcome")
+                let hint = "Take the next step as a function and call next(req): pub fn run(req: kardio.Request, next: kardio.Request -> kardio.HttpOutcome) -> kardio.HttpOutcome needs { .. } fails { .. }."
                 out.push(ck_diag(
                     CODE_MIDDLEWARE_INVALID_CONTRACT.clone(),
                     message,
@@ -1955,7 +1997,8 @@ priv fn ck_collect_layers(file: str, text: str, ns: str) -> Vec<CkLayerDecl> {
             continue
         }
         let layer_raw = after[..colon].trim().clone()
-        let layer_name = ck_qualify(ns, layer_raw)
+        // `layer Orders.Memory` in `namespace app` is `app.Orders.Memory`.
+        let layer_name = if ns.is_empty() || layer_raw.starts_with("app.") { layer_raw } else { "$ns.$layer_raw" }
         let target_raw = after[colon + 1u64..].trim().clone()
         let target = ck_ident_run(target_raw)
         if target.is_empty() {
@@ -2635,46 +2678,73 @@ priv fn ck_array_patch(text: str, site: TomlKeySite, key_name: str, items: Vec<s
     }
 }
 
+/// `[app] base_url` must be the public URL: a production server answers 400
+/// to any other host. Only the author knows it, so there is no patch.
 priv fn ck_base_url_diags(text: str, eff: EffectiveConfig) -> Vec<Diagnostic> {
-    let out: Vec<Diagnostic> = []
     let site = toml_key_site(text, prod_key_paths("app", "base_url"))
-    let site_found = site.found
-    let line = site.line
     let value = eff.base_url.clone()
-    if site_found && ck_base_url_valid(value) {
-        return out
-    }
-    let patch: Option<Patch> = if site_found {
-        ck_patch_string_site(text, site, "https://127.0.0.1:4000")
+    let (message, found) = if !site.found {
+        ("production profile is missing [app] base_url", "missing")
+    } else if !ck_base_url_valid(value) {
+        ("production profile [app] base_url is not an absolute http(s) URL", if value.trim().is_empty() { "empty" } else { value })
+    } else if url_is_local(value) {
+        ("production profile [app] base_url names this machine, so every request from outside gets 400", value)
     } else {
-        match toml_insert_assignment(text, "app.base_url", "base_url = \"https://127.0.0.1:4000\"") {
-            .Some(edited) => make_verified_patch(text, edited, "kardio.toml"),
-            .None => Option.None,
-        }
+        return []
     }
-    let message = if site_found {
-        "production profile [app] base_url is not an absolute http(s) URL"
-    } else {
-        "production profile is missing [app] base_url"
-    }
-    let found: Vec<str> = if !site_found {
-        ["missing"]
-    } else if value.trim().is_empty() {
-        ["empty"]
-    } else {
-        [value.clone()]
-    }
-    out.push(ck_deploy_diag(
-        CODE_SECURITY_HOST_ORIGIN_MISSING.clone(),
+    [ck_deploy_diag(
+        CODE_SECURITY_HOST_ORIGIN_MISSING,
         message,
         "kardio.toml",
-        line,
+        site.line,
         .Tls,
-        ["absolute http(s) base_url"],
-        found,
-        "Set [app] base_url to the public absolute http(s) URL used for production Host/Origin validation (replace the placeholder host).",
-        patch,
-    ))
+        ["public absolute http(s) base_url"],
+        [found.clone()],
+        "Set base_url in [profiles.prod] to the public URL, for example \"https://shop.example.com\".",
+        .None,
+    )]
+}
+
+/// The profile that the deployed server starts in: `KARDIO_PROFILE`, or else
+/// `[app] profile`. The other rules look at `prod`, so they say nothing about
+/// a server that starts in `dev`.
+priv fn ck_deploy_profile_diags(text: str, lookups: DeployLookups) -> Vec<Diagnostic> {
+    let env = profile_name(lookups.env.get(PROFILE_ENV) ?? "")
+    let profile = if env.is_empty() { configured_profile(text) } else { env }
+    if profile == "prod" {
+        return []
+    }
+    let site = toml_key_site(text, ["app.profile"])
+    [ck_deploy_diag(
+        CODE_CONFIG_DEPLOY_PROFILE,
+        "the profile is \"$profile\", so the deployed server would not use the production settings",
+        "kardio.toml",
+        site.line,
+        .Tls,
+        ["prod"],
+        [profile],
+        "Set $PROFILE_ENV=prod where the server runs and for this check, or profile = \"prod\" in [app].",
+        .None,
+    )]
+}
+
+/// Settings that nothing reads, for `kardio check`.
+pub fn unused_setting_diagnostics(text: str, severity: Severity) -> Vec<Diagnostic> {
+    let out: Vec<Diagnostic> = []
+    for unused in unused_settings(text) {
+        out.push(Diagnostic {
+            code: CODE_CONFIG_UNUSED.clone(),
+            severity,
+            message: unused_setting_message(unused),
+            file: "kardio.toml",
+            line: unused.line,
+            column: 1u64,
+            symbol: .None,
+            contract: .None,
+            hint: .Some("Remove it from kardio.toml, so that the file says what the server does."),
+            patch: .None,
+        })
+    }
     out
 }
 
@@ -3067,7 +3137,7 @@ priv fn ck_route_limit_diags(root: str, eff: EffectiveConfig) -> Vec<Diagnostic>
 }
 
 priv fn ck_deploy_policy_diagnostics(root: str, text: str, eff: EffectiveConfig, lookups: DeployLookups) -> Vec<Diagnostic> needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
-    let out: Vec<Diagnostic> = []
+    let out: Vec<Diagnostic> = ck_deploy_profile_diags(text, lookups)
     for d in tls_diagnostics_from(text, eff, .Error) {
         out.push(d.clone())
     }
@@ -3181,6 +3251,10 @@ pub fn deploy_checks(root: str, config: ProjectConfig) -> Vec<Diagnostic> needs 
     }
     let eff: EffectiveConfig = parse_prod_effective_config(text)?
     let lookups = ck_live_lookups(eff.security.secret_refs)?
+    match profile_from_env() {
+        .Some(profile) => lookups.env.insert(PROFILE_ENV.clone(), profile.clone()),
+        .None => {},
+    }
     ck_deploy_policy_diagnostics(root, text, eff, lookups)?
 }
 
@@ -4118,7 +4192,7 @@ pub fn own_checks(root: str, config: ProjectConfig) -> Vec<Diagnostic> needs { s
     let provided_services: Vec<str> = []
     for m in bundle_members.clone() {
         for l in layers.clone() {
-            if l.name == m {
+            if l.name == m || l.name == "app.startup.$m" {
                 if !provided_services.contains(l.service_qualified.clone()) {
                     provided_services.push(l.service_qualified.clone())
                 }
@@ -4131,7 +4205,7 @@ pub fn own_checks(root: str, config: ProjectConfig) -> Vec<Diagnostic> needs { s
         let found_layer: bool = false
         let layer_decl: Option<CkLayerDecl> = .None
         for l in layers.clone() {
-            if l.name == m {
+            if l.name == m || l.name == "app.startup.$m" {
                 found_layer = true
                 layer_decl = .Some(l.clone())
                 break
@@ -4243,46 +4317,7 @@ pub fn own_checks(root: str, config: ProjectConfig) -> Vec<Diagnostic> needs { s
                     expected_shareable,
                     mut diags,
                 )
-                // Missing-layer diagnostic (D-02): app service needed but no
-                // bundle layer provides it.
-                for svc in sig.needs.clone() {
-                    if !svc.starts_with("app.") {
-                        continue
-                    }
-                    if provided_services.contains(svc.clone()) {
-                        continue
-                    }
-                    let hint = "add a layer for "
-                    hint.push(svc)
-                    hint.push(" to pub bundle Services in app/startup.blood:")
-                    std.text.push_u64(mut hint, bundle_line)
-                    // find a candidate app layer for this service
-                    let candidate: str = ""
-                    for l in layers.clone() {
-                        if l.service_qualified == svc {
-                            candidate = l.name.clone()
-                            break
-                        }
-                    }
-                    if !candidate.is_empty() {
-                        hint.push(" (for example ")
-                        hint.push(candidate)
-                        hint.push(")")
-                    }
-                    let message = "handler "
-                    message.push(handler)
-                    message.push(" needs ")
-                    message.push(svc)
-                    message.push(" which no layer in pub bundle Services provides")
-                    diags.push(ck_diag(
-                        CODE_STARTUP_MISSING_LAYER.clone(),
-                        message,
-                        actions_rel,
-                        fn_line,
-                        .Some(ck_contract(.Needs, [svc.clone()], [], [svc.clone()], [])),
-                        .Some(hint),
-                    ))
-                }
+                ck_missing_layer_diags("handler", handler, actions_rel, fn_line, sig.needs, provided_services, layers, bundle_line, mut diags)
             },
             .None => {},
         }
@@ -4317,6 +4352,7 @@ pub fn own_checks(root: str, config: ProjectConfig) -> Vec<Diagnostic> needs { s
                 expected_shareable,
                 mut diags,
             )
+            ck_missing_layer_diags("channel", c.handler, channel_rel, lc.line, lc.needs, provided_services, layers, bundle_line, mut diags)
         }
     }
     for mw in mw_refs.clone() {
@@ -4344,6 +4380,7 @@ pub fn own_checks(root: str, config: ProjectConfig) -> Vec<Diagnostic> needs { s
                     expected_shareable,
                     mut diags,
                 )
+                ck_missing_layer_diags("middleware", mw.name, rel, fn_line, sig.needs, provided_services, layers, bundle_line, mut diags)
             },
             .None => {},
         }

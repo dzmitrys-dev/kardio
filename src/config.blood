@@ -342,7 +342,7 @@ pub fn load_config(root: str) -> ProjectConfig needs { std.sys.Fs } fails { CliE
         root: root.clone(),
         name,
         mode,
-        profile: opt_str(app_table, "profile", "dev"),
+        profile: profile_name(opt_str(app_table, "profile", "dev")),
         defaults: defaults_raw.clone(),
         db_driver: opt_str(db_table, "driver", "sqlite"),
         db_style: opt_str(db_table, "style", "mapper"),
@@ -1062,6 +1062,33 @@ priv fn eff_read_limits(
     }
 }
 
+/// Environment variable that replaces `[app] profile`, so that one build and
+/// one `kardio.toml` run in every deploy.
+pub const PROFILE_ENV: str = "KARDIO_PROFILE"
+
+/// The one spelling of a profile name: trimmed and in lower case, as the
+/// `[profiles.<name>]` tables are written.
+pub fn profile_name(raw: str) -> str {
+    std.text.ascii_lower_str(raw.trim())
+}
+
+/// `KARDIO_PROFILE`, when it is set and not empty.
+pub fn profile_from_env() -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(PROFILE_ENV) {
+        .Some(value) => if value.trim().is_empty() { .None } else { .Some(profile_name(value)) },
+        .None => .None,
+    }
+}
+
+/// `[app] profile` of a `kardio.toml` text; `dev` when it is absent.
+pub fn configured_profile(text: str) -> str {
+    try {
+        profile_name(opt_str(toml.parse(text)?.get_table("app"), "profile", "dev"))
+    } catch {
+        toml.Error { .. } => "dev",
+    }
+}
+
 /// Resolves the effective config from an already-parsed `kardio.toml` tree.
 /// `profile_override` (for example `Some("prod")` in `check --deploy`) wins
 /// over `[app] profile`. Only the selected profile's tables are merged; other
@@ -1098,16 +1125,12 @@ pub fn resolve_effective_config_with_tables(parsed: toml.Value, profile_override
     let base_channels: Option<toml.Value> = parsed.get_table("channels")
     let base_security: Option<toml.Value> = parsed.get_table("security")
     let base_profile: str = eff_read_str(eff_get(app_table, "profile"), "profile", default_str(selected_table.clone(), "app.profile", "dev"))?
-    let selected_profile: str = match profile_override {
-        .Some(p) => if p.trim().len() > 0u64 { p.trim().clone() } else { base_profile.clone() },
+    let selected_profile: str = profile_name(match profile_override {
+        .Some(p) => if p.trim().is_empty() { base_profile } else { p },
         .None => base_profile,
-    }
-    if selected_profile.len() == 0u64 || selected_profile.len() > 64u64 {
-        fail eff_invalid("`profile` must be a non-empty name")
-    }
-    let prof_key: str = std.text.ascii_lower_str(selected_profile.trim())
-    if prof_key != "dev" && prof_key != "test" && prof_key != "prod" {
-        fail eff_invalid("`profile` must be one of \"dev\", \"test\", or \"prod\"")
+    })
+    if selected_profile != "dev" && selected_profile != "test" && selected_profile != "prod" {
+        fail eff_invalid("the profile must be \"dev\", \"test\" or \"prod\" ([app] profile, or $PROFILE_ENV)")
     }
     let profile_root: Option<toml.Value> = match parsed.get_table("profiles") {
         .Some(p) => p.get_table(selected_profile),
@@ -1643,14 +1666,14 @@ pub fn parse_db_config(text: str, profile: str) -> kardio.DbConfig fails { CliEr
 /// `parse_db_config` with a PostgreSQL URL that replaces `[db] url`.
 pub fn parse_db_config_with_url(text: str, profile: str, pg_url: Option<str>) -> kardio.DbConfig fails { CliError } {
     let parsed: (kardio.DbConfig, ()) = try {
-        (kardio.parse_db_config_with(text, pg_url)?, ())
+        (kardio.parse_db_config_with(text, profile, pg_url)?, ())
     } catch {
         kardio.DbConfigError { key, message } => {
             fail CliError {
                 kind: .Config,
                 code: CODE_CONFIG_INVALID.clone(),
                 message: m_db_config(key, message),
-                hint: "fix the [db] driver/url/path in kardio.toml",
+                hint: "fix [db] or [profiles.$profile.db] in kardio.toml",
             }
         },
     }

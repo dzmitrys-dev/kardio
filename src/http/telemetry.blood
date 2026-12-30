@@ -1344,24 +1344,40 @@ pub fn telemetry_format_pretty_counter(counter: CounterEvent) -> str {
     out
 }
 
-/// JSON-lines sink writing to stderr (one JSON object per line). Profile
-/// mapping selects it for production; `std.sys.Stdio` is shareable.
+/// Write one line of the event stream to stdout. A closed pipe or a full disk
+/// loses the event and never stops the server; stderr says so once.
+priv fn telemetry_write_line(move line: str, lost: std.sync.Atomic<bool>) needs { std.sys.Stdio } {
+    line.push("\n")
+    try {
+        std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str(line))?
+    } catch {
+        std.sys.IoError { .. } => {
+            if !std.sync.Atomic.swap(lost, true, .Relaxed) {
+                std.sys.Stdio.eprintln("warning: stdout cannot be written, log events are lost")
+            }
+        },
+    }
+}
+
+/// JSON-lines sink writing to stdout (one JSON object per line, unbuffered).
+/// Profile mapping selects it for production; `std.sys.Stdio` is shareable.
 pub layer Telemetry.Json: Telemetry needs { std.sys.Stdio } {
     let contexts: std.sync.Mutex<TelemetryContextState> = new_telemetry_context_state()
+    let lost: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
 
     fn emit(move event: TelemetryEvent) {
         let clean: TelemetryEvent = redact_event(move event)
-        std.sys.Stdio.eprintln(telemetry_json_line(clean))
+        telemetry_write_line(telemetry_json_line(clean), lost)
     }
 
     fn record_span(move span: SpanRecord) {
         let clean: SpanRecord = redact_span(move span)
-        std.sys.Stdio.eprintln(std.json.encode(clean))
+        telemetry_write_line(std.json.encode(clean), lost)
     }
 
     fn add_counter(move name: str, delta: u64, move labels: Vec<TelemetryField>) {
         let clean: CounterEvent = redact_counter(move name, delta, labels)
-        std.sys.Stdio.eprintln(std.json.encode(clean))
+        telemetry_write_line(std.json.encode(clean), lost)
     }
 
     fn events() -> Vec<TelemetryEvent> {
@@ -1397,24 +1413,25 @@ pub layer Telemetry.Json: Telemetry needs { std.sys.Stdio } {
     }
 }
 
-/// Pretty human sink writing plain text lines to stderr. Profile mapping
+/// Pretty human sink writing plain text lines to stdout. Profile mapping
 /// selects it for dev; it never emits ANSI escape sequences.
 pub layer Telemetry.Pretty: Telemetry needs { std.sys.Stdio } {
     let contexts: std.sync.Mutex<TelemetryContextState> = new_telemetry_context_state()
+    let lost: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
 
     fn emit(move event: TelemetryEvent) {
         let clean: TelemetryEvent = redact_event(move event)
-        std.sys.Stdio.eprintln(telemetry_format_pretty_event(clean))
+        telemetry_write_line(telemetry_format_pretty_event(clean), lost)
     }
 
     fn record_span(move span: SpanRecord) {
         let clean: SpanRecord = redact_span(move span)
-        std.sys.Stdio.eprintln(telemetry_format_pretty_span(clean))
+        telemetry_write_line(telemetry_format_pretty_span(clean), lost)
     }
 
     fn add_counter(move name: str, delta: u64, move labels: Vec<TelemetryField>) {
         let clean: CounterEvent = redact_counter(move name, delta, labels)
-        std.sys.Stdio.eprintln(telemetry_format_pretty_counter(clean))
+        telemetry_write_line(telemetry_format_pretty_counter(clean), lost)
     }
 
     fn events() -> Vec<TelemetryEvent> {

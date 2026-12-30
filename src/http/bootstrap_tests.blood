@@ -252,3 +252,36 @@ test "startup db config takes the PostgreSQL address from the environment and re
         assert bad.message.contains("[db] driver")
     }
 }
+
+/// The server start with this `kardio.toml` and `KARDIO_PROFILE`.
+priv fn bt_start(toml_text: str, profile: str) -> Result<kardio.cli.EffectiveConfig, BootstrapError> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.make_dir_all("app")?
+    std.sys.Fs.write_atomic("app/kardio.toml", std.bytes.of_str(toml_text))?
+    let env = std.sys.EnvMap.from([("KARDIO_PROFILE", profile.clone())])?
+    provide { std.sys.Env.Fixed(env) } { load_startup_config("app") }
+}
+
+test "KARDIO_PROFILE replaces the profile of the file and a wrong name stops the start" {
+    provide { std.sys.MemFs } {
+        let file = "[app]\nprofile = \"dev\"\n\n[profiles.prod]\nbind = \"127.0.0.1:9\"\n"
+        let assert .Ok(dev) = bt_start(file, "")?
+        assert dev.profile == "dev"
+        let assert .Ok(prod) = bt_start(file, " Prod ")?
+        assert prod.profile == "prod" && prod.server.bind == "127.0.0.1:9"
+        let assert .Err(bad) = bt_start(file, "staging")?
+        assert bad.message.contains("KARDIO_PROFILE")
+    }
+}
+
+test "the start names the profile, a local public URL and settings that nothing reads" {
+    provide { std.sys.MemFs } {
+        let file = "[app]\nbase_url = \"http://127.0.0.1:4000\"\n\n[cache]\ndriver = \"db\"\n"
+        let assert .Ok(dev) = bt_start(file, "dev")?
+        let dev_notes = startup_notes("app", dev)
+        assert dev_notes.len() == 2u64
+        assert dev_notes[0] == "kardio: profile dev, bind 127.0.0.1:4000"
+        assert dev_notes[1].contains("[cache] driver")
+        let assert .Ok(prod) = bt_start(file, "prod")?
+        assert startup_notes("app", prod)[1].contains("base_url")
+    }
+}

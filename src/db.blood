@@ -202,31 +202,45 @@ priv fn resolve_db_location(driver: Option<str>, url: Option<str>, path: Option<
 /// `url` and `path` (see `resolve_db_location`). Absent timeouts
 /// take the safe defaults; malformed values fail typed.
 pub fn parse_db_config_text(text: str) -> DbConfig fails { DbConfigError } {
-    parse_db_config_with(text, .None)?
+    parse_db_config_with(text, "", .None)?
 }
 
-/// `parse_db_config_text` with a URL from the environment: `pg_url`
-/// replaces `url` when the text selects PostgreSQL.
-pub fn parse_db_config_with(text: str, pg_url: Option<str>) -> DbConfig fails { DbConfigError } {
+/// `parse_db_config_text` for a profile, with a URL from the environment.
+/// `[profiles.<profile>.db]` replaces `[db]`: `driver`, `url` and `path` as
+/// one group, because a half of each names no database, and each timeout on
+/// its own. `pg_url` replaces `url` when the result is PostgreSQL.
+pub fn parse_db_config_with(text: str, profile: str, pg_url: Option<str>) -> DbConfig fails { DbConfigError } {
     let parsed: toml.Value = try {
         toml.parse(text)?
     } catch {
         toml.Error { .. } => fail DbConfigError { key: "db", message: "kardio.toml is not valid TOML" },
     }
-    let db_table: Option<toml.Value> = parsed.get_table("db")
-    let driver: Option<str> = db_config_str(db_table, "driver")?
-    let written: Option<str> = db_config_str(db_table, "url")?
+    let base: Option<toml.Value> = parsed.get_table("db")
+    let over: Option<toml.Value> = match parsed.get_table("profiles") {
+        .Some(all) => match all.get_table(profile) {
+            .Some(one) => one.get_table("db"),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let moves: bool = match over {
+        .Some(t) => t.get("driver").is_some() || t.get("url").is_some() || t.get("path").is_some(),
+        .None => false,
+    }
+    let place: Option<toml.Value> = if moves { over.clone() } else { base.clone() }
+    let driver: Option<str> = db_config_str(place, "driver")?
+    let written: Option<str> = db_config_str(place, "url")?
     let postgres: bool = match driver { .Some(d) => d == "postgres" || d == "postgresql", .None => match written { .Some(u) => u.starts_with("postgres"), .None => false } }
     let url: Option<str> = if postgres && pg_url.is_some() { pg_url.clone() } else { written }
-    let path: Option<str> = db_config_str(db_table, "path")?
+    let path: Option<str> = db_config_str(place, "path")?
     let (resolved_path, resolved_url): (Option<str>, Option<str>) = resolve_db_location(driver, url, path)?
     let d: DbConfig = DbConfig {}
     DbConfig {
-        statement_ms: db_config_int(db_table, "statement_timeout_ms", d.statement_ms)?,
-        lock_ms: db_config_int(db_table, "lock_timeout_ms", d.lock_ms)?,
-        idle_ms: db_config_int(db_table, "idle_timeout_ms", d.idle_ms)?,
-        transaction_ms: db_config_int(db_table, "transaction_timeout_ms", d.transaction_ms)?,
-        busy_timeout_ms: db_config_int(db_table, "busy_timeout_ms", d.busy_timeout_ms)?,
+        statement_ms: db_config_int(over, "statement_timeout_ms", db_config_int(base, "statement_timeout_ms", d.statement_ms)?)?,
+        lock_ms: db_config_int(over, "lock_timeout_ms", db_config_int(base, "lock_timeout_ms", d.lock_ms)?)?,
+        idle_ms: db_config_int(over, "idle_timeout_ms", db_config_int(base, "idle_timeout_ms", d.idle_ms)?)?,
+        transaction_ms: db_config_int(over, "transaction_timeout_ms", db_config_int(base, "transaction_timeout_ms", d.transaction_ms)?)?,
+        busy_timeout_ms: db_config_int(over, "busy_timeout_ms", db_config_int(base, "busy_timeout_ms", d.busy_timeout_ms)?)?,
         path: resolved_path,
         url: resolved_url,
         profile: d.profile.clone(),

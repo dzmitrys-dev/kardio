@@ -720,17 +720,14 @@ priv layer StSseRoutes: Routes {
                 let empty: Sse<StEvent> = Sse.empty()
                 sse_outcome(move empty)
             },
-            3u64 => {
-                let next: Next = Next.from_advance(st_guarded_terminal)
-                st_guarded_mw(req, next)
-            },
+            3u64 => st_guarded_mw(req) { passed => st_guarded_terminal(passed) },
             _ => HttpOutcome.Reply(Response.problem(404u16, "not_found", "Not Found", "route not found")),
         }
     }
 }
 
-priv fn st_counting_mw(req: Request, next: Next) -> HttpOutcome {
-    let out: HttpOutcome = next.run(req)
+priv fn st_counting_mw(req: Request, next: Request -> HttpOutcome) -> HttpOutcome {
+    let out: HttpOutcome = next(req)
     match out {
         HttpOutcome.Sse(desc) => {
             let extra: Vec<(str, str)> = [("X-Runs", "1")]
@@ -740,42 +737,31 @@ priv fn st_counting_mw(req: Request, next: Next) -> HttpOutcome {
     }
 }
 
-priv fn st_deny_mw(req: Request, next: Next) -> HttpOutcome {
-    let _ = req
-    let _ = next
+priv fn st_deny_mw(_req: Request, _next: Request -> HttpOutcome) -> HttpOutcome {
     HttpOutcome.Reply(Response.problem(403u16, "forbidden", "Forbidden", "denied by middleware"))
 }
 
-priv fn st_allow_terminal(req: view Request, mut slot: HttpOutcome) {
-    let _ = req
+priv fn st_allow_terminal(_req: Request) -> HttpOutcome {
     let s: Sse<StEvent> = Sse.subscribe(st_topic("orders/3/events"), SseFilter.all())
     let events: Vec<StEvent> = [StEvent { id: 3u64 }]
     let with_init: Sse<StEvent> = Sse.with_initial(move s, move events)
     let desc: SseDescriptor = sse_descriptor(move with_init)
-    slot = HttpOutcome.Sse(move desc)
+    HttpOutcome.Sse(move desc)
 }
 
-priv fn st_allow_chain(req: view Request, mut slot: HttpOutcome) {
-    let next: Next = Next.from_advance(st_allow_terminal)
-    slot = st_counting_mw(req, next)
-}
+priv fn st_allow_chain(req: Request) -> HttpOutcome { st_counting_mw(req) { passed => st_allow_terminal(passed) } }
+priv fn st_deny_chain(req: Request) -> HttpOutcome { st_deny_mw(req) { passed => st_allow_terminal(passed) } }
 
-priv fn st_deny_chain(req: view Request, mut slot: HttpOutcome) {
-    let next: Next = Next.from_advance(st_allow_terminal)
-    slot = st_deny_mw(req, next)
-}
-
-priv fn st_guarded_mw(req: Request, next: Next) -> HttpOutcome {
+priv fn st_guarded_mw(req: Request, next: Request -> HttpOutcome) -> HttpOutcome {
     match req.header("X-Deny") {
         .Some(_) => HttpOutcome.Reply(Response.problem(403u16, "forbidden", "Forbidden", "denied by middleware")),
-        .None => next.run(req),
+        .None => next(req),
     }
 }
 
-priv fn st_guarded_terminal(req: view Request, mut slot: HttpOutcome) {
-    let _ = req
+priv fn st_guarded_terminal(_req: Request) -> HttpOutcome {
     let base: Sse<StEvent> = Sse.subscribe(st_topic("guarded/events"), SseFilter.all())
-    slot = sse_outcome(move base)
+    sse_outcome(move base)
 }
 
 test "sse handshake middleware runs once rejects before open and allows descriptor" {
@@ -783,7 +769,7 @@ test "sse handshake middleware runs once rejects before open and allows descript
         let raw: str = "GET /orders/3/events HTTP/1.1\r\nHost: localhost\r\n\r\n"
         let hreq: http.Request = st_parse_request(raw)
         let kreq: Request = request_from_http(hreq)
-        let denied: HttpOutcome = run_handshake_middleware(kreq, Next.from_advance(st_deny_chain))
+        let denied: HttpOutcome = st_deny_chain(kreq)
         match denied {
             HttpOutcome.Reply(res) => {
                 assert res.status == 403u16
@@ -800,7 +786,7 @@ test "sse handshake middleware runs once rejects before open and allows descript
         // Allowed handshake runs the middleware chain exactly once (one header
         // mark) and returns the typed descriptor; the stream is not opened
         // until on_send.
-        let allowed: HttpOutcome = run_handshake_middleware(kreq, Next.from_advance(st_allow_chain))
+        let allowed: HttpOutcome = st_allow_chain(kreq)
         match allowed {
             HttpOutcome.Sse(desc) => {
                 assert desc.initial.len() == 1u64

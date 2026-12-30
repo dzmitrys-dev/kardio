@@ -180,8 +180,9 @@ without async/await syntax, colored functions or thread-management boilerplate i
   `kardio check --deploy`. An effective profile is the base tables plus the selected
   `[profiles.<profile>]` tables with nested overrides (base + overrides, deepest key wins); runtime
   startup, `kardio check` and `--deploy` all read that one merged view. `[channels] mode =
-  "basic" | "realtime"` beside `adapter` gates companion `pkg/verify` model specs; production uses
-  `[profiles.prod.channels] adapter = "postgres"`.
+  "basic" | "realtime"` gates companion `pkg/verify` model specs. An `adapter = "postgres"` for several processes is
+  planned (Phase 9); until then `check` reports it as a setting without effect. `KARDIO_PROFILE` replaces
+  `[app] profile` at start. Events go to stdout, start messages and errors to stderr.
 - **Reactors.** `kardio.Http` binds the configured loopback TCP or Unix socket through `pkg/http`
   (`BoundServer`/`listen_shards`, SO_REUSEPORT) and runs one reactor per shard on `std.sys.Poll`
   (epoll on Linux, kqueue on macOS). Reactors accept connections, parse HTTP zero-copy into borrowed
@@ -389,8 +390,9 @@ stream "/orders/:id/events" => order_events
   realtime kinds are `channel` and `stream`. `group "/prefix" { ... }` and nested
   `middleware "<name>" { ... }` blocks accumulate path prefixes and middleware in declaration order
   (middleware runs outer→inner, never sorted alphabetically). Middleware modules live in
-  `app/middleware/<name>.blood` and implement the `kardio.Next` continuation contract; middleware
-  blocks also wrap channel handshakes and stream opens at HTTP time.
+  `app/middleware/<name>.blood` as `pub fn run(req: kardio.Request, next: kardio.Request ->
+  kardio.HttpOutcome) -> kardio.HttpOutcome`; `next(req)` runs the rest of the route. Middleware and
+  handler each declare only their own `needs` and `fails`. Middleware blocks also wrap channel handshakes and stream opens at HTTP time.
 - HTTP and stream handlers resolve to `app/actions/<handler>.blood`, holding the single handler
   function named `<handler>`; a stream handler returns `kardio.Sse<Event>`. Channel names resolve to
   `app/channels/<handler>.blood` with the typed state/lifecycle module (`State`, `ClientEvent`/

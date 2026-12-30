@@ -212,29 +212,22 @@ test "built-in pipeline order is fixed across http and handshake boundaries" {
     }
 }
 
-priv fn rt_handshake_open_advance(req: view Request, mut slot: HttpOutcome) {
-    let _ = req
-    slot = HttpOutcome.Reply(Response.text(200u16, "opened"))
+priv fn rt_handshake_guard(req: Request, next: Request -> HttpOutcome) -> HttpOutcome {
+    outcome_with_header(next(req), "X-Handshake", "approved")
 }
 
-priv fn rt_handshake_deny_advance(req: view Request, mut slot: HttpOutcome) {
-    let _ = req
-    slot = short_circuit_problem(403u16, "forbidden", "Forbidden", "denied")
+priv fn rt_handshake_deny(_req: Request, _next: Request -> HttpOutcome) -> HttpOutcome {
+    short_circuit_problem(403u16, "forbidden", "Forbidden", "denied")
 }
 
-priv fn rt_handshake_guard(req: Request, next: Next) -> HttpOutcome {
-    outcome_with_header(next.run(req), "X-Handshake", "approved")
-}
-
-priv fn rt_handshake_guard_advance(req: view Request, mut slot: HttpOutcome) {
-    let outcome: HttpOutcome = rt_handshake_guard(req, Next.from_advance(rt_handshake_open_advance))
-    slot = move outcome
+priv fn rt_handshake_open(_req: Request) -> HttpOutcome {
+    HttpOutcome.Reply(Response.text(200u16, "opened"))
 }
 
 test "handshake wrapper runs middleware chain once before open and can reject" {
     let hreq: http.Request = rt_test_request()
     let req: Request = request_from_http(hreq)
-    match run_handshake_middleware(req, Next.from_advance(rt_handshake_guard_advance)) {
+    match rt_handshake_guard(req, { passed => rt_handshake_open(passed) }) {
         HttpOutcome.Reply(res) => {
             assert res.status == 200u16
             assert Response.header(res, "X-Handshake") == .Some("approved")
@@ -247,7 +240,7 @@ test "handshake wrapper runs middleware chain once before open and can reject" {
     }
     let hreq2: http.Request = rt_test_request()
     let req2: Request = request_from_http(hreq2)
-    match run_handshake_middleware(req2, Next.from_advance(rt_handshake_deny_advance)) {
+    match rt_handshake_deny(req2, { passed => rt_handshake_open(passed) }) {
         HttpOutcome.Reply(res) => {
             assert res.status == 403u16
             assert Response.header(res, "X-Handshake") is .None

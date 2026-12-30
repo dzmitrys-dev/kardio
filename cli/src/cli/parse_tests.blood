@@ -535,33 +535,22 @@ test "middleware names reject empty or path-like values and duplicates keep orde
     assert adjacent.routes[1].middleware == ["b"]
 }
 
-test "lowering emits declaration-order Next chains for reply stream and upgrade routes" {
+test "lowering nests middleware in declaration order for reply stream and upgrade routes" {
     let text = "middleware \"outer\" {\nmiddleware \"inner\" {\nget \"/hello\" => hello\nstream \"/events\" => events\nchannel \"/chat\" => chat\n}\n}\nget \"/plain\" => plain\nmiddleware \"once\" {\nget \"/once\" => once\n}\n"
     let scan = parse_route_file("app/routes.blood", text)?
     let lowered = lower_routes(scan.routes, scan.channels, scan.streams, scan.blocks, [], [], [])
-    assert lowered.contains("priv fn route_1_dispatch(req: kardio.Request) -> kardio.HttpOutcome {")
-    assert lowered.contains("priv fn route_1_dispatch_advance(req: view kardio.Request, mut slot: kardio.HttpOutcome) {")
-    assert lowered.contains("priv fn route_1_after_0(req: view kardio.Request, mut slot: kardio.HttpOutcome) {")
-    assert lowered.contains("priv fn route_1_after_1(req: view kardio.Request, mut slot: kardio.HttpOutcome) {")
-    assert lowered.contains("let next: kardio.Next = kardio.Next.from_advance(route_1_after_1)")
-    assert lowered.contains("let next: kardio.Next = kardio.Next.from_advance(route_1_dispatch_advance)")
-    assert lowered.contains("slot = app.middleware.outer.run(req, next)")
-    assert lowered.contains("slot = app.middleware.inner.run(req, next)")
-    assert lowered.contains("priv fn route_1_chain(req: view kardio.Request) -> kardio.HttpOutcome {")
-    assert lowered.contains("let chain: kardio.Next = kardio.Next.from_advance(route_1_after_0)")
-    assert lowered.contains("kardio.run_handshake_middleware(req, chain)")
-    // Stream route (id 2) is also wrapped by the handshake chain.
-    assert lowered.contains("priv fn route_2_chain(req: view kardio.Request) -> kardio.HttpOutcome {")
-    assert lowered.contains("let chain: kardio.Next = kardio.Next.from_advance(route_2_after_0)")
-    // Reply route with middleware (id 3) uses Next.run; plain route (id 5)
-    // has no chain wrapper and dispatches directly.
-    assert lowered.contains("let chain: kardio.Next = kardio.Next.from_advance(route_3_after_0)")
-    assert lowered.contains("kardio.Next.run(chain, req)")
+    // Routes 1-3 are the channel, the stream and the reply behind both.
+    for id in 1..4u64 {
+        assert lowered.contains("priv fn route_${id}_dispatch(req: kardio.Request) -> kardio.HttpOutcome {")
+        assert lowered.contains("priv fn route_${id}_after_0(req: kardio.Request) -> kardio.HttpOutcome {\n    app.middleware.outer.run(req) { passed => route_${id}_after_1(passed) }\n}")
+        assert lowered.contains("priv fn route_${id}_after_1(req: kardio.Request) -> kardio.HttpOutcome {\n    app.middleware.inner.run(req) { passed => route_${id}_dispatch(passed) }\n}")
+        assert lowered.contains("${id}u64 => route_${id}_after_0(req),")
+    }
+    assert lowered.contains("app.middleware.once.run(req) { passed => route_4_dispatch(passed) }")
+    assert lowered.contains("4u64 => route_4_after_0(req),")
+    // A route without middleware calls its handler directly.
     assert lowered.contains("5u64 => route_5_dispatch(req),")
-    assert lowered.contains("4u64 => route_4_chain(req),")
-    assert !lowered.contains("priv fn route_5_chain")
     assert !lowered.contains("route_5_after_0")
-    assert !lowered.contains("priv fn route_5_dispatch_advance(req: view kardio.Request, mut slot: kardio.HttpOutcome) {\n    slot = route_5_dispatch(req)\n}\n\npriv fn route_5_chain")
 }
 
 test "lowering maps declared middleware fails at the chain boundary" {
@@ -574,11 +563,19 @@ test "lowering maps declared middleware fails at the chain boundary" {
         fails: ["kardio.ValidationError"],
     }
     let lowered = lower_routes(scan.routes, scan.channels, scan.streams, scan.blocks, [], [], [mw_sig])
-    assert lowered.contains("let outcome: kardio.HttpOutcome = try {")
-    assert lowered.contains("app.middleware.auth.run(req, next)?")
+    assert lowered.contains("    try {\n        app.middleware.auth.run(req) { passed => route_1_dispatch(passed) }?\n    } catch {")
     assert lowered.contains("kardio.ValidationError { field, code, message } => kardio.HttpOutcome.Reply(kardio.problem_response_for_mapping(kardio.Request.problem_profile(req), \"kardio.ValidationError\", 422u16, \"validation_error\"")
     assert !lowered.contains("middleware_unexpected_outcome")
-    assert lowered.contains("slot = outcome")
+    assert !lowered.contains("kardio.Telemetry")
+}
+
+test "a middleware failure that ends in a 500 is logged like one of a handler" {
+    let scan = parse_route_file("app/routes.blood", "middleware \"auth\" {\nget \"/secret\" => secret\n}\n")?
+    let mw_sig = MiddlewareSig { name: "auth", file: "app/middleware/auth.blood", needs: ["kardio.Db"], fails: ["kardio.DbError", "app.Boom"] }
+    let lowered = lower_routes(scan.routes, scan.channels, scan.streams, scan.blocks, [], [], [mw_sig])
+    assert lowered.contains("priv fn route_1_after_0(req: kardio.Request) -> kardio.HttpOutcome needs { kardio.Db, kardio.Telemetry } {")
+    assert lowered.contains("kardio.Telemetry.emit(kardio.handler_error_event(\"kardio::http::handler_error\", \"app.Boom\"")
+    assert lowered.contains("kardio.Telemetry.emit(kardio.handler_error_event(\"kardio::http::handler_error\", \"kardio.DbError\"")
 }
 
 test "lowering propagates handler and middleware needs into route and layer clauses" {
@@ -601,8 +598,7 @@ test "lowering propagates handler and middleware needs into route and layer clau
     }
     let lowered = lower_routes(scan.routes, scan.channels, scan.streams, scan.blocks, [], [create_sig], [mw_sig])
     assert lowered.contains("priv fn route_1_dispatch(req: kardio.Request) -> kardio.HttpOutcome needs { kardio.Db, std.sys.Clock } {")
-    assert lowered.contains("priv fn route_1_dispatch_advance(req: view kardio.Request, mut slot: kardio.HttpOutcome) needs { kardio.Db, std.sys.Clock } {")
-    assert lowered.contains("priv fn route_1_after_0(req: view kardio.Request, mut slot: kardio.HttpOutcome) needs { kardio.Hub } {")
+    assert lowered.contains("priv fn route_1_after_0(req: kardio.Request) -> kardio.HttpOutcome needs { kardio.Db, kardio.Hub, std.sys.Clock } {")
     assert lowered.contains("pub layer Routes: kardio.Routes needs { kardio.Db, kardio.Hub, std.sys.Clock } {")
 }
 

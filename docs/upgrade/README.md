@@ -17,6 +17,8 @@ a guide names each step it cannot apply automatically.
 - [Startup bundle, database readiness and 500 diagnostics (Phase 2.2)](startup-bundle.md) —
   `app/startup.blood` `pub bundle Services`, database-aware `/health/ready`, and 500 logging
   with `dev` response detail.
+- [Middleware with a closure, profiles and logs of a deploy](middleware-and-deploy.md) — `next(req)`,
+  `[profiles.<name>.db]`, `KARDIO_PROFILE`, a stricter `check --deploy`, and events on stdout.
 
 ## Owner release procedure
 

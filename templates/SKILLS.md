@@ -22,7 +22,7 @@ Available now:
 - `blood pkg fetch` — once in a new app or a new clone; downloads Kardio and Blood packages. Without it `check` and `test` fail with `kardio::env::packages_missing`.
 - `blood build -o ./server` then `./server` — build and start the HTTP server. The address is `[server] bind` in `kardio.toml`, `127.0.0.1:4000` by default. SIGTERM or Ctrl+C stops it after open requests finish. Tests do not need it: they use `kardio.Http.Memory`.
 - `kardio check --json` — types, routes, layout, `needs`/`fails` contracts, route/middleware/channel/security/limits checks.
-- `kardio check --deploy --json` — production security preflight: secrets, crypto layer, cookie/CSP/CSRF, CORS/Host/Origin/proxy CIDRs, and server/route limits.
+- `KARDIO_PROFILE=prod kardio check --deploy --json` — production preflight: profile, public `base_url`, settings without effect, secrets, crypto layer, cookie/CSP/CSRF, CORS/Host/Origin/proxy CIDRs, and server/route limits.
 - `kardio map --json` — route -> input -> needs -> fails -> tables -> jobs graph.
 - `kardio routes --json` — compiled route table (including built-in `/health/live` and `/health/ready` markers and DX-01 handler contracts).
 - `kardio gen <action|model|job|channel|resource> <Name> --dry-run --json` — preview codegen.
@@ -44,7 +44,7 @@ Planned, not implemented yet. Do not call these:
 - `kardio build --release` — single binary embedding migrations/assets/admin.
 
 The runtime is in the `kardio` library: routing lowering to a compiled route table,
-`kardio.Http` / `kardio.Http.Memory`, middleware with `kardio.Next`, session/CSRF primitives,
+`kardio.Http` / `kardio.Http.Memory`, middleware, session/CSRF primitives,
 security headers/Host/Origin/CORS, HTTP limits, `problem+json` and content negotiation,
 `kardio.Crypto` with deterministic `Crypto.Memory`, health/telemetry services, minimal `kardio.Hub`,
 SSE and WebSocket channel modules, and upload/static primitives. The generated
@@ -57,7 +57,7 @@ and direct-dev TLS WebSockets are unsupported in Blood 0.0.28.
 
 ```text
 kardio.toml          app config: [app] base_url/profile, [server] runtime/limits, [security] secret_refs/crypto,
-                     [channels] mode/adapter, [admin], [capabilities], [profiles.<profile>] overrides
+                     [channels] mode, [admin], [capabilities], [profiles.<profile>] overrides
 SKILLS.md            this file
 app/routes.blood     the only route/channel/SSE/middleware table (method/kind, path, handler)
 app/actions/         one handler scenario per file; parameters, result, needs and fails live here
@@ -107,7 +107,10 @@ stream "/orders/:id/events" => order_events
 - HTTP verbs are lowercase `get`/`post`/`put`/`patch`/`delete`/`head`/`options`; `channel` and
   `stream` declare WebSocket and SSE routes. `group "/prefix" { ... }` and nested
   `middleware "<name>" { ... }` blocks accumulate prefixes and middleware in declaration order
-  (outer→inner; never sorted alphabetically).
+  (outer→inner; never sorted alphabetically). A middleware is one function in
+  `app/middleware/<name>.blood`: `pub fn run(req: kardio.Request, next: kardio.Request -> kardio.HttpOutcome)
+  -> kardio.HttpOutcome needs { .. } fails { .. }`. Call `next(req)` once to go on, or return another outcome
+  to stop. It and the handler behind it each name only their own services.
 - Parameters, result, `needs` and `fails` live once in `app/actions/<handler>.blood` (HTTP/stream;
   a stream handler returns `kardio.Sse<Event>`) or `app/channels/<handler>.blood` (channel state
   and lifecycle module). `kardio check`, `routes`, `map` and `kardio gen` read that single
@@ -134,7 +137,9 @@ stream "/orders/:id/events" => order_events
   `allowed_hosts`/`allowed_origins`/`trusted_proxy_cidrs`, `[security] secret_refs` (`env:VAR` /
   `file:/path` references only; literal secrets are rejected; prod references
   `env:KARDIO_SECRET_KEY`) and `[security] crypto = "live"` (`"memory"` is test-only),
-  `[channels] mode = "basic" | "realtime"` and production `adapter = "postgres"`.
+  `[channels] mode = "basic" | "realtime"`. `KARDIO_PROFILE` replaces `[app] profile` at start, and
+  `[profiles.<name>.db]` replaces `[db]`. Write only settings that work: `kardio check` names the others.
+- Logs: events go to stdout (text in `dev`, JSON in `prod`), start messages and errors to stderr.
 - `[app] defaults = "0.1"` pins behavior defaults; security defaults (`cookie_secure`, `cookie_same_site`, `csp`, `csrf`, `csrf_allow_same_site`, `crypto`, `secret_refs`) always follow the framework.
   `runtime = "custom"` opts out of the generated server and validates the user-owned entry and
   `app/startup.blood` contract in `kardio check`; deprecated/removed surfaces warn (exit 0) or

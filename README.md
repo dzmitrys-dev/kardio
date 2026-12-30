@@ -100,7 +100,7 @@ The [quickstart](https://dzmitrys-dev.github.io/kardio/docs/quickstart/) install
 | `kardio gen` | Writes an action, model, job, channel or resource; `--dry-run` shows the files first. `kardio gen model` also writes a migration, typed database operations and a test |
 | `kardio db` | `migrate`, `rollback`, `status`, `validate`, `diff` and `squash` for SQLite and PostgreSQL |
 | `kardio check` | Checks routes, layout, `needs`, `fails`, route/middleware/channel/security/limits rules, and production TLS settings, and offers patches |
-| `kardio check --deploy` | Production security preflight: secrets (`KARDIO_SECRET_KEY`), crypto layer, cookies/CSP/CSRF, CORS/Host/Origin/proxy CIDRs and limits |
+| `kardio check --deploy` | Production preflight for `KARDIO_PROFILE=prod`: public URL, settings without effect, secrets (`KARDIO_SECRET_KEY`), crypto layer, cookies/CSP/CSRF, CORS/Host/Origin/proxy CIDRs and limits |
 | `kardio map`, `kardio routes` | Print the routes, models, channels, streams and jobs, and how they are connected (built-in health markers and handler-owned contracts) |
 | `kardio test` | Runs the tests, or with `--changed` only the affected ones |
 | `kardio sync` | Updates the generated part of `SKILLS.md`, a guide for coding agents |
@@ -113,7 +113,6 @@ it ([`scripts/smoke-new-app.sh`](scripts/smoke-new-app.sh)). The app also contai
 The library covers routing, middleware, sessions/CSRF primitives,
 security headers/Host/Origin/CORS, HTTP limits, `problem+json`, `kardio.Crypto`, health/telemetry,
 minimal in-process `kardio.Hub`, SSE and WebSocket channel modules, and upload/static primitives.
-Middleware does not work yet around handlers that use a service, such as the database.
 `/health/ready` probes the database, and `api/public.txt` / `api/cli.txt` pin the public API
 and CLI surface.
 `std.crypto` is unaudited, and TLS stays at the proxy. We have not tested Kardio behind a real proxy or

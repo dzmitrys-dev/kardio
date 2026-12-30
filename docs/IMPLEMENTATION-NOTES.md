@@ -119,11 +119,12 @@ database and no secret is committed to the repo. `scripts/check-pg-lane.mjs` fai
 
 ## Known limits of deploy settings (measured 2026-12-31)
 
-- `kardio check --deploy` tests the production profile, but the server takes its profile from `[app] profile`. An app left at
-  `dev` passes the check and starts in `dev`. Set `profile = "prod"` on the server.
-- A loopback `base_url` passes too. In production other host names then get 400, unless they are in `allowed_hosts`.
-- `[profiles.<profile>.db]` is accepted and ignored. The server reads only `[db]`.
-- `PORT` and `DATABASE_URL` are not read. Log events go to stderr.
+- `KARDIO_PROFILE`, `KARDIO_PG_URL` and the `env:` references of secrets are the only variables. `PORT` and `DATABASE_URL`
+  are not read.
+- `kardio check --deploy` sees its own environment, not the one of the server. Set the same variables for both.
+- Each event is one unbuffered write. A slow reader of stdout slows the requests down, and events are lost only when
+  stdout is closed or full. There is no level setting.
+- An unused setting stops `check --deploy`, but not the start: the server warns and goes on.
 
 Planned: Phases 3.1 and 3.2 (`docs/research/twelve-factor.md`).
 
@@ -275,9 +276,9 @@ environment error envelope with exit `2`.
   `templates/kardio.toml` is the canonical config surface and `src/templates.blood`
   `KARDIO_TOML`/`SKILLS_MD` mirror both templates byte-for-byte (enforced by
   `cli/src/cli/templates_tests.blood`). It adds:
-  - `[channels] mode = "realtime"` beside `adapter = "memory"` (`basic` | `realtime`; realtime
-    requires `tests/channels/<name>_model_tests.blood`) and keeps production
-    `[profiles.prod.channels] adapter = "postgres"`.
+  - `[channels] mode = "realtime"` (`basic` | `realtime`; realtime requires
+    `tests/channels/<name>_model_tests.blood`). Since 2026-12-31 the template holds only settings that
+    something reads: `unused_settings` in `src/config_keys.blood` is the list of the others.
   - `[server] runtime = "generated"` (`generated` | `custom`), `allowed_hosts = []`,
     `allowed_origins = []`, `trusted_proxy_cidrs = []` (empty defaults; production derives
     Host/Origin from `[app] base_url` plus explicit lists; CORS deny-by-default; `X-Forwarded-*`
@@ -365,35 +366,24 @@ environment error envelope with exit `2`.
     `PKG_BLOOD` lists `app/generated/routes.blood` as `unloaded` so stdlib-only generated apps
     still pass `blood check`.
 
-- **Phase 2 middleware continuation (`kardio.Next`, Plan 02-09).**
-  `src/http/middleware.blood` defines the static continuation contract:
-  - `kardio.Next` is a `Copy` handle wrapping a plain Blood function pointer
-    `fn(view Request, mut HttpOutcome) -> ()` (an *advance* function). There are
-    no capturing closures or ambient state. `Next.run(next, req)` invokes the
-    continuation synchronously in the caller's request scope and returns the
-    outcome; `Next.from_advance(fn)` / `Next.dispatch(fn)` build handles.
-  - Middleware modules live at `app/middleware/<name>.blood` (validated
-    names: non-empty ASCII letters/digits/`_`/`-`; parse rejects empty/path-like
-    names) and declare `pub fn run(req: kardio.Request, next: kardio.Next) ->
-    kardio.HttpOutcome needs { .. } fails { .. }`. A middleware may short-circuit
-    (return a response without calling `next.run(req)`) or call
-    `next.run(req)` and inspect/modify the returned outcome afterwards.
-  - Lowering emits one static continuation function per route and middleware
-    index (`route_<id>_dispatch`, `route_<id>_dispatch_advance`,
-    `route_<id>_after_<i>(req: view Request, mut slot: HttpOutcome)`), with
-    `route_<id>_after_0` outermost in declaration order (never sorted;
-    duplicate names run once per declaration). The chain entry is
-    `route_<id>_after_0` or `route_<id>_dispatch_advance`. Reply routes with
-    middleware run `kardio.Next.run(chain, req)`; Sse/Upgrade routes always
-    run through `kardio.run_handshake_middleware(req, chain)` so the middleware
-    chain executes once before upgrade/open and is never rerun per socket
-    event. Reply routes with no middleware dispatch directly (no chain
-    wrapper). Middleware modules with a resolved `run` signature that declares
-    `fails` types get a generated `try { app.middleware.<name>.run(req, next) }
-    catch { .. }` boundary that maps every declared fail through
-    `kardio.problem_for_fail`/canonical negotiation with sanitized output
-    (`middleware_fail_outcome`/`middleware_unexpected_outcome`). Middleware
-    signatures are resolved from `app/middleware/<name>.blood` by
+- **Middleware (Plan 02-09, closures since 2026-12-31).**
+  - A module at `app/middleware/<name>.blood` (names: ASCII letters, digits, `_`, `-`) declares
+    `pub fn run(req: kardio.Request, next: kardio.Request -> kardio.HttpOutcome) -> kardio.HttpOutcome
+    needs { .. } fails { .. }`. It returns `next(req)`, a changed outcome of it, or an outcome of its own.
+  - `next` is a Blood closure parameter. It can be called and passed on, but not stored. The compiler
+    carries the `needs` of the inner steps through it, so a middleware names only its own. Before,
+    `kardio.Next` held an `fn` pointer, which cannot have `needs`: a handler with a service behind
+    middleware did not compile.
+  - Every call of `next` runs the inner steps again. Nothing stops a second call, so call it once.
+  - Lowering emits `route_<id>_dispatch` for the handler and one `route_<id>_after_<i>` for each
+    middleware, `after_0` outermost in declaration order. A step needs what it and all inner steps need.
+    Replies, streams and channels use the same chain; for a stream or a channel it runs once, before the
+    open, and never for a socket event.
+  - A step catches the declared `fails` of its middleware and answers with the canonical problem
+    response, so the step outside it always gets an outcome. A failure that ends in a 500 is logged as
+    `kardio::http::handler_error`, like one of a handler.
+  - `provide` around `next(req)` does not reach the handler: Blood does not rebind a service for a
+    closure that the caller wrote. Signatures are read by
     `resolve_middleware_sigs` (missing/invalid modules and misplaced
     `middleware` blocks are reported by `kardio check` as
     `kardio::middleware::missing` / `kardio::middleware::invalid_contract`;
@@ -497,9 +487,9 @@ environment error envelope with exit `2`.
     derive `Show, Eq, std.Json`; field lists keep insertion order.
   - Layers: `Telemetry.Memory` (bounded 256-record drop-oldest ring buffers,
     `snapshot().dropped` counts evictions) and `Telemetry.MemoryBounded(n)`
-    deterministic test sinks; `Telemetry.Json` JSON-lines stderr sink
+    deterministic test sinks; `Telemetry.Json` JSON-lines stdout sink
     (`std.json` encoding, struct declaration order, escaped strings);
-    `Telemetry.Pretty` single-line human stderr sink without ANSI codes;
+    `Telemetry.Pretty` single-line human stdout sink without ANSI codes;
     `Telemetry.None` no-op sink that still stores in-flight contexts so
     `X-Request-ID` works. `telemetry_sink_for_profile` maps test -> Memory,
     dev -> Pretty, prod -> JsonLines. Timestamps always come from the
@@ -874,7 +864,7 @@ All three must pass before a commit.
     with a `.Route` contract and verified line-removal patch.
   - **Middleware:** every `middleware "<name>"` block resolves
     `app/middleware/<name>.blood` with `namespace app.middleware.<name>` and
-    `pub fn run(req: kardio.Request, next: kardio.Next) -> kardio.HttpOutcome`
+    `pub fn run(req: kardio.Request, next: kardio.Request -> kardio.HttpOutcome) -> kardio.HttpOutcome`
     plus explicit `needs`/`fails` rows; missing modules emit
     `kardio::middleware::missing`, bad contracts/misplaced blocks in non-route
     files emit `kardio::middleware::invalid_contract` (`.Route` contracts,
@@ -1199,7 +1189,7 @@ All three must pass before a commit.
     by `dg_refresh_lowering` (deleted regenerated; hand-edited refused with
     `kardio::generated::user_edited`) and drift-match `GENERATED_HTTP_HELPERS`/
     `GENERATED_HTTP_HELPERS_API` in `templates.blood`. Lowering also fixes generated dispatch
-    completeness: `route_<id>_dispatch_advance` declares `needs { kardio.SessionStore }` for
+    completeness: `route_<id>_dispatch` declares `needs { kardio.SessionStore }` for
     session routes, and handler `fails` catch blocks omit the unreachable `_` fallback when all
     declared fail types have exhaustive arms.
   - **Tests.** `http_helpers_tests.blood` covers helper encoding/decoding, typed lowering for
@@ -1266,13 +1256,7 @@ All three must pass before a commit.
       `kardio::config::invalid_secret_ref`, and `crypto = "memory"` is rejected in prod/dev with
       `kardio::security::crypto_memory_in_prod` (`Crypto.Memory` is test-only). `check --deploy`
       is a static config/security/limits preflight (no network, ports or DB).
-    - Middleware modules must declare both `needs { ... }` and `fails { ... }`. Because Blood
-      0.0.28 stored `fn` pointers (`kardio.Next`) cannot carry `needs`, generated middleware
-      continuation chains currently compile only with an empty `needs { }` row for middleware
-      (the fixture auth middleware declares `needs { }` + `fails { kardio.Unauthorized }`);
-      catch arms read the problem profile from the request and never emit telemetry, so
-      `fails`-only middleware works; non-empty middleware needs (and handlers needing
-      services behind middleware) require a continuation redesign and remain a disclosed gap.
+    - Middleware modules must declare both `needs { ... }` and `fails { ... }`, also when empty.
     - An app gives the server its own services through `app/startup.blood`: name the layer once in
       `pub bundle Services` and the generated server and tests provide `app.startup.Services`. A
       handler needing a service with no bundle layer is refused by `kardio check` with

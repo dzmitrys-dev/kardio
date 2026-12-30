@@ -7,6 +7,18 @@ What changed for people who use Kardio. There is no release yet, and anything ca
 
 ### Breaking
 
+- **Breaking:** middleware gets `next` as a closure: `next: kardio.Request -> kardio.HttpOutcome`, called as `next(req)`.
+  `kardio.Next` is gone. Middleware and the handler behind it can now use services, such as the database.
+  [kardio-middleware-next](docs/upgrade/middleware-and-deploy.md#kardio-middleware-next)
+- **Breaking:** request events, spans and counters go to stdout; they went to stderr. This is silent: a collector that
+  reads stderr gets nothing. [kardio-events-on-stdout](docs/upgrade/middleware-and-deploy.md#kardio-events-on-stdout)
+- **Breaking:** `[profiles.<name>.db]` replaces `[db]` for the server and `kardio db`; it was ignored. This is silent: the
+  server may open another database. [kardio-profile-db](docs/upgrade/middleware-and-deploy.md#kardio-profile-db)
+- **Breaking:** `kardio check --deploy` refuses an app that would start in `dev`, a `base_url` that names this machine,
+  and settings that this version does not use.
+  [kardio-check-deploy-strict](docs/upgrade/middleware-and-deploy.md#kardio-check-deploy-strict)
+- **Breaking:** `kardio.load_startup_config` needs `std.sys.Env`, and `kardio.parse_db_config_with` takes the profile.
+  [kardio-config-functions](docs/upgrade/middleware-and-deploy.md#kardio-config-functions)
 - **Breaking:** Kardio needs Blood 0.0.28. Every `Grant` in `package.blood` names its `source`, SQLite needs the right
   `.Random`, and an app declares `crypto`, `crypto.awslc`, `tls` and `tls.awslc`.
   [kardio-blood-0-0-28](docs/upgrade/blood-0.0.28.md#kardio-blood-0-0-28)
@@ -61,6 +73,11 @@ What changed for people who use Kardio. There is no release yet, and anything ca
 
 ### Works
 
+- `KARDIO_PROFILE` chooses the profile at start, so one build runs in every deploy. The server prints the profile, the
+  address and the settings that have no effect.
+- `kardio check` warns about settings that nothing reads and names the reason. `kardio.toml` of a new app has none.
+- `kardio check` names the missing layer of a middleware or a channel, as it did for handlers, and accepts a layer that is
+  declared by its short name.
 - Human output is printed in readable terminal blocks with styled text, wrapped messages, a source
   excerpt in `kardio check` and cleaned file names; pipes, CI and `--json` stay plain. Every command
   accepts `--plain` and `--no-input`.

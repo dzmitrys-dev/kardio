@@ -7,6 +7,8 @@ documentation, **[I]** our inference, **[N]** not verified.
 
 - Follow the twelve factors, with four written differences (below).
 - Kardio does not meet the third factor, config, today. Do not call it "twelve-factor" yet.
+- Fixed on the same day, after this note: `KARDIO_PROFILE`, `[profiles.*.db]`, a stricter `check --deploy`, no unused
+  settings in the template, and events on stdout. The tables below show the state before.
 - Worst finding: `kardio check --deploy` ends with 0 errors for an app that then runs in the `dev` profile, or refuses its
   real host name. **[R]**
 
@@ -24,7 +26,7 @@ documentation, **[I]** our inference, **[N]** not verified.
   runs its own migrations without the build tool. [Spring Boot](https://docs.spring.io/spring-boot/reference/features/external-config.html)
   and [.NET](https://learn.microsoft.com/en-us/aspnet/core/fundamentals/configuration/) let variables override files. **[V]**
 
-## What we found by running an app
+## What we found by running an app (before the fixes)
 
 | Setup | Result |
 |---|---|
@@ -43,7 +45,7 @@ production, while the generated server always uses the inline queue and the memo
 |---|---|---|---|
 | Codebase | Met | | |
 | Dependencies | Lock file with hashes | The app does not pin the Blood version | open |
-| Config | Read at start, not compiled in; secrets by `env:` and `file:` | Variables for other settings; only `KARDIO_PG_URL` exists | 3.1 |
+| Config | Read at start, not compiled in; secrets by `env:` and `file:`; `KARDIO_PROFILE`, `KARDIO_PG_URL` | Variables for the other settings | 3.1 |
 | Backing services | Database by URL | Mail, storage, cache, queue | 5.2, 7 |
 | Build, release, run | `blood build` gives one binary | Assets and migrations inside it | 7 |
 | Processes | Sessions and hub in memory | Shared state | 6, 7, 9 |
@@ -51,7 +53,7 @@ production, while the generated server always uses the inline queue and the memo
 | Concurrency | One process, many cores | Separate worker | 7 |
 | Disposability | SIGTERM finishes open requests | Durable jobs, proof under load | 7, 7.1 |
 | Dev and prod alike | PostgreSQL tests in CI | A local database with one command | 3.1 |
-| Logs | One event per line, JSON in production | stdout, a level | 3.1 |
+| Logs | One event per line on stdout, JSON in production | A level | 3.1 |
 | Admin processes | `kardio db migrate` runs once and ends | From the same release, without the CLI | 7 |
 
 Two processes in one directory also share `var/spool`, where some file names use only shard, connection and request
@@ -77,7 +79,7 @@ TLS stays with the web server in front. Containers are not required.
 
 | When | Text |
 |---|---|
-| Today | "Reads its configuration at start, keeps secrets out of the file, writes one event per line and finishes open requests on SIGTERM" |
+| Today | "Reads its configuration at start, keeps secrets out of the file, writes one event per line to stdout and finishes open requests on SIGTERM" |
 | After 3.1 and 3.2 | "Every framework setting can be changed for each deploy without a rebuild" |
 | After 7.1 | "Follows the twelve-factor method, with documented differences", without realtime across processes |
 | After 9 | The same without the exception, once two processes share login, jobs and broadcasts in a test |

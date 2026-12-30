@@ -96,7 +96,7 @@ Incremental, scope-aware check:
   `/health/live`/`/health/ready` reservation (`kardio::route::health_reserved`) and stream/channel
   declarations);
 - middleware modules (`app/middleware/<name>.blood`) must resolve for every `middleware "<name>"`
-  block with `pub fn run(req: kardio.Request, next: kardio.Next) -> kardio.HttpOutcome` and explicit
+  block with `pub fn run(req: kardio.Request, next: kardio.Request -> kardio.HttpOutcome) -> kardio.HttpOutcome` and explicit
   `needs`/`fails` rows; missing or invalid modules and middleware blocks outside `app/routes.blood`
   emit `kardio::middleware::missing` / `kardio::middleware::invalid_contract`;
 - channel modules (`app/channels/<name>.blood`) with `State`, `ClientEvent`/`ServerEvent` and
@@ -115,8 +115,8 @@ Incremental, scope-aware check:
 - startup bundle (`app/startup.blood`): in generated mode, `pub bundle Services` must name at least
   one app-owned shareable layer (starting with the scaffolded `Placeholder`); framework layers,
   extra declarations and non-shareable layers emit `kardio::startup::invalid_bundle` /
-  `kardio::startup::not_shareable`, and a handler needing a service with no bundle layer emits
-  `kardio::startup::missing_layer` at the handler file:line with a hint to `app/startup.blood`.
+  `kardio::startup::not_shareable`, and a handler, middleware or channel needing a service with no bundle layer emits
+  `kardio::startup::missing_layer` at its file:line with a hint to `app/startup.blood`.
   A missing generated server or wrong entry emits `kardio::startup::invalid_entry`; custom mode
   validates the `kardio.Startup` `Layers` contract (`kardio::startup::invalid_contract`);
 - SQL fragments, data-access style, and schema against `migrations/` (planned for Phases 3/5);
@@ -149,6 +149,9 @@ Scope behavior:
   rename patch. Valid template configs produce zero unknown-key warnings. Keys covered by the
   deprecation registry are left to `kardio::deprecation::*` diagnostics. Empty/comment-only
   sections and files produce no warnings.
+- `kardio::config::unused_setting` — `severity: "warning"` (exit `0`), and an error under `--deploy`, for a known setting
+  that this version does not use, such as `[mail]` or `[profiles.prod.queue] driver = "db"`. The message gives the reason.
+  A value that says what happens anyway, such as `[queue] driver = "inline"`, is not reported.
 - Deprecation surfaces (`kardio::deprecation::<slug>`) — `severity: "warning"` (exit `0`) for
   deprecated config keys, public symbols and route forms; `severity: "error"` (exit `1`) with a
   verified patch once `removed_in` is reached. Every warning names the old form, the new form
@@ -176,7 +179,11 @@ Scope behavior:
   - `kardio::security::cookie_insecure`, `kardio::security::csp_disabled`,
     `kardio::security::csrf_weak` — insecure cookie/CSP/CSRF settings,
   - `kardio::security::cors_wildcard`, `kardio::security::host_origin_missing` — wildcard,
-    empty or invalid `allowed_hosts`/`allowed_origins`, missing or invalid `[app] base_url`,
+    empty or invalid `allowed_hosts`/`allowed_origins`, and an `[app] base_url` that is missing, invalid or names this
+    machine (`localhost`, `*.localhost`, `127.0.0.0/8`, `::1`, `0.0.0.0`). `base_url` has no patch: only you know the URL,
+  - `kardio::config::deploy_profile` — the server would not start in `prod`: neither `KARDIO_PROFILE` nor `[app] profile`
+    says so,
+  - `kardio::config::unused_setting` — a setting that this version does not use,
   - `kardio::security::trusted_proxy_invalid` — malformed CIDR or overly broad
     `0.0.0.0/0`/`::/0`,
   - `kardio::tls::direct_in_prod`, `kardio::tls::nonloopback_bind` — warnings in normal `check`,
@@ -188,10 +195,9 @@ Scope behavior:
   - `kardio::route::invalid_limits` — unknown/invalid route/group limits keys (also reported
     by normal check, with a verified removal patch when mechanical).
 
-  A configured template prod profile whose required `KARDIO_SECRET_KEY` is a non-placeholder
-  32+ byte value and whose other prod defaults are intact passes `check --deploy` (exit `0`);
-  the same pristine profile with the secret unset or placeholder exits `1` with
-  `secret_missing` or `secret_placeholder`. Scope boundary: `--deploy` is a static
+  A new app passes `check --deploy` (exit `0`) after three steps: `KARDIO_PROFILE=prod`, the public `base_url` under
+  `[profiles.prod]`, and a `KARDIO_SECRET_KEY` of 32 or more bytes that is not a placeholder. Set the variables for the
+  check as they are on the server, because the check cannot see the server. Scope boundary: `--deploy` is a static
   config/security/limits preflight with no network, ports or database access; connectivity,
   migration, storage and runtime health validation belongs to the later `kardio doctor`
   command (Phase 7).
@@ -357,7 +363,8 @@ Writes atomically. Refuses to overwrite files the user edited since generation u
 
 ### `kardio db <migrate|rollback|status|validate|diff|squash> [--db sqlite|postgres] [--json]`
 
-Works on the database of `[db]` in `kardio.toml`. The variable `KARDIO_PG_URL` replaces the PostgreSQL `url`. `--db` only
+Works on the database of `[db]` in `kardio.toml`, or of `[profiles.<name>.db]` for the profile in `KARDIO_PROFILE` or
+`[app] profile`: the same one as the server. The variable `KARDIO_PG_URL` replaces the PostgreSQL `url`. `--db` only
 confirms the driver: another one than in `kardio.toml` exits `2`.
 
 - `migrate` — apply the pending migrations in order, each in its own transaction. A failed one changes nothing, the

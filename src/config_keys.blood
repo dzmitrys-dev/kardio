@@ -63,7 +63,8 @@ priv fn ck_section_keys(section: str) -> Vec<str> {
     }
     if section == "profiles.root" {
         let out: Vec<str> = ["log"]
-        // profile roots may flatten app/server/limits keys (resolver supports it)
+        // A profile root may hold server keys. The others are known, so that
+        // `unused_settings` names their right place.
         for k in ck_section_keys("app") { if !out.contains(k.clone()) { out.push(k.clone()) } }
         for k in ck_section_keys("server") { if !out.contains(k.clone()) { out.push(k.clone()) } }
         for k in ck_section_keys("server.limits") { if !out.contains(k.clone()) { out.push(k.clone()) } }
@@ -92,7 +93,9 @@ priv fn ck_effective_section(section: str) -> str {
     if dot >= rest.len() {
         return "profiles.root"
     }
-    rest[dot + 1..].clone()
+    let nested = rest[dot + 1..].clone()
+    // `[profiles.<name>.limits]` is the short form of `.server.limits`.
+    if nested == "limits" { "server.limits" } else { nested }
 }
 
 pub fn known_section(section: str) -> bool {
@@ -104,10 +107,6 @@ pub fn known_section(section: str) -> bool {
     }
     if section.starts_with("profiles.") {
         let rest = section["profiles.".len()..].clone()
-        // need at least profile name
-        if rest.len() == 0u64 {
-            return false
-        }
         let dot: u64 = 999999999
         let i: u64 = 0
         while i < rest.len() {
@@ -117,11 +116,16 @@ pub fn known_section(section: str) -> bool {
             }
             i += 1
         }
+        // The names the resolver looks up; `[profiles.Prod]` is never read.
+        let name = if dot < rest.len() { rest[..dot].clone() } else { rest.clone() }
+        if name != "dev" && name != "test" && name != "prod" {
+            return false
+        }
         if dot >= rest.len() {
-            return true // profile root
+            return true
         }
         let nested = rest[dot + 1..].clone()
-        return known_section(nested)
+        return nested == "limits" || known_section(nested)
     }
     false
 }
@@ -282,4 +286,88 @@ pub fn template_known_key_lines(template: str) -> Vec<str> {
         out.push(line)
     }
     out
+}
+
+/// Settings of one section that the running version does not use, for one
+/// reason. The file asks for something that will not happen.
+@derive(Show, Eq)
+pub struct UnusedSetting {
+    pub section: str,
+    pub keys: Vec<str>,
+    pub line: u64,
+    pub reason: str,
+}
+
+/// Why nothing acts on this setting, or `.None` when something does. This is
+/// the one list to shorten when a phase starts to read a key. A value that
+/// says what already happens, such as `queue.driver = "inline"`, is fine.
+priv fn ck_unused_reason(section: str, key: str, value: str) -> Option<str> {
+    let base = ck_effective_section(section)
+    let nested = section.starts_with("profiles.")
+    match base {
+        "queue" => if value.starts_with("\"inline\"") { .None } else { .Some("jobs run inline, there is no durable queue yet") },
+        "channels" => if key != "adapter" || value.starts_with("\"memory\"") { .None } else { .Some("channel messages stay in the memory of one process") },
+        "mail" => .Some("there is no mail service yet"),
+        "storage" => .Some("there is no storage service yet"),
+        "cache" => .Some("there is no cache service yet"),
+        "rate_limit" => .Some("there is no rate limit yet"),
+        "admin" => if key == "enabled" && !nested { .None } else { .Some("there is no admin panel yet") },
+        "capabilities" => if !nested && (key == "views" || key == "assets" || key == "seo" || key == "forms" || key == "sessions" || key == "admin") { .None } else { .Some("the flag switches nothing") },
+        "app" => if nested { .Some("a profile sets base_url in [profiles.<name>], the rest is read only in [app]") } else { .None },
+        "db" => if nested && key == "style" { .Some("the style is read only in [db]") } else { .None },
+        "profiles.root" => {
+            if key == "log" {
+                .Some("the profile sets the log format: text in dev, JSON in prod")
+            } else if ck_section_keys("server.limits").contains(key) {
+                .Some("a profile sets limits in [profiles.<name>.server.limits]")
+            } else if key != "base_url" && ck_section_keys("app").contains(key) {
+                .Some("it is read only in [app]")
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+}
+
+/// Every setting of a `kardio.toml` text that nothing reads, in file order.
+pub fn unused_settings(text: str) -> Vec<UnusedSetting> {
+    let out: Vec<UnusedSetting> = []
+    let section = ""
+    let line: u64 = 0
+    for raw in text.lines() {
+        line += 1u64
+        let trimmed = raw.trim()
+        if trimmed.starts_with("#") {
+            continue
+        }
+        if trimmed.starts_with("[") && trimmed.ends_with("]") {
+            section = trimmed[1..trimmed.len() - 1].trim().clone()
+            continue
+        }
+        let eq = trimmed.find("=") ?? trimmed.len()
+        if eq == trimmed.len() {
+            continue
+        }
+        let key = trimmed[..eq].trim().clone()
+        if !known_section(section) || !known_key(section, key) {
+            continue
+        }
+        let reason = match ck_unused_reason(section, key, trimmed[eq + 1..].trim()) {
+            .Some(r) => r,
+            .None => continue,
+        }
+        let last = out.len()
+        if last > 0u64 && out[last - 1u64].section == section && out[last - 1u64].reason == reason {
+            out[last - 1u64].keys.push(key)
+        } else {
+            out.push(UnusedSetting { section: section.clone(), keys: [key], line, reason })
+        }
+    }
+    out
+}
+
+/// `[mail] driver, from: not used by this version; there is no mail service yet`
+pub fn unused_setting_message(unused: UnusedSetting) -> str {
+    "[${unused.section}] ${std.text.join(unused.keys, ", ")}: not used by this version; ${unused.reason}"
 }

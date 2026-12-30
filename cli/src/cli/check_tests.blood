@@ -198,8 +198,16 @@ priv fn ct_deploy_secret() -> str {
 priv fn ct_lookups_with_env(value: str) -> DeployLookups {
     let env: Map<str, str> = Map.new()
     env.insert("KARDIO_SECRET_KEY", value.clone())
+    env.insert("KARDIO_PROFILE", "prod")
     let files: Map<str, Vec<u8>> = Map.new()
     DeployLookups { env, files }
+}
+
+/// A new app with a public address, the one thing its author must fill in.
+priv fn ct_new_public_app(dir: str, mode: AppMode) -> str needs { std.sys.Fs } fails { CliError, std.sys.IoError, std.Malformed } {
+    let root = ct_new_app(dir, mode)?
+    ct_write(root, "kardio.toml", ct_deploy_text(root)?.replace("http://127.0.0.1:4000", "https://shop.example.test"))?
+    root
 }
 
 priv fn ct_deploy_text(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
@@ -1126,7 +1134,7 @@ test "deploy check secure template prod passes and pristine fails closed" {
     provide { ToolRunner.Live, std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("kardio-deploy")?
         defer std.r#test.TempDir.close_quiet(move t)
-        let root = ct_new_app(t.path(), .Fullstack)?
+        let root = ct_new_public_app(t.path(), .Fullstack)?
         let cfg = load_config(root)?
         let secure = run_check_with_lookups(root, cfg, .None, true, ct_lookups_with_env(ct_deploy_secret()))?
         assert secure.ok
@@ -1175,7 +1183,7 @@ test "deploy check rejects long padded placeholder secret without echo" {
     provide { ToolRunner.Live, std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("kardio-deploy")?
         defer std.r#test.TempDir.close_quiet(move t)
-        let root = ct_new_app(t.path(), .Fullstack)?
+        let root = ct_new_public_app(t.path(), .Fullstack)?
         let cfg = load_config(root)?
         let padded = "change-me-change-me-change-me-change-me"
         let res = run_check_with_lookups(root, cfg, .None, true, ct_lookups_with_env(padded))?
@@ -1203,7 +1211,7 @@ test "deploy check rejects literal secret refs and crypto memory with patches" {
     provide { ToolRunner.Live, std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("kardio-deploy")?
         defer std.r#test.TempDir.close_quiet(move t)
-        let root = ct_new_app(t.path(), .Fullstack)?
+        let root = ct_new_public_app(t.path(), .Fullstack)?
         let cfg = load_config(root)?
         let original = ct_deploy_text(root)?
 
@@ -1263,7 +1271,7 @@ test "deploy check enforces cookie csp csrf and profile overrides with patches" 
     provide { ToolRunner.Live, std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("kardio-deploy")?
         defer std.r#test.TempDir.close_quiet(move t)
-        let root = ct_new_app(t.path(), .Fullstack)?
+        let root = ct_new_public_app(t.path(), .Fullstack)?
         let cfg = load_config(root)?
         let original = ct_deploy_text(root)?
         let weak = original.replace("cookie_secure = true", "cookie_secure = false").replace("csp = \"nonce\"", "csp = \"off\"").replace("csrf = \"token_origin\"", "csrf = \"off\"")
@@ -1338,39 +1346,34 @@ test "deploy check validates base_url allowlists and trusted proxies with patche
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("kardio-deploy")?
         defer std.r#test.TempDir.close_quiet(move t)
-        let root = ct_new_app(t.path(), .Fullstack)?
+        let root = ct_new_public_app(t.path(), .Fullstack)?
         let cfg = load_config(root)?
         let original = ct_deploy_text(root)?
-        let clean = deploy_checks_with(root, cfg, ct_lookups_with_env(ct_deploy_secret()))?
-        assert clean.is_empty()
-
-        let bad_base = original.replace("base_url = \"http://127.0.0.1:4000\"", "base_url = \"not-a-url\"")
-        assert bad_base != original
-        ct_write(root, "kardio.toml", bad_base)?
-        let d1 = deploy_checks_with(root, cfg, ct_lookups_with_env(ct_deploy_secret()))?
-        assert ct_count(d1, CODE_SECURITY_HOST_ORIGIN_MISSING) == 1
-        let bd = ct_find(d1, CODE_SECURITY_HOST_ORIGIN_MISSING)
-        assert bd.severity == .Error
-        assert ct_contract(bd).kind == .Tls
-        assert bd.hint.is_some()
-        assert bd.patch.is_some()
-        assert bd.line == ct_line_of(bad_base, "base_url = \"not-a-url\"")
-        let fixed = ct_apply(bad_base, ct_patch_diff(bd))
-        assert fixed != bad_base
-        ct_write(root, "kardio.toml", fixed)?
         assert deploy_checks_with(root, cfg, ct_lookups_with_env(ct_deploy_secret()))?.is_empty()
 
-        let no_base = original.replace("base_url = \"http://127.0.0.1:4000\"", "# base_url removed")
-        assert no_base != original
-        ct_write(root, "kardio.toml", no_base)?
-        let d_missing = deploy_checks_with(root, cfg, ct_lookups_with_env(ct_deploy_secret()))?
-        assert ct_count(d_missing, CODE_SECURITY_HOST_ORIGIN_MISSING) == 1
-        let md = ct_find(d_missing, CODE_SECURITY_HOST_ORIGIN_MISSING)
-        assert md.message.contains("missing")
-        assert md.patch.is_some()
-        let base_fixed = ct_apply(no_base, ct_patch_diff(md))
-        ct_write(root, "kardio.toml", base_fixed)?
-        assert deploy_checks_with(root, cfg, ct_lookups_with_env(ct_deploy_secret()))?.is_empty()
+        // Only the author knows the public URL, so there is no patch.
+        let line = "base_url = \"https://shop.example.test\""
+        for (bad, says) in [
+            ("base_url = \"not-a-url\"", "not an absolute"),
+            ("# base_url removed", "missing"),
+            ("base_url = \"http://127.0.0.1:4000\"", "names this machine"),
+            ("base_url = \"https://localhost\"", "names this machine"),
+            ("base_url = \"https://shop.localhost/x\"", "names this machine"),
+            ("base_url = \"http://127.9.9.9\"", "names this machine"),
+            ("base_url = \"http://[::1]:4000/\"", "names this machine"),
+            ("base_url = \"http://0.0.0.0:4000\"", "names this machine"),
+        ] {
+            ct_write(root, "kardio.toml", original.replace(line, bad))?
+            let found = deploy_checks_with(root, cfg, ct_lookups_with_env(ct_deploy_secret()))?
+            assert found.len() == 1u64
+            assert found[0].code == CODE_SECURITY_HOST_ORIGIN_MISSING && found[0].severity == .Error
+            assert found[0].message.contains(says)
+            assert found[0].patch.is_none()
+        }
+        for good in ["base_url = \"https://localhost.example.test\"", "base_url = \"http://10.0.0.5:8080\""] {
+            ct_write(root, "kardio.toml", original.replace(line, good))?
+            assert deploy_checks_with(root, cfg, ct_lookups_with_env(ct_deploy_secret()))?.is_empty()
+        }
 
         let hosts_bad = original.replace("allowed_hosts = []", "allowed_hosts = [\"*\", \"\"]")
         assert hosts_bad != original
@@ -1429,7 +1432,7 @@ test "deploy check rejects zero and oversized server limits with patches" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("kardio-deploy")?
         defer std.r#test.TempDir.close_quiet(move t)
-        let root = ct_new_app(t.path(), .Fullstack)?
+        let root = ct_new_public_app(t.path(), .Fullstack)?
         let cfg = load_config(root)?
         let original = ct_deploy_text(root)?
         let keys: Vec<str> = [
@@ -1503,7 +1506,7 @@ test "deploy check rejects weakened route and group limits overrides" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("kardio-deploy")?
         defer std.r#test.TempDir.close_quiet(move t)
-        let root = ct_new_app(t.path(), .Fullstack)?
+        let root = ct_new_public_app(t.path(), .Fullstack)?
         let cfg = load_config(root)?
         let original = ct_read(root, "app/routes.blood")?
 
@@ -1647,10 +1650,10 @@ test "deploy diagnostics have stable codes contracts and verified patches that c
     provide { ToolRunner.Live, std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("kardio-deploy")?
         defer std.r#test.TempDir.close_quiet(move t)
-        let root = ct_new_app(t.path(), .Fullstack)?
+        let root = ct_new_public_app(t.path(), .Fullstack)?
         let cfg = load_config(root)?
         let original = ct_deploy_text(root)?
-        let weakened = original.replace("base_url = \"http://127.0.0.1:4000\"", "base_url = \"not-a-url\"")
+        let weakened = original.replace("base_url = \"https://shop.example.test\"", "base_url = \"not-a-url\"")
             .replace("crypto = \"live\"", "crypto = \"memory\"")
             .replace("cookie_secure = true", "cookie_secure = false")
             .replace("csp = \"nonce\"", "csp = \"off\"")
@@ -1691,7 +1694,8 @@ test "deploy diagnostics have stable codes contracts and verified patches that c
             assert d.column == 1u64
             assert d.line >= 1u64
             assert d.hint.is_some()
-            assert d.patch.is_some()
+            // Only the author knows the public URL; everything else has a patch.
+            assert d.patch.is_none() == d.message.contains("base_url")
             assert d.file == "kardio.toml" || d.file == "app/routes.blood"
             let contract = ct_contract(d)
             assert contract.kind == .Tls || contract.kind == .Route
@@ -1699,7 +1703,7 @@ test "deploy diagnostics have stable codes contracts and verified patches that c
         let enc = std.json.encode(result)
         assert !enc.contains(ct_deploy_secret())
 
-        let kardio_text = weakened.clone()
+        let kardio_text = weakened.replace("not-a-url", "https://shop.example.test")
         let routes_text = bad_routes.clone()
         let step: u64 = 0u64
         while step < 40u64 {
@@ -1742,7 +1746,7 @@ test "deploy errors never echo secrets and normal check keeps tls warnings exit 
     provide { ToolRunner.Live, std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("kardio-deploy")?
         defer std.r#test.TempDir.close_quiet(move t)
-        let root = ct_new_app(t.path(), .Fullstack)?
+        let root = ct_new_public_app(t.path(), .Fullstack)?
         let cfg = load_config(root)?
         let original = ct_deploy_text(root)?
         let prod_tls = original.replace("profile = \"dev\"", "profile = \"prod\"").replace("bind = \"127.0.0.1:4000\"\ntls = \"proxy\"", "bind = \"127.0.0.1:4000\"\ntls = \"direct-dev\"")
@@ -1779,7 +1783,7 @@ test "phase 2 acceptance gate deploy matrix and rendered template defaults" {
     provide { ToolRunner.Live, std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("kardio-deploy")?
         defer std.r#test.TempDir.close_quiet(move t)
-        let root = ct_new_app(t.path(), .Fullstack)?
+        let root = ct_new_public_app(t.path(), .Fullstack)?
         let cfg = load_config(root)?
         let original = ct_deploy_text(root)?
         assert original.contains("[channels]")
@@ -1948,3 +1952,26 @@ test "check drift diagnostic fits the check schema shape" {
     }
 }
 
+
+test "deploy check names the profile the server would start in" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-deploy")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = ct_new_public_app(t.path(), .Fullstack)?
+        let cfg = load_config(root)?
+        let original = ct_deploy_text(root)?
+        let lookups = ct_lookups_with_env(ct_deploy_secret())
+        let _ = lookups.env.remove("KARDIO_PROFILE")
+        // A new app has profile = "dev".
+        let found = deploy_checks_with(root, cfg, lookups)?
+        assert found.len() == 1u64
+        assert found[0].code == CODE_CONFIG_DEPLOY_PROFILE && found[0].severity == .Error
+        assert found[0].line == ct_line_of(original, "profile = \"dev\"")
+        // The file can say it, in any case, and the environment wins over it.
+        ct_write(root, "kardio.toml", original.replace("profile = \"dev\"", "profile = \"Prod\""))?
+        assert load_config(root)?.profile == "prod"
+        assert deploy_checks_with(root, cfg, lookups)?.is_empty()
+        lookups.env.insert("KARDIO_PROFILE", "test")
+        assert ct_count(deploy_checks_with(root, cfg, lookups)?, CODE_CONFIG_DEPLOY_PROFILE) == 1u64
+    }
+}

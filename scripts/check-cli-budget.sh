@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Criterion 9 budget gate (D-03): the CLI binary must stay within +1 ms of
 # median `--help` time and grow by less than 1 MB versus the pre-split
-# baseline recorded in .planning/gate-evidence/02.1/baseline.json.
+# baseline recorded in .planning/gate-evidence/blood-0.0.28/cli-baseline.json.
+# A new baseline needs a reason in that file.
 # Rebuilds nothing; measures the given binary the same way the baseline
 # was captured (20 `--help` runs, median child CPU time user+sys via
 # getrusage — wall-clock medians on a shared host swung 0.5-4 ms with an
@@ -9,11 +10,11 @@
 #
 # Usage: scripts/check-cli-budget.sh [binary] [baseline]
 #   binary    default ./kardio-bin
-#   baseline  default .planning/gate-evidence/02.1/baseline.json
+#   baseline  default .planning/gate-evidence/blood-0.0.28/cli-baseline.json
 set -euo pipefail
 
 bin="${1:-./kardio-bin}"
-baseline="${2:-.planning/gate-evidence/02.1/baseline.json}"
+baseline="${2:-.planning/gate-evidence/blood-0.0.28/cli-baseline.json}"
 
 if [ ! -x "$bin" ]; then
   echo "check-cli-budget: binary not executable: $bin" >&2

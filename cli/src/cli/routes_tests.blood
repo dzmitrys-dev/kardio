@@ -594,8 +594,8 @@ test "fixture middleware resolves in declaration order and lowers ordered chains
         let t = std.r#test.TempDir.with_prefix("kardio-routes")?
         defer std.r#test.TempDir.close_quiet(move t)
         let root = rt_make_fixture(t.path())?
-        rt_write(root, "app/middleware/auth.blood", "namespace app.middleware.auth\n\npub fn run(req: kardio.Request, next: kardio.Next) -> kardio.HttpOutcome\n    fails { kardio.ValidationError }\n{\n    next.run(req)\n}\n")?
-        rt_write(root, "app/middleware/zeta.blood", "namespace app.middleware.zeta\n\npub fn run(req: kardio.Request, next: kardio.Next) -> kardio.HttpOutcome {\n    next.run(req)\n}\n")?
+        rt_write(root, "app/middleware/auth.blood", "namespace app.middleware.auth\n\npub fn run(req: kardio.Request, next: kardio.Request -> kardio.HttpOutcome) -> kardio.HttpOutcome\n    fails { kardio.ValidationError }\n{\n    next(req)\n}\n")?
+        rt_write(root, "app/middleware/zeta.blood", "namespace app.middleware.zeta\n\npub fn run(req: kardio.Request, next: kardio.Request -> kardio.HttpOutcome) -> kardio.HttpOutcome {\n    next(req)\n}\n")?
         let routes_text: str = std.sys.Fs.read_text(std.path.join(root, "app/routes.blood"))?
         let scan = parse_route_file_lenient("app/routes.blood", routes_text)?
         let sigs: Vec<MiddlewareSig> = resolve_middleware_sigs(
@@ -609,25 +609,18 @@ test "fixture middleware resolves in declaration order and lowers ordered chains
         assert sigs[0].fails == ["kardio.ValidationError"]
         assert sigs[1].name == "zeta"
         let lowered = lower_routes(scan.routes, scan.channels, scan.streams, scan.blocks, scan.error_maps, [], sigs)
-        assert lowered.contains("app.middleware.auth.run(req, next)")
-        assert lowered.contains("slot = app.middleware.zeta.run(req, next)")
         // Sorted route ids: / (1), /alerts (2), /chat (3), /feed (4),
         // /health (5), /invoices (6), /public (7).
-        // /alerts (id 2) has auth only and is an Upgrade route (handshake wrapper).
-        assert lowered.contains("let next: kardio.Next = kardio.Next.from_advance(route_2_dispatch_advance)")
-        assert lowered.contains("let chain: kardio.Next = kardio.Next.from_advance(route_2_after_0)")
-        assert lowered.contains("route_2_after_0(req: view kardio.Request, mut slot: kardio.HttpOutcome)")
+        // /alerts (id 2) is a channel behind auth only.
+        assert lowered.contains("app.middleware.auth.run(req) { passed => route_2_dispatch(passed) }?")
+        assert lowered.contains("2u64 => route_2_after_0(req),")
         // /chat (id 3) keeps auth -> zeta declaration order.
-        assert lowered.contains("let next: kardio.Next = kardio.Next.from_advance(route_3_after_1)")
-        assert lowered.contains("let next: kardio.Next = kardio.Next.from_advance(route_3_dispatch_advance)")
-        assert lowered.contains("priv fn route_3_chain(req: view kardio.Request) -> kardio.HttpOutcome {")
-        assert lowered.contains("let chain: kardio.Next = kardio.Next.from_advance(route_3_after_0)")
-        assert lowered.contains("kardio.run_handshake_middleware(req, chain)")
-        // /invoices (id 6) is a Reply route with auth; /public (id 7) has no chain wrapper.
-        assert lowered.contains("6u64 => route_6_chain(req),")
-        assert lowered.contains("let chain: kardio.Next = kardio.Next.from_advance(route_6_after_0)")
-        assert lowered.contains("kardio.Next.run(chain, req)")
-        assert lowered.contains("let chain: kardio.Next = kardio.Next.from_advance(route_7_dispatch_advance)")
+        assert lowered.contains("app.middleware.auth.run(req) { passed => route_3_after_1(passed) }?")
+        assert lowered.contains("app.middleware.zeta.run(req) { passed => route_3_dispatch(passed) }")
+        assert lowered.contains("3u64 => route_3_after_0(req),")
+        // /invoices (id 6) is a reply behind auth; /public (id 7) has none.
+        assert lowered.contains("6u64 => route_6_after_0(req),")
+        assert lowered.contains("7u64 => route_7_dispatch(req),")
         assert !lowered.contains("route_7_after_0")
         // temp dir cleaned by the deferred close above
     }
@@ -643,7 +636,7 @@ test "analysis metadata resolves stream contract once and exports generated topi
         rt_write(root, "app/routes.blood", "middleware \"auth\" {\nstream \"/orders/:id/events\" => order_events\n}\nchannel \"/rooms/:room_id\" => room\n")?
         rt_write(root, "app/actions/order_events.blood", "namespace app.actions\n\npub fn order_events(id: u64, last_event_id: Option<str>) -> kardio.Sse<app.OrderEvent>\n    needs { kardio.Hub }\n    fails { kardio.HubError }\n{\n    let _ = id\n    let _ = last_event_id\n    kardio.Sse.subscribe(kardio.topic_from_key(\"orders/1/events\"), kardio.SseFilter.all())\n}\n")?
         rt_write(root, "app/channels/room.blood", "namespace app.channels.room\n\n@derive(Eq, Hash)\npub struct State {\n    pub connection_id: str,\n}\n\n@derive(std.Json)\npub enum ClientEvent {\n    Ping,\n}\n\n@derive(std.Json)\npub enum ServerEvent {\n    Pong,\n}\n\npub fn connect(params: kardio.ChannelParams, ctx: kardio.ChannelCtx) -> State\n    needs { kardio.Hub }\n    fails { kardio.HubError }\n{\n    let _ = ctx\n    State { connection_id: params.connection_id.clone() }\n}\n\npub fn handle_event(move state: State, event: ClientEvent, ctx: kardio.ChannelCtx) -> kardio.ChannelOutcome<State, ServerEvent>\n    needs { kardio.Hub }\n    fails { kardio.HubError }\n{\n    let _ = ctx\n    match event {\n        .Ping => kardio.ChannelOutcome { state: state, replies: [ServerEvent.Pong], close: .None },\n    }\n}\n\npub fn disconnect(move state: State, ctx: kardio.ChannelCtx) -> ()\n    needs { kardio.Hub }\n    fails { kardio.HubError }\n{\n    let _ = state\n    let _ = ctx\n}\n")?
-        rt_write(root, "app/middleware/auth.blood", "namespace app.middleware.auth\n\npub fn run(req: kardio.Request, next: kardio.Next) -> kardio.HttpOutcome {\n    next.run(req)\n}\n")?
+        rt_write(root, "app/middleware/auth.blood", "namespace app.middleware.auth\n\npub fn run(req: kardio.Request, next: kardio.Request -> kardio.HttpOutcome) -> kardio.HttpOutcome {\n    next(req)\n}\n")?
         let cfg = load_config(root)?
         let graph = analyze_project(root, cfg)?
         assert graph.streams.len() == 1u64
@@ -684,9 +677,8 @@ test "analysis metadata resolves stream contract once and exports generated topi
         assert lowered.contains("let p1: Option<str> = kardio.extract_last_event_id(req)")
         assert lowered.contains("app.actions.order_events(p0, p1)")
         // Stream route is handshake-wrapped once, not per event.
-        assert lowered.contains("priv fn route_1_chain(req: view kardio.Request) -> kardio.HttpOutcome {")
-        assert lowered.contains("kardio.run_handshake_middleware(req, chain)")
-        assert lowered.contains("app.middleware.auth.run(req, next)")
+        assert lowered.contains("app.middleware.auth.run(req) { passed => route_1_dispatch(passed) }")
+        assert lowered.contains("1u64 => route_1_after_0(req),")
         assert !lowered.contains("route_1_after_1")
         // Topic metadata is exported through the generated Routes layer.
         assert lowered.contains("fn topic_specs() -> Vec<kardio.TopicSpec> {")

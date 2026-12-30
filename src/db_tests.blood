@@ -249,11 +249,11 @@ test "a transaction that passes the idle or the total limit is rolled back" {
 
 test "the PostgreSQL URL of the environment replaces the one of the file" {
     let file: str = "[db]\ndriver = \"postgres\"\nurl = \"postgres://localhost/dev\"\n"
-    assert parse_db_config_with(file, .Some("postgres://db/prod"))?.url == .Some("postgres://db/prod")
-    assert parse_db_config_with(file, .None)?.url == .Some("postgres://localhost/dev")
+    assert parse_db_config_with(file, "dev", .Some("postgres://db/prod"))?.url == .Some("postgres://db/prod")
+    assert parse_db_config_with(file, "dev", .None)?.url == .Some("postgres://localhost/dev")
     // The URL may be missing from the file, and it never moves a SQLite app.
-    assert parse_db_config_with("[db]\ndriver = \"postgres\"\n", .Some("postgres://db/prod"))?.url == .Some("postgres://db/prod")
-    let sqlite: DbConfig = parse_db_config_with("[db]\ndriver = \"sqlite\"\npath = \"var/dev.db\"\n", .Some("postgres://db/prod"))?
+    assert parse_db_config_with("[db]\ndriver = \"postgres\"\n", "dev", .Some("postgres://db/prod"))?.url == .Some("postgres://db/prod")
+    let sqlite: DbConfig = parse_db_config_with("[db]\ndriver = \"sqlite\"\npath = \"var/dev.db\"\n", "dev", .Some("postgres://db/prod"))?
     assert sqlite.url is .None
     assert sqlite.path == .Some("var/dev.db")
 }
@@ -321,4 +321,16 @@ test "Db.Sqlite probe fails on an unopenable path" {
         }
         assert started == "db_error"
     }
+}
+
+test "the profile replaces the place of the database as a group and each timeout on its own" {
+    let file = "[db]\ndriver = \"sqlite\"\npath = \"var/dev.db\"\nlock_timeout_ms = 7\nidle_timeout_ms = 8\n\n[profiles.test.db]\nurl = \"memory://\"\n\n[profiles.prod.db]\nurl = \"postgres://db/prod\"\nlock_timeout_ms = 9\n"
+    let dev = parse_db_config_with(file, "dev", .None)?
+    assert dev.path == .Some("var/dev.db") && dev.url.is_none()
+    // The sqlite driver of [db] does not leak into a profile that names a url.
+    assert select_db_layer(parse_db_config_with(file, "test", .None)?) == .Memory
+    let prod = parse_db_config_with(file, "prod", .None)?
+    assert prod.url == .Some("postgres://db/prod") && prod.path.is_none()
+    assert prod.lock_ms == 9u64 && prod.idle_ms == 8u64
+    assert parse_db_config_with(file, "prod", .Some("postgres://live/app"))?.url == .Some("postgres://live/app")
 }

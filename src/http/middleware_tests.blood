@@ -1,6 +1,6 @@
 namespace kardio
 
-// Middleware continuation (`kardio.Next`), declaration-order execution,
+// Middleware as nested closures: declaration-order execution,
 // short-circuit/after-step, fails mapping, built-in pipeline order, and
 // handshake wrapping tests.
 
@@ -32,14 +32,8 @@ priv layer MwTestRoutes: Routes {
 
     fn dispatch(route_id: u64, req: Request, _body: BodyState) -> HttpOutcome {
         match route_id {
-            1u64 => {
-                let chain: Next = Next.from_advance(mw_ordered_outer_advance)
-                chain.run(req)
-            },
-            2u64 => {
-                let chain: Next = Next.from_advance(mw_deny_outer_advance)
-                chain.run(req)
-            },
+            1u64 => mw_ordered(req),
+            2u64 => mw_denied(req),
             _ => HttpOutcome.Reply(Response.problem(404u16, "not_found", "Not Found", "route not found")),
         }
     }
@@ -63,7 +57,7 @@ priv layer MwHandshakeRoutes: Routes {
 
     fn dispatch(route_id: u64, req: Request, _body: BodyState) -> HttpOutcome {
         match route_id {
-            1u64 => run_handshake_middleware(req, Next.from_advance(mw_handshake_guard_advance)),
+            1u64 => mw_handshake(req),
             _ => HttpOutcome.Reply(Response.problem(404u16, "not_found", "Not Found", "route not found")),
         }
     }
@@ -119,93 +113,65 @@ priv fn mw_append_order(move outcome: HttpOutcome, tag: str) -> HttpOutcome {
     }
 }
 
-priv fn mw_terminal_advance(req: view Request, mut slot: HttpOutcome) {
-    let _ = req
-    slot = HttpOutcome.Reply(Response.text(200u16, "handler body").with_header("X-Order", "handler"))
+priv fn mw_terminal(_req: Request) -> HttpOutcome {
+    HttpOutcome.Reply(Response.text(200u16, "handler body").with_header("X-Order", "handler"))
 }
 
-priv fn mw_ordered_outer(req: Request, next: Next) -> HttpOutcome {
-    mw_append_order(next.run(req), "outer")
+priv fn mw_ordered_outer(req: Request, next: Request -> HttpOutcome) -> HttpOutcome {
+    mw_append_order(next(req), "outer")
 }
 
-priv fn mw_ordered_middle(req: Request, next: Next) -> HttpOutcome {
-    mw_append_order(next.run(req), "middle")
+priv fn mw_ordered_middle(req: Request, next: Request -> HttpOutcome) -> HttpOutcome {
+    mw_append_order(next(req), "middle")
 }
 
-priv fn mw_ordered_inner(req: Request, next: Next) -> HttpOutcome {
-    mw_append_order(next.run(req), "inner")
+priv fn mw_ordered_inner(req: Request, next: Request -> HttpOutcome) -> HttpOutcome {
+    mw_append_order(next(req), "inner")
 }
 
-priv fn mw_ordered_inner_advance(req: view Request, mut slot: HttpOutcome) {
-    let outcome: HttpOutcome = mw_ordered_inner(req, Next.from_advance(mw_terminal_advance))
-    slot = move outcome
-}
+// The same shape as in generated code: one function per step.
+priv fn mw_ordered(req: Request) -> HttpOutcome { mw_ordered_outer(req) { passed => mw_ordered_1(passed) } }
+priv fn mw_ordered_1(req: Request) -> HttpOutcome { mw_ordered_middle(req) { passed => mw_ordered_2(passed) } }
+priv fn mw_ordered_2(req: Request) -> HttpOutcome { mw_ordered_inner(req) { passed => mw_terminal(passed) } }
 
-priv fn mw_ordered_middle_advance(req: view Request, mut slot: HttpOutcome) {
-    let outcome: HttpOutcome = mw_ordered_middle(req, Next.from_advance(mw_ordered_inner_advance))
-    slot = move outcome
-}
-
-priv fn mw_ordered_outer_advance(req: view Request, mut slot: HttpOutcome) {
-    let outcome: HttpOutcome = mw_ordered_outer(req, Next.from_advance(mw_ordered_middle_advance))
-    slot = move outcome
-}
-
-priv fn mw_deny_advance(req: view Request, mut slot: HttpOutcome) {
-    let outcome: HttpOutcome = if req.header("X-Deny") is .Some(_) {
-        short_circuit_problem(403u16, "forbidden", "Forbidden", "denied by middleware")
-    } else {
-        Next.from_advance(mw_terminal_advance).run(req.clone())
-    }
-    slot = move outcome
-}
-
-priv fn mw_deny_outer_advance(req: view Request, mut slot: HttpOutcome) {
-    let outcome: HttpOutcome = mw_ordered_outer(req, Next.from_advance(mw_deny_advance))
-    slot = move outcome
-}
-
-priv fn mw_handshake_open_advance(req: view Request, mut slot: HttpOutcome) {
-    let _ = req
-    slot = HttpOutcome.Reply(Response.text(200u16, "opened"))
-}
-
-priv fn mw_handshake_guard(req: Request, next: Next) -> HttpOutcome {
+priv fn mw_deny(req: Request, next: Request -> HttpOutcome) -> HttpOutcome {
     if req.header("X-Deny") is .Some(_) {
         return short_circuit_problem(403u16, "forbidden", "Forbidden", "denied by middleware")
     }
-    outcome_with_header(next.run(req), "X-Handshake", "approved")
+    next(req)
 }
 
-priv fn mw_handshake_guard_advance(req: view Request, mut slot: HttpOutcome) {
-    let outcome: HttpOutcome = mw_handshake_guard(req, Next.from_advance(mw_handshake_open_advance))
-    slot = move outcome
+priv fn mw_denied(req: Request) -> HttpOutcome { mw_ordered_outer(req) { passed => mw_denied_1(passed) } }
+priv fn mw_denied_1(req: Request) -> HttpOutcome { mw_deny(req) { passed => mw_terminal(passed) } }
+
+priv fn mw_handshake_open(_req: Request) -> HttpOutcome {
+    HttpOutcome.Reply(Response.text(200u16, "opened"))
 }
+
+priv fn mw_handshake_guard(req: Request, next: Request -> HttpOutcome) -> HttpOutcome {
+    if req.header("X-Deny") is .Some(_) {
+        return short_circuit_problem(403u16, "forbidden", "Forbidden", "denied by middleware")
+    }
+    outcome_with_header(next(req), "X-Handshake", "approved")
+}
+
+priv fn mw_handshake(req: Request) -> HttpOutcome { mw_handshake_guard(req) { passed => mw_handshake_open(passed) } }
 
 priv fn mw_event_dispatch(req: Request) -> HttpOutcome {
     let _ = req
     HttpOutcome.Reply(Response.text(200u16, "event"))
 }
 
-priv fn mw_dup_inner_advance(req: view Request, mut slot: HttpOutcome) {
-    let outcome: HttpOutcome = mw_ordered_outer(req, Next.from_advance(mw_terminal_advance))
-    slot = move outcome
-}
+priv fn mw_dup(req: Request) -> HttpOutcome { mw_ordered_outer(req) { passed => mw_dup_1(passed) } }
+priv fn mw_dup_1(req: Request) -> HttpOutcome { mw_ordered_outer(req) { passed => mw_terminal(passed) } }
 
-priv fn mw_dup_outer_advance(req: view Request, mut slot: HttpOutcome) {
-    let outcome: HttpOutcome = mw_ordered_outer(req, Next.from_advance(mw_dup_inner_advance))
-    slot = move outcome
-}
-
-priv fn mw_failing_lifecycle(req: Request, next: Next) -> HttpOutcome fails { ValidationError } {
-    let _ = next
-    let _ = req
+priv fn mw_failing_lifecycle(_req: Request, _next: Request -> HttpOutcome) -> HttpOutcome fails { ValidationError } {
     fail ValidationError { field: "token", code: "kardio::validation::invalid_value", message: "bad token" }
 }
 
-priv fn mw_fallback_advance(req: view Request, mut slot: HttpOutcome) {
-    let outcome: HttpOutcome = try {
-        mw_failing_lifecycle(req, Next.from_advance(mw_terminal_advance))?
+priv fn mw_fallback(req: Request) -> HttpOutcome {
+    try {
+        mw_failing_lifecycle(req) { passed => mw_terminal(passed) }?
     } catch {
         ValidationError { field: _, code: _, message } => middleware_fail_outcome(
             ProblemProfile.Prod,
@@ -215,7 +181,6 @@ priv fn mw_fallback_advance(req: view Request, mut slot: HttpOutcome) {
             .Some("app/middleware/auth.blood"),
         ),
     }
-    slot = move outcome
 }
 
 priv fn mw_hook_request_id(req: Request) -> Option<HttpOutcome> {
@@ -280,7 +245,7 @@ priv fn mw_body(res: TestResponse) -> str {
 test "three nested middleware run outer to inner with after-steps unwinding in reverse" {
     let hreq: http.Request = mw_parse_request("GET /ordered HTTP/1.1\r\nHost: localhost\r\n\r\n")
     let req: Request = request_from_http(hreq)
-    match Next.from_advance(mw_ordered_outer_advance).run(req) {
+    match mw_ordered(req) {
         HttpOutcome.Reply(res) => {
             assert res.status == 200u16
             assert Response.header(res, "X-Order") == .Some("handler,inner,middle,outer")
@@ -296,7 +261,7 @@ test "three nested middleware run outer to inner with after-steps unwinding in r
 test "short-circuit middleware prevents inner middleware and handler from running" {
     let hreq: http.Request = mw_parse_request("GET /deny HTTP/1.1\r\nHost: localhost\r\nX-Deny: 1\r\n\r\n")
     let req: Request = request_from_http(hreq)
-    match Next.from_advance(mw_deny_outer_advance).run(req) {
+    match mw_denied(req) {
         HttpOutcome.Reply(res) => {
             assert res.status == 403u16
             assert res.content_type == "application/problem+json"
@@ -316,13 +281,13 @@ test "short-circuit middleware prevents inner middleware and handler from runnin
 test "duplicate middleware names run once per declaration in order and empty chain returns handler" {
     let hreq: http.Request = mw_parse_request("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
     let req: Request = request_from_http(hreq)
-    match Next.from_advance(mw_dup_outer_advance).run(req) {
+    match mw_dup(req) {
         HttpOutcome.Reply(res) => assert Response.header(res, "X-Order") == .Some("handler,outer,outer"),
         _ => assert false,
     }
     let hreq2: http.Request = mw_parse_request("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
     let req2: Request = request_from_http(hreq2)
-    match Next.from_advance(mw_terminal_advance).run(req2) {
+    match mw_terminal(req2) {
         HttpOutcome.Reply(res) => {
             assert Response.header(res, "X-Order") == .Some("handler")
             assert res.status == 200u16
@@ -334,7 +299,7 @@ test "duplicate middleware names run once per declaration in order and empty cha
 test "middleware fails map through canonical negotiation and sanitize responses" {
     let hreq: http.Request = mw_parse_request("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
     let req: Request = request_from_http(hreq)
-    match mw_fallback_advance_result(req) {
+    match mw_fallback(req) {
         HttpOutcome.Reply(res) => {
             assert res.status == 422u16
             assert res.content_type == "application/problem+json"
@@ -377,12 +342,6 @@ test "middleware fails map through canonical negotiation and sanitize responses"
         },
         _ => assert false,
     }
-}
-
-priv fn mw_fallback_advance_result(req: Request) -> HttpOutcome {
-    let slot: HttpOutcome = HttpOutcome.Abort
-    mw_fallback_advance(req, mut slot)
-    slot
 }
 
 test "built-in pipeline order is deterministic and hooks short-circuit each stage" {
@@ -436,7 +395,7 @@ test "built-in pipeline order is deterministic and hooks short-circuit each stag
 test "handshake middleware runs once before open and rejections skip open" {
     let hreq_deny: http.Request = mw_parse_request("GET /events HTTP/1.1\r\nHost: localhost\r\nX-Deny: 1\r\n\r\n")
     let req_deny: Request = request_from_http(hreq_deny)
-    match run_handshake_middleware(req_deny, Next.from_advance(mw_handshake_guard_advance)) {
+    match mw_handshake(req_deny) {
         HttpOutcome.Reply(res) => {
             assert res.status == 403u16
             assert Response.header(res, "X-Handshake") is .None
@@ -452,7 +411,7 @@ test "handshake middleware runs once before open and rejections skip open" {
     }
     let hreq_ok: http.Request = mw_parse_request("GET /events HTTP/1.1\r\nHost: localhost\r\n\r\n")
     let req_ok: Request = request_from_http(hreq_ok)
-    match run_handshake_middleware(req_ok, Next.from_advance(mw_handshake_guard_advance)) {
+    match mw_handshake(req_ok) {
         HttpOutcome.Reply(res) => {
             assert res.status == 200u16
             assert Response.header(res, "X-Handshake") == .Some("approved")
@@ -513,5 +472,82 @@ test "http memory handshake rejects before open with http status and security he
         assert TestResponse.header(allowed, "X-Handshake") == .Some("approved")
         assert TestResponse.header(allowed, "X-Content-Type-Options") == .Some("nosniff")
         assert mw_body(allowed) == "opened"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Middleware and handlers with services of their own.
+// ---------------------------------------------------------------------------
+
+priv service MwUsers { fn known(token: str) -> bool }
+priv layer MwUsers.Fixed: MwUsers { fn known(token: str) -> bool { token == "good" } }
+
+priv service MwStock {
+    fn take() -> u64
+    fn taken() -> u64
+}
+priv layer MwStock.Counting: MwStock {
+    let count: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+    fn take() -> u64 { std.sync.Mutex.with(count) { mut n => n += 1u64; n } }
+    fn taken() -> u64 { std.sync.Mutex.with(count) { mut n => n } }
+}
+
+priv fn mw_auth(req: Request, next: Request -> HttpOutcome) -> HttpOutcome needs { MwUsers } fails { Unauthorized } {
+    if !MwUsers.known(req.header("X-Token") ?? "") {
+        fail Unauthorized { message: "unknown token" }
+    }
+    next(req)
+}
+
+priv fn mw_twice(req: Request, next: Request -> HttpOutcome) -> HttpOutcome {
+    let _ = next(req)
+    next(req)
+}
+
+priv fn mw_stock_handler(_req: Request) -> HttpOutcome needs { MwStock } {
+    HttpOutcome.Reply(Response.text(200u16, "taken ${MwStock.take()}"))
+}
+
+priv fn mw_services(req: Request) -> HttpOutcome needs { MwStock, MwUsers } {
+    mw_ordered_outer(req) { passed => mw_services_1(passed) }
+}
+
+priv fn mw_services_1(req: Request) -> HttpOutcome needs { MwStock, MwUsers } {
+    try {
+        mw_auth(req) { passed => mw_stock_handler(passed) }?
+    } catch {
+        Unauthorized { message } => short_circuit_problem(401u16, "unauthorized", "Unauthorized", message)
+    }
+}
+
+priv fn mw_token_request(token: str) -> http.Request {
+    mw_parse_request("GET / HTTP/1.1\r\nHost: localhost\r\nX-Token: $token\r\n\r\n")
+}
+
+test "middleware and the handler behind it use services of their own" {
+    let good: http.Request = mw_token_request("good")
+    let bad: http.Request = mw_token_request("bad")
+    provide { MwUsers.Fixed, MwStock.Counting } {
+        match mw_services(request_from_http(good)) {
+            HttpOutcome.Reply(res) => {
+                assert res.status == 200u16
+                assert Response.header(res, "X-Order") == .Some("outer")
+            },
+            _ => assert false,
+        }
+        assert MwStock.taken() == 1u64
+        // A failure becomes a response, so the outer middleware still marks
+        // it, and the handler does not run.
+        match mw_services(request_from_http(bad)) {
+            HttpOutcome.Reply(res) => {
+                assert res.status == 401u16
+                assert Response.header(res, "X-Order") == .Some("outer")
+            },
+            _ => assert false,
+        }
+        assert MwStock.taken() == 1u64
+        // Each call of `next` runs the inner steps again.
+        let _ = mw_twice(request_from_http(good)) { passed => mw_stock_handler(passed) }
+        assert MwStock.taken() == 3u64
     }
 }

@@ -140,7 +140,7 @@ priv fn p2_base_project(tpath: str, with_spec: bool) -> str needs { std.sys.Fs }
     p2_write(root, "app/actions/view_item.blood", "namespace app.actions\n\npub fn view_item(id: u64) -> app.Item\n    needs { app.Items }\n    fails { kardio.NotFound }\n{\n    app.Item { id: id }\n}\n")?
     p2_write(root, "app/actions/item_events.blood", "namespace app.actions\n\npub fn item_events(id: u64, last_event_id: Option<str>) -> kardio.Sse<app.ItemEvent>\n    needs { kardio.Hub }\n    fails { kardio.NotFound }\n{\n    let _ = id\n    let _ = last_event_id\n    let _ = kardio.Hub.subscribe(kardio.item_events_topic(id), kardio.ConnectionKey.new(1u64, 1u64))\n    kardio.Sse.subscribe(kardio.item_events_topic(id), kardio.SseFilter.all())\n}\n")?
     p2_write(root, "app/channels/room.blood", p2_channel_module("kardio.Hub"))?
-    p2_write(root, "app/middleware/auth.blood", "namespace app.middleware.auth\n\npub fn run(req: kardio.Request, next: kardio.Next) -> kardio.HttpOutcome\n    needs { std.sys.Clock }\n    fails { kardio.ValidationError }\n{\n    next.run(req)\n}\n")?
+    p2_write(root, "app/middleware/auth.blood", "namespace app.middleware.auth\n\npub fn run(req: kardio.Request, next: kardio.Request -> kardio.HttpOutcome) -> kardio.HttpOutcome\n    needs { std.sys.Clock }\n    fails { kardio.ValidationError }\n{\n    next(req)\n}\n")?
     p2_write(root, "app/effects.blood", p2_effects_text())?
     // Phase 2.2 D-01/D-32: handlers needing app services require their layers
     // in the user-owned pub bundle Services; list the shareable layers only
@@ -459,7 +459,7 @@ test "phase2 middleware missing invalid and misplaced diagnostics" {
         assert invalid.hint.is_some()
         assert p2_find_message(second, CODE_MIDDLEWARE_INVALID_CONTRACT, "namespace").code == CODE_MIDDLEWARE_INVALID_CONTRACT
         assert p2_find_message(second, CODE_MIDDLEWARE_INVALID_CONTRACT, "must declare needs").code == CODE_MIDDLEWARE_INVALID_CONTRACT
-        p2_write(root, "app/middleware/missing_mw.blood", "namespace app.middleware.missing_mw\n\npub fn run(req: kardio.Request, next: kardio.Next) -> kardio.HttpOutcome\n    needs { std.sys.Clock }\n    fails { kardio.ValidationError }\n{\n    next.run(req)\n}\n")?
+        p2_write(root, "app/middleware/missing_mw.blood", "namespace app.middleware.missing_mw\n\npub fn run(req: kardio.Request, next: kardio.Request -> kardio.HttpOutcome) -> kardio.HttpOutcome\n    needs { std.sys.Clock }\n    fails { kardio.ValidationError }\n{\n    next(req)\n}\n")?
         let third = own_checks(root, cfg)?
         assert p2_count(third, CODE_MIDDLEWARE_INVALID_CONTRACT) == 0
         assert third.is_empty()
@@ -606,7 +606,7 @@ test "phase2 shareability checks middleware channel lifecycle and stream needs" 
         defer std.r#test.TempDir.close_quiet(move t)
         let root = p2_base_project(t.path(), false)?
         let cfg = load_config(root)?
-        p2_write(root, "app/middleware/badneeds.blood", "namespace app.middleware.badneeds\n\npub fn run(req: kardio.Request, next: kardio.Next) -> kardio.HttpOutcome\n    needs { std.sys.Env }\n    fails { kardio.ValidationError }\n{\n    next.run(req)\n}\n")?
+        p2_write(root, "app/middleware/badneeds.blood", "namespace app.middleware.badneeds\n\npub fn run(req: kardio.Request, next: kardio.Request -> kardio.HttpOutcome) -> kardio.HttpOutcome\n    needs { std.sys.Env }\n    fails { kardio.ValidationError }\n{\n    next(req)\n}\n")?
         p2_append(root, "app/routes.blood", "middleware \"badneeds\" {\n    get \"/mwbad\" => list_items\n}\n")?
         let mw_diags = own_checks(root, cfg)?
         let mw_diag = p2_find(mw_diags, CODE_NEEDS_NOT_SHAREABLE)
@@ -713,7 +713,7 @@ test "phase2 normal check validates secret refs syntax without echoing literals"
 
 priv fn p2_e2e_project(tpath: str) -> str needs { std.sys.Fs } fails { CliError, std.sys.IoError, std.Malformed } {
     let root = p2_base_project(tpath, true)?
-    p2_write(root, "app/middleware/audit.blood", "namespace app.middleware.audit\n\npub fn run(req: kardio.Request, next: kardio.Next) -> kardio.HttpOutcome\n    needs { std.sys.Clock }\n    fails { kardio.ValidationError }\n{\n    next.run(req)\n}\n")?
+    p2_write(root, "app/middleware/audit.blood", "namespace app.middleware.audit\n\npub fn run(req: kardio.Request, next: kardio.Request -> kardio.HttpOutcome) -> kardio.HttpOutcome\n    needs { std.sys.Clock }\n    fails { kardio.ValidationError }\n{\n    next(req)\n}\n")?
     p2_write(root, "app/actions/create_order.blood", "namespace app.actions\n\npub fn create_order(body: kardio.Json<app.Item>) -> kardio.Created<app.Item>\n    needs { app.Items, kardio.Db, std.sys.Clock }\n    fails { kardio.ValidationError }\n{\n    kardio.Created { value: body.value }\n}\n")?
     p2_write(root, "app/actions/get_order.blood", "namespace app.actions\n\npub fn get_order(id: u64) -> app.Item\n    needs { app.Items }\n    fails { kardio.NotFound }\n{\n    app.Item { id: id }\n}\n")?
     p2_write(root, "app/actions/order_page.blood", "namespace app.actions\n\npub fn order_page(id: u64) -> kardio.Html\n    needs { app.Items }\n    fails { kardio.NotFound }\n{\n    let _ = id\n    kardio.Html { body: \"<h1>Order</h1>\" }\n}\n")?
@@ -1037,3 +1037,31 @@ test "phase2 legacy declaration patch applies and rechecks clean" {
     }
 }
 
+
+test "check names the missing layer of a middleware and accepts a layer declared by its short name" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-p2")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = std.path.join(t.path(), "proj")
+        std.sys.Fs.make_dir_all(root)?
+        p2_write(root, "kardio.toml", "[app]\nname = \"mw\"\nmode = \"api\"\nprofile = \"dev\"\n\n[server]\nruntime = \"generated\"\n")?
+        p2_write(root, "app/routes.blood", "middleware \"auth\" {\nget \"/me\" => me\n}\n")?
+        p2_write(root, "app/actions/me.blood", "namespace app.actions\n\npub fn me() -> str {\n    \"me\"\n}\n")?
+        p2_write(root, "app/middleware/auth.blood", "namespace app.middleware.auth\n\npub fn run(req: kardio.Request, next: kardio.Request -> kardio.HttpOutcome) -> kardio.HttpOutcome\n    needs { app.Tokens }\n    fails { }\n{\n    next(req)\n}\n")?
+        // `namespace app` makes this layer `app.Tokens.Fixed`.
+        p2_write(root, "app/effects.blood", "namespace app\n\npub shareable service Tokens {\n    fn known() -> bool\n}\n\npub layer Tokens.Fixed: Tokens {\n    fn known() -> bool { true }\n}\n")?
+        p2_write(root, "app/startup.blood", "namespace app.startup\n\npub service Placeholder {}\n\npub layer Placeholder.Default: Placeholder {}\n\npub bundle Services = { Placeholder.Default }\n")?
+        let cfg = load_config(root)?
+        let missing: Vec<Diagnostic> = []
+        for d in own_checks(root, cfg)? {
+            if d.code == CODE_STARTUP_MISSING_LAYER { missing.push(d.clone()) }
+        }
+        assert missing.len() == 1u64
+        assert missing[0].file == "app/middleware/auth.blood"
+        assert (missing[0].hint ?? "").contains("app.Tokens.Fixed")
+        p2_write(root, "app/startup.blood", "namespace app.startup\n\npub service Placeholder {}\n\npub layer Placeholder.Default: Placeholder {}\n\npub bundle Services = { Placeholder.Default, app.Tokens.Fixed }\n")?
+        for d in own_checks(root, cfg)? {
+            assert d.code != CODE_STARTUP_MISSING_LAYER && d.code != CODE_STARTUP_INVALID_BUNDLE
+        }
+    }
+}
