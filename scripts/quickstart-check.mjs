@@ -21,7 +21,7 @@ const homePath = (root) => join(root, 'site/src/pages/index.astro');
 const cloneUrl = 'https://github.com/dzmitrys-dev/kardio';
 const expectedInstallBlock = [
   'curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh',
-  'sh install.sh --version 0.0.26',
+  'sh install.sh --version 0.0.28',
   'export PATH="$HOME/.blood/bin:$PATH"',
 ];
 

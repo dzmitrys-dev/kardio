@@ -1,6 +1,6 @@
 # Upgrade Kardio: startup bundle, database readiness and 500 diagnostics (Phase 2.2)
 
-Needs Blood 0.0.26. 3 breaks, 2 of them silent. Tested on this repository and on a fresh
+Needs Blood 0.0.28. 3 breaks, 2 of them silent. Tested on this repository and on a fresh
 `kardio new shop` app (`kardio check`, `kardio test`, `blood lint` green).
 
 | Entry | Affects you if you use | Impact | Silent | Fix |

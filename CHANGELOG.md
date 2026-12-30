@@ -7,6 +7,12 @@ What changed for people who use Kardio. There is no release yet, and anything ca
 
 ### Breaking
 
+- **Breaking:** Kardio needs Blood 0.0.28. Every `Grant` in `package.blood` names its `source`, SQLite needs the right
+  `.Random`, and an app declares `crypto`, `crypto.awslc`, `tls` and `tls.awslc`.
+  [kardio-blood-0-0-28](docs/upgrade/blood-0.0.28.md#kardio-blood-0-0-28)
+- **Breaking:** `kardio.Db.Postgres` needs `crypto.Crypto` and `tls.Tls`. The generated `main` provides AWS-LC, so a new
+  app connects to PostgreSQL through it. Blood's bindings to AWS-LC are unaudited.
+  [kardio-db-postgres-crypto](docs/upgrade/blood-0.0.28.md#kardio-db-postgres-crypto)
 - **Breaking:** `app/startup.blood` in generated mode is now a user-owned `pub bundle Services`
   of shareable app service layers (starting with the zero-op `Placeholder`), not a
   `pub layer Layers: kardio.Startup` extension. The generated server and tests provide
@@ -113,7 +119,6 @@ What changed for people who use Kardio. There is no release yet, and anything ca
   JSON commands. Their output and `db status --json` follow `schemas/db-validate.schema.json`,
   `schemas/db-diff.schema.json` and `schemas/db-status.schema.json`, checked by a test. Human `kardio db status`
   prints each drifting table and its missing/extra columns instead of a count.
-- **Breaking:** Kardio needs Blood 0.0.26. Blood 0.0.25 cannot build it. Run `blood pkg lock` in your app after the update.
 - **Breaking:** a model field of type `Email` is now `kardio.Email` in the generated struct, not a type of the
   app. Write `kardio.Email("ann@example.com")` in your code and tests. The compiler names each place.
 - **Breaking:** an app declares `sql`, because its generated model code names `sql.Val`. Add
