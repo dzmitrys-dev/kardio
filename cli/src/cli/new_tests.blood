@@ -138,7 +138,7 @@ priv fn nt_prepare_workspace(app_root: str, app_name: str) -> str needs { std.sy
     std.sys.Fs.write_atomic(std.path.join(ws, "package.lock"), lock)?
     let ws_text = "Workspace {\n    members: [\"kardio\", \""
     ws_text.push(app_name)
-    ws_text.push("\"]\n    grants: [\n        Grant { via: [\"http\", \"schedule\"], caps: [.Clock] },\n        Grant { via: [\"http\", \"tls\"], caps: [.Fs] },\n        Grant { via: [\"http\", \"tls.io\"], caps: [.Fs, .Net] }\n    ]\n}\n")
+    ws_text.push("\"]\n    grants: [\n        Grant { source: .Blood, via: [\"http\", \"schedule\"], caps: [.Clock] },\n        Grant { source: .Blood, via: [\"http\", \"tls.io\"], caps: [.Fs, .Net] }\n    ]\n}\n")
     write_atomic_text(std.path.join(ws, "workspace.blood"), ws_text)?
     // In a workspace Blood reads the lint settings from its root.
     write_atomic_text(std.path.join(ws, "blood-lint.json"), std.sys.Fs.read_text(std.path.join(app_root, "blood-lint.json"))?)?
@@ -239,8 +239,8 @@ test "fullstack plan renders mode, db, routes, and metadata" {
     assert generated.content.contains("GeneratedLimits")
     let pkg = find_planned(planned, "package.blood")
     assert pkg.content.contains("entry: \"app.generated.main\"")
-    assert pkg.content.contains("Grant { via: [\"kardio\", \"diff\"]")
-    assert pkg.content.contains("Grant { via: [\"kardio\", \"http\"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }")
+    assert pkg.content.contains("Grant { source: .Blood, via: [\"kardio\", \"diff\"]")
+    assert pkg.content.contains("Grant { source: .Blood, via: [\"kardio\", \"http\"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }")
     let lock = find_planned(planned, "package.lock")
     assert lock.content.contains("name: \"kardio\"")
     assert pkg.content.contains("Dep { name: \"kardio\"")
@@ -612,7 +612,7 @@ test "run_tool maps missing blood to env error and unknown tools to internal" {
         assert e.code == CODE_ENV_BLOOD_MISSING
         assert e.kind == .Env
         assert e.message == "blood compiler not found on PATH"
-        assert e.hint == "Install Blood 0.0.26 and ensure blood is on PATH, then re-run the command."
+        assert e.hint == "Install Blood 0.0.28 and ensure blood is on PATH, then re-run the command."
         ToolScript.queue_missing("no-such-tool")
         let e2 = run_tool_error("no-such-tool")
         assert e2.code == CODE_INTERNAL_ERROR
@@ -720,7 +720,7 @@ test "a new app takes kardio from GitHub at one commit and locks the same Blood 
         assert nt_locked(PKG_LOCK, "kardio", "commit") == KARDIO_GIT_REV
         // An upgrade of Blood changes both locks, or a new app gets another version than Kardio.
         let own = std.sys.Fs.read_text("package.lock")?
-        for name in ["bsqlite", "diff", "html", "http", "pg", "pool", "schedule", "sql", "sql.pg", "sql.sqlite", "tls", "tls.io", "toml"] {
+        for name in ["bsqlite", "crypto", "diff", "html", "http", "pg", "pool", "schedule", "sql", "sql.pg", "sql.sqlite", "tls", "tls.io", "toml"] {
             assert !nt_locked(own, name, "hash").is_empty()
             assert nt_locked(PKG_LOCK, name, "commit") == nt_locked(own, name, "commit")
             assert nt_locked(PKG_LOCK, name, "hash") == nt_locked(own, name, "hash")
@@ -823,7 +823,7 @@ test "every model works on the database" {
 
 /// A new app with models of every field type, its migrations applied to the
 /// database of `config`, and its own tests run on that database.
-priv fn nt_models_app(parent: str, driver: str, layer: str, config: kardio.DbConfig) -> () needs { std.sys.Host, ToolRunner } fails { CliError, std.sys.IoError, std.Malformed } {
+priv fn nt_models_app(parent: str, driver: str, layer: str, config: kardio.DbConfig) -> () needs { std.sys.Host, ToolRunner, crypto.Crypto, tls.Tls } fails { CliError, std.sys.IoError, std.Malformed } {
     let root = std.path.join(parent, "shopapp")
     let _ = run_new(root, "shopapp", .Fullstack, driver, false)?
     write_atomic_text(std.path.join(root, "app/models/ticket.blood"), NT_TICKET)?
@@ -859,7 +859,7 @@ priv fn nt_models_app(parent: str, driver: str, layer: str, config: kardio.DbCon
 
 @timeout(ms: 180000)
 test "models of every field type work in a new app on Db.Memory" {
-    provide { ToolRunner.Live, std.sys.Host } {
+    provide { ToolRunner.Live, std.sys.Host, crypto.Unaudited, tls.Disabled } {
         let t = std.r#test.TempDir.with_prefix("kardio-new")?
         defer std.r#test.TempDir.close_quiet(move t)
         // The migrations still need a database.
@@ -869,7 +869,7 @@ test "models of every field type work in a new app on Db.Memory" {
 
 @timeout(ms: 180000)
 test "models of every field type work in a new app on a migrated SQLite file" {
-    provide { ToolRunner.Live, std.sys.Host } {
+    provide { ToolRunner.Live, std.sys.Host, crypto.Unaudited, tls.Disabled } {
         let t = std.r#test.TempDir.with_prefix("kardio-new")?
         defer std.r#test.TempDir.close_quiet(move t)
         let file = std.path.join(t.path(), "shopapp/var/dev.db")
@@ -879,7 +879,7 @@ test "models of every field type work in a new app on a migrated SQLite file" {
 
 @timeout(ms: 180000)
 test "models of every field type work in a new app on migrated PostgreSQL (KARDIO_TEST_PG_URL)" {
-    provide { ToolRunner.Live, std.sys.Host } {
+    provide { ToolRunner.Live, std.sys.Host, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live } {
         match std.sys.Env.var("KARDIO_TEST_PG_URL") {
             .None => std.r#test.skip("KARDIO_TEST_PG_URL is not set"),
             .Some(url) => {
@@ -891,7 +891,7 @@ test "models of every field type work in a new app on migrated PostgreSQL (KARDI
                 provide { sql.pg.Pooled(admin) } { sql.exec_script("CREATE SCHEMA $schema")? }
                 defer { provide { sql.pg.Pooled(admin) } { let _ = (try sql.exec_script("DROP SCHEMA $schema CASCADE")).ok() } }
                 let own = "$url?options=-c%20search_path%3D$schema"
-                nt_models_app(t.path(), "postgres", "kardio.Db.Postgres(kardio.DbConfig { url: .Some(\"$own\") })", kardio.DbConfig { url: .Some(own.clone()) })?
+                nt_models_app(t.path(), "postgres", "crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, kardio.Db.Postgres(kardio.DbConfig { url: .Some(\"$own\") })", kardio.DbConfig { url: .Some(own.clone()) })?
             },
         }
     }

@@ -1,6 +1,6 @@
 # Upgrade Kardio: CLI output environment hardening (Phase 2.1)
 
-Needs Blood 0.0.26. 9 breaks, 8 of them silent. Tested on this repository
+Needs Blood 0.0.28. 9 breaks, 8 of them silent. Tested on this repository
 (`blood check`, `blood test`, `blood lint` green; see the Phase 2.1 Plan 02
 and Plan 06 summaries for the recorded runs). Later Phase 2.1 plans extend this guide.
 
