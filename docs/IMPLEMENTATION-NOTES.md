@@ -1388,3 +1388,35 @@ landed fail-first. Break classification and upgrade entries:
   `check`/`lint`/`test` `{ok, exit_code}` statuses, `lint.count` and `manual_entries`); human
   output goes through `print_document`/`print_clean` with patches only through `print_raw`, and
   failures use the standard error envelope with exit codes `0/1/2/3`.
+
+## Public API and CLI snapshot gate (REL-07, Phase 2.2)
+
+- `scripts/api-snapshot.mjs` (Node built-ins only) writes and checks
+  `api/public.txt` and `api/cli.txt`. `api/public.txt` is built from
+  `blood map --sig --json src`, keeping `visibility === "pub"` entries,
+  excluding `*_tests.blood` paths and `kardio.cli.*` names. Function
+  lines use the compiler `sig`; non-function kinds (`struct`, `enum`,
+  `service`, `layer`, `trait`, `refined`, `impl`, `const`) use batched
+  `blood show NAME... --json` text with volatile fields dropped and
+  whitespace collapsed. Lines are sorted and end with a trailing newline.
+- `kardio.cli.*` exclusion is a policy decision, not a claim that those
+  names are stable: many root `src/` library modules declare
+  `namespace kardio.cli` (templates, checks, config, parse, lower,
+  errors, ...), so renames or removals of their `pub` names are excluded
+  from `api/public.txt` and are not caught by the symbol snapshot.
+  `api/cli.txt` covers the command surface instead: command names,
+  accepted `--flag` tokens per command, the documented exit codes
+  `0`/`1`/`2`/`3`, and each `schemas/*.schema.json` `schema_version`
+  const and `$id`. No raw help prose is recorded.
+- `--check` diffs the current snapshots against the baseline at the last
+  release tag (`git describe --tags --abbrev=0`, read via
+  `git show <tag>:api/...`); a missing baseline at the tag fails with a
+  baseline-missing message. When no tag exists, the committed baseline
+  (`git show HEAD:api/...`, falling back to the file on disk) is used.
+  Added lines are allowed. Removed or changed lines fail exit `1` unless
+  the exact name/command/flag/exit/schema token appears on a
+  `**Changed:**` line or in a `## Changed without a break` bullet in some
+  `docs/upgrade/*.md` (excluding `README.md`). `--write` refreshes the
+  baselines at a release; `--self-test` proves the gate in temp-free
+  fixtures. Snapshot lines compare as exact UTF-8 bytes after newline
+  normalization; an empty baseline fails as baseline-missing.
