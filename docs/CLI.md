@@ -181,9 +181,14 @@ contract/hint/patch; other Blood errors keep file/line/column/message under `kar
 with no patch). `ok` is true iff there are zero `severity: "error"` diagnostics; warnings alone
 (including TLS warnings) exit `0`.
 
-Output shape: [`../schemas/check.schema.json`](../schemas/check.schema.json). Phase 2 keeps
-`schema_version: "1"`: new diagnostics reuse the existing `contract.kind` values and add no
-unlisted fields; a truly new field requires a coordinated `"2"` bump, mirror-test and docs update.
+Output shape: [`../schemas/check.schema.json`](../schemas/check.schema.json). Each schema version
+has its own URL (`https://raw.githubusercontent.com/dzmitrys-dev/kardio/schemas/v1/<name>.schema.json`);
+within one `schema_version`, new optional fields may be added and existing fields are never removed
+or retyped, so consumers must ignore fields they do not know. Breaking changes bump `schema_version`
+and create a new versioned URL. Saved old-release outputs stay valid against their same-version
+schema; see `scripts/check-schemas.mjs`. Run `node scripts/check-schemas.mjs` (and `--self-test`) to
+validate every `schemas/fixtures/<version>/*.json` against its schema; the checker tolerates unknown
+fields and fails on missing or retyped required fields.
 
 Example:
 
