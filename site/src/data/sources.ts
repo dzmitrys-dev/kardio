@@ -4,6 +4,7 @@ import contract from '../recorded/contract.json';
 import db from '../recorded/db.json';
 import help from '../recorded/help.json';
 import created from '../recorded/new.json';
+import orders from '../recorded/orders.json';
 import { planned, works } from './status';
 
 const files = import.meta.glob(
@@ -78,3 +79,4 @@ export function toMarkdown(title: string, body: string): string {
 }
 
 export const origin = 'https://dzmitrys-dev.github.io/kardio';
+export { orders };
