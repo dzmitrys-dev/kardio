@@ -1,7 +1,8 @@
 // Records real `kardio` output from the demo app in site/demo/shop.
 //   KARDIO_BIN=./kardio-bin node scripts/record.mjs          write src/recorded/*.json
 //   KARDIO_BIN=./kardio-bin node scripts/record.mjs --check  fail if a recording is stale
-import { execFile } from 'node:child_process';
+//   ... --only <name>  restrict to one recording (write or check)
+import { execFile, spawn } from 'node:child_process';
 import { cp, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -9,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 
 const site = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const bin = resolve(process.env.KARDIO_BIN ?? join(site, '..', 'kardio-bin'));
+const bloodBin = process.env.BLOOD_BIN ?? 'blood';
 const demo = join(site, 'demo', 'shop');
 const ACTION = 'app/actions/create_order.blood';
 
@@ -28,6 +30,16 @@ function run(args, cwd, okCodes = [0]) {
       const code = error ? error.code : 0;
       if (okCodes.includes(code)) done(stdout);
       else reject(new Error(`kardio ${args.join(' ')} exited ${code}\n${stdout}\n${stderr}`));
+    });
+  });
+}
+
+function bloodRun(args, cwd, okCodes = [0]) {
+  return new Promise((done, reject) => {
+    execFile(bloodBin, args, { cwd, maxBuffer: 1 << 26 }, (error, stdout, stderr) => {
+      const code = error ? error.code : 0;
+      if (okCodes.includes(code)) done(stdout);
+      else reject(new Error(`blood ${args.join(' ')} exited ${code}\n${stdout}\n${stderr}`));
     });
   });
 }
@@ -52,6 +64,32 @@ async function contractState(mask, source) {
   await writeFile(join(app, ACTION), edited);
   const result = await json(['check', '--json'], app, [0, 1]);
   return [mask, result];
+}
+
+function cleanValue(v) {
+  if (Array.isArray(v)) return v.map(cleanValue);
+  if (v && typeof v === 'object') {
+    const out = {};
+    for (const [k, val] of Object.entries(v)) {
+      const lk = k.toLowerCase();
+      if (lk === 'date' || lk === 'request_id' || lk === 'requestid' || lk === 'duration_ms' ||
+          lk === 'duration' || lk === 'duration_ns' || lk.includes('nonce')) continue;
+      out[k] = cleanValue(val);
+    }
+    return out;
+  }
+  return v;
+}
+
+function normalizeHeaders(headers) {
+  const out = {};
+  for (const [k, v] of headers.entries()) {
+    const key = k.toLowerCase();
+    if (key === 'date' || key === 'content-security-policy' || key === 'x-request-id' ||
+        key.includes('nonce') || key.includes('request_id') || key.includes('request-id')) continue;
+    out[key] = v;
+  }
+  return out;
 }
 
 const recordings = {
@@ -94,11 +132,105 @@ const recordings = {
     const texts = await Promise.all([run(['--help'], work), ...names.map((n) => run([n, '--help'], work))]);
     return { main: texts[0], commands: Object.fromEntries(names.map((n, i) => [n, texts[i + 1]])) };
   },
+  async orders() {
+    const app = join(work, 'orders');
+    await cp(demo, app, { recursive: true });
+    await rm(join(app, 'var'), { recursive: true, force: true });
+    if (process.env.KARDIO_URL) {
+      for (const f of ['package.blood', 'package.lock']) {
+        const p = join(app, f);
+        const s = await readFile(p, 'utf8').catch(() => null);
+        if (s !== null) {
+          await writeFile(p, s.replace(/https:\/\/github\.com\/dzmitrys-dev\/kardio\.git/g, process.env.KARDIO_URL));
+        }
+      }
+    }
+    await bloodRun(['pkg', 'lock'], app);
+    await bloodRun(['pkg', 'fetch'], app);
+    await bloodRun(['build', '-o', './shop-server'], app);
+
+    const server = spawn('./shop-server', [], { cwd: app, stdio: ['ignore', 'pipe', 'pipe'] });
+    let serverOutput = '';
+    server.stdout.on('data', (d) => { serverOutput += d; });
+    server.stderr.on('data', (d) => { serverOutput += d; });
+
+    const base = 'http://127.0.0.1:4000';
+    const stop = () => { try { server.kill('SIGTERM'); } catch {} };
+
+    try {
+      for (let i = 0; i < 100; i++) {
+        try {
+          const r = await fetch(`${base}/health/ready`);
+          if (r.ok) break;
+        } catch {}
+        await new Promise((r) => setTimeout(r, 100));
+      }
+
+      const postReqBody = { id: 0, title: 'Tea', total: 4 };
+      const postRes = await fetch(`${base}/orders`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(postReqBody),
+      });
+      const postStatus = postRes.status;
+      const postHeaders = normalizeHeaders(postRes.headers);
+      const postText = await postRes.text();
+      let postBody;
+      try { postBody = cleanValue(JSON.parse(postText)); } catch { postBody = postText; }
+
+      const orderId = (postBody && typeof postBody === 'object') ? postBody.id : null;
+
+      const getRes = await fetch(`${base}/orders/${orderId}`);
+      const getStatus = getRes.status;
+      const getHeaders = normalizeHeaders(getRes.headers);
+      const getText = await getRes.text();
+      let getBody;
+      try { getBody = cleanValue(JSON.parse(getText)); } catch { getBody = getText; }
+
+      return {
+        post: {
+          method: 'POST',
+          path: '/orders',
+          request: {
+            headers: { 'content-type': 'application/json' },
+            body: postReqBody,
+          },
+          response: {
+            status: postStatus,
+            headers: postHeaders,
+            body: postBody,
+          },
+        },
+        get: {
+          method: 'GET',
+          path: `/orders/${orderId}`,
+          response: {
+            status: getStatus,
+            headers: getHeaders,
+            body: getBody,
+          },
+        },
+      };
+    } catch (err) {
+      throw new Error(`${err.message}\n--- server output ---\n${serverOutput}`);
+    } finally {
+      stop();
+      await new Promise((resolve) => {
+        const t = setTimeout(resolve, 2000);
+        server.on('exit', () => { clearTimeout(t); resolve(); });
+      });
+    }
+  },
 };
+
+// Parse --only
+const onlyIdx = process.argv.indexOf('--only');
+const only = onlyIdx >= 0 ? process.argv[onlyIdx + 1] : null;
 
 const stale = [];
 try {
-  for (const [name, record] of Object.entries(recordings)) {
+  const entries = Object.entries(recordings).filter(([name]) => !only || name === only);
+  for (const [name, record] of entries) {
     const text = JSON.stringify(await record(), null, 1).replaceAll(work, '.').replaceAll(demo, '.') + '\n';
     const file = join(site, 'src', 'recorded', `${name}.json`);
     if (process.argv.includes('--check')) {
