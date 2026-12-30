@@ -925,7 +925,11 @@ priv fn lower_fail_exact_canonical(fail_type: str, name: str) -> bool {
     text == name || text == "kardio.${name}"
 }
 
-priv fn lower_catch_arm(fail_type: str, mapping: kardio.FailsMapping, location_view: view str) -> str {
+/// `emit_telemetry` is true only for the direct handler-dispatch path
+/// (called from a layer method, where `Telemetry` needs resolve); advance
+/// functions stored in `kardio.Next` must stay needs-free, so their catch
+/// arms never emit and take the profile from the request.
+priv fn lower_catch_arm(fail_type: str, mapping: kardio.FailsMapping, location_view: view str, emit_telemetry: bool) -> str {
     let location: str = location_view.to_owned()
     let resolved: kardio.ErrorMapping = kardio.error_mapping_for(mapping, fail_type)
     let out: str = "                "
@@ -947,7 +951,7 @@ priv fn lower_catch_arm(fail_type: str, mapping: kardio.FailsMapping, location_v
         out.push("                        joined.push(\"): \")\n")
         out.push("                        joined.push(err.message.clone())\n")
         out.push("                    }\n")
-        out.push("                    kardio.HttpOutcome.Reply(kardio.problem_response_for_mapping(kardio.Security.settings().profile.problem_profile(), \"")
+        out.push("                    kardio.HttpOutcome.Reply(kardio.problem_response_for_mapping(kardio.Request.problem_profile(req), \"")
         out.push(lower_escape(fail_type.trim()))
         out.push("\", 422u16, \"validation_error\", joined, first_field, .None, .None, .Some(\"")
         out.push(lower_escape(location))
@@ -958,10 +962,12 @@ priv fn lower_catch_arm(fail_type: str, mapping: kardio.FailsMapping, location_v
     if lower_fail_exact_canonical(fail_type, "DbError") && kardio.fails_mapping_lookup(mapping, fail_type).is_none() {
         out.push(" { kind, message } => {\n")
         out.push("                    let __db_mapping = kardio.db_error_mapping(kind)\n")
-        out.push("                    if __db_mapping.status >= 500u16 {\n")
-        out.push("                        kardio.Telemetry.emit(kardio.handler_error_event(\"kardio::http::handler_error\", \"kardio.DbError\", \"${lower_escape(location)}\", .None))\n")
-        out.push("                    }\n")
-        out.push("                    kardio.HttpOutcome.Reply(kardio.db_error_response(kardio.Security.settings().profile.problem_profile(), kind, message, \"${lower_escape(location)}\"))\n")
+        if emit_telemetry {
+            out.push("                    if __db_mapping.status >= 500u16 {\n")
+            out.push("                        kardio.Telemetry.emit(kardio.handler_error_event(\"kardio::http::handler_error\", \"kardio.DbError\", \"${lower_escape(location)}\", .None))\n")
+            out.push("                    }\n")
+        }
+        out.push("                    kardio.HttpOutcome.Reply(kardio.db_error_response(kardio.Request.problem_profile(req), kind, message, \"${lower_escape(location)}\"))\n")
         out.push("                }")
         return out
     }
@@ -981,14 +987,16 @@ priv fn lower_catch_arm(fail_type: str, mapping: kardio.FailsMapping, location_v
     }
     if resolved.status >= 500u16 {
         out.push(" => {\n")
-        out.push("                    kardio.Telemetry.emit(kardio.handler_error_event(\"kardio::http::handler_error\", \"")
-        out.push(lower_escape(fail_type.trim()))
-        out.push("\", \"")
-        out.push(lower_escape(location))
-        out.push("\", .None))\n")
-        out.push("                    kardio.HttpOutcome.Reply(kardio.problem_response_for_mapping(kardio.Security.settings().profile.problem_profile(), \"")
+        if emit_telemetry {
+            out.push("                    kardio.Telemetry.emit(kardio.handler_error_event(\"kardio::http::handler_error\", \"")
+            out.push(lower_escape(fail_type.trim()))
+            out.push("\", \"")
+            out.push(lower_escape(location))
+            out.push("\", .None))\n")
+        }
+        out.push("                    kardio.HttpOutcome.Reply(kardio.problem_response_for_mapping(kardio.Request.problem_profile(req), \"")
     } else {
-        out.push(" => kardio.HttpOutcome.Reply(kardio.problem_response_for_mapping(kardio.Security.settings().profile.problem_profile(), \"")
+        out.push(" => kardio.HttpOutcome.Reply(kardio.problem_response_for_mapping(kardio.Request.problem_profile(req), \"")
     }
     out.push(lower_escape(fail_type.trim()))
     out.push("\", ")
@@ -1086,7 +1094,7 @@ priv fn lower_arm_with_sig(e: LowerRouteEntry, sig: HandlerSig, mapping: kardio.
         std.text.push_u64(mut handler_line_text, sig.line)
         handler_location.push(handler_line_text)
         for fail_type in unique_fails {
-            out.push(lower_catch_arm(fail_type, mapping, handler_location))
+            out.push(lower_catch_arm(fail_type, mapping, handler_location, true))
             out.push(",\n")
         }
         out.push("                }\n")
@@ -1202,29 +1210,9 @@ priv fn lower_middleware_wrapper(
         .Some(sig) => sig.needs.clone(),
         .None => [],
     }
-    if has_fails {
-        if !mw_needs.contains("kardio.Security".clone()) {
-            mw_needs.push("kardio.Security".clone())
-        }
-        let mw_needs_telemetry: bool = false
-        let sig_for_telemetry: MiddlewareSig = match sig_opt.clone() {
-            .Some(s) => s,
-            .None => MiddlewareSig { name: name.clone(), file: "", needs: [], fails: [] },
-        }
-        for ft in sig_for_telemetry.fails.clone() {
-            let resolved: kardio.ErrorMapping = kardio.error_mapping_for(mapping, ft)
-            if resolved.status >= 500u16 {
-                mw_needs_telemetry = true
-            }
-            let last: str = lower_fail_last_segment(ft)
-            if last == "DbError" {
-                mw_needs_telemetry = true
-            }
-        }
-        if mw_needs_telemetry && !mw_needs.contains("kardio.Telemetry".clone()) {
-            mw_needs.push("kardio.Telemetry".clone())
-        }
-    }
+    // Catch arms take the profile from the request and never emit telemetry,
+    // so advance functions stay needs-free (stored in `kardio.Next`); only
+    // the middleware's own declared needs apply.
     out.push(lower_needs_clause(mw_needs))
     out.push(" {\n")
     out.push("    let next: kardio.Next = kardio.Next.from_advance(")
@@ -1250,7 +1238,7 @@ priv fn lower_middleware_wrapper(
         std.text.push_u64(mut mw_line_text, sig.line)
         mw_location.push(mw_line_text)
         for fail_type in unique {
-            out.push(lower_catch_arm(fail_type, mapping, mw_location))
+            out.push(lower_catch_arm(fail_type, mapping, mw_location, false))
             out.push(",\n")
         }
         out.push("    }\n    slot = outcome\n")
@@ -1982,9 +1970,8 @@ pub fn lower_routes_with_channel_modules(
         match find_handler_sig(handlers, e.handler) {
             .Some(sig) => {
                 if !sig.fails.is_empty() {
-                    if !entry_needs.contains("kardio.Security") {
-                        entry_needs.push("kardio.Security")
-                    }
+                    // Catch arms take the profile from the request, so no
+                    // `kardio.Security` need; only 500s need `kardio.Telemetry`.
                     let mapping: kardio.FailsMapping = resolve_error_mappings(error_maps, e.line)
                     let needs_telemetry: bool = false
                     for ft in sig.fails.clone() {

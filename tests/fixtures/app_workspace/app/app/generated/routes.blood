@@ -78,7 +78,7 @@ priv fn route_2_after_0(req: view kardio.Request, mut slot: kardio.HttpOutcome) 
     let outcome: kardio.HttpOutcome = try {
         app.middleware.auth.run(req, next)?
     } catch {
-                kardio.Unauthorized { message } => kardio.HttpOutcome.Reply(kardio.problem_response_for_mapping(kardio.default_problem_profile(), "kardio.Unauthorized", 401u16, "unauthorized", message, .None, .None, .None, .Some("app/middleware/auth.blood"), .None)),
+                kardio.Unauthorized { message } => kardio.HttpOutcome.Reply(kardio.problem_response_for_mapping(kardio.Request.problem_profile(req), "kardio.Unauthorized", 401u16, "unauthorized", message, .None, .None, .None, .Some("app/middleware/auth.blood:3"), .None)),
     }
     slot = outcome
 }
@@ -129,7 +129,7 @@ priv fn route_5_chain(req: view kardio.Request) -> kardio.HttpOutcome {
     kardio.run_handshake_middleware(req, chain)
 }
 
-priv fn route_6_dispatch(req: kardio.Request) -> kardio.HttpOutcome needs { kardio.Db, kardio.Queue, std.sys.Clock } {
+priv fn route_6_dispatch(req: kardio.Request) -> kardio.HttpOutcome needs { kardio.Db, kardio.Queue, std.sys.Clock, kardio.Telemetry } {
                 let p0: kardio.Json<app.User> = match try kardio.extract_json<app.User>(req) {
                     .Ok(v) => v,
                     .Err(err) => return kardio.HttpOutcome.Reply(kardio.validation_problem(err)),
@@ -138,8 +138,14 @@ priv fn route_6_dispatch(req: kardio.Request) -> kardio.HttpOutcome needs { kard
                     let result = app.actions.create_user(p0)?
                     kardio.HttpOutcome.Reply(kardio.response_from_created(result))
                 } catch {
-                kardio.DbError { .. } => kardio.HttpOutcome.Reply(kardio.problem_response_for_mapping(kardio.default_problem_profile(), "kardio.DbError", 503u16, "db_error", "request failed", .None, .None, .None, .Some("app/actions/create_user.blood"), .None)),
-                kardio.QueueError { .. } => kardio.HttpOutcome.Reply(kardio.problem_response_for_mapping(kardio.default_problem_profile(), "kardio.QueueError", 503u16, "queue_error", "request failed", .None, .None, .None, .Some("app/actions/create_user.blood"), .None)),
+                kardio.DbError { .. } => {
+                    kardio.Telemetry.emit(kardio.handler_error_event("kardio::http::handler_error", "kardio.DbError", "app/actions/create_user.blood:3", .None))
+                    kardio.HttpOutcome.Reply(kardio.problem_response_for_mapping(kardio.Request.problem_profile(req), "kardio.DbError", 503u16, "db_error", "request failed", .None, .None, .None, .Some("app/actions/create_user.blood:3"), .None))
+                },
+                kardio.QueueError { .. } => {
+                    kardio.Telemetry.emit(kardio.handler_error_event("kardio::http::handler_error", "kardio.QueueError", "app/actions/create_user.blood:3", .None))
+                    kardio.HttpOutcome.Reply(kardio.problem_response_for_mapping(kardio.Request.problem_profile(req), "kardio.QueueError", 503u16, "queue_error", "request failed", .None, .None, .None, .Some("app/actions/create_user.blood:3"), .None))
+                },
                 kardio.ValidationErrors { errors } => {
                     let first_field: Option<str> = if errors.is_empty() { .None } else { .Some(errors[0].field.clone()) }
                     let joined: str = ""
@@ -153,13 +159,13 @@ priv fn route_6_dispatch(req: kardio.Request) -> kardio.HttpOutcome needs { kard
                         joined.push("): ")
                         joined.push(err.message.clone())
                     }
-                    kardio.HttpOutcome.Reply(kardio.problem_response_for_mapping(kardio.default_problem_profile(), "kardio.ValidationErrors", 422u16, "validation_error", joined, first_field, .None, .None, .Some("app/actions/create_user.blood"), .None))
+                    kardio.HttpOutcome.Reply(kardio.problem_response_for_mapping(kardio.Request.problem_profile(req), "kardio.ValidationErrors", 422u16, "validation_error", joined, first_field, .None, .None, .Some("app/actions/create_user.blood:3"), .None))
                 },
                 }
                 outcome
 }
 
-priv fn route_6_dispatch_advance(req: view kardio.Request, mut slot: kardio.HttpOutcome) needs { kardio.Db, kardio.Queue, std.sys.Clock } {
+priv fn route_6_dispatch_advance(req: view kardio.Request, mut slot: kardio.HttpOutcome) needs { kardio.Db, kardio.Queue, std.sys.Clock, kardio.Telemetry } {
     slot = route_6_dispatch(req)
 }
 
@@ -206,7 +212,7 @@ priv fn ch_room_state_take(slot: std.sync.Mutex<Vec<(str, app.channels.room.Stat
     found
 }
 
-pub layer Routes: kardio.Routes needs { kardio.Db, kardio.Queue, std.sys.Clock } {
+pub layer Routes: kardio.Routes needs { kardio.Db, kardio.Queue, kardio.Telemetry, std.sys.Clock } {
     let ch_room_states: std.sync.Mutex<Vec<(str, app.channels.room.State)>> = ch_room_states_new()
     defer ch_room_states_close(move ch_room_states)
     fn route_specs() -> Vec<kardio.RouteSpec> {
