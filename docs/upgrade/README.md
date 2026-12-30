@@ -4,13 +4,17 @@ One file for each version that breaks something: `0.2.md` leads from 0.1 to 0.2.
 guides in order. There is no release yet, so there is no guide. [STABILITY.md](../../STABILITY.md) says what can break
 and when.
 
-People and coding agents read the same text. `kardio upgrade` is planned (Phase 2.2). Until then a guide names each step by hand.
+People and coding agents read the same text. `kardio upgrade` plans or applies one version step;
+a guide names each step it cannot apply automatically.
 
 ## Guides
 
 - [CLI output environment hardening (Phase 2.1)](cli-output-env.md) —
   shard-qualified trace keys, fail-closed profiles, long placeholder secrets, `NO_COLOR` empty-value
   behaviour, and real terminal width without the old clamp.
+- [Startup bundle, database readiness and 500 diagnostics (Phase 2.2)](startup-bundle.md) —
+  `app/startup.blood` `pub bundle Services`, database-aware `/health/ready`, and 500 logging
+  with `dev` response detail.
 
 ## Owner release procedure
 

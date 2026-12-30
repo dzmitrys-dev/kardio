@@ -7,6 +7,21 @@ What changed for people who use Kardio. There is no release yet, and anything ca
 
 ### Breaking
 
+- **Breaking:** `app/startup.blood` in generated mode is now a user-owned `pub bundle Services`
+  of shareable app service layers (starting with the zero-op `Placeholder`), not a
+  `pub layer Layers: kardio.Startup` extension. The generated server and tests provide
+  `app.startup.Services`; `main()` provides `kardio.Startup.Default`. The old `Layers` form
+  fails `kardio check` in generated mode. Keep the `Layers` contract only with
+  `[server] runtime = "custom"`.
+  [kardio-startup-bundle](docs/upgrade/startup-bundle.md#kardio-startup-bundle)
+- **Breaking:** `/health/ready` now probes the database (`SELECT 1`) through
+  `kardio.Health.Database` and answers 503 while the database is away or the probe times out.
+  Before it answered 200 while the database was down.
+  [kardio-health-ready-database](docs/upgrade/startup-bundle.md#kardio-health-ready-database)
+- **Breaking:** a handler 500 now logs a sanitized `kardio::http::handler_error` event, and
+  `dev` responses expose `error_type` and `location`. `test` and `prod` still answer only
+  `code: "internal_error"` and the request id.
+  [kardio-500-dev-response](docs/upgrade/startup-bundle.md#kardio-500-dev-response)
 - **Breaking:** an empty `NO_COLOR` no longer disables colour; only a non-empty value does. Use
   `NO_COLOR=1` or `--plain` to keep plain output.
   [kardio-cli-empty-no-color](docs/upgrade/cli-output-env.md#kardio-cli-empty-no-color)
@@ -43,6 +58,21 @@ What changed for people who use Kardio. There is no release yet, and anything ca
 - Human output is printed in readable terminal blocks with styled text, wrapped messages, a source
   excerpt in `kardio check` and cleaned file names; pipes, CI and `--json` stay plain. Every command
   accepts `--plain` and `--no-input`.
+- Your own services run on the server: name their layers once in `pub bundle Services` in
+  `app/startup.blood` and the generated server and tests use them. `kardio check` names a missing
+  layer at the handler file:line, and rejects non-shareable or framework layers in the bundle.
+- `kardio upgrade` plans or applies one version step against `.kardio/generated.json`, keeping
+  your edits; `--apply` takes exactly one step and `--verify` runs check, lint and test without
+  writing. `.kardio/generated.json` records `kardio_version`, and `SKILLS.md` carries a version line.
+- `[app] defaults` pins behaviour defaults (`0.1` today); `kardio check` notes pending newer
+  defaults as `kardio::defaults::pending` and warns on unknown or renamed `kardio.toml` keys
+  (`kardio::config::unknown_key`) and deprecated forms (`kardio::deprecation::*`).
+- `/health/ready` probes the database through `kardio.Health.Database` and answers 503 while it
+  is away; a handler 500 logs a sanitized `kardio::http::handler_error` event.
+- The demo app is a real running app: CI runs the printed quickstart in an empty `HOME` and
+  records a live `POST /orders` + `GET /orders/:id` exchange. JSON schemas use versioned URLs
+  and open fields; `api/public.txt` and `api/cli.txt` baselines are checked, and a live
+  PostgreSQL conformance lane runs on main pushes.
 - On a terminal, bare `kardio new` asks for the missing app name, mode and database (defaults
   `fullstack`/`sqlite` pre-selected); Esc cancels with exit `2` and writes nothing. Completion prints
   the equal command with all three values and creates the app.
@@ -133,9 +163,6 @@ What changed for people who use Kardio. There is no release yet, and anything ca
 
 ### Not yet
 
-- The generated server cannot use services that you write yourself, such as `app.Orders`. They work in tests. The
-  fix is planned for Phase 2.2.
 - `kardio dev`, `kardio build`, `kardio db seed`, relations in queries, sending the records of the outbox, login and
   access rules, full production `kardio.Hub` adapters and the admin panel are still planned.
 - The HTTP server is pre-alpha, was not tested behind a real proxy, and `std.crypto` is unaudited.
-- The answer to a `500` does not say why, and the server log does not either. `/health/ready` does not ask the database.
