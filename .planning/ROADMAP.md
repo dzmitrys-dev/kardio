@@ -215,7 +215,48 @@ Plans:
 **Do first**: DX-05, because the main example of the site cannot be started without it, then DOCS-02. REL-01 before the first tag: an app without a version record cannot be upgraded by a tool later.
 **Known before planning** (tried on `cdb7650`, 2026-12-27): the generated `provide` list in `app/generated/server.blood` is fixed, so an app with its own service is refused with `missing_provider`. Adding the layers there by hand works, and `POST /orders` answers 200, but `kardio check` then fails with `kardio::generated::user_edited`. A prototype with `pub bundle Services = { app.Orders.Memory, app.Receipts.Memory }` in `app/startup.blood` and `app.startup.Services` in the generated list builds. Blood 0.0.25 did not parse an empty bundle, so the generator adds the line only when the app has one. The test prelude needs the same layers: state them once if possible.
 **Owner approves**: the text of the home page before the push.
-**Plans**: TBD
+**Plans**: 17 plans
+**Wave 1**
+- [ ] 02.2-01-PLAN.md — DX-05 own-services startup bundle (tracer)
+- [ ] 02.2-09-PLAN.md — REL-04 JSON schema evolution (versioned URLs, open schemas, fixtures)
+
+**Wave 2** *(blocked on Wave 1 completion)*
+- [ ] 02.2-08-PLAN.md — REL-03 `[app] defaults` pin, registry, check notes
+
+**Wave 3** *(blocked on Wave 2 completion)*
+- [ ] 02.2-10-PLAN.md — REL-05/REL-06 config key warnings and deprecation diagnostics
+- [ ] 02.2-11-PLAN.md — 500 handler diagnostics, profile responses, sanitized log event
+
+**Wave 4** *(blocked on Wave 3 completion)*
+- [ ] 02.2-12-PLAN.md — Db probe and `Health.Database` readiness
+
+**Wave 5** *(blocked on Wave 4 completion)*
+- [ ] 02.2-05-PLAN.md — REL-01 version record and embedded release templates
+
+**Wave 6** *(blocked on Wave 5 completion)*
+- [ ] 02.2-02-PLAN.md — DOCS-02 demo normalized app (app.Orders, 404, HTML, 502)
+- [ ] 02.2-06-PLAN.md — REL-02 upgrade engine, merge rules, upgrade schema
+
+**Wave 7** *(blocked on Wave 6 completion)*
+- [ ] 02.2-03-PLAN.md — DOCS-02 live orders recording and home page block
+- [ ] 02.2-07-PLAN.md — REL-02 `kardio upgrade` CLI command, verify, exit codes
+
+**Wave 8** *(blocked on Wave 7 completion)*
+- [ ] 02.2-04-PLAN.md — DOCS-02 quickstart empty-HOME runner and docs
+- [ ] 02.2-13-PLAN.md — REL-07 API/CLI snapshot gate and upgrade-last-release fixtures
+
+**Wave 9** *(blocked on Wave 8 completion)*
+- [ ] 02.2-14-PLAN.md — REL-08 release-notes script and draft release workflow
+
+**Wave 10** *(blocked on Wave 9 completion)*
+- [ ] 02.2-15-PLAN.md — CI quickstart, API/upgrade gates, live PostgreSQL job
+
+**Wave 11** *(blocked on Wave 10 completion)*
+- [ ] 02.2-16-PLAN.md — Docs, status, changelog, recordings, generated sync
+
+**Wave 12** *(blocked on Wave 11 completion)*
+- [ ] 02.2-17-PLAN.md — Phase gate verification and evidence
+
 **UI hint**: yes (home page: the recorded request and response)
 
 ### Phase 3: Models, Migrations, and Database
