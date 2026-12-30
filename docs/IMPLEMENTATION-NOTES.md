@@ -1420,3 +1420,31 @@ landed fail-first. Break classification and upgrade entries:
   baselines at a release; `--self-test` proves the gate in temp-free
   fixtures. Snapshot lines compare as exact UTF-8 bytes after newline
   normalization; an empty baseline fails as baseline-missing.
+
+## Upgrade-from-last-release gate (REL-07, Phase 2.2)
+
+- `scripts/upgrade-last-release.mjs` (Node built-ins only) locates the
+  last tag and runs the documented upgrade steps on committed fixture
+  apps. With no tag it prints `no previous release tag; skipping upgrade
+  gate` and exits `0` — the honest first-release state; there is no tag
+  yet, so no fixture upgrade can be required. With a tag it requires
+  `tests/fixtures/upgrade/<version>/{untouched,edited}` and fails
+  explicitly (`missing upgrade fixture for <version>`) when absent.
+- The `0.1.0` fixtures are real apps: `untouched` is a fresh
+  `kardio new shop` output with `.git` removed; `edited` adds an
+  app-owned `app.startup.Orders` service/layer to the bundle, a handler
+  comment, and a comment in the manifest-tracked `tests/smoke_tests.blood`.
+  Both carry `kardio_version: "0.1.0"` in `.kardio/generated.json`.
+  Create a new version's fixtures at its tag from a fresh `kardio new`
+  plus typical user edits, and commit them with the tag.
+- For each fixture the script copies the app to a temp dir, runs
+  `kardio upgrade --apply --from <version>` then `kardio upgrade --verify`,
+  then `blood check`, `blood lint --json` (0 findings) and `blood test`,
+  and compares the upgraded `untouched` app with a fresh `kardio new`
+  after normalizing the version stamp (`kardio_version` in generated
+  headers, `SKILLS.md` and the manifest) and ignoring `.git`, `var/`,
+  build outputs and `.kardio/test-state.json`. A `kardio.toml` manual
+  entry (the defaults-pending step) is reported as a warning when
+  check/lint/test pass, not a gate failure; check/lint/test failures
+  fail the gate. `--self-test` covers the no-tag skip, missing-fixture
+  failure, tag resolution, no-op flow and comparison normalization.
