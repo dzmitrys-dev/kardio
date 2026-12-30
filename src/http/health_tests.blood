@@ -92,21 +92,22 @@ test "health registry evaluates registered checks and replaces duplicates in pla
 
 test "health delayed checks time out deterministically under the test clock" {
     provide { Health.Memory, std.sys.Clock.Test } {
-        // A check whose delay exceeds its timeout is bounded at the timeout
-        // deadline: no wall-clock sleep, virtual clock advances by timeout_ms.
+        // A check whose delay exceeds its timeout reports timeout by deadline
+        // comparison: evaluation never sleeps (WR-08), so virtual time does
+        // not advance during ready()/snapshot().
         assert Health.register_check("slow_db", 50u64, 250u64, true)
         assert !Health.ready()
-        assert std.sys.Clock.now() == 50_000_000u64
+        assert std.sys.Clock.now() == 0u64
         let snap: HealthSnapshot = Health.snapshot()
         assert !snap.ready
         assert ht_detail_by_name(snap.checks, "slow_db") == .Some("timeout")
 
         Health.clear_checks()
         std.sys.Clock.Test.reset()
-        // Fits inside the timeout: completes after the deterministic delay.
+        // Fits inside the timeout: passes from deadline bookkeeping, no sleep.
         assert Health.register_check("fast_cache", 100u64, 25u64, true)
         assert Health.ready()
-        assert std.sys.Clock.now() == 25_000_000u64
+        assert std.sys.Clock.now() == 0u64
         let ok_snap: HealthSnapshot = Health.snapshot()
         assert ht_detail_by_name(ok_snap.checks, "fast_cache") == .Some("pass")
 
@@ -114,14 +115,38 @@ test "health delayed checks time out deterministically under the test clock" {
         // A failing check after its delay flips readiness false.
         assert Health.register_check("fast_cache", 100u64, 10u64, false)
         assert !Health.ready()
-        assert std.sys.Clock.now() == 10_000_000u64
+        assert std.sys.Clock.now() == 0u64
 
         // timeout_ms = 0 selects the documented default timeout (1s).
         Health.clear_checks()
         std.sys.Clock.Test.reset()
         assert Health.register_check("default_timeout", 0u64, 2_000u64, true)
         assert !Health.ready()
-        assert std.sys.Clock.now() == HEALTH_DEFAULT_CHECK_TIMEOUT_MS * 1_000_000u64
+        assert std.sys.Clock.now() == 0u64
+    }
+}
+
+test "readiness evaluation never sleeps on the caller thread" {
+    provide { Health.Memory, std.sys.Clock.Test } {
+        std.sys.Clock.Test.reset()
+        // Slow check beyond its timeout: timeout status by deadline
+        // comparison, zero virtual-time advance during evaluation (WR-08).
+        assert Health.register_check("slow_db", 50u64, 250u64, true)
+        let before: u64 = std.sys.Clock.now()
+        let snap: HealthSnapshot = Health.snapshot()
+        assert std.sys.Clock.now() == before
+        assert !snap.ready
+        assert ht_detail_by_name(snap.checks, "slow_db") == .Some("timeout")
+
+        // In-timeout delayed check: pass status without sleeping either.
+        Health.clear_checks()
+        std.sys.Clock.Test.reset()
+        assert Health.register_check("fast_cache", 100u64, 25u64, true)
+        let before2: u64 = std.sys.Clock.now()
+        let snap2: HealthSnapshot = Health.snapshot()
+        assert std.sys.Clock.now() == before2
+        assert snap2.ready
+        assert ht_detail_by_name(snap2.checks, "fast_cache") == .Some("pass")
     }
 }
 

@@ -1,0 +1,518 @@
+namespace kardio.cli
+
+priv fn args_contain(args: Vec<str>, needle: str) -> bool {
+    for a in args {
+        if a == needle { return true }
+    }
+    false
+}
+
+priv fn envelope_command(args: Vec<str>) -> str {
+    for a in args {
+        if !a.starts_with("-") {
+            return a.clone()
+        }
+    }
+    ""
+}
+
+/// Probe the environment once at the dispatch edge into `Facts` (D-05/D-07).
+priv fn probe_facts(json: bool, plain: bool, no_input: bool) -> Facts needs { std.sys.Env, std.sys.Stdio, std.os.Libc } {
+    let stdout_tty = std.sys.Stdio.is_tty(1)
+    let stdin_tty = std.sys.Stdio.is_tty(0)
+    let ci = env_nonempty(std.sys.Env.var("CI"))
+    let dumb = match std.sys.Env.var("TERM") {
+        .Some(t) => t == "dumb",
+        .None => false,
+    }
+    let no_color_nonempty = env_nonempty(std.sys.Env.var("NO_COLOR"))
+    let force_color = env_nonempty(std.sys.Env.var("FORCE_COLOR"))
+    let color = stdout_tty && std.sys.ColorMode.Auto.is_enabled(1i32)
+    let winsize_cols: u64 = try {
+        std.os.term_winsize(1i32)?.cols.to_u64()
+    } catch {
+        std.os.Errno { .. } => 0u64,
+    }
+    let cols = if stdout_tty { resolve_width(winsize_cols, std.sys.Env.var("COLUMNS")) } else { non_tty_width() }
+    Facts { json, plain, no_input, stdout_tty, stdin_tty, ci, dumb, no_color_nonempty, force_color, color, cols }
+}
+
+priv fn emit_failure_json(json: bool, command: str, err: CliError, facts: Facts) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if json {
+        write_error_envelope_json(command, err)?
+    } else {
+        std.sys.Stdio.eprintln(error_block(err, style_of(facts)))
+    }
+    exit_code(err.kind)
+}
+
+priv fn emit_failure(args: Vec<str>, command: str, err: CliError) -> u8 needs { std.sys.Stdio, std.sys.Env, std.os.Libc } fails { std.sys.IoError } {
+    let facts = probe_facts(args_contain(args, "--json"), args_contain(args, "--plain"), args_contain(args, "--no-input"))
+    emit_failure_json(facts.json, command, err, facts)?
+}
+
+priv fn run_new_command(pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.Stdio, std.sys.Fs, ToolRunner, std.sys.Env, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } fails { std.sys.IoError } {
+    let app_name_opt: Option<str> = pc.app_name.clone()
+    let mode_opt: Option<str> = pc.mode.clone()
+    let db_opt: Option<str> = pc.db.clone()
+    if app_name_opt.is_none() {
+        if pc.json {
+            let err = CliError {
+                kind: .Usage,
+                code: CODE_USAGE_MISSING_ARGUMENT.clone(),
+                message: "command \"new\" requires an app name",
+                hint: "pass an app name, for example kardio new myapp",
+            }
+            return emit_failure_json(true, "new", err, facts)?
+        }
+        if should_open_new_dialog(facts, true, pc.dry_run, pc.json) {
+            let answers = try { run_new_dialog(mode_opt, db_opt)? } catch {
+                CliError { kind, code, message, hint } => {
+                    let err = CliError { kind, code, message, hint }
+                    if err.code == CODE_NEW_CANCELLED {
+                        std.sys.Stdio.eprintln(new_dialog_cancel_line())
+                        return exit_code(err.kind)
+                    }
+                    return emit_failure_json(false, "new", err, facts)?
+                },
+            }
+            let echo = "kardio new ${answers.name} --mode ${answers.mode} --db ${answers.db}"
+            std.sys.Stdio.write_out("${echo}\n")?
+            app_name_opt = .Some(answers.name.clone())
+            mode_opt = .Some(answers.mode.clone())
+            db_opt = .Some(answers.db.clone())
+        } else {
+            let err = CliError {
+                kind: .Usage,
+                code: CODE_NEW_INPUT_REQUIRED.clone(),
+                message: "kardio new needs an app name (<name>), --mode and --db without a terminal",
+                hint: "pass the app name plus --mode fullstack|api and --db sqlite|postgres, for example kardio new myapp --mode fullstack --db sqlite",
+            }
+            return emit_failure_json(false, "new", err, facts)?
+        }
+    }
+    let app_name = match app_name_opt {
+        .Some(s) => s.clone(),
+        .None => "",
+    }
+    let mode: AppMode = match mode_opt.clone() {
+        .Some(m) => if m == "api" { .Api } else { .Fullstack },
+        .None => .Fullstack,
+    }
+    let db = match db_opt.clone() {
+        .Some(d) => d.clone(),
+        .None => "sqlite",
+    }
+    let target_root = resolve_path_from_cwd(app_name)?
+    let result = try { run_new(target_root, app_name, mode, db, pc.dry_run)? } catch {
+        CliError { kind, code, message, hint } => {
+            let err = CliError { kind, code, message, hint }
+            return emit_failure_json(pc.json, "new", err, facts)?
+        },
+        _ => ?,
+    }
+    if !pc.dry_run {
+        let _ = init_git_if_outside_repo(target_root)
+    }
+    if pc.json {
+        emit_json(result)?
+        return 0
+    }
+    let style = style_of(facts)
+    let out = ""
+    let first = true
+    for f in result.files {
+        if !first {
+            out.push("\n\n")
+        }
+        first = false
+        out.push(render_file_block(gen_action_str(f.action), f.path, f.diff, style))
+    }
+    out.push("\n\nSummary: ")
+    out.push(count_label(result.summary.created, "created", "created"))
+    out.push(", ")
+    out.push(count_label(result.summary.updated, "updated", "updated"))
+    out.push(", ")
+    out.push(count_label(result.summary.skipped, "skipped", "skipped"))
+    out.push("\n\nNext commands:")
+    for cmd in result.next_commands {
+        out.push("\n    ")
+        out.push(cmd)
+    }
+    out.push("\n")
+    std.sys.Stdio.write_out(out)?
+    0
+}
+
+priv fn run_gen_command(pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let root = try { find_project_root("")? } catch {
+        CliError { kind, code, message, hint } => {
+            let err = CliError { kind, code, message, hint }
+            return emit_failure_json(pc.json, "gen", err, facts)?
+        },
+        _ => ?,
+    }
+    let config = try { load_config(root)? } catch {
+        CliError { kind, code, message, hint } => {
+            let err = CliError { kind, code, message, hint }
+            return emit_failure_json(pc.json, "gen", err, facts)?
+        },
+        _ => ?,
+    }
+    let kind_name = match pc.kind {
+        .Some(s) => s.clone(),
+        .None => "",
+    }
+    let name = match pc.name {
+        .Some(s) => s.clone(),
+        .None => "",
+    }
+    let kind = match parse_gen_kind(kind_name) {
+        .Some(k) => k,
+        .None => {
+            let m = "invalid generator kind \""
+            m.push(kind_name)
+            m.push("\"")
+            let err = CliError {
+                kind: .Usage,
+                code: CODE_USAGE_INVALID_VALUE.clone(),
+                message: m,
+                hint: "use one of action, model, job, channel, resource",
+            }
+            return emit_failure_json(pc.json, "gen", err, facts)?
+        },
+    }
+    let result = try { run_gen(root, config, kind, name, pc.fields, pc.dry_run, pc.force)? } catch {
+        CliError { kind, code, message, hint } => {
+            let err = CliError { kind, code, message, hint }
+            return emit_failure_json(pc.json, "gen", err, facts)?
+        },
+        _ => ?,
+    }
+    if pc.json {
+        emit_json(result)?
+        return 0
+    }
+    let style = style_of(facts)
+    let out = ""
+    let first = true
+    for f in result.files {
+        if !first {
+            out.push("\n\n")
+        }
+        first = false
+        out.push(render_file_block(gen_action_str(f.action), f.path, f.diff, style))
+    }
+    out.push("\n\nSummary: ")
+    out.push(count_label(result.summary.created, "created", "created"))
+    out.push(", ")
+    out.push(count_label(result.summary.updated, "updated", "updated"))
+    out.push(", ")
+    out.push(count_label(result.summary.skipped, "skipped", "skipped"))
+    out.push("\n\nNext commands:")
+    for cmd in result.next_commands {
+        out.push("\n    ")
+        out.push(cmd)
+    }
+    out.push("\n")
+    std.sys.Stdio.write_out(out)?
+    0
+}
+
+priv fn run_map_command(pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.Stdio, std.sys.Fs, ToolRunner } fails { std.sys.IoError } {
+    let root = try { find_project_root("")? } catch {
+        CliError { kind, code, message, hint } => {
+            let err = CliError { kind, code, message, hint }
+            return emit_failure_json(pc.json, "map", err, facts)?
+        },
+        _ => ?,
+    }
+    let config = try { load_config(root)? } catch {
+        CliError { kind, code, message, hint } => {
+            let err = CliError { kind, code, message, hint }
+            return emit_failure_json(pc.json, "map", err, facts)?
+        },
+        _ => ?,
+    }
+    let graph = try { analyze_project(root, config)? } catch {
+        CliError { kind, code, message, hint } => {
+            let err = CliError { kind, code, message, hint }
+            return emit_failure_json(pc.json, "map", err, facts)?
+        },
+        _ => ?,
+    }
+    let supplemented = supplement_compiler_data(root, move graph)
+    let result = build_map_result(supplemented)
+    if pc.json {
+        emit_json(result)?
+        return 0
+    }
+    let style = style_of(facts)
+    let out = render_map_human(result, style)
+    out.push("\n")
+    std.sys.Stdio.write_out(out)?
+    0
+}
+
+priv fn run_routes_command(pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.Stdio, std.sys.Fs, ToolRunner } fails { std.sys.IoError } {
+    let root = try { find_project_root("")? } catch {
+        CliError { kind, code, message, hint } => {
+            let err = CliError { kind, code, message, hint }
+            return emit_failure_json(pc.json, "routes", err, facts)?
+        },
+        _ => ?,
+    }
+    let config = try { load_config(root)? } catch {
+        CliError { kind, code, message, hint } => {
+            let err = CliError { kind, code, message, hint }
+            return emit_failure_json(pc.json, "routes", err, facts)?
+        },
+        _ => ?,
+    }
+    let graph = try { analyze_project(root, config)? } catch {
+        CliError { kind, code, message, hint } => {
+            let err = CliError { kind, code, message, hint }
+            return emit_failure_json(pc.json, "routes", err, facts)?
+        },
+        _ => ?,
+    }
+    let supplemented = supplement_compiler_data(root, move graph)
+    let result = build_routes_result(supplemented)
+    if pc.json {
+        emit_json(result)?
+        return 0
+    }
+    let style = style_of(facts)
+    let out = render_routes_human(result, style)
+    out.push("\n")
+    std.sys.Stdio.write_out(out)?
+    0
+}
+
+priv fn run_sync_command(pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.Stdio, std.sys.Fs, ToolRunner } fails { std.sys.IoError } {
+    let root = try { find_project_root("")? } catch {
+        CliError { kind, code, message, hint } => {
+            let err = CliError { kind, code, message, hint }
+            return emit_failure_json(pc.json, "sync", err, facts)?
+        },
+        _ => ?,
+    }
+    let config = try { load_config(root)? } catch {
+        CliError { kind, code, message, hint } => {
+            let err = CliError { kind, code, message, hint }
+            return emit_failure_json(pc.json, "sync", err, facts)?
+        },
+        _ => ?,
+    }
+    let graph = try { analyze_project(root, config)? } catch {
+        CliError { kind, code, message, hint } => {
+            let err = CliError { kind, code, message, hint }
+            return emit_failure_json(pc.json, "sync", err, facts)?
+        },
+        _ => ?,
+    }
+    let supplemented = supplement_compiler_data(root, move graph)
+    let result = try { run_sync(root, config, supplemented, pc.check_flag)? } catch {
+        CliError { kind, code, message, hint } => {
+            let err = CliError { kind, code, message, hint }
+            return emit_failure_json(pc.json, "sync", err, facts)?
+        },
+        _ => ?,
+    }
+    if pc.json {
+        emit_json(result.clone())?
+        return if result.ok { 0 } else { 1 }
+    }
+    let style = style_of(facts)
+    let out = render_sync_human(result, style)
+    out.push("\n")
+    std.sys.Stdio.write_out(out)?
+    if result.ok { 0 } else { 1 }
+}
+
+priv fn run_check_command(pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, ToolRunner } fails { std.sys.IoError } {
+    let root = try {
+        match pc.path.clone() {
+            .Some(p) => check_root_for(p)?,
+            .None => find_project_root("")?,
+        }
+    } catch {
+        CliError { kind, code, message, hint } => {
+            let err = CliError { kind, code, message, hint }
+            return emit_failure_json(pc.json, "check", err, facts)?
+        },
+        _ => ?,
+    }
+    let config = try { load_config(root)? } catch {
+        CliError { kind, code, message, hint } => {
+            let err = CliError { kind, code, message, hint }
+            return emit_failure_json(pc.json, "check", err, facts)?
+        },
+        _ => ?,
+    }
+    let result = try { run_check(root, config, pc.path, pc.deploy)? } catch {
+        CliError { kind, code, message, hint } => {
+            let err = CliError { kind, code, message, hint }
+            return emit_failure_json(pc.json, "check", err, facts)?
+        },
+        _ => ?,
+    }
+    let ok = result.ok
+    if pc.json {
+        emit_json(result)?
+        return if ok { 0 } else { 1 }
+    }
+    let style = style_of(facts)
+    let excerpts = collect_check_excerpts(root, result.diagnostics)
+    let out = render_check_human_with_excerpts(result, excerpts, style)
+    out.push("\n")
+    std.sys.Stdio.write_out(out)?
+    if ok { 0 } else { 1 }
+}
+
+priv fn run_test_command(pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, ToolRunner } fails { std.sys.IoError } {
+    let root = try { find_project_root("")? } catch {
+        CliError { kind, code, message, hint } => {
+            let err = CliError { kind, code, message, hint }
+            return emit_failure_json(pc.json, "test", err, facts)?
+        },
+        _ => ?,
+    }
+    let result = try { run_test(root, pc.targets, pc.changed)? } catch {
+        CliError { kind, code, message, hint } => {
+            let err = CliError { kind, code, message, hint }
+            return emit_failure_json(pc.json, "test", err, facts)?
+        },
+        _ => ?,
+    }
+    let ok = result.ok
+    if pc.json {
+        emit_json(result)?
+        return if ok { 0 } else { 1 }
+    }
+    let style = style_of(facts)
+    let out = render_test_human(result, style)
+    out.push("\n")
+    std.sys.Stdio.write_out(out)?
+    if ok {
+        let _ = star_hint_after_test(true, pc.json, pc.dry_run)
+    }
+    if ok { 0 } else { 1 }
+}
+
+/// The subcommand as a `DbAction`; `.None` for an unknown word.
+priv fn db_action(pc: ParsedCommand) -> Option<DbAction> {
+    match pc.db_action ?? "" {
+        "migrate" => .Some(.Migrate),
+        "rollback" => .Some(.Rollback { to: pc.db_to.clone() }),
+        "status" => .Some(.Status),
+        "validate" => .Some(.Validate),
+        "diff" => .Some(.Diff),
+        "squash" => .Some(.Squash { force: pc.force }),
+        _ => .None,
+    }
+}
+
+/// Find the project, read its `[db]` and run the action on that database.
+priv fn run_db_action(pc: ParsedCommand, action: DbAction) -> DbReport needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { CliError, std.sys.IoError } {
+    let root = find_project_root("")?
+    let project = load_config(root)?
+    let text = try { std.sys.Fs.read_text(std.path.join(root, "kardio.toml"))? } catch {
+        std.Malformed { .. } => fail CliError { kind: .Config, code: CODE_CONFIG_INVALID, message: "kardio.toml is not valid UTF-8", hint: "Save the file as UTF-8." },
+        _ => ?,
+    }
+    let config = db_config_with_env(text, project.profile)?
+    let driver = if kardio.select_db_layer(config) is .Postgres { "postgres" } else { "sqlite" }
+    match pc.db {
+        .Some(asked) => if asked != driver {
+            fail CliError { kind: .Usage, code: CODE_USAGE_INVALID_VALUE, message: "--db $asked does not match the database of kardio.toml ($driver)", hint: "Change [db] in kardio.toml, or leave --db out." }
+        },
+        .None => {},
+    }
+    db_run_configured(root, config, action)?
+}
+
+priv fn run_db_command(pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { std.sys.IoError } {
+    let action = match db_action(pc) {
+        .Some(a) => a,
+        .None => {
+            let err = CliError {
+                kind: .Usage,
+                code: CODE_USAGE_INVALID_VALUE.clone(),
+                message: "db requires a subcommand: migrate, rollback, status, validate, diff, or squash",
+                hint: "run kardio db --help for usage",
+            }
+            return emit_failure_json(pc.json, "db", err, facts)?
+        },
+    }
+    let report = try { run_db_action(pc, action)? } catch {
+        CliError { kind, code, message, hint } => {
+            let err = CliError { kind, code, message, hint }
+            return emit_failure_json(pc.json, "db", err, facts)?
+        },
+        _ => ?,
+    }
+    if pc.json {
+        match report {
+            .Migrated(r) => emit_json(r)?,
+            .RolledBack(r) => emit_json(r)?,
+            .Status(r) => emit_json(r)?,
+            .Validated(r) => emit_json(r)?,
+            .Diff(r) => emit_json(r)?,
+            .Squashed(r) => emit_json(r)?,
+        }
+    } else {
+        std.sys.Stdio.write_out(db_report_text(report))?
+    }
+    db_report_exit_code(report)
+}
+
+priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, ToolRunner, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { std.sys.IoError } {
+    let parsed = try parse_args(args)
+    match parsed {
+        .Ok(pc) => {
+            let facts = probe_facts(pc.json, pc.plain, pc.no_input)
+            if pc.help {
+                std.sys.Stdio.write_out(render_help_human(pc.help_topic, facts.cols, style_of(facts)))?
+                0
+            } else {
+                match pc.command {
+                    .New => run_new_command(pc, facts)?,
+                    .Check => run_check_command(pc, facts)?,
+                    .Gen => run_gen_command(pc, facts)?,
+                    .Map => run_map_command(pc, facts)?,
+                    .Routes => run_routes_command(pc, facts)?,
+                    .Sync => run_sync_command(pc, facts)?,
+                    .Test => run_test_command(pc, facts)?,
+                    .Db => run_db_command(pc, facts)?,
+                    _ => {
+                        let message = "command \""
+                        message.push(command_name(pc.command))
+                        message.push("\" is not implemented yet")
+                        let err = CliError {
+                            kind: .Internal,
+                            code: CODE_INTERNAL_ERROR.clone(),
+                            message,
+                            hint: "run kardio --help to see available commands",
+                        }
+                        emit_failure_json(pc.json, command_name(pc.command), err, facts)?
+                    },
+                }
+            }
+        },
+        .Err(err) => emit_failure(args, envelope_command(args), err)?,
+    }
+}
+
+/// Process entrypoint. Returns the exit status; never calls `std.os.exit`.
+pub fn run_main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    let args = std.os.args()
+    let code = provide { ToolRunner.Live } {
+        try {
+            dispatch(args)?
+        } catch {
+            std.sys.IoError { .. } => 3,
+        }
+    }
+    code
+}

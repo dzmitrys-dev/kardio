@@ -5,8 +5,49 @@ What changed for people who use Kardio. There is no release yet, and anything ca
 
 ## Unreleased
 
+### Breaking
+
+- **Breaking:** an empty `NO_COLOR` no longer disables colour; only a non-empty value does. Use
+  `NO_COLOR=1` or `--plain` to keep plain output.
+  [kardio-cli-empty-no-color](docs/upgrade/cli-output-env.md#kardio-cli-empty-no-color)
+- **Breaking:** human output uses the real terminal width, then `COLUMNS`, then 80; the old
+  32..100 clamp is gone. Narrow terminals wrap and wide ones use their width. Scripts that parse
+  human output should use `--json`. [kardio-cli-width-clamp-removed](docs/upgrade/cli-output-env.md#kardio-cli-width-clamp-removed)
+- **Breaking:** `request_trace_key(meta)` now takes the executing shard id and
+  `RequestTraceKey` gains `pub shard_id` — pass your reactor shard id.
+  [kardio-cli-shard-trace-key](docs/upgrade/cli-output-env.md#kardio-cli-shard-trace-key)
+- **Breaking:** profiles outside `dev`/`test`/`prod` now fail closed. `staging`
+  and `production` no longer start with a temporary key. Rename the profile, or
+  supply secret refs and use `prod`.
+  [kardio-cli-fail-closed-profiles](docs/upgrade/cli-output-env.md#kardio-cli-fail-closed-profiles)
+- **Breaking:** long placeholder secrets are now rejected at startup and by
+  `kardio check --deploy`. This covers padded or repeated `change-me` values
+  of 32+ bytes. Set a real secret. The value is never printed.
+  [kardio-cli-placeholder-secret](docs/upgrade/cli-output-env.md#kardio-cli-placeholder-secret)
+- **Breaking:** a fullstack app's start page at `/` is now served as
+  `text/html` instead of `text/plain`. The scaffolded index action returns
+  `kardio.Html`. Return `str` from the handler to keep plain text.
+  [kardio-cli-start-page-html](docs/upgrade/cli-output-env.md#kardio-cli-start-page-html)
+- **Breaking:** asset negotiation honours an explicit `q=0` over `*`.
+  `br;q=0, *` no longer serves Brotli.
+  [kardio-cli-encoding-wildcard](docs/upgrade/cli-output-env.md#kardio-cli-encoding-wildcard)
+- **Breaking:** asset conditionals are judged once against the advertised
+  etag. `If-Match` with it passes; `If-Range` with it yields 206.
+  [kardio-cli-conditional-etag](docs/upgrade/cli-output-env.md#kardio-cli-conditional-etag)
+- **Breaking:** a staged WebSocket upgrade is discarded when its connection
+  closes. Upgrades work again after 256 broken handshakes.
+  [kardio-cli-pending-upgrade-cleanup](docs/upgrade/cli-output-env.md#kardio-cli-pending-upgrade-cleanup)
+
 ### Works
 
+- Human output is printed in readable terminal blocks with styled text, wrapped messages, a source
+  excerpt in `kardio check` and cleaned file names; pipes, CI and `--json` stay plain. Every command
+  accepts `--plain` and `--no-input`.
+- On a terminal, bare `kardio new` asks for the missing app name, mode and database (defaults
+  `fullstack`/`sqlite` pre-selected); Esc cancels with exit `2` and writes nothing. Completion prints
+  the equal command with all three values and creates the app.
+- After the first passing human `kardio test`, the CLI prints one star request on stderr per user;
+  `KARDIO_NO_HINTS=1` turns it off. It never appears in CI, pipes or `--json`.
 - A new app serves requests: `blood build -o ./shop-server`, then `./shop-server`. It answers over HTTP, SSE
   and WebSocket, and finishes open requests when it gets SIGTERM. On every push CI builds a new app, sends it
   HTTP requests and stops it.
@@ -38,6 +79,10 @@ What changed for people who use Kardio. There is no release yet, and anything ca
 
 ### Changed
 
+- `kardio db validate --json` and `kardio db diff --json` now carry `schema_version` and `command` like the other
+  JSON commands. Their output and `db status --json` follow `schemas/db-validate.schema.json`,
+  `schemas/db-diff.schema.json` and `schemas/db-status.schema.json`, checked by a test. Human `kardio db status`
+  prints each drifting table and its missing/extra columns instead of a count.
 - **Breaking:** Kardio needs Blood 0.0.26. Blood 0.0.25 cannot build it. Run `blood pkg lock` in your app after the update.
 - **Breaking:** a model field of type `Email` is now `kardio.Email` in the generated struct, not a type of the
   app. Write `kardio.Email("ann@example.com")` in your code and tests. The compiler names each place.
@@ -55,6 +100,9 @@ What changed for people who use Kardio. There is no release yet, and anything ca
 
 ### Fixed
 
+- Readiness evaluation no longer sleeps on the caller thread: a check slower
+  than its timeout reports `timeout` by deadline comparison, with the status
+  and detail shape unchanged (WR-08).
 - An app made with `kardio gen channel` compiles.
 - `schemas/map.schema.json` allows what `kardio map --json` prints for models with keys, indexes and relations.
 - `kardio map` and `SKILLS.md` list a migration once, without its `.down.sql` file.
@@ -90,6 +138,4 @@ What changed for people who use Kardio. There is no release yet, and anything ca
 - `kardio dev`, `kardio build`, `kardio db seed`, relations in queries, sending the records of the outbox, login and
   access rules, full production `kardio.Hub` adapters and the admin panel are still planned.
 - The HTTP server is pre-alpha, was not tested behind a real proxy, and `std.crypto` is unaudited.
-- The start page of a new fullstack app is sent as `text/plain`, so a browser shows its HTML source. The
-  fix is planned for Phase 2.1.
 - The answer to a `500` does not say why, and the server log does not either. `/health/ready` does not ask the database.

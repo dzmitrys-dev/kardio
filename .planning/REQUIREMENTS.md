@@ -33,11 +33,11 @@ The ideology in `PROJECT.md`, as testable requirements. Research: `docs/research
 - [x] **CLI-07**: `kardio map [--json]` returns app mode, routes, channels, models, jobs, migrations, and the connecting graph (`route -> input type -> needs -> fails -> tables -> jobs`) conforming to `schemas/map.schema.json`
 - [x] **CLI-08**: `kardio routes [--json]` lists routes, channels, and hub stream declarations as compiled: method/stream, path, handler, input/output type, `needs`, `fails`, mode metadata, and middleware
 - [x] **CLI-09**: `kardio test [TARGET...] [--changed] [--json]` runs only tests reachable from targets or files changed in git since the last green run, runs `pkg/verify` invariant specs, reports shrunk counterexamples with a replay token, and exits `2` on zero matches
-- [ ] **CLI-12**: The CLI is a package of its own; the `kardio` library does not depend on `tui` or `terminal`
-- [ ] **CLI-13**: One function picks the output mode; `--plain` and `--no-input` work on every command, and pipes, CI and `--json` never get escape codes or questions
-- [ ] **CLI-14**: Human output uses shared printed blocks over `pkg/tui` with the real terminal width and cleaned text; `check` shows a source excerpt
-- [ ] **CLI-15**: `kardio new` without arguments asks for name, mode and database on a terminal; every question has an equal flag
-- [ ] **CLI-17**: After the first passing `kardio test` the CLI prints one line that asks for a star, once for each user: only in a terminal, never in CI, with `--json` or `--dry-run`, and never again if the state cannot be saved; `KARDIO_NO_HINTS` turns it off and is documented
+- [x] **CLI-12**: The CLI is a package of its own; the `kardio` library does not depend on `tui` or `terminal`
+- [x] **CLI-13**: One function picks the output mode; `--plain` and `--no-input` work on every command, and pipes, CI and `--json` never get escape codes or questions
+- [x] **CLI-14**: Human output uses shared printed blocks over `pkg/tui` with the real terminal width and cleaned text; `check` shows a source excerpt
+- [x] **CLI-15**: `kardio new` without arguments asks for name, mode and database on a terminal; every question has an equal flag
+- [x] **CLI-17**: After the first passing `kardio test` the CLI prints one line that asks for a star, once for each user: only in a terminal, never in CI, with `--json` or `--dry-run`, and never again if the state cannot be saved; `KARDIO_NO_HINTS` turns it off and is documented
 - [ ] **CLI-16**: `kardio dev --tui` shows check, server, database, worker and log; the line log stays the default and uses the same events
 
 ### Releases and Upgrades
@@ -524,11 +524,11 @@ Which phases cover which requirements. Updated during roadmap creation.
 | DEV-06 | Phase 3.1 | Pending |
 | DEPLOY-03 | Phase 7 | Pending |
 | DEPLOY-04 | Phase 7 | Pending |
-| CLI-12 | Phase 2.1 | Pending |
-| CLI-13 | Phase 2.1 | Pending |
-| CLI-14 | Phase 2.1 | Pending |
-| CLI-15 | Phase 2.1 | Pending |
-| CLI-17 | Phase 2.1 | Pending |
+| CLI-12 | Phase 2.1 | Complete |
+| CLI-13 | Phase 2.1 | Complete |
+| CLI-14 | Phase 2.1 | Complete |
+| CLI-15 | Phase 2.1 | Complete |
+| CLI-17 | Phase 2.1 | Complete |
 | CLI-16 | Phase 3.1 | Pending |
 | WEB-04 | Phase 5 | Pending |
 | WEB-05 | Phase 5 | Pending |

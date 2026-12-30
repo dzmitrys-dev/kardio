@@ -1,19 +1,20 @@
 ---
 gsd_state_version: "1.0"
 milestone: v0.4.1
-current_phase: "02.2"
-current_phase_name: Releases and Upgrades
+current_phase: "02.1"
+current_phase_name: CLI Output and Questions
 status: executing
-stopped_at: Phase 2.2 context gathered
-last_updated: "2026-12-30T06:49:40.622Z"
+stopped_at: Phase 2.1 plans 01-08 complete; ready for /gsd-verify-work
+last_updated: "2026-12-29T11:00:00Z"
 last_activity: 2026-12-29
-last_activity_desc: Phase 03 complete, transitioned to Phase 2.1
-state_head: 6ef23d1493570811b9adf51277035b4078b56e85
+last_activity_desc: Plan 02.1-08 complete — recordings, docs/upgrade disclosure, Phase Gate evidence; presentation/record/blood/budget/smoke/site gates green
+state_head: 88c4b3c
 progress:
   total_phases: 17
   completed_phases: 3
-  total_plans: 76
-  completed_plans: 59
+  total_plans: 67
+  completed_plans: 67
+  percent: 18
 ---
 
 # Project State
@@ -23,14 +24,14 @@ progress:
 See: .planning/PROJECT.md (updated 2026-12-27)
 
 **Core value:** A developer or coding agent can scaffold, check, test, and ship a full-stack Blood web app through one canonical layout and a stable machine-readable CLI, with every effect and failure declared in the function signature.
-**Current focus:** Phase 03 — Models, Migrations, and Database
+**Current focus:** Phase 2.1 — CLI Output and Questions
 
 ## Current Position
 
-Phase: 02.2 (Releases and Upgrades) — READY TO EXECUTE
-Plan: Not started
-Status: Ready to execute
-Last activity: 2026-12-29 — Phase 03 complete, transitioned to Phase 2.1
+Phase: 2.1 — CLI Output and Questions — EXECUTING (Plans 01-08 complete; ready for /gsd-verify-work)
+Plan: 8 of 8 — Plans 01-08 complete
+Status: Executing — Phase 2.1 code/docs/evidence complete; 757 tests passed, check ok, lint 0, recordings/site/presentation/budget/smoke green
+Last activity: 2026-12-29 — Plan 02.1-08 complete: recordings, docs, Phase Gate evidence
 
 Progress: [██░░░░░░░░] 18%
 Also planned: Phase 3 (Models, Migrations, and Database) — 6 plans
@@ -38,7 +39,7 @@ Also planned: Phase 3 (Models, Migrations, and Database) — 6 plans
 ## Performance Metrics
 
 **Velocity:**
-- Total plans completed: 59
+- Total plans completed: 63
 - Average duration: 0 min
 - Total execution time: 0.0 hours
 
@@ -48,6 +49,7 @@ Also planned: Phase 3 (Models, Migrations, and Database) — 6 plans
 |-------|-------|-------|----------|
 | 01 | 7 | - | - |
 | 2 | 30 | - | - |
+| 2.1 | 8 | - | - |
 | 03 | 22 | - | - |
 
 **Recent Trend:**
@@ -89,6 +91,10 @@ Also planned: Phase 3 (Models, Migrations, and Database) — 6 plans
 | Phase 02 P28 | 6 min | 3 tasks | 8 files |
 | Phase 02 P29 | 6 min | 2 tasks | 2 files |
 | Phase 02 P30 | checkpointed multi-session | 3 tasks | 6 files |
+| Phase 02.1 P01 | 11 min | 3 tasks | 8 files |
+| Phase 02.1 P02 | 8 min | 3 tasks | 17 files |
+| Phase 02.1 P03 | 15m | 3 tasks | 21 files |
+| Phase 02.1 P04 | 6 min | 3 tasks | 3 files |
 
 ## Accumulated Context
 
@@ -195,6 +201,25 @@ Recent decisions affecting current work:
 - [Phase 02 gap closure]: All 9 verification gaps closed by plans 02-21..02-30; re-verification passed 111/111 (PASS_WITH_DISCLOSED_DEBT); security threats_open 0 (114 closed incl. gap T-02-99..113)
 - [Phase 02]: Graceful drain order — readiness flips first, admitted work (broker jobs, SSE streams, realtime connections) drains up to drain_ms, only then listeners shut down; live /health/ready 503 observable during drain (fix e547a6d + WR-02 in 729c07e; supersedes the 02-30 Task 3 not-observed disposition above)
 - [Phase 02]: Duplicate detection keys on normalized param-erased shape + cross-method param-slot registry; reserved health routes tested on normalized path (e26a4f6, CR-01/CR-02); spool in-flight token map deleted as dead code — dispatch cleans its own spool file (61a88c3, WR-04)
+- [Phase 02.1]: Corpus home confirmed as tests/corpus/ in the main kardio package (spike item e); default blood test lane discovers it
+- [Phase 02.1]: Split layout fixed for Plan 05: root workspace.blood members [".", "cli"], single root lock, entry kardio_cli.cli.main, ffi: Ffi {} in CLI manifest only
+- [Phase 02.1]: No tui.printer at Blood 0.0.25; Wave 5 printed blocks build over tui.Runtime.new/render and tui.TestApp
+- [Phase 02.1]: Criterion 9 budget gate measures child CPU time median (not wall clock); thresholds +1 ms / 1 MB unchanged
+- [Phase 02.1]: Worker handlers peek shard 0 only (pkg/http handle carries no shard): sharded worker_offload telemetry is dropped rather than misattributed; residual in IMPLEMENTATION-NOTES
+- [Phase 02.1]: Placeholder substring containment limited to distinctive tokens (change-me/changeme/change_me/placeholder); test/secret match exactly or repeated-token only
+- [Phase 02.1]: New-app smoke passed against existing KARDIO_GIT_REV pin f0a31a9 (no shift this branch; shift requires a pushed commit per templates.blood, re-run smoke after shift at push)
+- [Phase 02.1]: WR-15 needed no lower.blood change; static GENERATED_ROUTES template carried the str arm
+- [Phase 02.1]: IN-04 classified no-break refactor: signatures unchanged, sse_tests green pre/post, no disclosure entry
+- [Phase 02.1]: New-app smoke passed against existing KARDIO_GIT_REV pin; no pin shift (02.1-03)
+- [Phase 02.1]: Criterion 11 closed binary: 36 proof + 1 cited strike (A-37 TOOL-01 0.0.24 pin superseded by Blood 0.0.25)
+- [Phase 02.1]: Plan 05 HALTED at Task 1 checkpoint (owner stop-return-owner, not complete): branch was behind main; Phase 3 SUMMARYs were 0/6 on this branch and src/cli refs totaled 195. CLI-12 not completed; nothing moved
+- [Phase 02.1]: Owner signal 2026-12-29: local main merged into phase-02.1-cli-output (Blood 0.0.26; db/migrations/drift logic from main, CLI output/questions from branch, one shared ct_detach_kardio helper, actor model stays removed); restart Plan 05 from Task 1 after all presentation verify commands pass
+- [Phase 02.1]: Owner-added phase scope 2026-12-29: `schema_version` and `command` in `db validate --json` and `db diff --json`; a test comparing `--json` output with files in `schemas/`; clear `kardio db status` output instead of "drift: 1"
+- [Phase 02.1]: KARDIO_GIT_REV remains main's de7d0e2 pin (never downgrade to the old pin after merge)
+- [Phase 02.1]: Plan 08 complete: recordings regenerated from real binary (help.json + db.json), CLI/README/SKILLS mirror/CHANGELOG/upgrade/status docs true, two silent breaks disclosed, Phase Gate evidence appended without verdict; presentation/record/site/smoke/budget/full-test green
+- [Phase 02.1]: Plan 07 complete (CLI-15/17): inline pkg/tui new dialog missing-only asks, equal-command echo, cancel Esc/Ctrl-C exit 2 no writes plain line; star hint marker-first once per user stderr; pty proof exit 2/terminal sane; new_dialog_tests 6 + star_hint_tests 5 passed
+- [Phase 02.1]: Plan 06 complete (CLI-13/14): Facts/Mode/mode_of pure decision; --plain/--no-input everywhere; print.blood pkg/tui C16 blocks with raw patches, sanitize, real width, check excerpt; contract matrix + full suite 746 passed, lint 0
+- [Phase 02.1]: Plan 05 complete (CLI-12): workspace.blood members [".","cli"], cli/package.blood kardio_cli entry kardio_cli.cli.main with tui/terminal/ffi only; root library keeps shared kardio.cli modules and no tui/terminal; single 20-dep root lock, 14-dep app fixture lock; CI builds both, named CLI test lane, budget gate, extended smoke green
 
 ### Roadmap Evolution
 
@@ -214,6 +239,7 @@ Recent decisions affecting current work:
 ### Blockers/Concerns
 
 - Open questions from docs/SPEC.md §9: `kardio.Table` as compiler derive vs codegen step; `kardio check --json` envelope shape; pin `linq` version/API and resolve `kardio.Db` vs `sql.Db` bridge plus join/preload coverage before Phase 4; documented `Db.Memory` parity subset; hub browser-client packaging/presence semantics; channel/hub model-spec format; WASM packaging for pure routes.
+- [Phase 02.1-05 RESTART] Local main merged into `phase-02.1-cli-output` on 2026-12-29 (Blood 0.0.26; Phase 3 complete). Plan 05 restarts from Task 1 with paths checked against the new `src/cli` (`dbcmd/dbstate/dbschema` present). Plans 06-07 remain blocked until the split wave completes.
 - Blood 0.0.24 limitations (no package-defined attributes on functions, `sql.Table` refuses refined fields, no generic CRUD service op) must be handled by codegen/plain wrappers.
 - [Phase 2 disclosed debt] Body-WR warnings remain open for re-verification: WR-01 telemetry shard key, WR-06 profile fail-open, WR-07 placeholder secret, WR-08 health Clock.sleep reactor blocking, WR-11/WR-18 asset edges, WR-15 scaffold mime, WR-16 pending WS upgrade leak; code-review IN-04 (SSE activate/open_descriptor dedupe) deferred; non-empty middleware `needs` fn-pointer limitation (pre-existing disclosed). Assigned by the owner on 2026-12-27: defects, open assumptions and the `verify.breaks` set to Phase 2.1 (criteria 10-12, before the CLI work); middleware `needs` to Phase 6; real Caddy/nginx check to Phase 7 (criterion 17).
 
@@ -227,9 +253,9 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-30T04:43:38.152Z
-Stopped at: Phase 2.2 context gathered
-Resume file: .planning/phases/02.2-releases-and-upgrades/02.2-CONTEXT.md
+Last session: 2026-12-29T11:00:00Z
+Stopped at: Plan 05 complete; Plan 06 next (CLI-13/14 mode decision, flags, printed blocks)
+Resume file: .planning/phases/02.1-cli-output-and-questions/02.1-06-PLAN.md
 
 ## Rebuild Log
 

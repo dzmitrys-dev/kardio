@@ -1,0 +1,217 @@
+namespace kardio.cli
+
+// The `kardio db ... --json` outputs are compared with their files in
+// `schemas/`: every field the output has is listed in `properties`, every
+// required field is present, and constants like `schema_version` and
+// `command` equal the schema. A change to one side without the other fails.
+
+priv fn dbs_schema_type_ok(kind: std.json.Kind, wanted: str) -> bool {
+    match wanted {
+        "object" => kind is .Object,
+        "array" => kind is .Array,
+        "string" => kind is .Str,
+        "boolean" => kind is .Bool,
+        "integer" => kind is .Number,
+        _ => false,
+    }
+}
+
+priv fn dbs_schema_validate(value: std.json.Cursor, schema: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let kind: std.json.Kind = std.json.Cursor.kind(value)?
+    match std.json.Cursor.get_field(schema, "const")? {
+        .Some(expected) => {
+            let expected_kind: std.json.Kind = std.json.Cursor.kind(expected)?
+            if expected_kind != kind { return false }
+            match kind {
+                .Str => if std.json.Cursor.as_str(value)? != std.json.Cursor.as_str(expected)? { return false },
+                .Bool => if std.json.Cursor.as_bool(value)? != std.json.Cursor.as_bool(expected)? { return false },
+                _ => return false,
+            }
+        },
+        .None => {},
+    }
+    match std.json.Cursor.get_field(schema, "type")? {
+        .Some(type_field) => {
+            let wanted: str = std.json.Cursor.as_str(type_field)?
+            if !dbs_schema_type_ok(kind, wanted) { return false }
+        },
+        .None => {},
+    }
+    match std.json.Cursor.get_field(schema, "minLength")? {
+        .Some(min_field) => {
+            let min_len: u64 = std.json.Cursor.as_u64(min_field)?
+            if kind is .Str && std.json.Cursor.as_str(value)?.len() < min_len { return false }
+        },
+        .None => {},
+    }
+    if kind is .Object {
+        match std.json.Cursor.get_field(schema, "required")? {
+            .Some(required) => {
+                let it: std.json.Cursor = required
+                loop {
+                    match std.json.Cursor.next_elem(mut it)? {
+                        .Some(el) => {
+                            let key: str = std.json.Cursor.as_str(el)?
+                            let _ = std.json.Cursor.field(value, key)?
+                        },
+                        .None => break,
+                    }
+                }
+            },
+            .None => {},
+        }
+        let additional: bool = std.json.Cursor.bool_or(schema, "additionalProperties", true)?
+        match std.json.Cursor.get_field(schema, "properties")? {
+            .Some(properties) => {
+                let iter: std.json.Cursor = value
+                loop {
+                    match std.json.Cursor.next_field(mut iter)? {
+                        .Some(field) => {
+                            let key: str = std.json.Field.key_str(field)?
+                            match std.json.Cursor.get_field(properties, key)? {
+                                .Some(property_schema) => if !dbs_schema_validate(field.value, property_schema)? { return false },
+                                .None => if !additional { return false },
+                            }
+                        },
+                        .None => break,
+                    }
+                }
+            },
+            .None => if !additional { return false },
+        }
+    }
+    if kind is .Array {
+        match std.json.Cursor.get_field(schema, "items")? {
+            .Some(items_schema) => {
+                let iter: std.json.Cursor = value
+                loop {
+                    match std.json.Cursor.next_elem(mut iter)? {
+                        .Some(el) => if !dbs_schema_validate(el, items_schema)? { return false },
+                        .None => break,
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+    true
+}
+
+priv fn dbs_schema_matches(json_text: str, schema_path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let schema_text: str = std.sys.Fs.read_text(schema_path)?
+    let value: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(json_text))
+    let schema: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(schema_text))
+    let kind: std.json.Kind = std.json.Cursor.kind(value)?
+    if !(kind is .Object) { return false }
+    dbs_schema_validate(value, schema)?
+}
+
+test "db --json output matches its schema file in schemas/" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("kardio-db-schema")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = std.path.join(dir.path(), "app")
+        std.sys.Fs.make_dir_all(std.path.join(root, "migrations"))?
+        let decl = ModelDecl {
+            name: "User",
+            table: "users",
+            fields: parse_fields("email:Email,name:str")?,
+            file: "app/models/user.blood",
+            line: 1,
+        }
+        write_atomic_text(std.path.join(root, "app/models/user.blood"), model_declaration_text(decl))?
+        write_atomic_text(std.path.join(root, "migrations/0001_users.sql"), gen_migration_content_for(decl, "sqlite"))?
+        write_atomic_text(std.path.join(root, "migrations/0001_users.down.sql"), gen_down_migration_content_for(decl, "sqlite"))?
+        let config: kardio.DbConfig = kardio.DbConfig { path: .Some("var/app.db") }
+
+        match db_run_configured(root, config, .Status)? {
+            .Status(r) => {
+                let text: str = std.json.encode(r)
+                assert text.contains("\"schema_version\":\"1\"")
+                assert text.contains("\"command\":\"db.status\"")
+                assert dbs_schema_matches(text, "schemas/db-status.schema.json")?
+            },
+            _ => assert false,
+        }
+        match db_run_configured(root, config, .Validate)? {
+            .Validated(r) => {
+                let text: str = std.json.encode(r)
+                assert text.contains("\"schema_version\":\"1\"")
+                assert text.contains("\"command\":\"db.validate\"")
+                assert r.ok
+                assert dbs_schema_matches(text, "schemas/db-validate.schema.json")?
+            },
+            _ => assert false,
+        }
+        match db_run_configured(root, config, .Diff)? {
+            .Diff(r) => {
+                let text: str = std.json.encode(r)
+                assert text.contains("\"schema_version\":\"1\"")
+                assert text.contains("\"command\":\"db.diff\"")
+                assert dbs_schema_matches(text, "schemas/db-diff.schema.json")?
+            },
+            _ => assert false,
+        }
+        let _ = db_run_configured(root, config, .Migrate)?
+
+        // A model field with no migration yet: drift and an added column.
+        let wider = ModelDecl {
+            name: "User",
+            table: "users",
+            fields: parse_fields("email:Email,name:str,note:Option<str>")?,
+            file: "app/models/user.blood",
+            line: 1,
+        }
+        write_atomic_text(std.path.join(root, "app/models/user.blood"), model_declaration_text(wider))?
+        match db_run_configured(root, config, .Status)? {
+            .Status(r) => {
+                assert !r.ok
+                assert r.drift.len() == 1
+                assert dbs_schema_matches(std.json.encode(r), "schemas/db-status.schema.json")?
+            },
+            _ => assert false,
+        }
+        match db_run_configured(root, config, .Diff)? {
+            .Diff(r) => {
+                assert r.added == ["users.note"]
+                assert dbs_schema_matches(std.json.encode(r), "schemas/db-diff.schema.json")?
+            },
+            _ => assert false,
+        }
+
+        // An edited applied migration: validate reports errors.
+        let up_path: str = std.path.join(root, "migrations/0001_users.sql")
+        let original: str = std.sys.Fs.read_text(up_path)?
+        write_atomic_text(up_path, "$original\n-- edited\n")?
+        match db_run_configured(root, config, .Validate)? {
+            .Validated(r) => {
+                assert !r.ok
+                assert r.errors.len() == 1
+                assert r.errors[0].contains("checksum mismatch")
+                assert dbs_schema_matches(std.json.encode(r), "schemas/db-validate.schema.json")?
+            },
+            _ => assert false,
+        }
+
+        // A model that lost a column: destructive diff with named changes.
+        let narrower = ModelDecl {
+            name: "User",
+            table: "users",
+            fields: parse_fields("email:Email")?,
+            file: "app/models/user.blood",
+            line: 1,
+        }
+        write_atomic_text(std.path.join(root, "app/models/user.blood"), model_declaration_text(narrower))?
+        match db_run_configured(root, config, .Diff)? {
+            .Diff(r) => {
+                assert r.destructive
+                assert !r.destructive_changes.is_empty()
+                let found: bool = false
+                for entry in r.removed { if entry == "users.name" { found = true } }
+                assert found
+                assert dbs_schema_matches(std.json.encode(r), "schemas/db-diff.schema.json")?
+            },
+            _ => assert false,
+        }
+    }
+}

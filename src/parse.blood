@@ -1,0 +1,3419 @@
+namespace kardio.cli
+
+/// Foreign-key target for a model field: the referenced model and field
+/// plus the `on_delete` rule (`restrict`, `cascade` or `set_null`).
+@derive(Show, Eq, std.Json)
+pub struct ForeignKey {
+    pub model: str,
+    pub field: str,
+    pub on_delete: str = "restrict",
+}
+
+/// One relation declaration (`belongs_to` / `has_many`) in a model.
+@derive(Show, Eq, std.Json)
+pub struct ModelRelation {
+    pub kind: str,
+    pub target: str,
+    pub foreign_key: str,
+    pub on_delete: str = "restrict",
+}
+
+/// One named index declaration over one or more columns.
+@derive(Show, Eq, std.Json)
+pub struct IndexDecl {
+    pub name: str,
+    pub columns: Vec<str>,
+    pub unique: bool,
+}
+
+/// One enum declaration with ordered values.
+@derive(Show, Eq, std.Json)
+pub struct EnumDecl {
+    pub name: str,
+    pub values: Vec<str>,
+}
+
+/// One field of a model declaration or a `--fields` spec. The extended
+/// annotations (`refinement`, `foreign_key`, `indexes`, `enum_values`,
+/// `default`) default to absent so existing field literals keep compiling;
+/// composite primary keys are expressed by more than one `primary_key`.
+@derive(Show, Eq)
+pub struct ModelField {
+    pub name: str,
+    pub type_name: str,
+    pub nullable: bool,
+    pub primary_key: bool,
+    pub refinement: Option<str> = .None,
+    pub foreign_key: Option<ForeignKey> = .None,
+    pub indexes: Vec<str> = [],
+    pub enum_values: Option<Vec<str>> = .None,
+    pub default: Option<str> = .None,
+}
+
+/// A parsed model declaration from an unloaded `app/models/*.blood` file.
+/// `timestamps` marks `created_at`/`updated_at` handling, `relations` and
+/// `indexes` carry MOD-04 metadata, and `enums` carries ordered enum
+/// declarations; all default to absent for existing declaration literals.
+@derive(Show, Eq)
+pub struct ModelDecl {
+    pub name: str,
+    pub table: str,
+    pub fields: Vec<ModelField>,
+    pub file: str,
+    pub line: u64,
+    pub timestamps: bool = false,
+    pub relations: Vec<ModelRelation> = [],
+    pub indexes: Vec<IndexDecl> = [],
+    pub enums: Vec<EnumDecl> = [],
+}
+
+/// One custom fails type -> HTTP status entry inside an `errors { ... }`
+/// group mapping block.
+@derive(Show, Eq)
+pub struct ErrorMappingDecl {
+    pub type_name: str,
+    pub status: u16,
+    pub line: u64,
+}
+
+/// One validation issue found while parsing an `errors` mapping block.
+@derive(Show, Eq)
+pub struct ErrorMapIssue {
+    pub line: u64,
+    pub message: str,
+}
+
+/// One parsed group-level `errors { ... }` block. Like limits blocks, it
+/// applies to declarations strictly inside `(scope_start, scope_end)`;
+/// root-scope blocks carry `(0, 0)` and apply to every declaration.
+@derive(Show, Eq)
+pub struct ErrorMapBlock {
+    pub line: u64,
+    pub scope_start: u64,
+    pub scope_end: u64,
+    pub scope_depth: u64,
+    pub mappings: Vec<ErrorMappingDecl>,
+    pub issues: Vec<ErrorMapIssue>,
+}
+
+/// A parsed `@kardio.<method>` legacy inline-signature route declaration.
+@derive(Show, Eq)
+pub struct RouteDecl {
+    pub method: str,
+    pub path: str,
+    pub handler: str,
+    pub file: str,
+    pub line: u64,
+    pub middleware: Vec<str>,
+    pub legacy: bool,
+    pub legacy_end_line: u64,
+}
+
+/// A parsed `@kardio.channel` legacy inline-signature channel declaration.
+@derive(Show, Eq)
+pub struct ChannelDecl {
+    pub path: str,
+    pub handler: str,
+    pub file: str,
+    pub line: u64,
+    pub middleware: Vec<str>,
+    pub legacy: bool,
+    pub legacy_end_line: u64,
+}
+
+/// A parsed `@kardio.stream` legacy inline-signature stream declaration.
+@derive(Show, Eq)
+pub struct StreamDecl {
+    pub path: str,
+    pub handler: str,
+    pub file: str,
+    pub line: u64,
+    pub middleware: Vec<str>,
+    pub legacy: bool,
+    pub legacy_end_line: u64,
+}
+
+/// Everything parsed from one `app/routes.blood` file: arrow and legacy
+/// declarations in declaration order, plus the `limits` blocks, group-level
+/// `errors` mapping blocks and the effective per-declaration limit overrides.
+@derive(Show, Eq)
+pub struct RouteFileScan {
+    pub routes: Vec<RouteDecl>,
+    pub channels: Vec<ChannelDecl>,
+    pub streams: Vec<StreamDecl>,
+    pub blocks: Vec<LimitBlock>,
+    pub error_maps: Vec<ErrorMapBlock>,
+    pub route_limits: Vec<LimitOverrides>,
+    pub channel_limits: Vec<LimitOverrides>,
+    pub stream_limits: Vec<LimitOverrides>,
+}
+
+/// A parsed `@kardio.job` declaration. `body` is the raw declaration
+/// function-body text (empty when the declaration has no body).
+@derive(Show, Eq)
+pub struct JobDecl {
+    pub name: str,
+    pub queue: str,
+    pub retries: u64,
+    pub schedule: Option<str>,
+    pub file: str,
+    pub line: u64,
+    pub needs: Vec<str>,
+    pub fails: Vec<str>,
+    pub body: str,
+}
+
+priv fn decl_is_lower(b: u8) -> bool {
+    b >= 'a' && b <= 'z'
+}
+
+priv fn decl_is_upper(b: u8) -> bool {
+    b >= 'A' && b <= 'Z'
+}
+
+priv fn decl_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn decl_usage_invalid(message: str, hint: str) -> CliError {
+    CliError {
+        kind: .Usage,
+        code: CODE_USAGE_INVALID_VALUE.clone(),
+        message: message.clone(),
+        hint: hint.clone(),
+    }
+}
+
+priv fn decl_fields_hint() -> str {
+    "use field types str, u64, i64, f64, bool, Email, Uuid, Decimal, Timestamp, JsonValue, or Option<T> and Vec<T> of those, for example \"title:str,total:u64\""
+}
+
+priv fn decl_parse_error(file: str, line: u64, detail: str) -> CliError {
+    let m = file.clone()
+    m.push(":")
+    let line_text = ""
+    std.text.push_u64(mut line_text, line)
+    m.push(line_text)
+    m.push(": ")
+    m.push(detail)
+    let hint = "fix the declaration syntax in "
+    hint.push(file)
+    CliError {
+        kind: .Config,
+        code: CODE_PARSE_INVALID_DECLARATION.clone(),
+        message: m,
+        hint,
+    }
+}
+
+priv fn decl_find_or(s: str, needle: str, fallback: u64) -> u64 {
+    let pos = try {
+        s.find(needle)?
+    } catch {
+        NotFound { .. } => fallback,
+    }
+    pos
+}
+
+priv fn decl_base_type(raw: str) -> Option<str> {
+    if raw.is_empty() {
+        return .None
+    }
+    if raw.starts_with("Option<") && raw.ends_with(">") && raw.len() > 8 {
+        let inner = raw[7..raw.len() - 1].clone()
+        let trimmed = inner.trim()
+        if trimmed.is_empty() {
+            return .None
+        }
+        return .Some(trimmed.clone())
+    }
+    .Some(raw.clone())
+}
+
+priv fn decl_is_pascal(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let first = s.byte(0)
+    if !decl_is_upper(first) {
+        return false
+    }
+    for i in 1..s.len() {
+        let b = s.byte(i)
+        if !(decl_is_lower(b) || decl_is_upper(b) || decl_is_digit(b) || b == '_') {
+            return false
+        }
+    }
+    true
+}
+
+/// Allowed model field base types: scalars, wrapper/refined types
+/// (`Email`, `Uuid`, `Timestamp`, `Decimal`, `JsonValue`), `Vec<T>` of an
+/// allowed base, and PascalCase enum names.
+priv fn decl_allowed_base(base: str) -> bool {
+    if base == "str" || base == "u64" || base == "i64" || base == "f64" || base == "bool" || base == "Email" || base == "Uuid" || base == "Timestamp" || base == "Decimal" || base == "JsonValue" {
+        return true
+    }
+    if decl_is_pascal(base) {
+        return true
+    }
+    if base.starts_with("Vec<") && base.ends_with(">") && base.len() > 5 {
+        let inner = base[4..base.len() - 1].trim()
+        if !inner.is_empty() {
+            return decl_allowed_base(inner)
+        }
+    }
+    false
+}
+
+/// Split `s` on whitespace, dropping empty tokens.
+priv fn decl_split_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for tok in s.split(" ") {
+        let t = tok.trim()
+        if !t.is_empty() {
+            out.push(t.clone())
+        }
+    }
+    out
+}
+
+/// Parse field annotations (the tokens after the type) into
+/// `(primary_key, refinement, foreign_key, indexes, enum_values, default)`.
+/// `unique` records the index name `unique_<field>`; `index=<name>` records
+/// a named index. Malformed `foreign_key`/`enum` tokens are ignored.
+priv fn decl_parse_annotations(tokens: Vec<str>, field_name: str) -> (bool, Option<str>, Option<ForeignKey>, Vec<str>, Option<Vec<str>>, Option<str>) {
+    let primary = false
+    let refinement: Option<str> = .None
+    let foreign_key: Option<ForeignKey> = .None
+    let on_delete = "restrict"
+    let indexes: Vec<str> = []
+    let enum_values: Option<Vec<str>> = .None
+    let default: Option<str> = .None
+    for tok in tokens {
+        if tok == "primary_key" {
+            primary = true
+        } else if tok.starts_with("refined=") && tok.len() > 8 {
+            refinement = .Some(tok[8..].clone())
+        } else if tok.starts_with("foreign_key=") && tok.len() > 12 {
+            let spec = tok[12..].clone()
+            let open = decl_find_or(spec, "(", 999999999)
+            let close = decl_find_or(spec, ")", 999999999)
+            if open < spec.len() && close > open {
+                foreign_key = .Some(ForeignKey { model: spec[0..open].clone(), field: spec[open + 1..close].clone(), on_delete: on_delete.clone() })
+            }
+        } else if tok.starts_with("on_delete=") && tok.len() > 10 {
+            on_delete = tok[10..].clone()
+            match foreign_key {
+                .Some(fk) => {
+                    foreign_key = .Some(ForeignKey { model: fk.model.clone(), field: fk.field.clone(), on_delete: on_delete.clone() })
+                },
+                .None => {},
+            }
+        } else if tok.starts_with("index=") && tok.len() > 6 {
+            indexes.push(tok[6..].clone())
+        } else if tok == "unique" {
+            let name = "unique_"
+            name.push(field_name)
+            indexes.push(name)
+        } else if tok.starts_with("enum=") && tok.len() > 5 {
+            let vals: Vec<str> = []
+            let enum_part = tok[5..].clone()
+            for v in enum_part.split("|") {
+                let t = v.trim()
+                if !t.is_empty() {
+                    vals.push(t.clone())
+                }
+            }
+            if !vals.is_empty() {
+                enum_values = .Some(vals)
+            }
+        } else if tok.starts_with("default=") && tok.len() > 8 {
+            default = .Some(tok[8..].clone())
+        }
+    }
+    (primary, refinement, foreign_key, indexes, enum_values, default)
+}
+
+/// The Blood type spelling for a field (`Option<T>` when nullable).
+pub fn model_field_type(field: ModelField) -> str {
+    if field.nullable {
+        let out = "Option<"
+        out.push(field.type_name)
+        out.push(">")
+        out
+    } else {
+        field.type_name.clone()
+    }
+}
+
+/// Parse a `--fields` spec such as `"title:str,total:u64"`. An implicit
+/// `id: u64` primary key is prepended unless the spec supplies `id`.
+pub fn parse_fields(spec: str) -> Vec<ModelField> fails { CliError } {
+    let trimmed_spec = spec.trim()
+    if trimmed_spec.is_empty() {
+        fail decl_usage_invalid("model generator requires --fields", decl_fields_hint())
+    }
+    let segments = spec.split(",")
+    let user_fields: Vec<ModelField> = []
+    let seen: Vec<str> = []
+    for seg in segments {
+        let part = seg.trim()
+        if part.is_empty() {
+            fail decl_usage_invalid("empty field in --fields spec", decl_fields_hint())
+        }
+        let colon = decl_find_or(part, ":", 999999999)
+        if colon >= part.len() {
+            let m = "invalid field \""
+            m.push(part)
+            m.push("\" in --fields spec")
+            fail decl_usage_invalid(m, decl_fields_hint())
+        }
+        let field_name = part[0..colon].trim()
+        let raw_type = part[colon + 1..].trim()
+        if !validate_snake_name(field_name) {
+            let m = "invalid field name \""
+            m.push(field_name)
+            m.push("\" in --fields spec")
+            fail decl_usage_invalid(m, decl_fields_hint())
+        }
+        if seen.contains(field_name.clone()) {
+            let m = "duplicate field \""
+            m.push(field_name)
+            m.push("\" in --fields spec")
+            fail decl_usage_invalid(m, decl_fields_hint())
+        }
+        seen.push(field_name.clone())
+        let type_tokens = decl_split_ws(raw_type)
+        if type_tokens.is_empty() {
+            let m = "invalid field type \""
+            m.push(raw_type)
+            m.push("\" in --fields spec")
+            fail decl_usage_invalid(m, decl_fields_hint())
+        }
+        let type_token = type_tokens[0].clone()
+        let ann_tokens: Vec<str> = []
+        for i in 1..type_tokens.len() {
+            ann_tokens.push(type_tokens[i].clone())
+        }
+        let ann = decl_parse_annotations(ann_tokens, field_name)
+        let base_opt = decl_base_type(type_token)
+        let base = match base_opt {
+            .Some(b) => b,
+            .None => {
+                let m = "invalid field type \""
+                m.push(raw_type)
+                m.push("\" in --fields spec")
+                fail decl_usage_invalid(m, decl_fields_hint())
+            },
+        }
+        if !decl_allowed_base(base) {
+            let m = "invalid field type \""
+            m.push(raw_type)
+            m.push("\" in --fields spec")
+            fail decl_usage_invalid(m, decl_fields_hint())
+        }
+        let nullable = type_token.starts_with("Option<")
+        let is_id = field_name == "id"
+        user_fields.push(ModelField {
+            name: field_name.clone(),
+            type_name: base.clone(),
+            nullable,
+            primary_key: is_id || ann.0,
+            refinement: ann.1,
+            foreign_key: ann.2,
+            indexes: ann.3,
+            enum_values: ann.4,
+            default: ann.5,
+        })
+    }
+    if user_fields.is_empty() {
+        fail decl_usage_invalid("model generator requires --fields", decl_fields_hint())
+    }
+    let out: Vec<ModelField> = []
+    let has_id = seen.contains("id")
+    if !has_id {
+        out.push(ModelField {
+            name: "id",
+            type_name: "u64",
+            nullable: false,
+            primary_key: true,
+        })
+    }
+    for f in user_fields {
+        out.push(f.clone())
+    }
+    out
+}
+
+/// The canonical unloaded model declaration text for `model`. Re-emitting
+/// a declaration reproduces every MOD-04 metadata kind: enums, timestamps,
+/// relations, named indexes and field annotations.
+pub fn model_declaration_text(model: ModelDecl) -> str {
+    let out = "@derive(std.Json, kardio.Table(name: \""
+    out.push(model.table)
+    out.push("\"))\nstruct ")
+    out.push(model.name)
+    out.push(" {\n")
+    for e in model.enums {
+        out.push("    enum ")
+        out.push(e.name)
+        out.push(" = ")
+        let first = true
+        for v in e.values {
+            if !first {
+                out.push("|")
+            }
+            first = false
+            out.push(v)
+        }
+        out.push(",\n")
+    }
+    if model.timestamps {
+        out.push("    timestamps,\n")
+    }
+    for r in model.relations {
+        out.push("    ")
+        out.push(r.kind)
+        out.push(" ")
+        out.push(r.target)
+        out.push(" via ")
+        out.push(r.foreign_key)
+        out.push(" on_delete=")
+        out.push(r.on_delete)
+        out.push(",\n")
+    }
+    for idx in model.indexes {
+        out.push("    index ")
+        out.push(idx.name)
+        if idx.unique {
+            out.push(" unique")
+        }
+        out.push(" (")
+        let first = true
+        for c in idx.columns {
+            if !first {
+                out.push(", ")
+            }
+            first = false
+            out.push(c)
+        }
+        out.push("),\n")
+    }
+    for f in model.fields {
+        out.push("    pub ")
+        out.push(f.name)
+        out.push(": ")
+        out.push(model_field_type(f))
+        if f.primary_key && f.name != "id" {
+            out.push(" primary_key")
+        }
+        match f.refinement {
+            .Some(r) => {
+                out.push(" refined=")
+                out.push(r)
+            },
+            .None => {},
+        }
+        match f.foreign_key {
+            .Some(fk) => {
+                out.push(" foreign_key=")
+                out.push(fk.model)
+                out.push("(")
+                out.push(fk.field)
+                out.push(") on_delete=")
+                out.push(fk.on_delete)
+            },
+            .None => {},
+        }
+        for ix in f.indexes {
+            let unique_name = "unique_"
+            unique_name.push(f.name)
+            if ix == unique_name {
+                out.push(" unique")
+            } else {
+                out.push(" index=")
+                out.push(ix)
+            }
+        }
+        match f.enum_values {
+            .Some(vals) => {
+                out.push(" enum=")
+                let first = true
+                for v in vals {
+                    if !first {
+                        out.push("|")
+                    }
+                    first = false
+                    out.push(v)
+                }
+            },
+            .None => {},
+        }
+        match f.default {
+            .Some(d) => {
+                out.push(" default=")
+                out.push(d)
+            },
+            .None => {},
+        }
+        out.push(",\n")
+    }
+    out.push("}\n")
+    out
+}
+
+priv fn decl_table_from_derive(line: str) -> Option<str> {
+    let name_at = decl_find_or(line, "name:", 999999999)
+    if name_at >= line.len() {
+        return .None
+    }
+    let after = line[name_at + 5..].clone()
+    let open = decl_find_or(after, "\"", 999999999)
+    if open >= after.len() {
+        return .None
+    }
+    let rest = after[open + 1..].clone()
+    let close = decl_find_or(rest, "\"", 999999999)
+    if close >= rest.len() {
+        return .None
+    }
+    .Some(rest[0..close].clone())
+}
+
+priv fn decl_valid_type_token(ty: str) -> bool {
+    if ty.is_empty() {
+        return false
+    }
+    let n = ty.len()
+    let i: u64 = 0
+    while i < n {
+        let b = ty.byte(i)
+        let ok = decl_is_lower(b) || decl_is_upper(b) || decl_is_digit(b) || b == '_' || b == '<' || b == '>' || b == ':' || b == ',' || b == '.'
+        if !ok {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn decl_struct_name(trimmed: str) -> Option<str> {
+    let work = trimmed.clone()
+    if work.starts_with("pub ") {
+        work = work[4..].clone()
+    }
+    if !work.starts_with("struct ") {
+        return .None
+    }
+    let rest = work[7..].trim()
+    let brace = decl_find_or(rest, "{", rest.len())
+    let name_part = rest[0..brace].trim()
+    let tokens = name_part.split(" ")
+    let mut_name = ""
+    for tok in tokens {
+        let t = tok.trim()
+        if !t.is_empty() {
+            mut_name = t.clone()
+            break
+        }
+    }
+    if mut_name.is_empty() {
+        return .None
+    }
+    .Some(mut_name.clone())
+}
+
+/// Parse model declarations (`@derive(std.Json, kardio.Table(name: ...))`
+/// followed by `struct <Name> { ... }`) from one unloaded file's text.
+pub fn parse_model_declarations(file: str, text: str) -> Vec<ModelDecl> fails { CliError } {
+    let models: Vec<ModelDecl> = []
+    let pending_table: Option<str> = .None
+    let pending_line: u64 = 0
+    let in_struct = false
+    let cur_name = ""
+    let cur_table = ""
+    let cur_line: u64 = 0
+    let cur_fields: Vec<ModelField> = []
+    let cur_timestamps = false
+    let cur_relations: Vec<ModelRelation> = []
+    let cur_indexes: Vec<IndexDecl> = []
+    let cur_enums: Vec<EnumDecl> = []
+    let line_no: u64 = 0
+    for raw_line in text.lines() {
+        line_no += 1
+        let trimmed = raw_line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("//") {
+            continue
+        }
+        if in_struct {
+            if trimmed == "}" {
+                models.push(ModelDecl {
+                    name: cur_name.clone(),
+                    table: cur_table.clone(),
+                    fields: cur_fields.clone(),
+                    file: file.clone(),
+                    line: cur_line,
+                    timestamps: cur_timestamps,
+                    relations: cur_relations.clone(),
+                    indexes: cur_indexes.clone(),
+                    enums: cur_enums.clone(),
+                })
+                in_struct = false
+                cur_name = ""
+                cur_table = ""
+                cur_fields = []
+                cur_timestamps = false
+                cur_relations = []
+                cur_indexes = []
+                cur_enums = []
+                pending_table = .None
+                continue
+            }
+            let stripped = trimmed.clone()
+            let body = if stripped.ends_with(",") {
+                stripped[0..stripped.len() - 1].clone()
+            } else {
+                stripped.clone()
+            }
+            let body = body.trim()
+            if body == "timestamps" {
+                cur_timestamps = true
+                continue
+            }
+            if body.starts_with("belongs_to ") || body.starts_with("has_many ") {
+                let kind = if body.starts_with("belongs_to ") { "belongs_to" } else { "has_many" }
+                let tokens = decl_split_ws(body)
+                if tokens.len() < 4 {
+                    fail decl_parse_error(file, line_no, "malformed relation declaration")
+                }
+                let target = tokens[1].clone()
+                let fk = ""
+                let on_delete = "restrict"
+                for i in 0..tokens.len() {
+                    if tokens[i] == "via" && i + 1 < tokens.len() {
+                        fk = tokens[i + 1].clone()
+                    }
+                    if tokens[i].starts_with("on_delete=") && tokens[i].len() > 10 {
+                        on_delete = tokens[i][10..].clone()
+                    }
+                }
+                if fk.is_empty() {
+                    fail decl_parse_error(file, line_no, "relation declaration is missing via <foreign_key>")
+                }
+                cur_relations.push(ModelRelation { kind, target, foreign_key: fk, on_delete })
+                continue
+            }
+            if body.starts_with("index ") {
+                let open = decl_find_or(body, "(", 999999999)
+                let close = decl_find_or(body, ")", 999999999)
+                if open >= body.len() || close <= open {
+                    fail decl_parse_error(file, line_no, "malformed index declaration")
+                }
+                let head = body[6..open].trim()
+                let head_tokens = decl_split_ws(head)
+                if head_tokens.is_empty() {
+                    fail decl_parse_error(file, line_no, "malformed index declaration")
+                }
+                let cols: Vec<str> = []
+                let cols_text = body[open + 1..close].clone()
+                for c in cols_text.split(",") {
+                    let t = c.trim()
+                    if !t.is_empty() {
+                        cols.push(t.clone())
+                    }
+                }
+                if cols.is_empty() {
+                    fail decl_parse_error(file, line_no, "index declaration has no columns")
+                }
+                cur_indexes.push(IndexDecl { name: head_tokens[0].clone(), columns: cols, unique: head_tokens.contains("unique") })
+                continue
+            }
+            if body.starts_with("enum ") {
+                let eq = decl_find_or(body, "=", 999999999)
+                if eq >= body.len() {
+                    fail decl_parse_error(file, line_no, "malformed enum declaration")
+                }
+                let head_tokens = decl_split_ws(body[0..eq].trim())
+                if head_tokens.len() < 2 {
+                    fail decl_parse_error(file, line_no, "malformed enum declaration")
+                }
+                let vals: Vec<str> = []
+                let vals_text = body[eq + 1..].clone()
+                for v in vals_text.split("|") {
+                    let t = v.trim()
+                    if !t.is_empty() {
+                        vals.push(t.clone())
+                    }
+                }
+                if vals.is_empty() {
+                    fail decl_parse_error(file, line_no, "enum declaration has no values")
+                }
+                cur_enums.push(EnumDecl { name: head_tokens[1].clone(), values: vals })
+                continue
+            }
+            let field_line = body.clone()
+            if field_line.starts_with("pub ") {
+                field_line = field_line[4..].clone()
+            }
+            let field_line = field_line.trim()
+            let colon = decl_find_or(field_line, ":", 999999999)
+            if colon >= field_line.len() {
+                let detail = "malformed model field \""
+                detail.push(field_line)
+                detail.push("\"")
+                fail decl_parse_error(file, line_no, detail)
+            }
+            let fname = field_line[0..colon].trim()
+            let ftype_raw = field_line[colon + 1..].trim()
+            let type_tokens = decl_split_ws(ftype_raw)
+            if type_tokens.is_empty() {
+                let detail = "malformed model field \""
+                detail.push(field_line)
+                detail.push("\"")
+                fail decl_parse_error(file, line_no, detail)
+            }
+            let type_token = type_tokens[0].clone()
+            let ann_tokens: Vec<str> = []
+            for i in 1..type_tokens.len() {
+                ann_tokens.push(type_tokens[i].clone())
+            }
+            let ann = decl_parse_annotations(ann_tokens, fname)
+            if !validate_snake_name(fname) || !decl_valid_type_token(type_token) || !decl_allowed_base(match decl_base_type(type_token) { .Some(b) => b, .None => type_token.clone() }) {
+                let detail = "malformed model field \""
+                detail.push(field_line)
+                detail.push("\"")
+                fail decl_parse_error(file, line_no, detail)
+            }
+            let nullable = type_token.starts_with("Option<") && type_token.ends_with(">")
+            let base = match decl_base_type(type_token) {
+                .Some(b) => b,
+                .None => type_token.clone(),
+            }
+            let is_id = fname == "id"
+            cur_fields.push(ModelField {
+                name: fname.clone(),
+                type_name: base.clone(),
+                nullable,
+                primary_key: is_id || ann.0,
+                refinement: ann.1,
+                foreign_key: ann.2,
+                indexes: ann.3,
+                enum_values: ann.4,
+                default: ann.5,
+            })
+            continue
+        }
+        if trimmed.starts_with("@derive") {
+            match decl_table_from_derive(trimmed) {
+                .Some(t) => {
+                    pending_table = .Some(t)
+                    pending_line = line_no
+                },
+                .None => fail decl_parse_error(file, line_no, "malformed @derive(kardio.Table) declaration"),
+            }
+            continue
+        }
+        let struct_name = decl_struct_name(trimmed)
+        match struct_name {
+            .Some(nm) => {
+                let table = match pending_table.clone() {
+                    .Some(t) => t,
+                    .None => fail decl_parse_error(file, line_no, "model declaration is missing @derive(kardio.Table(name: ...))"),
+                }
+                if !validate_type_name(nm) {
+                    let detail = "invalid model name \""
+                    detail.push(nm)
+                    detail.push("\"")
+                    fail decl_parse_error(file, line_no, detail)
+                }
+                cur_name = nm.clone()
+                cur_table = table.clone()
+                cur_line = line_no
+                cur_fields = []
+                cur_timestamps = false
+                cur_relations = []
+                cur_indexes = []
+                cur_enums = []
+                in_struct = true
+                pending_table = .None
+            },
+            .None => {
+                let detail = "unrecognized declaration \""
+                detail.push(trimmed)
+                detail.push("\"")
+                fail decl_parse_error(file, line_no, detail)
+            },
+        }
+    }
+    if in_struct {
+        fail decl_parse_error(file, cur_line, "unterminated struct declaration")
+    }
+    if pending_table.is_some() {
+        fail decl_parse_error(file, pending_line, "@derive(kardio.Table) is not followed by a struct declaration")
+    }
+    models
+}
+
+priv struct DeclScan {
+    pub routes: Vec<RouteDecl>,
+    pub channels: Vec<ChannelDecl>,
+    pub streams: Vec<StreamDecl>,
+    pub jobs: Vec<JobDecl>,
+    pub blocks: Vec<LimitBlock>,
+    pub error_maps: Vec<ErrorMapBlock>,
+    pub route_limits: Vec<LimitOverrides>,
+    pub channel_limits: Vec<LimitOverrides>,
+    pub stream_limits: Vec<LimitOverrides>,
+}
+
+@derive(Copy)
+priv struct DeclScopeRec {
+    pub start: u64,
+    pub end: u64,
+    pub depth: u64,
+}
+
+@derive(Copy)
+priv struct DeclScopeEnd {
+    pub id: u64,
+    pub end: u64,
+}
+
+priv struct DeclBlockFrame {
+    pub prev_mw: Vec<str>,
+    pub prev_group: str,
+    pub scope_id: u64,
+}
+
+priv struct DeclLimitPending {
+    pub line: u64,
+    pub targeted: bool,
+    pub target_method: str,
+    pub target_path: str,
+    pub scope_id: u64,
+    pub depth: u64,
+    pub start_line: u64,
+    pub lines: Vec<str>,
+}
+
+priv struct DeclErrorPending {
+    pub line: u64,
+    pub scope_id: u64,
+    pub depth: u64,
+    pub start_line: u64,
+    pub lines: Vec<str>,
+}
+
+priv fn decl_count_char(s: str, ch: u8) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == ch {
+            n += 1
+        }
+        i += 1
+    }
+    n
+}
+
+priv fn decl_first_quoted(s: str) -> Option<str> {
+    let open = decl_find_or(s, "\"", 999999999)
+    if open >= s.len() {
+        return .None
+    }
+    let rest = s[open + 1..].clone()
+    let close = decl_find_or(rest, "\"", 999999999)
+    if close >= rest.len() {
+        return .None
+    }
+    .Some(rest[0..close].clone())
+}
+
+priv fn decl_quoted_after(s: str, key: str) -> Option<str> {
+    let at = decl_find_or(s, key, 999999999)
+    if at >= s.len() {
+        return .None
+    }
+    decl_first_quoted(s[at + key.len()..].clone())
+}
+
+priv fn decl_u64_after(s: str, key: str) -> Option<u64> {
+    let at = decl_find_or(s, key, 999999999)
+    if at >= s.len() {
+        return .None
+    }
+    let rest = s[at + key.len()..].trim()
+    let n = rest.len()
+    let end: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = rest.byte(i)
+        if b < '0' || b > '9' {
+            break
+        }
+        end = i + 1
+        i += 1
+    }
+    if end == 0 {
+        return .None
+    }
+    let digits = rest[0..end].clone()
+    let parsed = try {
+        (std.num.parse_u64(digits)?, true)
+    } catch {
+        std.Malformed { .. } => (0u64, false),
+        std.Overflow { .. } => (0u64, false),
+    }
+    if parsed.1 {
+        .Some(parsed.0)
+    } else {
+        .None
+    }
+}
+
+priv fn decl_name_list(line: str) -> Option<Vec<str>> {
+    let open = decl_find_or(line, "{", 999999999)
+    if open >= line.len() {
+        return .None
+    }
+    let close = decl_find_or(line, "}", 999999999)
+    if close >= line.len() || close < open {
+        return .None
+    }
+    let inner = line[open + 1..close].clone()
+    let names: Vec<str> = []
+    for part in inner.split(",") {
+        let tok = part.trim()
+        if !tok.is_empty() {
+            names.push(tok.clone())
+        }
+    }
+    .Some(names.clone())
+}
+
+priv fn decl_method_upper(attr: str) -> str {
+    match attr {
+        "get" => "GET",
+        "post" => "POST",
+        "put" => "PUT",
+        "patch" => "PATCH",
+        "delete" => "DELETE",
+        "head" => "HEAD",
+        _ => "OPTIONS",
+    }
+}
+
+/// Middleware names map to `app/middleware/<name>.blood`: non-empty,
+/// bounded, ASCII letters/digits/`_`/`-`; empty or path-like names are parse
+/// errors.
+priv fn decl_middleware_name_ok(name: str) -> bool {
+    if name.len() == 0u64 || name.len() > 64u64 {
+        return false
+    }
+    for i in 0..name.len() {
+        let b: u8 = name.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn decl_is_route_method(attr: str) -> bool {
+    attr == "get" || attr == "post" || attr == "put" || attr == "patch" || attr == "delete" || attr == "head" || attr == "options"
+}
+
+priv fn decl_valid_path(path: str) -> bool {
+    if !path.starts_with("/") || path.contains(" ") || path.contains("\"") || path.contains("\\") {
+        return false
+    }
+    true
+}
+
+priv fn decl_sig_name(rest: str) -> Option<str> {
+    let paren = decl_find_or(rest, "(", 999999999)
+    if paren >= rest.len() {
+        return .None
+    }
+    let head = rest[0..paren].trim()
+    if head.is_empty() || head.contains(" ") {
+        return .None
+    }
+    .Some(head.clone())
+}
+
+priv fn decl_sig_args(rest: str) -> Option<str> {
+    let open = decl_find_or(rest, "(", 999999999)
+    let arrow = decl_find_or(rest, "->", 999999999)
+    if open >= rest.len() || arrow >= rest.len() || arrow < open {
+        return .None
+    }
+    let close = decl_find_or(rest, ")", 999999999)
+    if close >= rest.len() || close < open || close > arrow {
+        return .None
+    }
+    .Some(rest[open + 1..close].clone())
+}
+
+priv fn decl_sig_return(rest: str) -> Option<str> {
+    let arrow = decl_find_or(rest, "->", 999999999)
+    if arrow >= rest.len() {
+        return .None
+    }
+    let after = rest[arrow + 2..].clone()
+    let brace = decl_find_or(after, "{", after.len())
+    let ty = after[0..brace].trim()
+    if ty.is_empty() {
+        return .None
+    }
+    .Some(ty.clone())
+}
+
+priv fn decl_first_param_type(args: str) -> Option<str> {
+    let trimmed = args.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let comma = decl_find_or(trimmed, ",", trimmed.len())
+    let first = trimmed[0..comma].clone()
+    let colon = decl_find_or(first, ":", 999999999)
+    if colon >= first.len() {
+        return .None
+    }
+    let ty = first[colon + 1..].trim()
+    if ty.is_empty() {
+        return .None
+    }
+    .Some(ty.clone())
+}
+
+/// Strip a trailing `//` comment outside string literals.
+priv fn decl_strip_comment(line: str) -> str {
+    let out = ""
+    let in_str = false
+    let escaped = false
+    let n = line.len()
+    let i: u64 = 0
+    while i < n {
+        let b = line.byte(i)
+        if in_str {
+            out.push(line[i..i + 1].clone())
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_str = false
+            }
+            i += 1
+            continue
+        }
+        if b == '"' {
+            in_str = true
+            out.push(line[i..i + 1].clone())
+            i += 1
+            continue
+        }
+        if b == '/' && i + 1 < n && line.byte(i + 1) == '/' {
+            break
+        }
+        out.push(line[i..i + 1].clone())
+        i += 1
+    }
+    out
+}
+
+priv fn decl_first_word(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == ' ' || b == '\t' {
+            break
+        }
+        out.push(s[i..i + 1].clone())
+        i += 1
+    }
+    out
+}
+
+priv fn decl_starts_keyword(s: str, keyword: str) -> bool {
+    if !s.starts_with(keyword) {
+        return false
+    }
+    if s.len() == keyword.len() {
+        return true
+    }
+    let b = s.byte(keyword.len())
+    b == ' ' || b == '\t' || b == '{'
+}
+
+priv fn decl_is_route_or_kind_word(word: str) -> bool {
+    decl_is_route_method(word) || word == "channel" || word == "stream"
+}
+
+/// Join a group prefix and a declared path, keeping a single leading slash
+/// and exactly one `/` boundary between them. A root child (`/`) joins to
+/// the prefix itself with trailing slashes stripped, so grouped
+/// `get "/"` under `/api` denotes `/api`, never `/api/` (D-06/D-34).
+pub fn decl_join_path(prefix: str, path: str) -> str {
+    if prefix.is_empty() || prefix == "/" {
+        return path.clone()
+    }
+    if path == "/" {
+        let out = prefix.clone()
+        while out.len() > 1 && out.ends_with("/") {
+            out = out[0..out.len() - 1].clone()
+        }
+        return out
+    }
+    let base = prefix.clone()
+    while base.len() > 1 && base.ends_with("/") {
+        base = base[0..base.len() - 1].clone()
+    }
+    base.push(path)
+    base
+}
+
+priv fn decl_quoted_end(s: str) -> u64 {
+    let open = decl_find_or(s, "\"", 999999999)
+    if open >= s.len() {
+        return 0
+    }
+    let rest = s[open + 1..].clone()
+    let close = decl_find_or(rest, "\"", 999999999)
+    if close >= rest.len() {
+        return 0
+    }
+    open + 1 + close + 1
+}
+
+/// Effective custom fails mappings for a declaration at `line`: root/group
+/// `errors { ... }` blocks apply to declarations strictly inside their scope
+/// (outer→inner, inner overrides outer by type name; declaration order wins
+/// within one depth).
+pub fn resolve_error_mappings(error_maps: Vec<ErrorMapBlock>, line: u64) -> kardio.FailsMapping {
+    let out: kardio.FailsMapping = kardio.fails_mapping_new()
+    let max_depth = error_maps.len() + 1
+    let depth: u64 = 0
+    while depth <= max_depth {
+        let bi: u64 = 0
+        while bi < error_maps.len() {
+            match error_maps.get_cloned(bi) {
+                .Some(b) => {
+                    if b.scope_depth == depth {
+                        let applies = if b.scope_start == 0 && b.scope_end == 0 {
+                            true
+                        } else {
+                            line > b.scope_start && line < b.scope_end
+                        }
+                        if applies {
+                            for m in b.mappings {
+                                out = kardio.fails_mapping_with(out, m.type_name, m.status)
+                            }
+                        }
+                    }
+                },
+                .None => {},
+            }
+            bi += 1u64
+        }
+        depth += 1u64
+    }
+    out
+}
+
+priv fn decl_limit_bound(key: str) -> u64 {
+    if key == "max_body" { return 1073741824 }
+    if key == "max_chunked_wire" { return 16777216 }
+    if key == "body_buffer_bytes" { return 67108864 }
+    if key == "body_spool_bytes" { return 4294967296 }
+    if key == "read_progress_ms" { return 600000 }
+    if key == "write_ms" { return 600000 }
+    0
+}
+
+priv fn decl_split_limit_entries(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = ""
+    let in_str = false
+    let escaped = false
+    let i: u64 = 0
+    while i < line.len() {
+        let b = line.byte(i)
+        if in_str {
+            cur.push(line[i..i + 1].clone())
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_str = false
+            }
+            i += 1
+            continue
+        }
+        if b == '"' {
+            in_str = true
+            cur.push(line[i..i + 1].clone())
+            i += 1
+            continue
+        }
+        if b == ';' || b == ',' {
+            out.push(cur.trim().clone())
+            cur = ""
+            i += 1
+            continue
+        }
+        cur.push(line[i..i + 1].clone())
+        i += 1
+    }
+    out.push(cur.trim().clone())
+    out
+}
+
+/// Parse the entries inside a `limits { ... }` body. Unknown keys, duplicate
+/// keys, non-numeric/negative/out-of-bounds numeric values and unknown body
+/// plans are collected as issues (strict callers convert them to parse
+/// errors; `kardio check` emits `kardio::route::invalid_limits`).
+priv fn decl_parse_limits_text(inner: str, start_line: u64) -> (LimitOverrides, Vec<LimitIssue>) {
+    let values = empty_limit_overrides()
+    let issues: Vec<LimitIssue> = []
+    let seen: Vec<str> = []
+    let text_lines = inner.split("\n")
+    let li: u64 = 0
+    while li < text_lines.len() {
+        let raw = text_lines.get_cloned(li) ?? ""
+        let clean = decl_strip_comment(raw)
+        let entry_at = start_line + li
+        for part in decl_split_limit_entries(clean) {
+            let entry = part.trim()
+            if entry.is_empty() {
+                continue
+            }
+            let eq = decl_find_or(entry, "=", 999999999)
+            if eq >= entry.len() {
+                issues.push(LimitIssue { line: entry_at, message: "limits entry must be `key = value`" })
+                continue
+            }
+            let key = entry[0..eq].trim()
+            let raw_val = entry[eq + 1..].trim()
+            let is_numeric = key == "max_body" || key == "max_chunked_wire" || key == "body_buffer_bytes" || key == "body_spool_bytes" || key == "read_progress_ms" || key == "write_ms"
+            let is_plan = key == "body_plan"
+            if !is_numeric && !is_plan {
+                let m = "unknown limits key \""
+                m.push(key)
+                m.push("\"")
+                issues.push(LimitIssue { line: entry_at, message: m.clone() })
+                continue
+            }
+            if seen.contains(key.clone()) {
+                let m = "duplicate limits key \""
+                m.push(key)
+                m.push("\"")
+                issues.push(LimitIssue { line: entry_at, message: m.clone() })
+                continue
+            }
+            seen.push(key.clone())
+            if is_plan {
+                if raw_val.len() < 2 || !raw_val.starts_with("\"") || !raw_val.ends_with("\"") {
+                    issues.push(LimitIssue { line: entry_at, message: "`body_plan` must be a quoted string" })
+                    continue
+                }
+                let plan = raw_val[1..raw_val.len() - 1].clone()
+                if plan != "buffer" && plan != "spool" && plan != "pipe" && plan != "worker" {
+                    let m = "unknown body_plan \""
+                    m.push(plan)
+                    m.push("\"; expected \"buffer\", \"spool\", \"pipe\" or \"worker\"")
+                    issues.push(LimitIssue { line: entry_at, message: m.clone() })
+                    continue
+                }
+                values.body_plan = .Some(plan)
+                continue
+            }
+            if raw_val.is_empty() || raw_val.starts_with("-") {
+                let m = "`"
+                m.push(key)
+                m.push("` must be a non-negative integer")
+                issues.push(LimitIssue { line: entry_at, message: m.clone() })
+                continue
+            }
+            let parsed = try {
+                (std.num.parse_u64(raw_val)?, true)
+            } catch {
+                std.Malformed { .. } => (0u64, false),
+                std.Overflow { .. } => (0u64, false),
+            }
+            if !parsed.1 {
+                let m = "`"
+                m.push(key)
+                m.push("` must be a non-negative integer")
+                issues.push(LimitIssue { line: entry_at, message: m.clone() })
+                continue
+            }
+            let bound = decl_limit_bound(key)
+            if bound > 0 && parsed.0 > bound {
+                let m = "`"
+                m.push(key)
+                m.push("` exceeds safe upper bound ")
+                let bound_text = ""
+                std.text.push_u64(mut bound_text, bound)
+                m.push(bound_text)
+                issues.push(LimitIssue { line: entry_at, message: m.clone() })
+                continue
+            }
+            if key == "max_body" {
+                values.max_body = .Some(parsed.0)
+            } else if key == "max_chunked_wire" {
+                values.max_chunked_wire = .Some(parsed.0)
+            } else if key == "body_buffer_bytes" {
+                values.body_buffer_bytes = .Some(parsed.0)
+            } else if key == "body_spool_bytes" {
+                values.body_spool_bytes = .Some(parsed.0)
+            } else if key == "read_progress_ms" {
+                values.read_progress_ms = .Some(parsed.0)
+            } else if key == "write_ms" {
+                values.write_ms = .Some(parsed.0)
+            }
+        }
+        li += 1
+    }
+    (values, issues)
+}
+
+priv fn decl_error_type_ok(type_name: str) -> bool {
+    let text: str = type_name.trim()
+    if text.is_empty() {
+        return false
+    }
+    let seg_len: u64 = 0
+    let first: bool = true
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        if b == 46u8 {
+            if seg_len == 0u64 {
+                return false
+            }
+            seg_len = 0u64
+            first = true
+            continue
+        }
+        let start_ok = (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || b == 95u8
+        let rest_ok = start_ok || (b >= 48u8 && b <= 57u8)
+        if first {
+            if !start_ok {
+                return false
+            }
+            first = false
+        } else if !rest_ok {
+            return false
+        }
+        seg_len += 1u64
+    }
+    seg_len > 0u64
+}
+
+/// Parse entries inside an `errors { ... }` block. Each entry is
+/// `<Type> => <status>` with status in 400..599; separators are newlines,
+/// `;` and `,`. Issues are collected for strict callers and `kardio check`.
+priv fn decl_parse_error_map_text(inner: str, start_line: u64) -> (Vec<ErrorMappingDecl>, Vec<ErrorMapIssue>) {
+    let mappings: Vec<ErrorMappingDecl> = []
+    let issues: Vec<ErrorMapIssue> = []
+    let text_lines = inner.split("\n")
+    let li: u64 = 0
+    while li < text_lines.len() {
+        let raw = text_lines.get_cloned(li) ?? ""
+        let clean = decl_strip_comment(raw)
+        let entry_at = start_line + li
+        for part in decl_split_limit_entries(clean) {
+            let entry = part.trim()
+            if entry.is_empty() {
+                continue
+            }
+            let arrow = decl_find_or(entry, "=>", 999999999)
+            if arrow >= entry.len() {
+                issues.push(ErrorMapIssue { line: entry_at, message: "error mapping must be `<Type> => <status>`" })
+                continue
+            }
+            let type_name = entry[0..arrow].trim()
+            let raw_status = entry[arrow + 2u64..].trim()
+            if !decl_error_type_ok(type_name) {
+                let m = "invalid error type `"
+                m.push(type_name)
+                m.push("`")
+                issues.push(ErrorMapIssue { line: entry_at, message: m })
+                continue
+            }
+            let parsed = try {
+                (std.num.parse_u16(raw_status)?, true)
+            } catch {
+                std.Malformed { .. } => (0u16, false),
+                std.Overflow { .. } => (0u16, false),
+            }
+            if !parsed.1 || parsed.0 < 400u16 || parsed.0 > 599u16 {
+                issues.push(ErrorMapIssue { line: entry_at, message: "error mapping status must be an integer in 400..599" })
+                continue
+            }
+            mappings.push(ErrorMappingDecl {
+                type_name: type_name.clone(),
+                status: parsed.0,
+                line: entry_at,
+            })
+        }
+        li += 1u64
+    }
+    (mappings, issues)
+}
+
+/// Last line of a legacy inline-signature declaration starting at 1-based
+/// `start_line`: the `@kardio.*` line plus its `fn` signature, contract rows
+/// and optional inline body.
+priv fn decl_legacy_last_line(text_lines: Vec<str>, start_line: u64) -> u64 {
+    let n = text_lines.len()
+    let end = start_line
+    let i: u64 = start_line
+    while i < n {
+        let raw = text_lines.get_cloned(i) ?? ""
+        let tt = decl_strip_comment(raw).trim()
+        if tt.is_empty() || tt.starts_with("//") {
+            i += 1
+            continue
+        }
+        if tt.starts_with("fn ") || tt.starts_with("pub fn ") {
+            let fn_line = i + 1
+            let fn_open = decl_count_char(tt, '{')
+            let fn_close = decl_count_char(tt, '}')
+            if fn_open > fn_close {
+                let depth = fn_open - fn_close
+                let j: u64 = i + 1
+                let d = depth
+                while j < n && d > 0 {
+                    let body_raw = text_lines.get_cloned(j) ?? ""
+                    let o = decl_count_char(body_raw, '{')
+                    let c = decl_count_char(body_raw, '}')
+                    if c > d + o {
+                        d = 0
+                    } else {
+                        d = d + o - c
+                    }
+                    j += 1
+                }
+                return j
+            }
+            let end_line = fn_line
+            let j0: u64 = i + 1
+            let j: u64 = j0
+            while j < n {
+                let row_raw = text_lines.get_cloned(j) ?? ""
+                let rt = decl_strip_comment(row_raw).trim()
+                if rt.starts_with("needs") || rt.starts_with("fails") {
+                    let o = decl_count_char(rt, '{')
+                    let c = decl_count_char(rt, '}')
+                    end_line = j + 1
+                    if o > c {
+                        let d = o - c
+                        let k: u64 = j + 1
+                        let dd = d
+                        let kk = k
+                        while kk < n && dd > 0 {
+                            let r2 = text_lines.get_cloned(kk) ?? ""
+                            let o2 = decl_count_char(r2, '{')
+                            let c2 = decl_count_char(r2, '}')
+                            if c2 > dd + o2 { dd = 0 } else { dd = dd + o2 - c2 }
+                            end_line = kk + 1
+                            kk += 1
+                        }
+                        j = kk
+                        continue
+                    }
+                    j += 1
+                    continue
+                }
+                if rt == "{" || rt.starts_with("{") {
+                    let o = decl_count_char(rt, '{')
+                    let c = decl_count_char(rt, '}')
+                    end_line = j + 1
+                    if o > c {
+                        let dd0 = o - c
+                        let kk0: u64 = j + 1
+                        let dd = dd0
+                        let kk = kk0
+                        while kk < n && dd > 0 {
+                            let r2 = text_lines.get_cloned(kk) ?? ""
+                            let o2 = decl_count_char(r2, '{')
+                            let c2 = decl_count_char(r2, '}')
+                            if c2 > dd + o2 { dd = 0 } else { dd = dd + o2 - c2 }
+                            end_line = kk + 1
+                            kk += 1
+                        }
+                    }
+                    return end_line
+                }
+                break
+            }
+            return end_line
+        }
+        if tt.starts_with("@kardio.") || tt.starts_with("group ") || tt.starts_with("middleware ") || tt.starts_with("limits") || tt.starts_with("errors") || tt == "}" {
+            return end
+        }
+        i += 1
+    }
+    end
+}
+
+priv fn decl_scan_declarations(file: str, text: str) -> DeclScan fails { CliError } {
+    let scan = DeclScan { routes: [], channels: [], streams: [], jobs: [], blocks: [], error_maps: [], route_limits: [], channel_limits: [], stream_limits: [] }
+    let pending_kind = ""
+    let pending_method = ""
+    let pending_path = ""
+    let pending_queue = ""
+    let pending_retries: u64 = 0
+    let pending_schedule: Option<str> = .None
+    let pending_line: u64 = 0
+    let pending_legacy = false
+    let mw_current: Vec<str> = []
+    let group_current = ""
+    let block_stack: Vec<DeclBlockFrame> = []
+    let scopes: Vec<DeclScopeRec> = [DeclScopeRec { start: 0, end: 0, depth: 0 }]
+    let scope_ends: Vec<DeclScopeEnd> = []
+    let cur_job: Option<JobDecl> = .None
+    let job_body_started = false
+    let job_body_depth: u64 = 0
+    let job_body_lines: Vec<str> = []
+    let skip_depth: u64 = 0
+    let rows_open = false
+    let pending_limit: Option<DeclLimitPending> = .None
+    let pending_errors: Option<DeclErrorPending> = .None
+    let line_no: u64 = 0
+    for raw_line in text.lines() {
+        line_no += 1
+        match pending_limit.clone() {
+            .Some(pl) => {
+                let close = decl_find_or(raw_line, "}", 999999999)
+                let next_pl = pl.clone()
+                if close < raw_line.len() {
+                    next_pl.lines.push(raw_line[0..close].clone())
+                    let joined = std.text.join(next_pl.lines, "\n")
+                    let parsed = decl_parse_limits_text(joined, next_pl.start_line)
+                    scan.blocks.push(LimitBlock {
+                        line: next_pl.line,
+                        targeted: next_pl.targeted,
+                        target_method: next_pl.target_method.clone(),
+                        target_path: next_pl.target_path.clone(),
+                        scope_start: next_pl.scope_id,
+                        scope_end: 0,
+                        scope_depth: next_pl.depth,
+                        values: parsed.0.clone(),
+                        issues: parsed.1.clone(),
+                    })
+                    pending_limit = .None
+                } else {
+                    next_pl.lines.push(raw_line.clone())
+                    pending_limit = .Some(next_pl.clone())
+                }
+                continue
+            },
+            .None => {},
+        }
+        match pending_errors.clone() {
+            .Some(pe) => {
+                let close = decl_find_or(raw_line, "}", 999999999)
+                let next_pe = pe.clone()
+                if close < raw_line.len() {
+                    next_pe.lines.push(raw_line[0..close].clone())
+                    let joined = std.text.join(next_pe.lines, "\n")
+                    let parsed = decl_parse_error_map_text(joined, next_pe.start_line)
+                    scan.error_maps.push(ErrorMapBlock {
+                        line: next_pe.line,
+                        scope_start: next_pe.scope_id,
+                        scope_end: 0,
+                        scope_depth: next_pe.depth,
+                        mappings: parsed.0.clone(),
+                        issues: parsed.1.clone(),
+                    })
+                    pending_errors = .None
+                } else {
+                    next_pe.lines.push(raw_line.clone())
+                    pending_errors = .Some(next_pe.clone())
+                }
+                continue
+            },
+            .None => {},
+        }
+        let trimmed = decl_strip_comment(raw_line).trim()
+        if cur_job.is_some() && job_body_started {
+            let delta_open = decl_count_char(raw_line, '{')
+            let delta_close = decl_count_char(raw_line, '}')
+            if job_body_depth + delta_open >= delta_close && job_body_depth + delta_open - delta_close == 0 {
+                job_body_depth = 0
+                let finished = match cur_job.clone() {
+                    .Some(j) => j,
+                    .None => JobDecl { name: "", queue: "", retries: 0, schedule: .None, file: file.clone(), line: line_no, needs: [], fails: [], body: "" },
+                }
+                let mut_body = finished.clone()
+                mut_body.body = std.text.join(job_body_lines, "\n")
+                scan.jobs.push(mut_body.clone())
+                cur_job = .None
+                job_body_started = false
+                job_body_lines = []
+            } else {
+                let closes_here = delta_close > delta_open && job_body_depth + delta_open - delta_close == 0
+                if closes_here {
+                    let last_close = 0u64
+                    let i: u64 = 0
+                    while i < raw_line.len() {
+                        if raw_line.byte(i) == '}' {
+                            last_close = i
+                        }
+                        i += 1
+                    }
+                    let prefix = raw_line[0..last_close].clone()
+                    if !prefix.trim().is_empty() {
+                        job_body_lines.push(prefix.clone())
+                    }
+                    job_body_depth = 0
+                    let finished = match cur_job.clone() {
+                        .Some(j) => j,
+                        .None => JobDecl { name: "", queue: "", retries: 0, schedule: .None, file: file.clone(), line: line_no, needs: [], fails: [], body: "" },
+                    }
+                    let mut_body = finished.clone()
+                    mut_body.body = std.text.join(job_body_lines, "\n")
+                    scan.jobs.push(mut_body.clone())
+                    cur_job = .None
+                    job_body_started = false
+                    job_body_lines = []
+                } else {
+                    job_body_depth = job_body_depth + delta_open - delta_close
+                    job_body_lines.push(raw_line.clone())
+                }
+            }
+            continue
+        }
+        if skip_depth > 0 {
+            let delta_open = decl_count_char(raw_line, '{')
+            let delta_close = decl_count_char(raw_line, '}')
+            if delta_close > skip_depth + delta_open {
+                skip_depth = 0
+            } else {
+                skip_depth = skip_depth + delta_open - delta_close
+            }
+            continue
+        }
+        if trimmed.is_empty() || trimmed.starts_with("//") {
+            continue
+        }
+        if trimmed.starts_with("namespace ") {
+            continue
+        }
+        if trimmed.starts_with("@kardio.") {
+            match cur_job.clone() {
+                .Some(j) => {
+                    scan.jobs.push(j.clone())
+                    cur_job = .None
+                    job_body_started = false
+                    job_body_lines = []
+                    rows_open = false
+                },
+                .None => {},
+            }
+            let after = trimmed[8..].clone()
+            let paren = decl_find_or(after, "(", 999999999)
+            if paren >= after.len() {
+                fail decl_parse_error(file, line_no, "malformed @kardio declaration")
+            }
+            let attr = after[0..paren].clone()
+            if decl_is_route_method(attr) {
+                let path = match decl_first_quoted(trimmed) {
+                    .Some(p) => p,
+                    .None => fail decl_parse_error(file, line_no, "route declaration requires a quoted path"),
+                }
+                if !decl_valid_path(path) {
+                    fail decl_parse_error(file, line_no, "invalid route path in @kardio declaration")
+                }
+                pending_kind = "route"
+                pending_method = decl_method_upper(attr)
+                pending_path = path.clone()
+                pending_line = line_no
+                pending_legacy = true
+            } else if attr == "channel" || attr == "stream" {
+                let path = match decl_first_quoted(trimmed) {
+                    .Some(p) => p,
+                    .None => fail decl_parse_error(file, line_no, "channel/stream declaration requires a quoted path"),
+                }
+                if !decl_valid_path(path) {
+                    fail decl_parse_error(file, line_no, "invalid channel/stream path in @kardio declaration")
+                }
+                pending_kind = attr.clone()
+                pending_path = path.clone()
+                pending_line = line_no
+                pending_legacy = true
+            } else if attr == "job" {
+                let queue = match decl_quoted_after(trimmed, "queue:") {
+                    .Some(q) => q,
+                    .None => fail decl_parse_error(file, line_no, "@kardio.job requires queue: \"<queue>\""),
+                }
+                let retries = match decl_u64_after(trimmed, "retries:") {
+                    .Some(r) => r,
+                    .None => fail decl_parse_error(file, line_no, "@kardio.job requires retries: <u64>"),
+                }
+                pending_kind = "job"
+                pending_queue = queue.clone()
+                pending_retries = retries
+                pending_schedule = decl_quoted_after(trimmed, "schedule:")
+                pending_line = line_no
+                pending_legacy = false
+            } else {
+                let detail = "unknown declaration \"@kardio."
+                detail.push(attr)
+                detail.push("\"")
+                fail decl_parse_error(file, line_no, detail)
+            }
+            continue
+        }
+        if decl_starts_keyword(trimmed, "limits") {
+            let after_kw = trimmed[6..].clone().trim()
+            let targeted = false
+            let target_method = ""
+            let target_path = ""
+            let tail = ""
+            if after_kw.starts_with("{") {
+                tail = after_kw[1..].clone()
+            } else {
+                let word = decl_first_word(after_kw)
+                if !decl_is_route_or_kind_word(word) {
+                    fail decl_parse_error(file, line_no, "limits target must be an http verb, channel or stream")
+                }
+                targeted = true
+                target_method = if word == "channel" {
+                    "CHANNEL"
+                } else if word == "stream" {
+                    "STREAM"
+                } else {
+                    decl_method_upper(word)
+                }
+                let after_word = after_kw[word.len()..].clone().trim()
+                let raw_path = match decl_first_quoted(after_word) {
+                    .Some(p) => p,
+                    .None => fail decl_parse_error(file, line_no, "limits target requires a quoted path"),
+                }
+                if !decl_valid_path(raw_path) {
+                    fail decl_parse_error(file, line_no, "invalid limits target path")
+                }
+                target_path = decl_join_path(group_current, raw_path)
+                let qend = decl_quoted_end(after_word)
+                if qend == 0 {
+                    fail decl_parse_error(file, line_no, "limits target requires a quoted path")
+                }
+                let remainder = after_word[qend..].clone()
+                let rest_trim = remainder.trim()
+                if !rest_trim.starts_with("{") {
+                    fail decl_parse_error(file, line_no, "limits declaration requires a block")
+                }
+                let brace_at = after_word.len() - rest_trim.len()
+                tail = after_word[brace_at + 1..].clone()
+            }
+            let scope_id: u64 = if block_stack.is_empty() {
+                0
+            } else {
+                let frame = block_stack.get_cloned(block_stack.len() - 1) ?? DeclBlockFrame { prev_mw: [], prev_group: "", scope_id: 0 }
+                frame.scope_id
+            }
+            let depth = block_stack.len()
+            let block_scope = if targeted { 0 } else { scope_id }
+            let close_pos = decl_find_or(tail, "}", 999999999)
+            if close_pos < tail.len() {
+                let inner = tail[0..close_pos].clone()
+                let parsed = decl_parse_limits_text(inner, line_no)
+                scan.blocks.push(LimitBlock {
+                    line: line_no,
+                    targeted,
+                    target_method: target_method.clone(),
+                    target_path: target_path.clone(),
+                    scope_start: block_scope,
+                    scope_end: 0,
+                    scope_depth: depth,
+                    values: parsed.0.clone(),
+                    issues: parsed.1.clone(),
+                })
+            } else {
+                let pending_lines: Vec<str> = [tail.clone()]
+                pending_limit = .Some(DeclLimitPending {
+                    line: line_no,
+                    targeted,
+                    target_method: target_method.clone(),
+                    target_path: target_path.clone(),
+                    scope_id: block_scope,
+                    depth,
+                    start_line: line_no,
+                    lines: pending_lines,
+                })
+            }
+            continue
+        }
+        if decl_starts_keyword(trimmed, "errors") {
+            match cur_job.clone() {
+                .Some(j) => {
+                    scan.jobs.push(j.clone())
+                    cur_job = .None
+                    rows_open = false
+                },
+                .None => {},
+            }
+            let after_kw = trimmed[6..].clone().trim()
+            if !after_kw.starts_with("{") {
+                fail decl_parse_error(file, line_no, "errors declaration requires a block")
+            }
+            let scope_id: u64 = if block_stack.is_empty() {
+                0
+            } else {
+                let frame = block_stack.get_cloned(block_stack.len() - 1) ?? DeclBlockFrame { prev_mw: [], prev_group: "", scope_id: 0 }
+                frame.scope_id
+            }
+            let depth = block_stack.len()
+            let tail = after_kw[1..].clone()
+            let close_pos = decl_find_or(tail, "}", 999999999)
+            if close_pos < tail.len() {
+                let inner = tail[0..close_pos].clone()
+                let parsed = decl_parse_error_map_text(inner, line_no)
+                scan.error_maps.push(ErrorMapBlock {
+                    line: line_no,
+                    scope_start: scope_id,
+                    scope_end: 0,
+                    scope_depth: depth,
+                    mappings: parsed.0.clone(),
+                    issues: parsed.1.clone(),
+                })
+            } else {
+                pending_errors = .Some(DeclErrorPending {
+                    line: line_no,
+                    scope_id,
+                    depth,
+                    start_line: line_no,
+                    lines: [tail.clone()],
+                })
+            }
+            continue
+        }
+        if decl_starts_keyword(trimmed, "group") {
+            match cur_job.clone() {
+                .Some(j) => {
+                    scan.jobs.push(j.clone())
+                    cur_job = .None
+                    rows_open = false
+                },
+                .None => {},
+            }
+            let after = trimmed[5..].clone().trim()
+            let prefix = match decl_first_quoted(after) {
+                .Some(p) => p,
+                .None => fail decl_parse_error(file, line_no, "group declaration requires a quoted path"),
+            }
+            if !decl_valid_path(prefix) {
+                fail decl_parse_error(file, line_no, "invalid group path")
+            }
+            let brace_at = decl_find_or(after, "{", 999999999)
+            if brace_at >= after.len() {
+                fail decl_parse_error(file, line_no, "group declaration requires a block")
+            }
+            let rest = after[brace_at + 1..].clone()
+            if decl_find_or(rest, "}", 999999999) < rest.len() {
+                pending_kind = ""
+                continue
+            }
+            let joined = decl_join_path(group_current, prefix)
+            let sid = scopes.len()
+            let depth = block_stack.len() + 1
+            scopes.push(DeclScopeRec { start: line_no, end: 0, depth })
+            block_stack.push(DeclBlockFrame {
+                prev_mw: mw_current.clone(),
+                prev_group: group_current.clone(),
+                scope_id: sid,
+            })
+            group_current = joined.clone()
+            pending_kind = ""
+            continue
+        }
+        if decl_starts_keyword(trimmed, "middleware") {
+            match cur_job.clone() {
+                .Some(j) => {
+                    scan.jobs.push(j.clone())
+                    cur_job = .None
+                    rows_open = false
+                },
+                .None => {},
+            }
+            if decl_find_or(trimmed, "{", 999999999) >= trimmed.len() {
+                fail decl_parse_error(file, line_no, "middleware declaration requires a block")
+            }
+            let mw_name = match decl_first_quoted(trimmed) {
+                .Some(m) => m,
+                .None => fail decl_parse_error(file, line_no, "middleware declaration requires a quoted name"),
+            }
+            if !decl_middleware_name_ok(mw_name) {
+                fail decl_parse_error(file, line_no, "invalid middleware name")
+            }
+            let brace_at = decl_find_or(trimmed, "{", 999999999)
+            let rest = trimmed[brace_at + 1..].clone()
+            if decl_find_or(rest, "}", 999999999) < rest.len() {
+                pending_kind = ""
+                continue
+            }
+            let sid = scopes.len()
+            let depth = block_stack.len() + 1
+            scopes.push(DeclScopeRec { start: line_no, end: 0, depth })
+            block_stack.push(DeclBlockFrame {
+                prev_mw: mw_current.clone(),
+                prev_group: group_current.clone(),
+                scope_id: sid,
+            })
+            mw_current.push(mw_name.clone())
+            pending_kind = ""
+            continue
+        }
+        let first_word = decl_first_word(trimmed)
+        if decl_is_route_or_kind_word(first_word) && first_word.len() < trimmed.len() {
+            let sep = trimmed.byte(first_word.len())
+            if sep == ' ' || sep == '\t' {
+                let body = trimmed[first_word.len()..].trim()
+                let path = match decl_first_quoted(body) {
+                    .Some(p) => p,
+                    .None => fail decl_parse_error(file, line_no, "route declaration requires a quoted path"),
+                }
+                if !decl_valid_path(path) {
+                    fail decl_parse_error(file, line_no, "invalid route path")
+                }
+                let qend = decl_quoted_end(body)
+                if qend == 0 {
+                    fail decl_parse_error(file, line_no, "route declaration requires a quoted path")
+                }
+                let rest = body[qend..].trim()
+                if !rest.starts_with("=>") {
+                    fail decl_parse_error(file, line_no, "route declaration requires `=> <handler>`")
+                }
+                let handler = rest[2..].trim().clone()
+                if handler.is_empty() || handler.contains(" ") || handler.contains("{") || handler.contains("}") {
+                    fail decl_parse_error(file, line_no, "route declaration requires a single handler name after `=>`")
+                }
+                if !validate_snake_name(handler) {
+                    let detail = "invalid handler name \""
+                    detail.push(handler)
+                    detail.push("\"")
+                    fail decl_parse_error(file, line_no, detail)
+                }
+                let full = decl_join_path(group_current, path)
+                if decl_is_route_method(first_word) {
+                    scan.routes.push(RouteDecl {
+                        method: decl_method_upper(first_word),
+                        path: full.clone(),
+                        handler: handler.clone(),
+                        file: file.clone(),
+                        line: line_no,
+                        middleware: mw_current.clone(),
+                        legacy: false,
+                        legacy_end_line: 0,
+                    })
+                } else if first_word == "channel" {
+                    scan.channels.push(ChannelDecl {
+                        path: full.clone(),
+                        handler: handler.clone(),
+                        file: file.clone(),
+                        line: line_no,
+                        middleware: mw_current.clone(),
+                        legacy: false,
+                        legacy_end_line: 0,
+                    })
+                } else {
+                    scan.streams.push(StreamDecl {
+                        path: full.clone(),
+                        handler: handler.clone(),
+                        file: file.clone(),
+                        line: line_no,
+                        middleware: mw_current.clone(),
+                        legacy: false,
+                        legacy_end_line: 0,
+                    })
+                }
+                pending_kind = ""
+                continue
+            }
+        }
+        if trimmed == "}" {
+            match cur_job.clone() {
+                .Some(j) => {
+                    scan.jobs.push(j.clone())
+                    cur_job = .None
+                    rows_open = false
+                    continue
+                },
+                .None => {},
+            }
+            if !block_stack.is_empty() {
+                let top_idx = block_stack.len() - 1
+                let frame = block_stack.get_cloned(top_idx) ?? DeclBlockFrame { prev_mw: [], prev_group: "", scope_id: 0 }
+                block_stack = block_stack.slice(0, top_idx)
+                mw_current = frame.prev_mw.clone()
+                group_current = frame.prev_group.clone()
+                scope_ends.push(DeclScopeEnd { id: frame.scope_id, end: line_no })
+            }
+            continue
+        }
+        if cur_job.is_some() {
+            if trimmed.starts_with("needs") {
+                let names = match decl_name_list(trimmed) {
+                    .Some(ns) => ns,
+                    .None => fail decl_parse_error(file, line_no, "malformed needs row in job declaration"),
+                }
+                let job_now = match cur_job.clone() {
+                    .Some(j) => j,
+                    .None => JobDecl { name: "", queue: "", retries: 0, schedule: .None, file: file.clone(), line: line_no, needs: [], fails: [], body: "" },
+                }
+                for nm in names {
+                    job_now.needs.push(nm.clone())
+                }
+                cur_job = .Some(job_now.clone())
+                continue
+            }
+            if trimmed.starts_with("fails") {
+                let names = match decl_name_list(trimmed) {
+                    .Some(ns) => ns,
+                    .None => fail decl_parse_error(file, line_no, "malformed fails row in job declaration"),
+                }
+                let job_now = match cur_job.clone() {
+                    .Some(j) => j,
+                    .None => JobDecl { name: "", queue: "", retries: 0, schedule: .None, file: file.clone(), line: line_no, needs: [], fails: [], body: "" },
+                }
+                for nm in names {
+                    job_now.fails.push(nm.clone())
+                }
+                cur_job = .Some(job_now.clone())
+                continue
+            }
+            if trimmed.starts_with("{") {
+                let delta_open = decl_count_char(raw_line, '{')
+                let delta_close = decl_count_char(raw_line, '}')
+                let brace_at = decl_find_or(raw_line, "{", 999999999)
+                let segment = if brace_at < raw_line.len() { raw_line[brace_at + 1..].clone() } else { "" }
+                let new_depth = delta_open - delta_close
+                if new_depth == 0 {
+                    let seg_trimmed = segment.trim()
+                    if seg_trimmed.ends_with("}") {
+                        let inner = seg_trimmed[0..seg_trimmed.len() - 1].clone()
+                        if !inner.trim().is_empty() {
+                            job_body_lines.push(inner.clone())
+                        }
+                    } else if !seg_trimmed.is_empty() {
+                        job_body_lines.push(segment.clone())
+                    }
+                    let finished = match cur_job.clone() {
+                        .Some(j) => j,
+                        .None => JobDecl { name: "", queue: "", retries: 0, schedule: .None, file: file.clone(), line: line_no, needs: [], fails: [], body: "" },
+                    }
+                    let mut_body = finished.clone()
+                    mut_body.body = std.text.join(job_body_lines, "\n")
+                    scan.jobs.push(mut_body.clone())
+                    cur_job = .None
+                    job_body_lines = []
+                    rows_open = false
+                } else {
+                    job_body_started = true
+                    job_body_depth = new_depth
+                    if !segment.trim().is_empty() {
+                        job_body_lines.push(segment.clone())
+                    }
+                }
+                continue
+            }
+            if trimmed.starts_with("fn ") {
+                let job_now = match cur_job.clone() {
+                    .Some(j) => j,
+                    .None => JobDecl { name: "", queue: "", retries: 0, schedule: .None, file: file.clone(), line: line_no, needs: [], fails: [], body: "" },
+                }
+                scan.jobs.push(job_now.clone())
+                cur_job = .None
+                rows_open = false
+            } else {
+                let detail = "unrecognized line in job declaration \""
+                detail.push(trimmed)
+                detail.push("\"")
+                fail decl_parse_error(file, line_no, detail)
+            }
+        }
+        if trimmed.starts_with("fn ") {
+            if pending_kind.is_empty() {
+                fail decl_parse_error(file, line_no, "function declaration is missing a @kardio.* attribute")
+            }
+            let rest = trimmed[3..].trim()
+            let handler = match decl_sig_name(rest) {
+                .Some(h) => h,
+                .None => fail decl_parse_error(file, line_no, "malformed function signature"),
+            }
+            if !validate_snake_name(handler) {
+                let detail = "invalid handler name \""
+                detail.push(handler)
+                detail.push("\"")
+                fail decl_parse_error(file, line_no, detail)
+            }
+            let _args = match decl_sig_args(rest) {
+                .Some(a) => a,
+                .None => fail decl_parse_error(file, line_no, "malformed function signature"),
+            }
+            let _ret = match decl_sig_return(rest) {
+                .Some(r) => r,
+                .None => fail decl_parse_error(file, line_no, "malformed function signature"),
+            }
+            let has_body_open = decl_find_or(trimmed, "{", 999999999) < trimmed.len()
+            if pending_kind == "route" {
+                scan.routes.push(RouteDecl {
+                    method: pending_method.clone(),
+                    path: decl_join_path(group_current, pending_path),
+                    handler: handler.clone(),
+                    file: file.clone(),
+                    line: pending_line,
+                    middleware: mw_current.clone(),
+                    legacy: pending_legacy,
+                    legacy_end_line: if pending_legacy { pending_line } else { 0 },
+                })
+            } else if pending_kind == "channel" {
+                scan.channels.push(ChannelDecl {
+                    path: decl_join_path(group_current, pending_path),
+                    handler: handler.clone(),
+                    file: file.clone(),
+                    line: pending_line,
+                    middleware: mw_current.clone(),
+                    legacy: pending_legacy,
+                    legacy_end_line: if pending_legacy { pending_line } else { 0 },
+                })
+            } else if pending_kind == "stream" {
+                scan.streams.push(StreamDecl {
+                    path: decl_join_path(group_current, pending_path),
+                    handler: handler.clone(),
+                    file: file.clone(),
+                    line: pending_line,
+                    middleware: mw_current.clone(),
+                    legacy: pending_legacy,
+                    legacy_end_line: if pending_legacy { pending_line } else { 0 },
+                })
+            } else if pending_kind == "job" {
+                cur_job = .Some(JobDecl {
+                    name: handler.clone(),
+                    queue: pending_queue.clone(),
+                    retries: pending_retries,
+                    schedule: pending_schedule.clone(),
+                    file: file.clone(),
+                    line: pending_line,
+                    needs: [],
+                    fails: [],
+                    body: "",
+                })
+                rows_open = true
+                if has_body_open {
+                    let brace_at = decl_find_or(raw_line, "{", 999999999)
+                    let segment = if brace_at < raw_line.len() { raw_line[brace_at + 1..].clone() } else { "" }
+                    let delta_open = decl_count_char(raw_line, '{')
+                    let delta_close = decl_count_char(raw_line, '}')
+                    let new_depth = delta_open - delta_close
+                    if new_depth == 0 {
+                        let seg_trimmed = segment.trim()
+                        if seg_trimmed.ends_with("}") {
+                            let inner = seg_trimmed[0..seg_trimmed.len() - 1].clone()
+                            if !inner.trim().is_empty() {
+                                job_body_lines.push(inner.clone())
+                            }
+                        } else if !seg_trimmed.is_empty() {
+                            job_body_lines.push(segment.clone())
+                        }
+                        let finished = match cur_job.clone() {
+                            .Some(j) => j,
+                            .None => JobDecl { name: handler.clone(), queue: pending_queue.clone(), retries: pending_retries, schedule: pending_schedule.clone(), file: file.clone(), line: pending_line, needs: [], fails: [], body: "" },
+                        }
+                        let mut_body = finished.clone()
+                        mut_body.body = std.text.join(job_body_lines, "\n")
+                        scan.jobs.push(mut_body.clone())
+                        cur_job = .None
+                        job_body_lines = []
+                        rows_open = false
+                    } else {
+                        job_body_started = true
+                        job_body_depth = new_depth
+                        if !segment.trim().is_empty() {
+                            job_body_lines.push(segment.clone())
+                        }
+                    }
+                }
+                pending_kind = ""
+                pending_method = ""
+                pending_path = ""
+                pending_queue = ""
+                pending_schedule = .None
+                pending_legacy = false
+                continue
+            }
+            if has_body_open {
+                let delta_open = decl_count_char(raw_line, '{')
+                let delta_close = decl_count_char(raw_line, '}')
+                if delta_open > delta_close {
+                    skip_depth = delta_open - delta_close
+                }
+                rows_open = false
+            } else {
+                rows_open = true
+            }
+            pending_kind = ""
+            pending_method = ""
+            pending_path = ""
+            pending_queue = ""
+            pending_schedule = .None
+            pending_legacy = false
+            continue
+        }
+        if trimmed.starts_with("needs") || trimmed.starts_with("fails") {
+            if rows_open {
+                continue
+            }
+            continue
+        }
+        if trimmed.starts_with("{") {
+            let delta_open = decl_count_char(raw_line, '{')
+            let delta_close = decl_count_char(raw_line, '}')
+            if delta_open > delta_close {
+                skip_depth = delta_open - delta_close
+            }
+            rows_open = false
+            continue
+        }
+        let detail = "unrecognized declaration \""
+        detail.push(trimmed)
+        detail.push("\"")
+        fail decl_parse_error(file, line_no, detail)
+    }
+    match cur_job.clone() {
+        .Some(j) => {
+            let mut_body = j.clone()
+            if job_body_started {
+                mut_body.body = std.text.join(job_body_lines, "\n")
+            }
+            scan.jobs.push(mut_body)
+        },
+        .None => {},
+    }
+    match pending_limit.clone() {
+        .Some(pl) => fail decl_parse_error(file, pl.line, "unterminated limits block"),
+        .None => {},
+    }
+    match pending_errors.clone() {
+        .Some(pe) => fail decl_parse_error(file, pe.line, "unterminated errors block"),
+        .None => {},
+    }
+    if !pending_kind.is_empty() {
+        fail decl_parse_error(file, pending_line, "@kardio declaration is not followed by a function signature")
+    }
+    if skip_depth > 0 || job_body_started {
+        fail decl_parse_error(file, line_no, "unterminated function body in declaration file")
+    }
+    if !block_stack.is_empty() {
+        fail decl_parse_error(file, line_no, "unterminated group or middleware block")
+    }
+    let text_lines = text.split("\n")
+    let fixed_routes: Vec<RouteDecl> = []
+    for r in scan.routes.clone() {
+        let nr = r.clone()
+        if nr.legacy {
+            nr.legacy_end_line = decl_legacy_last_line(text_lines, nr.line)
+        }
+        fixed_routes.push(nr)
+    }
+    scan.routes = fixed_routes
+    let fixed_channels: Vec<ChannelDecl> = []
+    for c in scan.channels.clone() {
+        let nc = c.clone()
+        if nc.legacy {
+            nc.legacy_end_line = decl_legacy_last_line(text_lines, nc.line)
+        }
+        fixed_channels.push(nc)
+    }
+    scan.channels = fixed_channels
+    let fixed_streams: Vec<StreamDecl> = []
+    for s in scan.streams.clone() {
+        let ns = s.clone()
+        if ns.legacy {
+            ns.legacy_end_line = decl_legacy_last_line(text_lines, ns.line)
+        }
+        fixed_streams.push(ns)
+    }
+    scan.streams = fixed_streams
+    let fixed_blocks: Vec<LimitBlock> = []
+    for b in scan.blocks.clone() {
+        let nb = b.clone()
+        if !nb.targeted {
+            let rec = scopes.get_cloned(nb.scope_start) ?? DeclScopeRec { start: 0, end: 0, depth: 0 }
+            let end_line: u64 = 0
+            for se in scope_ends.clone() {
+                if se.id == nb.scope_start {
+                    end_line = se.end
+                }
+            }
+            nb.scope_start = rec.start
+            nb.scope_end = end_line
+            nb.scope_depth = rec.depth
+        } else {
+            nb.scope_start = 0
+            nb.scope_end = 0
+        }
+        fixed_blocks.push(nb)
+    }
+    scan.blocks = fixed_blocks
+    let fixed_error_maps: Vec<ErrorMapBlock> = []
+    for em in scan.error_maps.clone() {
+        let ne = em.clone()
+        let rec = scopes.get_cloned(ne.scope_start) ?? DeclScopeRec { start: 0, end: 0, depth: 0 }
+        let end_line: u64 = 0
+        for se in scope_ends.clone() {
+            if se.id == ne.scope_start {
+                end_line = se.end
+            }
+        }
+        ne.scope_start = rec.start
+        ne.scope_end = end_line
+        ne.scope_depth = rec.depth
+        fixed_error_maps.push(ne)
+    }
+    scan.error_maps = fixed_error_maps
+    let route_limits: Vec<LimitOverrides> = []
+    for r in scan.routes.clone() {
+        route_limits.push(resolve_limits(scan.blocks, r.line, r.method, r.path))
+    }
+    scan.route_limits = route_limits
+    let channel_limits: Vec<LimitOverrides> = []
+    for c in scan.channels.clone() {
+        channel_limits.push(resolve_limits(scan.blocks, c.line, "CHANNEL", c.path))
+    }
+    scan.channel_limits = channel_limits
+    let stream_limits: Vec<LimitOverrides> = []
+    for s in scan.streams.clone() {
+        stream_limits.push(resolve_limits(scan.blocks, s.line, "STREAM", s.path))
+    }
+    scan.stream_limits = stream_limits
+    scan
+}
+
+priv fn decl_scan_to_file_scan(scan: DeclScan) -> RouteFileScan {
+    RouteFileScan {
+        routes: scan.routes.clone(),
+        channels: scan.channels.clone(),
+        streams: scan.streams.clone(),
+        blocks: scan.blocks.clone(),
+        error_maps: scan.error_maps.clone(),
+        route_limits: scan.route_limits.clone(),
+        channel_limits: scan.channel_limits.clone(),
+        stream_limits: scan.stream_limits.clone(),
+    }
+}
+
+/// Parse `app/routes.blood` into arrow/legacy declarations and limits data,
+/// rejecting invalid `limits` entries with `kardio::parse::invalid_declaration`.
+pub fn parse_route_file(file: str, text: str) -> RouteFileScan fails { CliError } {
+    let scan = decl_scan_declarations(file, text)?
+    for b in scan.blocks.clone() {
+        if !b.issues.is_empty() {
+            let issue = b.issues.get_cloned(0) ?? LimitIssue { line: b.line, message: "invalid limits override" }
+            fail decl_parse_error(file, issue.line, issue.message)
+        }
+    }
+    for em in scan.error_maps.clone() {
+        if !em.issues.is_empty() {
+            let issue = em.issues.get_cloned(0) ?? ErrorMapIssue { line: em.line, message: "invalid error mapping" }
+            fail decl_parse_error(file, issue.line, issue.message)
+        }
+    }
+    decl_scan_to_file_scan(scan)
+}
+
+/// Lenient variant used by `kardio check`: structural syntax errors still
+/// fail, but invalid `limits` entries are preserved in `blocks[*].issues`
+/// so the checker can emit `kardio::route::invalid_limits`.
+pub fn parse_route_file_lenient(file: str, text: str) -> RouteFileScan fails { CliError } {
+    let scan = decl_scan_declarations(file, text)?
+    decl_scan_to_file_scan(scan)
+}
+
+/// Parse routes (`get "/path" => handler`, or legacy `@kardio.get(...) fn ...`).
+pub fn parse_route_declarations(file: str, text: str) -> Vec<RouteDecl> fails { CliError } {
+    let scan = parse_route_file(file, text)?
+    scan.routes.clone()
+}
+
+/// Parse channel declarations from a routes file.
+pub fn parse_channel_declarations(file: str, text: str) -> Vec<ChannelDecl> fails { CliError } {
+    let scan = parse_route_file(file, text)?
+    scan.channels.clone()
+}
+
+/// Parse stream declarations from a routes file.
+pub fn parse_stream_declarations(file: str, text: str) -> Vec<StreamDecl> fails { CliError } {
+    let scan = parse_route_file(file, text)?
+    scan.streams.clone()
+}
+
+/// Parse `@kardio.job(...)` declarations, capturing needs/fails rows and the
+/// raw function body text (`body` is empty when no body is declared).
+pub fn parse_job_declarations(file: str, text: str) -> Vec<JobDecl> fails { CliError } {
+    let scan = decl_scan_declarations(file, text)?
+    scan.jobs.clone()
+}
+
+/// The static signature of one plain-Blood handler function.
+@derive(Show, Eq)
+pub struct HandlerSig {
+    pub name: str,
+    pub file: str,
+    pub input_type: Option<str>,
+    pub output_type: str,
+    pub needs: Vec<str>,
+    pub fails: Vec<str>,
+    pub params: Vec<HandlerParam>,
+    pub has_needs_row: bool = false,
+    pub has_fails_row: bool = false,
+}
+
+/// Static signature of one `app/middleware/<name>.blood` `run` function
+/// (`pub fn run(req, next) -> kardio.HttpOutcome needs { .. } fails { .. }`).
+@derive(Show, Eq)
+pub struct MiddlewareSig {
+    pub name: str,
+    pub file: str,
+    pub needs: Vec<str>,
+    pub fails: Vec<str>,
+}
+
+/// Parses the `run` signature of a middleware module file; returns `None`
+/// when the module has no `run` function or the file is unreadable/empty.
+pub fn parse_middleware_signature(file: str, text: str, name: str) -> Option<MiddlewareSig> {
+    match parse_handler_signature(file, text, "run") {
+        .Some(sig) => .Some(MiddlewareSig {
+            name: name.trim().clone(),
+            file: file.clone(),
+            needs: sig.needs.clone(),
+            fails: sig.fails.clone(),
+        }),
+        .None => .None,
+    }
+}
+
+/// One `test "<title>"` declaration located in a test file.
+@derive(Show, Eq)
+pub struct TestLocation {
+    pub name: str,
+    pub file: str,
+    pub line: u64,
+}
+
+priv fn hs_next_boundary(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    loop (b: u64 = pos + 1) {
+        if b >= n { break n }
+        if s.is_char_boundary(b) { break b }
+        continue(b + 1)
+    }
+}
+
+priv fn hs_strip_comment(line: str) -> str {
+    let out = ""
+    let in_str = false
+    let escaped = false
+    let n = line.len()
+    let i: u64 = 0
+    while i < n {
+        let next = hs_next_boundary(line, i)
+        let ch = line[i..next].clone()
+        let b = line.byte(i)
+        if in_str {
+            out.push(ch)
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_str = false
+            }
+            i = next
+            continue
+        }
+        if b == '"' {
+            in_str = true
+            out.push(ch)
+            i = next
+            continue
+        }
+        if b == '/' && next < n && line.byte(next) == '/' {
+            break
+        }
+        out.push(ch)
+        i = next
+    }
+    out
+}
+
+priv fn hs_ident_char(b: u8) -> bool {
+    decl_is_lower(b) || decl_is_upper(b) || decl_is_digit(b) || b == '_'
+}
+
+priv fn hs_fn_name_of(trimmed: str) -> Option<str> {
+    let rest = if trimmed.starts_with("pub fn ") {
+        trimmed[7..].trim()
+    } else if trimmed.starts_with("fn ") {
+        trimmed[3..].trim()
+    } else {
+        return .None
+    }
+    let out = ""
+    let i: u64 = 0
+    while i < rest.len() {
+        let b = rest.byte(i)
+        if !hs_ident_char(b) {
+            break
+        }
+        out.push(rest[i..i + 1].clone())
+        i += 1
+    }
+    if out.is_empty() {
+        return .None
+    }
+    .Some(out.clone())
+}
+
+priv fn hs_first_param(params: str) -> Option<str> {
+    let trimmed = params.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let n = trimmed.len()
+    let depth_angle: u64 = 0
+    let depth_paren: u64 = 0
+    let end: u64 = n
+    let i: u64 = 0
+    let done = false
+    while i < n && !done {
+        let b = trimmed.byte(i)
+        if b == '<' {
+            depth_angle += 1
+        } else if b == '>' {
+            if depth_angle > 0 { depth_angle -= 1 }
+        } else if b == '(' {
+            depth_paren += 1
+        } else if b == ')' {
+            if depth_paren > 0 { depth_paren -= 1 }
+        } else if b == ',' && depth_angle == 0 && depth_paren == 0 {
+            end = i
+            done = true
+        }
+        i += 1
+    }
+    let first = trimmed[0..end].trim()
+    let colon = decl_find_or(first, ":", 999999999)
+    if colon >= first.len() {
+        return .None
+    }
+    let ty = first[colon + 1..].trim()
+    if ty.is_empty() {
+        return .None
+    }
+    .Some(ty.clone())
+}
+
+priv fn hs_row_after(text: str, keyword: str) -> Option<Vec<str>> {
+    let at = decl_find_or(text, keyword, 999999999)
+    if at >= text.len() {
+        return .None
+    }
+    match decl_name_list(text[at..].clone()) {
+        .Some(names) => .Some(sorted_strings(names)),
+        .None => .None,
+    }
+}
+
+priv fn hs_return_type(tail: str) -> str {
+    let arrow = decl_find_or(tail, "->", 999999999)
+    if arrow >= tail.len() {
+        return ""
+    }
+    let after = tail[arrow + 2..].clone()
+    let cut_open = decl_find_or(after, "{", after.len())
+    let cut_close = decl_find_or(after, "}", after.len())
+    let cut_nl = decl_find_or(after, "\n", after.len())
+    let cut_needs = decl_find_or(after, " needs", after.len())
+    let cut_fails = decl_find_or(after, " fails", after.len())
+    let mut_end = after.len()
+    if cut_open < mut_end { mut_end = cut_open }
+    if cut_close < mut_end { mut_end = cut_close }
+    if cut_nl < mut_end { mut_end = cut_nl }
+    if cut_needs < mut_end { mut_end = cut_needs }
+    if cut_fails < mut_end { mut_end = cut_fails }
+    after[0..mut_end].trim().clone()
+}
+
+/// Parse the signature of `pub fn <name>(...)` (or `fn <name>(...)`) in a
+/// plain Blood file: the first parameter's type text, the return type, and
+/// the sorted `needs { ... }` / `fails { ... }` rows. Comments are ignored.
+pub fn parse_handler_signature(file: str, text: str, name: str) -> Option<HandlerSig> {
+    let stripped_lines: Vec<str> = []
+    for raw in text.lines() {
+        stripped_lines.push(hs_strip_comment(raw))
+    }
+    let start: Option<u64> = .None
+    let idx: u64 = 0
+    while idx < stripped_lines.len() {
+        let trimmed = stripped_lines.get_cloned(idx) ?? ""
+        match hs_fn_name_of(trimmed.trim()) {
+            .Some(found) => {
+                if found == name {
+                    start = .Some(idx)
+                    break
+                }
+            },
+            .None => {},
+        }
+        idx += 1
+    }
+    let start_idx = match start {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let first_line = stripped_lines.get_cloned(start_idx) ?? ""
+    let open_at = decl_find_or(first_line, "(", 999999999)
+    if open_at >= first_line.len() {
+        return .None
+    }
+    let params_acc = ""
+    let depth: u64 = 0
+    let closed = false
+    let tail = ""
+    let cur: u64 = start_idx
+    while cur < stripped_lines.len() && !closed {
+        let line_text = stripped_lines.get_cloned(cur) ?? ""
+        let from: u64 = if cur == start_idx { open_at + 1 } else { 0 }
+        let i: u64 = from
+        while i < line_text.len() && !closed {
+            let b = line_text.byte(i)
+            if b == '(' {
+                depth += 1
+                params_acc.push(line_text[i..i + 1].clone())
+            } else if b == ')' {
+                if depth == 0 {
+                    closed = true
+                    tail = tail.clone()
+                    tail.push(line_text[i + 1..].clone())
+                } else {
+                    depth -= 1
+                    params_acc.push(line_text[i..i + 1].clone())
+                }
+            } else {
+                params_acc.push(line_text[i..i + 1].clone())
+            }
+            i += 1
+        }
+        if !closed {
+            params_acc.push("\n")
+        }
+        cur += 1
+    }
+    if !closed {
+        return .None
+    }
+    let tail_acc = tail.clone()
+    let next_idx: u64 = cur
+    let j: u64 = next_idx
+    let collecting = true
+    while j < stripped_lines.len() && collecting {
+        let row_line = stripped_lines.get_cloned(j) ?? ""
+        let trimmed = row_line.trim()
+        if trimmed.is_empty() {
+            j += 1
+            continue
+        }
+        if trimmed.starts_with("needs") || trimmed.starts_with("fails") || trimmed.starts_with("->") {
+            tail_acc.push("\n")
+            tail_acc.push(row_line)
+            j += 1
+            continue
+        }
+        collecting = false
+    }
+    let needs_row = hs_row_after(tail_acc, "needs")
+    let needs: Vec<str> = match needs_row.clone() {
+        .Some(ns) => ns,
+        .None => [],
+    }
+    let fails_row = hs_row_after(tail_acc, "fails")
+    let fails: Vec<str> = match fails_row.clone() {
+        .Some(ns) => ns,
+        .None => [],
+    }
+    let params: Vec<HandlerParam> = parse_handler_params(file, text, name)
+    .Some(HandlerSig {
+        name: name.clone(),
+        file: file.clone(),
+        input_type: hs_first_param(params_acc),
+        output_type: hs_return_type(tail_acc),
+        needs,
+        fails,
+        params,
+        has_needs_row: needs_row.is_some(),
+        has_fails_row: fails_row.is_some(),
+    })
+}
+
+/// One named parameter of a plain-Blood handler function.
+@derive(Show, Eq)
+pub struct HandlerParam {
+    pub name: str,
+    pub type_name: str,
+}
+
+/// Parameter names and type spellings of `pub fn <name>(...)` / `fn <name>(...)`
+/// in a handler file; empty when the function or file has no parameters.
+pub fn parse_handler_params(file: str, text: str, name: str) -> Vec<HandlerParam> {
+    let _ = file
+    let stripped_lines: Vec<str> = []
+    for raw in text.lines() {
+        stripped_lines.push(hs_strip_comment(raw))
+    }
+    let start: Option<u64> = .None
+    let idx: u64 = 0
+    while idx < stripped_lines.len() {
+        let trimmed = stripped_lines.get_cloned(idx) ?? ""
+        match hs_fn_name_of(trimmed.trim()) {
+            .Some(found) => {
+                if found == name {
+                    start = .Some(idx)
+                    break
+                }
+            },
+            .None => {},
+        }
+        idx += 1
+    }
+    let start_idx = match start {
+        .Some(v) => v,
+        .None => return [],
+    }
+    let first_line = stripped_lines.get_cloned(start_idx) ?? ""
+    let open_at = decl_find_or(first_line, "(", 999999999)
+    if open_at >= first_line.len() {
+        return []
+    }
+    let params_acc = ""
+    let depth: u64 = 0
+    let closed = false
+    let cur: u64 = start_idx
+    while cur < stripped_lines.len() && !closed {
+        let line_text = stripped_lines.get_cloned(cur) ?? ""
+        let from: u64 = if cur == start_idx { open_at + 1 } else { 0 }
+        let i: u64 = from
+        while i < line_text.len() && !closed {
+            let b = line_text.byte(i)
+            if b == '(' {
+                depth += 1
+                params_acc.push(line_text[i..i + 1].clone())
+            } else if b == ')' {
+                if depth == 0 {
+                    closed = true
+                } else {
+                    depth -= 1
+                    params_acc.push(line_text[i..i + 1].clone())
+                }
+            } else {
+                params_acc.push(line_text[i..i + 1].clone())
+            }
+            i += 1
+        }
+        if !closed {
+            params_acc.push("\n")
+        }
+        cur += 1
+    }
+    if !closed {
+        return []
+    }
+    let out: Vec<HandlerParam> = []
+    let entries = hs_split_params(params_acc)
+    for entry in entries {
+        let part = entry.trim()
+        if part.is_empty() {
+            continue
+        }
+        let colon = decl_find_or(part, ":", 999999999)
+        if colon >= part.len() {
+            continue
+        }
+        let raw_name = part[0..colon].trim()
+        let raw_type = part[colon + 1..].trim()
+        let nm = hs_strip_param_mode(raw_name)
+        if nm.is_empty() || raw_type.is_empty() {
+            continue
+        }
+        out.push(HandlerParam {
+            name: nm,
+            type_name: raw_type.clone(),
+        })
+    }
+    out
+}
+
+priv fn hs_strip_param_mode(raw: str) -> str {
+    if raw.starts_with("mut ") {
+        return raw[4..].trim().clone()
+    }
+    if raw.starts_with("move ") {
+        return raw[5..].trim().clone()
+    }
+    raw.clone()
+}
+
+priv fn hs_split_params(params: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = ""
+    let angle: u64 = 0
+    let paren: u64 = 0
+    let i: u64 = 0
+    while i < params.len() {
+        let b = params.byte(i)
+        if b == '<' {
+            angle += 1
+        } else if b == '>' {
+            if angle > 0 { angle -= 1 }
+        } else if b == '(' {
+            paren += 1
+        } else if b == ')' {
+            if paren > 0 { paren -= 1 }
+        } else if b == ',' && angle == 0 && paren == 0 {
+            out.push(cur.trim().clone())
+            cur = ""
+            i += 1
+            continue
+        }
+        cur.push(params[i..i + 1].clone())
+        i += 1
+    }
+    out.push(cur.trim().clone())
+    out
+}
+
+priv fn decl_valid_param_name(name: str) -> bool {
+    if name.is_empty() {
+        return false
+    }
+    let b0 = name.byte(0)
+    let first_ok = (b0 >= 'a' && b0 <= 'z') || (b0 >= 'A' && b0 <= 'Z') || b0 == '_'
+    if !first_ok {
+        return false
+    }
+    let i: u64 = 0
+    while i < name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+        if !ok {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn decl_literal_segment_ok(seg: str) -> bool {
+    if seg.is_empty() {
+        return false
+    }
+    let i: u64 = 0
+    while i < seg.len() {
+        let b = seg.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-' || b == '.' || b == '~'
+        if !ok {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Parameter names declared in a route path (`:name`, terminal `*name`) in
+/// declaration order. Invalid segments are ignored; validate with
+/// `normalize_route_pattern` first.
+pub fn route_pattern_params(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if !path.starts_with("/") || path.len() <= 1 {
+        return out
+    }
+    let body = path[1..].clone()
+    for seg in body.split("/") {
+        if seg.starts_with(":") || seg.starts_with("*") {
+            let nm = seg[1..].clone()
+            if decl_valid_param_name(nm) && !out.contains(nm.clone()) {
+                out.push(nm.clone())
+            }
+        }
+    }
+    out
+}
+
+/// Validate a declared route pattern and translate it to `pkg/http` route
+/// syntax: `:name` single-segment params become `{name}`, a terminal
+/// `*name` catch-all stays `*name`, and literal segments stay verbatim.
+/// One canonical trailing-slash rule (D-06/D-34): a single trailing `/` is
+/// normalized away (except root `/` itself), so `/api/` and grouped
+/// `get "/"` under `/api` both denote `/api`; any `//` stays invalid.
+/// Returns `None` for invalid patterns (no leading slash, empty segments,
+/// duplicate param names, non-terminal catch-all, inline affixes).
+pub fn normalize_route_pattern(path: str) -> Option<str> {
+    if !decl_valid_path(path) {
+        return .None
+    }
+    if path == "/" {
+        return .Some("/")
+    }
+    if path.contains("//") {
+        return .None
+    }
+    let effective = path.clone()
+    if effective.ends_with("/") {
+        effective = effective[0..effective.len() - 1].clone()
+    }
+    let body = effective[1..].clone()
+    let segs = body.split("/")
+    let count = segs.len()
+    let params: Vec<str> = []
+    let parts: Vec<str> = []
+    let idx: u64 = 0
+    while idx < count {
+        let seg = segs.get_cloned(idx) ?? ""
+        if seg.is_empty() {
+            return .None
+        }
+        if seg.starts_with(":") {
+            let nm = seg[1..].clone()
+            if !decl_valid_param_name(nm) {
+                return .None
+            }
+            if params.contains(nm) {
+                return .None
+            }
+            let piece = "{"
+            piece.push(nm)
+            piece.push("}")
+            params.push(nm)
+            parts.push(piece.clone())
+        } else if seg.starts_with("*") {
+            let nm = seg[1..].clone()
+            if !decl_valid_param_name(nm) {
+                return .None
+            }
+            if idx != count - 1 {
+                return .None
+            }
+            if params.contains(nm) {
+                return .None
+            }
+            let piece = "*"
+            piece.push(nm)
+            params.push(nm)
+            parts.push(piece.clone())
+        } else {
+            if !decl_literal_segment_ok(seg) {
+                return .None
+            }
+            parts.push(seg.clone())
+        }
+        idx += 1
+    }
+    let out = "/"
+    out.push(std.text.join(parts, "/"))
+    .Some(out)
+}
+
+priv fn hs_first_word(s: str) -> str {
+    for tok in s.split(" ") {
+        let t = tok.trim()
+        if !t.is_empty() {
+            return t.clone()
+        }
+    }
+    ""
+}
+
+/// Scan `test "<title>"` declarations, naming each `<namespace>.<title>` when
+/// the file declares `namespace <ns>` (else `<title>`), with 1-based lines.
+pub fn parse_test_locations(file: str, text: str) -> Vec<TestLocation> {
+    let out: Vec<TestLocation> = []
+    let ns = ""
+    let line_no: u64 = 0
+    for raw in text.lines() {
+        line_no += 1
+        let trimmed = hs_strip_comment(raw).trim()
+        if ns.is_empty() && trimmed.starts_with("namespace ") {
+            ns = hs_first_word(trimmed[10..].clone())
+            continue
+        }
+        if trimmed.starts_with("test \"") {
+            let rest = trimmed[6..].clone()
+            let close = decl_find_or(rest, "\"", 999999999)
+            if close < rest.len() {
+                let title = rest[0..close].clone()
+                let full = if ns.is_empty() {
+                    title.clone()
+                } else {
+                    let joined = ns.clone()
+                    joined.push(".")
+                    joined.push(title)
+                    joined
+                }
+                out.push(TestLocation {
+                    name: full,
+                    file: file.clone(),
+                    line: line_no,
+                })
+            }
+        }
+    }
+    out
+}
+
+/// The namespace-qualified names of every `test "<title>"` declaration.
+pub fn parse_test_names(file: str, text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for loc in parse_test_locations(file, text) {
+        out.push(loc.name.clone())
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Channel module contracts and companion verify model-spec binding (Plan 02-15)
+// ---------------------------------------------------------------------------
+
+/// One parsed channel lifecycle function signature and its `needs`/`fails`
+/// row presence (`connect`, `handle_event`, `disconnect`).
+@derive(Show, Eq)
+pub struct ChannelLifecycleInfo {
+    pub name: str,
+    pub found: bool,
+    pub line: u64,
+    pub params: Vec<HandlerParam>,
+    pub return_type: str,
+    pub needs: Vec<str>,
+    pub fails: Vec<str>,
+    pub has_needs_row: bool,
+    pub has_fails_row: bool,
+}
+
+/// Static contract parsed from `app/channels/<name>.blood`: typed `State`,
+/// `@derive(std.Json)` `ClientEvent`/`ServerEvent` enums and explicit
+/// lifecycle functions with line numbers and found flags.
+@derive(Show, Eq)
+pub struct ChannelModuleInfo {
+    pub file: str,
+    pub module_namespace: Option<str>,
+    pub has_state: bool,
+    pub state_line: u64,
+    pub has_client_event: bool,
+    pub client_event_line: u64,
+    pub client_event_json: bool,
+    pub has_server_event: bool,
+    pub server_event_line: u64,
+    pub server_event_json: bool,
+    pub connect: ChannelLifecycleInfo,
+    pub handle_event: ChannelLifecycleInfo,
+    pub disconnect: ChannelLifecycleInfo,
+}
+
+/// First `namespace <name>` declaration in `text`, when present.
+pub fn parse_namespace_name(text: str) -> Option<str> {
+    for raw in text.lines() {
+        let trimmed = hs_strip_comment(raw).trim()
+        if trimmed.starts_with("namespace ") {
+            let word = hs_first_word(trimmed[10..].trim())
+            if !word.is_empty() {
+                return .Some(word.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn cmod_decl_name(trimmed: str, keyword: str) -> Option<str> {
+    let work = if trimmed.starts_with("pub ") {
+        trimmed[4..].trim().clone()
+    } else {
+        trimmed.clone()
+    }
+    let prefix = keyword.clone()
+    prefix.push(" ")
+    if !work.starts_with(prefix) {
+        return .None
+    }
+    let rest = work[prefix.len()..].trim()
+    let name = ""
+    let i: u64 = 0
+    while i < rest.len() {
+        let b = rest.byte(i)
+        if !hs_ident_char(b) {
+            break
+        }
+        name.push(rest[i..i + 1].clone())
+        i += 1
+    }
+    if name.is_empty() {
+        .None
+    } else {
+        .Some(name.clone())
+    }
+}
+
+priv fn hs_fn_line(text: str, name: str) -> u64 {
+    let line_no: u64 = 0
+    for raw in text.lines() {
+        line_no += 1
+        let trimmed = hs_strip_comment(raw).trim()
+        match hs_fn_name_of(trimmed) {
+            .Some(found) => {
+                if found == name {
+                    return line_no
+                }
+            },
+            .None => {},
+        }
+    }
+    0
+}
+
+priv fn channel_lifecycle_info(file: str, text: str, name: str) -> ChannelLifecycleInfo {
+    match parse_handler_signature(file, text, name) {
+        .Some(sig) => ChannelLifecycleInfo {
+            name: name.clone(),
+            found: true,
+            line: hs_fn_line(text, name),
+            params: sig.params,
+            return_type: sig.output_type,
+            needs: sig.needs,
+            fails: sig.fails,
+            has_needs_row: sig.has_needs_row,
+            has_fails_row: sig.has_fails_row,
+        },
+        .None => ChannelLifecycleInfo {
+            name: name.clone(),
+            found: false,
+            line: 0,
+            params: [],
+            return_type: "",
+            needs: [],
+            fails: [],
+            has_needs_row: false,
+            has_fails_row: false,
+        },
+    }
+}
+
+/// Parse the channel module contract from `app/channels/<name>.blood`.
+/// Missing pieces are reported through the found flags and line numbers; this
+/// never fails on partial/invalid modules so checks can emit deterministic
+/// `kardio::channel::invalid_contract` diagnostics.
+pub fn parse_channel_module(file: str, text: str) -> ChannelModuleInfo {
+    let has_state = false
+    let state_line: u64 = 0
+    let has_client_event = false
+    let client_event_line: u64 = 0
+    let client_event_json = false
+    let has_server_event = false
+    let server_event_line: u64 = 0
+    let server_event_json = false
+    let pending_json = false
+    let line_no: u64 = 0
+    for raw in text.lines() {
+        line_no += 1
+        let trimmed = hs_strip_comment(raw).trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        if trimmed.starts_with("@derive") {
+            if trimmed.contains("std.Json") {
+                pending_json = true
+            }
+            continue
+        }
+        match cmod_decl_name(trimmed, "struct") {
+            .Some(nm) => {
+                if nm == "State" && !has_state {
+                    has_state = true
+                    state_line = line_no
+                }
+            },
+            .None => {},
+        }
+        match cmod_decl_name(trimmed, "enum") {
+            .Some(nm) => {
+                if nm == "ClientEvent" && !has_client_event {
+                    has_client_event = true
+                    client_event_line = line_no
+                    client_event_json = pending_json
+                }
+                if nm == "ServerEvent" && !has_server_event {
+                    has_server_event = true
+                    server_event_line = line_no
+                    server_event_json = pending_json
+                }
+            },
+            .None => {},
+        }
+        pending_json = false
+    }
+    let connect = channel_lifecycle_info(file, text, "connect")
+    let handle_event = channel_lifecycle_info(file, text, "handle_event")
+    let disconnect = channel_lifecycle_info(file, text, "disconnect")
+    ChannelModuleInfo {
+        file: file.clone(),
+        module_namespace: parse_namespace_name(text),
+        has_state,
+        state_line,
+        has_client_event,
+        client_event_line,
+        client_event_json,
+        has_server_event,
+        server_event_line,
+        server_event_json,
+        connect,
+        handle_event,
+        disconnect,
+    }
+}
+
+/// Static binding result of a companion `tests/channels/<name>_model_tests.blood`
+/// spec: whether it uses `pkg/verify` model/spec APIs and binds the channel's
+/// `app.channels.<name>.State`, `.ClientEvent` and `.ServerEvent` types.
+@derive(Show, Eq)
+pub struct ModelSpecBinding {
+    pub file: str,
+    pub has_verify_model: bool,
+    pub has_verify_spec: bool,
+    pub binds_state: bool,
+    pub binds_client_event: bool,
+    pub binds_server_event: bool,
+    pub bound: bool,
+}
+
+priv fn ps_is_word_char(b: u8) -> bool {
+    hs_ident_char(b) || b == '.'
+}
+
+priv fn ps_contains_token(text: str, token: str) -> bool {
+    if token.is_empty() || token.len() > text.len() {
+        return false
+    }
+    let first = token.byte(0)
+    let last = token.byte(token.len() - 1)
+    let from: u64 = 0
+    loop {
+        if from >= text.len() {
+            break false
+        }
+        let pos = try {
+            text.find_from(token, from)?
+        } catch {
+            std.NotFound { .. } => text.len(),
+        }
+        if pos >= text.len() {
+            break false
+        }
+        let ok = true
+        if ps_is_word_char(first) && pos > 0 && ps_is_word_char(text.byte(pos - 1)) {
+            ok = false
+        }
+        let after = pos + token.len()
+        if ps_is_word_char(last) && after < text.len() && ps_is_word_char(text.byte(after)) {
+            ok = false
+        }
+        if ok {
+            break true
+        }
+        from = pos + 1
+    }
+}
+
+priv fn ps_clean(text: str) -> str {
+    let lines: Vec<str> = []
+    for raw in text.lines() {
+        lines.push(hs_strip_comment(raw))
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn ps_generic_binds(text: str, prefix: str, need_a: str, need_b: str) -> bool {
+    let from: u64 = 0
+    loop {
+        if from >= text.len() {
+            break false
+        }
+        let pos = try {
+            text.find_from(prefix, from)?
+        } catch {
+            std.NotFound { .. } => text.len(),
+        }
+        if pos >= text.len() {
+            break false
+        }
+        let start = pos + prefix.len()
+        let depth: u64 = 1
+        let i = start
+        let end: u64 = text.len()
+        while i < text.len() {
+            let b = text.byte(i)
+            if b == '<' {
+                depth += 1
+            } else if b == '>' {
+                if depth == 1 {
+                    end = i
+                    break
+                }
+                depth -= 1
+            }
+            i += 1
+        }
+        if end < text.len() {
+            let args = text[start..end].clone()
+            if ps_contains_token(args, need_a) && ps_contains_token(args, need_b) {
+                break true
+            }
+        }
+        from = pos + 1
+    }
+}
+
+/// Parse a companion channel model spec and check its `verify.Model` /
+/// `verify.spec` binding against `app.channels.<handler>.State`,
+/// `.ClientEvent` and `.ServerEvent`.
+pub fn parse_model_spec_binding(file: str, text: str, handler: str) -> ModelSpecBinding {
+    let clean = ps_clean(text)
+    let base = "app.channels."
+    base.push(handler)
+    let state_ref = base.clone()
+    state_ref.push(".State")
+    let client_ref = base.clone()
+    client_ref.push(".ClientEvent")
+    let server_ref = base.clone()
+    server_ref.push(".ServerEvent")
+    let has_verify_model = ps_contains_token(clean, "verify.Model<")
+    let has_verify_spec = ps_contains_token(clean, "verify.spec<")
+    let model_binds = ps_generic_binds(clean, "verify.Model<", state_ref, client_ref)
+    let spec_binds = ps_generic_binds(clean, "verify.spec<", state_ref, client_ref)
+    let binds_state = model_binds && spec_binds
+    let binds_client_event = model_binds && spec_binds
+    let binds_server_event = ps_contains_token(clean, server_ref)
+    let bound = has_verify_model && has_verify_spec && binds_state && binds_client_event && binds_server_event
+    ModelSpecBinding {
+        file: file.clone(),
+        has_verify_model,
+        has_verify_spec,
+        binds_state,
+        binds_client_event,
+        binds_server_event,
+        bound,
+    }
+}

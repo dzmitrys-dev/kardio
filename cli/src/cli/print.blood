@@ -1,0 +1,356 @@
+namespace kardio.cli
+
+// Printed blocks for every human command. This is the only file that uses
+// `pkg/tui` and the only place that turns styles into escapes (D-08):
+// one block at a time, C16 colour, prose wrapped before it enters the
+// grid, untrusted text sanitized, and raw diff/source lines emitted
+// outside the grid so they stay copyable and applyable.
+
+@derive(Copy, Show, Eq)
+pub enum Tone {
+    Plain,
+    Bold,
+    Red,
+    Green,
+    Yellow,
+    Blue,
+}
+
+@derive(Show, Eq)
+pub struct PrintRun {
+    pub text: str,
+    pub tone: Tone,
+}
+
+/// Marker that marks a line as raw (outside the grid); never kept in output.
+priv const RAW_PREFIX: str = "\x1eR\x1f"
+
+/// Sanitize untrusted text (filenames, messages, hints, app names) so no
+/// escape or control byte can reach the terminal (T-02.1-12).
+pub fn print_clean(s: str) -> str {
+    terminal.sanitize(s)
+}
+
+priv fn style_marker(code: str, text: str) -> str {
+    let out = "\x1e"
+    out.push(code)
+    out.push("\x1f")
+    out.push(text)
+    out.push("\x1e0\x1f")
+    out
+}
+
+/// Bold text segment for a printed block.
+pub fn print_bold(text: str) -> str {
+    style_marker("1", text)
+}
+
+/// Bold coloured text segment. `code` uses the legacy tone numbers
+/// ("31" red, "32" green, "33" yellow, "36" cyan/blue) mapped to C16 theme inks.
+pub fn print_color(code: str, text: str) -> str {
+    style_marker(code, text)
+}
+
+/// A raw line printed outside the grid in full (patch/source/excerpt).
+pub fn print_raw(text: str) -> str {
+    let out = RAW_PREFIX.clone()
+    out.push(text)
+    out
+}
+
+priv fn tone_of(code: str) -> Tone {
+    match code {
+        "1" => .Bold,
+        "31" => .Red,
+        "32" => .Green,
+        "33" => .Yellow,
+        "34" | "36" => .Blue,
+        _ => .Plain,
+    }
+}
+
+/// Parse style markers out of one line into runs. Grid lines sanitize
+/// their plain segments; raw lines keep their exact bytes (patches).
+priv fn parse_runs(line: str, sanitize_text: bool) -> Vec<PrintRun> {
+    let runs: Vec<PrintRun> = []
+    let tone: Tone = .Plain
+    let seg_start: u64 = 0
+    let i: u64 = 0
+    let n = line.len()
+    while i < n {
+        if line.byte(i) == 0x1e {
+            let j = i + 1
+            let found: bool = loop {
+                if j >= n { break false }
+                if line.byte(j) == 0x1f { break true }
+                j += 1
+            }
+            if found {
+                if i > seg_start {
+                    let raw = line[seg_start..i].clone()
+                    let text = if sanitize_text { print_clean(raw) } else { raw }
+                    if !text.is_empty() { runs.push(PrintRun { text, tone: tone }) }
+                }
+                let token = line[i + 1..j].clone()
+                if token == "0" {
+                    tone = .Plain
+                } else if token == "R" {
+                    tone = .Plain
+                } else {
+                    tone = tone_of(token)
+                }
+                i = j + 1
+                seg_start = i
+                continue
+            }
+        }
+        i += 1
+    }
+    if n > seg_start {
+        let raw = line[seg_start..n].clone()
+        let text = if sanitize_text { print_clean(raw) } else { raw }
+        if !text.is_empty() { runs.push(PrintRun { text, tone: tone }) }
+    }
+    runs
+}
+
+priv fn options_for(tone: Tone, th: tui.Theme) -> tui.TextOptions {
+    match tone {
+        .Plain => tui.TextOptions {},
+        .Bold => tui.TextOptions { bold: true },
+        .Red => tui.TextOptions { bold: true, foreground: th.danger.foreground },
+        .Green => tui.TextOptions { bold: true, foreground: th.ok.foreground },
+        .Yellow => tui.TextOptions { bold: true, foreground: th.warn.foreground },
+        .Blue => tui.TextOptions { bold: true, foreground: th.link.foreground },
+    }
+}
+
+priv fn sgr_open(bold: bool, color_code: u8, mut out: str) {
+    if bold {
+        out.push("\x1b[1m")
+    }
+    match color_code {
+        1u8 => out.push("\x1b[31m"),
+        2u8 => out.push("\x1b[32m"),
+        3u8 => out.push("\x1b[33m"),
+        4u8 => out.push("\x1b[34m"),
+        5u8 => out.push("\x1b[35m"),
+        6u8 => out.push("\x1b[36m"),
+        7u8 => out.push("\x1b[37m"),
+        _ => {},
+    }
+}
+
+priv fn ansi_of_color(c: terminal.Color) -> u8 {
+    match c {
+        .Ansi { idx } => if idx >= 1u8 && idx <= 7u8 { idx } else { 0u8 },
+        _ => 0u8,
+    }
+}
+
+priv fn styled_row(rt: tui.Runtime<u8>, row: u64, cols: u64) -> str {
+    let last: i64 = -1
+    for c in 0..cols {
+        if terminal.cell_width(rt.grid, c, row) != 0u8 && terminal.cell_text(rt.grid, c, row) != " " {
+            last = c.to_i64()
+        }
+    }
+    if last < 0 {
+        return ""
+    }
+    let out = ""
+    let open_tag = false
+    let cur_bold = false
+    let cur_color: u8 = 0u8
+    for c in 0..(last.to_u64() + 1u64) {
+        if terminal.cell_width(rt.grid, c, row) == 0u8 { continue }
+        let cell: terminal.Cell = terminal.cell(rt.grid, c, row)
+        let st: terminal.Style = terminal.unpack_style(cell.a, cell.b)
+        let bold = terminal.attr_has(st.attr, terminal.ATTR_BOLD)
+        let color_code = ansi_of_color(st.fg)
+        if bold != cur_bold || color_code != cur_color {
+            if open_tag {
+                out.push("\x1b[0m")
+                open_tag = false
+            }
+            if bold || color_code != 0u8 {
+                sgr_open(bold, color_code, mut out)
+                open_tag = true
+            }
+            cur_bold = bold
+            cur_color = color_code
+        }
+        out.push(terminal.cell_text(rt.grid, c, row))
+    }
+    if open_tag {
+        out.push("\x1b[0m")
+    }
+    out
+}
+
+priv fn grid_cols(width: u64) -> u16 {
+    if width < 1u64 {
+        1u16
+    } else if width > 1000u64 {
+        1000u16
+    } else {
+        width.to_u16()
+    }
+}
+
+/// Render one grid block (all lines through `pkg/tui`, C16 theme). Long
+/// blocks are split into chunks of 200 rows (the grid row limit).
+priv fn render_grid_block(lines: Vec<Vec<PrintRun>>, width: u64, use_ansi: bool, mut out_lines: Vec<str>) {
+    let total = lines.len()
+    if total == 0u64 {
+        return
+    }
+    let cols = grid_cols(width)
+    let start: u64 = 0
+    while start < total {
+        let remaining = total - start
+        let chunk: u64 = if remaining > 200u64 { 200u64 } else { remaining }
+        let chunk_u16 = chunk.to_u16()
+        let app: tui.TestApp<u8> = tui.TestApp.new<u8>(cols, chunk_u16)
+        let rt = app.rt
+        rt.set_theme(tui.Theme.dark(std.sys.ColorDepth.C16))
+        let th = rt.theme()
+        let _ = rt.render(0u64, { mut v =>
+            v.col(tui.Box { width: .Fixed(cols) }) { mut v =>
+                for row in 0..chunk {
+                    let runs: Vec<PrintRun> = lines.get_cloned(start + row) ?? Vec.new<PrintRun>()
+                    v.row(tui.Box { width: .Fixed(cols) }) { mut v =>
+                        if runs.is_empty() {
+                            v.text(" ")
+                        } else {
+                            for run in runs {
+                                v.text(run.text, options_for(run.tone, th))
+                            }
+                        }
+                    }
+                }
+            }
+        })
+        if use_ansi {
+            for row in 0..chunk {
+                out_lines.push(styled_row(rt, row, cols.to_u64()))
+            }
+        } else {
+            for row in 0..chunk {
+                out_lines.push(rt.capture_row(row))
+            }
+        }
+        start += chunk
+    }
+}
+
+priv fn runs_len(runs: Vec<PrintRun>) -> u64 {
+    let total: u64 = 0
+    for run in runs {
+        total += run.text.len()
+    }
+    total
+}
+
+priv fn runs_plain(runs: Vec<PrintRun>) -> str {
+    let out = ""
+    for run in runs {
+        out.push(run.text)
+    }
+    out
+}
+
+priv fn runs_ansi(runs: Vec<PrintRun>) -> str {
+    let out = ""
+    let open_tag = false
+    let cur_bold = false
+    let cur_color: u8 = 0u8
+    for run in runs {
+        let bold = match run.tone { .Bold | .Red | .Green | .Yellow | .Blue => true, .Plain => false }
+        let color_code: u8 = match run.tone { .Red => 1u8, .Green => 2u8, .Yellow => 3u8, .Blue => 4u8, _ => 0u8 }
+        if bold != cur_bold || color_code != cur_color {
+            if open_tag {
+                out.push("\x1b[0m")
+                open_tag = false
+            }
+            if bold || color_code != 0u8 {
+                sgr_open(bold, color_code, mut out)
+                open_tag = true
+            }
+            cur_bold = bold
+            cur_color = color_code
+        }
+        out.push(run.text)
+    }
+    if open_tag {
+        out.push("\x1b[0m")
+    }
+    out
+}
+
+/// Split lines preserving empty lines (std.text.lines drops blanks).
+priv fn split_lines_keep_empty(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if text.is_empty() {
+        return out
+    }
+    let start: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) == 10u8 {
+            out.push(text[start..i].clone())
+            start = i + 1
+        }
+    }
+    if start < text.len() {
+        out.push(text[start..text.len()].clone())
+    }
+    out
+}
+
+/// Render a marked document into its final human text. Grid lines go
+/// through `pkg/tui`; `print_raw` lines stay outside the grid in full.
+pub fn print_document(text: str, style: OutputStyle) -> str {
+    let out_lines: Vec<str> = []
+    let pending: Vec<Vec<PrintRun>> = []
+    let has_trailing = text.ends_with("\n")
+    for line in split_lines_keep_empty(text) {
+        if line.starts_with(RAW_PREFIX) {
+            if !pending.is_empty() {
+                render_grid_block(pending, style.width, style.use_ansi, mut out_lines)
+                pending = []
+            }
+            let payload = line[RAW_PREFIX.len()..line.len()].clone()
+            let runs = parse_runs(payload, false)
+            if style.use_ansi {
+                out_lines.push(runs_ansi(runs))
+            } else {
+                out_lines.push(runs_plain(runs))
+            }
+        } else {
+            let runs = parse_runs(line, true)
+            if style.width > 0u64 && runs_len(runs) > style.width {
+                // A line wider than the grid (a long path or source line) is
+                // emitted whole rather than cut (criterion 5).
+                if !pending.is_empty() {
+                    render_grid_block(pending, style.width, style.use_ansi, mut out_lines)
+                    pending = []
+                }
+                if style.use_ansi {
+                    out_lines.push(runs_ansi(runs))
+                } else {
+                    out_lines.push(runs_plain(runs))
+                }
+            } else {
+                pending.push(runs)
+            }
+        }
+    }
+    if !pending.is_empty() {
+        render_grid_block(pending, style.width, style.use_ansi, mut out_lines)
+    }
+    let out = std.text.join(out_lines, "\n")
+    if has_trailing {
+        out.push("\n")
+    }
+    out
+}

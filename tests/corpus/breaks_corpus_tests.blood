@@ -1,0 +1,466 @@
+namespace kardio.corpus
+
+// Standing `verify.breaks` corpus (Criterion 12, D-15/D-16), hermetic lane:
+// in-memory model specs only, no Docker, ports, network or wall-clock.
+//
+// Home: `tests/corpus/` in the main `kardio` package (verify test_dep).
+// Task 1 used this as a PROVISIONAL pilot home; the Task 3 split spike
+// item (e) confirmed it (default `blood test --list` discovers this
+// namespace and the targeted lane passes), so the standing corpus
+// stays here. See `.planning/gate-evidence/02.1/spike.md`.
+//
+// Verdict-assertion surface: `verify.BreakVerdict.assert_caught()`
+// (the guide's `.assert_caught()` form), confirmed at Blood 0.0.25.
+// Each mutant is a model-spec `Proof` from `Spec.try_explore` run
+// against a mutant model; the sound variant is also explored and
+// asserted `Proved` in the same test so a vacuous invariant cannot
+// pass as Caught.
+//
+// Shared encoding: state is a u64 per scenario (documented per
+// scenario), action is a u64 input code (documented per scenario).
+// `Model.actions` offers the scenario's inputs; `Model.step` is the
+// system under test (sound vs mutant); `Model.check` is the
+// specification invariant the mutant violates.
+
+/// Corpus model configuration: which seeded defect, and whether the
+/// mutant (defective) or sound transition rules apply.
+@derive(Copy)
+pub struct CorpusSpec {
+    pub scenario: u64,
+    pub mutant: bool,
+}
+
+/// Inputs offered per scenario (all finite; sound graphs exhaust).
+priv fn corpus_actions(scenario: u64, mut out: Vec<u64>) {
+    if scenario == 1u64 || scenario == 2u64 {
+        out.push(0u64)
+        out.push(1u64)
+        return
+    }
+    if scenario == 3u64 {
+        out.push(0u64)
+        out.push(1u64)
+        out.push(2u64)
+        return
+    }
+    if scenario == 10u64 {
+        out.push(0u64)
+        out.push(1u64)
+        return
+    }
+    out.push(0u64)
+}
+
+/// Scenario 1: negation of a boolean guard.
+///
+/// Bits: 1 = armed, 2 = fired, 4 = fired while unarmed (bad).
+/// Inputs: 0 = Arm, 1 = Fire. Init: 0.
+/// Sound Fire: only when armed and not yet fired; clears armed, sets fired.
+/// Mutant Fire: the guard is negated, so it fires when NOT armed
+/// (without Arm first) and records the bad bit.
+priv fn guard_step(s: u64, a: u64, mutant: bool) -> Option<u64> {
+    if a == 0u64 {
+        return .Some(s | 1u64)
+    }
+    if a == 1u64 {
+        let armed: bool = (s & 1u64) == 1u64
+        let fired: bool = (s & 2u64) == 2u64
+        if mutant {
+            if !armed && !fired {
+                return .Some(s | 2u64 | 4u64)
+            }
+            return .Some(s)
+        }
+        if armed && !fired {
+            return .Some((s | 2u64) ^ 1u64)
+        }
+        return .Some(s)
+    }
+    .None
+}
+
+/// Scenario 2: comparison swap in a classifier.
+///
+/// State packs the last input and result: `(x << 2) | result`,
+/// result 0 = none, 1 = low, 2 = high. Inputs: 0 = run x=5, 1 = run x=15.
+/// Sound: `result = x < 10 ? low : high`.
+/// Mutant: comparison swapped to `x > 10` with the same branch order,
+/// so both boundary inputs classify wrongly.
+priv fn compare_step(_s: u64, a: u64, mutant: bool) -> Option<u64> {
+    if a != 0u64 && a != 1u64 {
+        return .None
+    }
+    let x: u64 = if a == 0u64 { 5u64 } else { 15u64 }
+    let result: u64 = if mutant {
+        if x > 10u64 { 1u64 } else { 2u64 }
+    } else {
+        if x < 10u64 { 1u64 } else { 2u64 }
+    }
+    .Some((x << 2u64) | result)
+}
+
+/// Scenario 3: dropped shard qualifier on a keyed map.
+///
+/// Bits: 1 = shard 1 wrote key "k", 2 = shard 2 wrote key "k",
+/// 4 = shard 2 read shard 1's value (bad). Inputs: 0 = shard1 put,
+/// 1 = shard2 put, 2 = shard2 get.
+/// Sound get: shard-qualified, misses or reads its own entry only.
+/// Mutant get: qualifier dropped, so an unqualified read returns
+/// shard 1's entry when shard 2 has none.
+priv fn shard_step(s: u64, a: u64, mutant: bool) -> Option<u64> {
+    if a == 0u64 {
+        return .Some(s | 1u64)
+    }
+    if a == 1u64 {
+        return .Some(s | 2u64)
+    }
+    if a == 2u64 {
+        if mutant && (s & 1u64) == 1u64 && (s & 2u64) != 2u64 {
+            return .Some(s | 4u64)
+        }
+        return .Some(s)
+    }
+    .None
+}
+
+/// Scenario 4: off-by-one against a 256 cap. State = staged count.
+/// Input 0 = stage one entry.
+/// Sound: stage only while `count < 256`.
+/// Mutant: `count <= 256` admits a 257th entry.
+priv fn cap_step(s: u64, a: u64, mutant: bool) -> Option<u64> {
+    if a != 0u64 {
+        return .None
+    }
+    if mutant {
+        if s <= 256u64 {
+            return .Some(s + 1u64)
+        }
+        return .Some(s)
+    }
+    if s < 256u64 {
+        return .Some(s + 1u64)
+    }
+    .Some(s)
+}
+
+/// Scenario 5: wildcard q ignored after explicit q=0 (WR-11 shape).
+/// Fixed negotiation: `br;q=0, *` (explicit br refused, wildcard open).
+/// State: 0 = unnegotiated, 1 = selected br (bad), 2 = selected other.
+/// Input 0 = negotiate.
+/// Sound: the explicit `br;q=0` overrides the wildcard.
+/// Mutant: first match with q>0 wins, so `*` selects br anyway.
+priv fn accept_step(_s: u64, a: u64, mutant: bool) -> Option<u64> {
+    if a != 0u64 {
+        return .None
+    }
+    if mutant {
+        return .Some(1u64)
+    }
+    .Some(2u64)
+}
+
+/// Scenario 6: placeholder-before-length-gate order (WR-07 shape).
+/// Fixed input: a padded placeholder secret longer than 32 bytes.
+/// State: 0 = unchecked, 1 = accepted (bad), 2 = rejected.
+/// Input 0 = evaluate the secret. Sound checks the placeholder
+/// patterns before/independent of the length gate and rejects;
+/// the mutant applies the length gate first, then an exact-match
+/// placeholder check the padded value evades, and accepts it.
+priv fn placeholder_step(_s: u64, a: u64, mutant: bool) -> Option<u64> {
+    if a != 0u64 {
+        return .None
+    }
+    if mutant {
+        return .Some(1u64)
+    }
+    .Some(2u64)
+}
+
+/// Scenario 7: profile allowlist removal (WR-06 shape).
+/// Fixed input: start with profile "staging" and no secret refs.
+/// State: 0 = not started, 1 = started with an ephemeral key (bad),
+/// 2 = refused fail-closed. Input 0 = start.
+/// Sound: profiles outside dev/test/prod are refused.
+/// Mutant: allowlist removed, so any non-prod profile starts
+/// with a temporary ephemeral key.
+priv fn profile_step(_s: u64, a: u64, mutant: bool) -> Option<u64> {
+    if a != 0u64 {
+        return .None
+    }
+    if mutant {
+        return .Some(1u64)
+    }
+    .Some(2u64)
+}
+
+/// Scenario 8: double conditional check against a second etag (WR-18 shape).
+/// Fixed exchange: `If-Match` carries the advertised asset etag;
+/// the underlying file has a different etag.
+/// State: 0 = unevaluated, 1 = served (sound), 2 = rejected 412 (bad).
+/// Input 0 = evaluate the conditional headers.
+/// Sound: evaluated once against the advertised etag and served.
+/// Mutant: the same headers are checked again against the file etag,
+/// so a valid advertised etag is rejected.
+priv fn etag_step(_s: u64, a: u64, mutant: bool) -> Option<u64> {
+    if a != 0u64 {
+        return .None
+    }
+    if mutant {
+        return .Some(2u64)
+    }
+    .Some(1u64)
+}
+
+/// Scenario 9: text response used for an HTML result (WR-15 shape).
+/// Fixed exchange: the fullstack index action renders HTML.
+/// State: 0 = unserved, 1 = sent as text/plain (bad), 2 = text/html.
+/// Input 0 = serve `/`. Sound lowers the Html result to an HTML
+/// response; the mutant lowers the rendered string to a text response.
+priv fn response_step(_s: u64, a: u64, mutant: bool) -> Option<u64> {
+    if a != 0u64 {
+        return .None
+    }
+    if mutant {
+        return .Some(1u64)
+    }
+    .Some(2u64)
+}
+
+/// Scenario 10: pending entry never removed (WR-16 shape).
+/// State packs pending count (bits 0..) and a bad flag at bit 8:
+/// the closing exchange's entry was still pending after close.
+/// The model cap of 3 stands for the production 256 cap.
+/// Inputs: 0 = stage an upgrade, 1 = close without adopting it.
+/// Sound: close removes the closing exchange's staged entry.
+/// Mutant: close never removes it (no pending removal on close),
+/// so the entry remains pending and the bad flag is set.
+priv fn pending_step(s: u64, a: u64, mutant: bool) -> Option<u64> {
+    let count: u64 = s & 255u64
+    let bad: u64 = s & 256u64
+    if a == 0u64 {
+        if count < 3u64 {
+            return .Some(bad | (count + 1u64))
+        }
+        return .Some(s)
+    }
+    if a == 1u64 {
+        if mutant {
+            if count > 0u64 {
+                return .Some(bad | 256u64 | count)
+            }
+            return .Some(s)
+        }
+        if count > 0u64 {
+            return .Some(bad | (count - 1u64))
+        }
+        return .Some(bad)
+    }
+    .None
+}
+
+/// Scenario 11: blocking sleep inside readiness evaluation (WR-08 shape).
+/// Fixed input: evaluate a readiness check slower than its deadline.
+/// Bits: 1 = evaluated, 2 = slept on the evaluation path (bad;
+/// the marker stands for a `Clock.sleep` inside the readiness step
+/// on the caller's thread). Input 0 = evaluate.
+/// Sound: deadline comparison only, no sleep, evaluated state.
+/// Mutant: sleeps the delay inline during evaluation.
+priv fn readiness_step(_s: u64, a: u64, mutant: bool) -> Option<u64> {
+    if a != 0u64 {
+        return .None
+    }
+    if mutant {
+        return .Some(3u64)
+    }
+    .Some(1u64)
+}
+
+/// Scenario 12: needs-declaration dropped from a handler contract.
+/// Fixed exchange: a handler touches `kardio.Queue`.
+/// Bits: 1 = handler ran, 2 = ran touching an undeclared service (bad).
+/// Input 0 = run the handler. Sound: the contract declares Queue,
+/// so the run is declared. Mutant: the declaration is dropped, so
+/// the handler runs touching a service its `needs` row omits.
+priv fn needs_step(_s: u64, a: u64, mutant: bool) -> Option<u64> {
+    if a != 0u64 {
+        return .None
+    }
+    if mutant {
+        return .Some(3u64)
+    }
+    .Some(1u64)
+}
+
+impl verify.Model<u64, u64> for CorpusSpec {
+    fn init(_m: Self, mut out: Vec<u64>) {
+        out.push(0u64)
+    }
+    fn actions(m: Self, _s: u64, mut out: Vec<u64>) {
+        corpus_actions(m.scenario, mut out)
+    }
+    fn step(m: Self, s: u64, a: u64) -> Option<u64> {
+        match m.scenario {
+            1u64 => guard_step(s, a, m.mutant),
+            2u64 => compare_step(s, a, m.mutant),
+            3u64 => shard_step(s, a, m.mutant),
+            4u64 => cap_step(s, a, m.mutant),
+            5u64 => accept_step(s, a, m.mutant),
+            6u64 => placeholder_step(s, a, m.mutant),
+            7u64 => profile_step(s, a, m.mutant),
+            8u64 => etag_step(s, a, m.mutant),
+            9u64 => response_step(s, a, m.mutant),
+            10u64 => pending_step(s, a, m.mutant),
+            11u64 => readiness_step(s, a, m.mutant),
+            12u64 => needs_step(s, a, m.mutant),
+            _ => .None,
+        }
+    }
+    fn check(m: Self, s: u64, mut broken: Vec<verify.FailureId>) {
+        match m.scenario {
+            1u64 => {
+                if (s & 4u64) == 4u64 {
+                    broken.push(verify.FailureId.invariant("guard", verify.FailureKind.Custom("negated_guard")))
+                }
+            },
+            2u64 => {
+                let x: u64 = s >> 2u64
+                let result: u64 = s & 3u64
+                let expected: u64 = if x < 10u64 { 1u64 } else { 2u64 }
+                if x != 0u64 && result != 0u64 && result != expected {
+                    broken.push(verify.FailureId.invariant("compare", verify.FailureKind.Custom("comparison_swap")))
+                }
+            },
+            3u64 => {
+                if (s & 4u64) == 4u64 {
+                    broken.push(verify.FailureId.invariant("shard", verify.FailureKind.Custom("dropped_shard_qualifier")))
+                }
+            },
+            4u64 => {
+                if s > 256u64 {
+                    broken.push(verify.FailureId.invariant("cap", verify.FailureKind.Custom("off_by_one_256")))
+                }
+            },
+            5u64 => {
+                if s == 1u64 {
+                    broken.push(verify.FailureId.invariant("accept", verify.FailureKind.Custom("wildcard_overrides_explicit_q0")))
+                }
+            },
+            6u64 => {
+                if s == 1u64 {
+                    broken.push(verify.FailureId.invariant("secret", verify.FailureKind.Custom("placeholder_after_length_gate")))
+                }
+            },
+            7u64 => {
+                if s == 1u64 {
+                    broken.push(verify.FailureId.invariant("profile", verify.FailureKind.Custom("allowlist_removed")))
+                }
+            },
+            8u64 => {
+                if s == 2u64 {
+                    broken.push(verify.FailureId.invariant("etag", verify.FailureKind.Custom("second_etag_check")))
+                }
+            },
+            9u64 => {
+                if s == 1u64 {
+                    broken.push(verify.FailureId.invariant("response", verify.FailureKind.Custom("text_for_html")))
+                }
+            },
+            10u64 => {
+                if (s & 256u64) == 256u64 {
+                    broken.push(verify.FailureId.invariant("pending", verify.FailureKind.Custom("pending_never_removed")))
+                }
+            },
+            11u64 => {
+                if (s & 2u64) == 2u64 {
+                    broken.push(verify.FailureId.invariant("readiness", verify.FailureKind.Custom("blocking_sleep")))
+                }
+            },
+            12u64 => {
+                if (s & 2u64) == 2u64 {
+                    broken.push(verify.FailureId.invariant("needs", verify.FailureKind.Custom("needs_dropped")))
+                }
+            },
+            _ => (),
+        }
+    }
+}
+
+priv fn corpus_proof(scenario: u64, mutant: bool, name: str) -> verify.Proof<u64> {
+    verify.spec<CorpusSpec, u64, u64>(CorpusSpec { scenario: scenario, mutant: mutant }).try_explore(.{ name: name.clone() }).verdict
+}
+
+/// One corpus case: the sound model must prove, and the mutant must
+/// be Caught under the pinned op/kind.
+priv fn assert_mutant_caught(scenario: u64, mutant: str, op: str, kind: str) needs { std.test.Asserts } {
+    let sound = corpus_proof(scenario, false, "${mutant}_sound")
+    sound.assert_proved()
+    let mutant_proof = corpus_proof(scenario, true, "${mutant}_mutant")
+    let verdict = verify.breaks(mutant.clone(), mutant_proof, op: Option.Some(op.clone()), kind: Option.Some(verify.FailureKind.Custom(kind.clone())))
+    verdict.assert_caught()
+}
+
+test "corpus 01 guard negation mutant is caught" {
+    assert_mutant_caught(1u64, "guard_negation", "guard", "negated_guard")
+}
+
+test "corpus 02 comparison swap mutant is caught" {
+    assert_mutant_caught(2u64, "comparison_swap", "compare", "comparison_swap")
+}
+
+test "corpus 03 dropped shard qualifier mutant is caught" {
+    assert_mutant_caught(3u64, "dropped_shard_qualifier", "shard", "dropped_shard_qualifier")
+}
+
+test "corpus 04 off by one 256 cap mutant is caught" {
+    assert_mutant_caught(4u64, "off_by_one_256", "cap", "off_by_one_256")
+}
+
+test "corpus 05 wildcard overrides explicit q0 mutant is caught" {
+    assert_mutant_caught(5u64, "wildcard_overrides_explicit_q0", "accept", "wildcard_overrides_explicit_q0")
+}
+
+test "corpus 06 placeholder after length gate mutant is caught" {
+    assert_mutant_caught(6u64, "placeholder_after_length_gate", "secret", "placeholder_after_length_gate")
+}
+
+test "corpus 07 profile allowlist removed mutant is caught" {
+    assert_mutant_caught(7u64, "profile_allowlist_removed", "profile", "allowlist_removed")
+}
+
+test "corpus 08 second etag check mutant is caught" {
+    assert_mutant_caught(8u64, "second_etag_check", "etag", "second_etag_check")
+}
+
+test "corpus 09 text for html mutant is caught" {
+    assert_mutant_caught(9u64, "text_for_html", "response", "text_for_html")
+}
+
+test "corpus 10 pending never removed mutant is caught" {
+    assert_mutant_caught(10u64, "pending_never_removed", "pending", "pending_never_removed")
+}
+
+test "corpus 11 blocking sleep mutant is caught" {
+    assert_mutant_caught(11u64, "blocking_sleep", "readiness", "blocking_sleep")
+}
+
+test "corpus 12 needs dropped mutant is caught" {
+    assert_mutant_caught(12u64, "needs_dropped", "needs", "needs_dropped")
+}
+
+test "corpus all twelve mutants are caught together" {
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks("guard_negation", corpus_proof(1u64, true, "all_guard"), op: Option.Some("guard"), kind: Option.Some(verify.FailureKind.Custom("negated_guard"))),
+        verify.breaks("comparison_swap", corpus_proof(2u64, true, "all_compare"), op: Option.Some("compare"), kind: Option.Some(verify.FailureKind.Custom("comparison_swap"))),
+        verify.breaks("dropped_shard_qualifier", corpus_proof(3u64, true, "all_shard"), op: Option.Some("shard"), kind: Option.Some(verify.FailureKind.Custom("dropped_shard_qualifier"))),
+        verify.breaks("off_by_one_256", corpus_proof(4u64, true, "all_cap"), op: Option.Some("cap"), kind: Option.Some(verify.FailureKind.Custom("off_by_one_256"))),
+        verify.breaks("wildcard_overrides_explicit_q0", corpus_proof(5u64, true, "all_accept"), op: Option.Some("accept"), kind: Option.Some(verify.FailureKind.Custom("wildcard_overrides_explicit_q0"))),
+        verify.breaks("placeholder_after_length_gate", corpus_proof(6u64, true, "all_secret"), op: Option.Some("secret"), kind: Option.Some(verify.FailureKind.Custom("placeholder_after_length_gate"))),
+        verify.breaks("profile_allowlist_removed", corpus_proof(7u64, true, "all_profile"), op: Option.Some("profile"), kind: Option.Some(verify.FailureKind.Custom("allowlist_removed"))),
+        verify.breaks("second_etag_check", corpus_proof(8u64, true, "all_etag"), op: Option.Some("etag"), kind: Option.Some(verify.FailureKind.Custom("second_etag_check"))),
+        verify.breaks("text_for_html", corpus_proof(9u64, true, "all_response"), op: Option.Some("response"), kind: Option.Some(verify.FailureKind.Custom("text_for_html"))),
+        verify.breaks("pending_never_removed", corpus_proof(10u64, true, "all_pending"), op: Option.Some("pending"), kind: Option.Some(verify.FailureKind.Custom("pending_never_removed"))),
+        verify.breaks("blocking_sleep", corpus_proof(11u64, true, "all_readiness"), op: Option.Some("readiness"), kind: Option.Some(verify.FailureKind.Custom("blocking_sleep"))),
+        verify.breaks("needs_dropped", corpus_proof(12u64, true, "all_needs"), op: Option.Some("needs"), kind: Option.Some(verify.FailureKind.Custom("needs_dropped"))),
+    ]
+    verify.assert_all_break(checks)
+}

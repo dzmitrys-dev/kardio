@@ -9,6 +9,12 @@ first; this file lists only project specifics.
 
 Always pass `--json` when calling from an agent.
 
+For people: `--plain` disables colour and questions; `--no-input` never asks and exits `2` when a
+value is missing. On a terminal, bare `kardio new` asks for missing name, mode and database (Esc
+cancels with exit `2` and no files) and prints `kardio new <name> --mode <mode> --db <db>` before
+creating the app. After the first passing human `kardio test`, one star hint goes to stderr unless
+`KARDIO_NO_HINTS` is non-empty; it never appears in CI, pipes or `--json`.
+
 Available now:
 
 - `blood pkg fetch` — once in a new app or a new clone; downloads Kardio and Blood packages. Without it `check` and `test` fail with `kardio::env::packages_missing`.

@@ -1,0 +1,4533 @@
+namespace kardio.cli
+
+/// One `pub fn` definition found by the layout scan.
+priv struct CkFnDef {
+    name: str,
+    file: str,
+    line: u64,
+}
+
+/// One app-declared `service`/`shareable service` from `app/**/*.blood`.
+priv struct CkServiceDecl {
+    qualified: str,
+    leaf: str,
+    file: str,
+    line: u64,
+    is_shareable: bool,
+}
+
+/// One app-declared `layer` with its direct state field type safety.
+priv struct CkLayerDecl {
+    service_qualified: str,
+    file: str,
+    line: u64,
+    state_safe: bool,
+}
+
+/// One string literal topic reference found in app source.
+priv struct CkTopicRef {
+    value: str,
+    file: str,
+    line: u64,
+}
+
+/// One `middleware "<name>"` declaration/usage site in the route table.
+priv struct CkMiddlewareRef {
+    name: str,
+    line: u64,
+}
+
+priv fn ck_diag(code: str, message: str, file: str, line: u64, contract: Option<Contract>, hint: Option<str>) -> Diagnostic {
+    Diagnostic {
+        code: code.clone(),
+        severity: .Error,
+        message: message.clone(),
+        file: file.clone(),
+        line: if line == 0 { 1 } else { line },
+        column: 1,
+        symbol: .None,
+        contract: contract.clone(),
+        hint: hint.clone(),
+        patch: .None,
+    }
+}
+
+priv fn ck_contract(kind: ContractKind, expected: Vec<str>, found: Vec<str>, missing: Vec<str>, unexpected: Vec<str>) -> Contract {
+    Contract {
+        kind,
+        expected: expected.clone(),
+        found: found.clone(),
+        missing: missing.clone(),
+        unexpected: unexpected.clone(),
+    }
+}
+
+priv fn ck_join2(a: str, b: str, sep: str) -> str {
+    let out = a.clone()
+    out.push(sep)
+    out.push(b)
+    out
+}
+
+/// Read a file by filesystem path; `None` when absent or invalid UTF-8.
+priv fn ck_read_path(path: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? {
+        return .None
+    }
+    let result = try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        _ => ?,
+    }
+    result
+}
+
+priv fn ck_read(root: str, rel: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    ck_read_path(std.path.join(root, rel))?
+}
+
+/// Parse route declarations, treating any parse failure as no routes
+/// (the lowering refresh already reported the parse diagnostic).
+priv fn ck_try_routes(text: str) -> Vec<RouteDecl> {
+    let result = try {
+        parse_route_declarations("app/routes.blood", text)?
+    } catch {
+        CliError { .. } => [],
+    }
+    result
+}
+
+priv fn ck_ident_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+/// The function name of a trimmed `pub fn <name>(...)` line, when present.
+priv fn ck_pub_fn_name(trimmed: str) -> Option<str> {
+    if !trimmed.starts_with("pub fn ") {
+        return .None
+    }
+    let rest = trimmed[7..].trim()
+    let out = ""
+    let n = rest.len()
+    let i: u64 = 0
+    while i < n {
+        let b = rest.byte(i)
+        if !ck_ident_char(b) {
+            break
+        }
+        out.push(rest[i..i + 1].clone())
+        i += 1
+    }
+    if out.is_empty() {
+        return .None
+    }
+    .Some(out.clone())
+}
+
+/// Every `pub fn` definition in the project's `.blood` files, in sorted
+/// file order then line order.
+priv fn ck_collect_defs(root: str, files: Vec<str>) -> Vec<CkFnDef> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let defs: Vec<CkFnDef> = []
+    for rel in files.clone() {
+        if !rel.ends_with(".blood") {
+            continue
+        }
+        let text = match ck_read(root, rel)? {
+            .Some(t) => t,
+            .None => continue,
+        }
+        let line_no: u64 = 0
+        for raw in text.lines() {
+            line_no += 1
+            let trimmed = raw.trim()
+            match ck_pub_fn_name(trimmed) {
+                .Some(name) => defs.push(CkFnDef { name, file: rel.clone(), line: line_no }),
+                .None => {},
+            }
+        }
+    }
+    defs
+}
+
+priv fn ck_is_route_method(word: str) -> bool {
+    word == "get" || word == "post" || word == "put" || word == "patch" || word == "delete" || word == "head" || word == "options" || word == "channel" || word == "stream"
+}
+
+/// Whether a line carries an `@kardio.<method>(...)` route attribute.
+priv fn ck_line_route_attr(line: str) -> bool {
+    let from: u64 = 0
+    let done = false
+    while !done {
+        let at = try {
+            line.find_from("@kardio.", from)?
+        } catch {
+            NotFound { .. } => 999999999,
+        }
+        if at >= line.len() {
+            done = true
+            continue
+        }
+        let start = at + 8
+        let word = ""
+        let i: u64 = start
+        while i < line.len() {
+            let b = line.byte(i)
+            if (b >= 'a' && b <= 'z') || b == '_' {
+                word.push(line[i..i + 1].clone())
+                i += 1
+            } else {
+                break
+            }
+        }
+        if ck_is_route_method(word) {
+            return true
+        }
+        from = start
+    }
+    false
+}
+
+/// Explicitly enabled fullstack-only capability keys in `kardio.toml`
+/// (`capabilities.views`, ..., `admin.enabled`), sorted by the caller.
+priv fn ck_capability_keys(root: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = match ck_read(root, "kardio.toml")? {
+        .Some(t) => t,
+        .None => return [],
+    }
+    let pair = try {
+        (toml.parse(text)?, true)
+    } catch {
+        toml.Error { .. } => (toml.Value.Table { entries: [] }, false),
+    }
+    if !pair.1 {
+        return []
+    }
+    let parsed = pair.0
+    let cap = match parsed.get_table("capabilities") {
+        .Some(v) => v,
+        .None => toml.Value.Table { entries: [] },
+    }
+    let keys: Vec<str> = []
+    for name in ["views", "assets", "seo", "forms", "sessions", "admin"] {
+        if cap.get_bool(name) == .Some(true) {
+            let token = "capabilities."
+            token.push(name)
+            keys.push(token)
+        }
+    }
+    let admin = match parsed.get_table("admin") {
+        .Some(v) => v,
+        .None => toml.Value.Table { entries: [] },
+    }
+    if admin.get_bool("enabled") == .Some(true) {
+        keys.push("admin.enabled")
+    }
+    keys
+}
+
+/// The `(value, line)` of a `pub const <name>: str = "<value>"` view
+/// metadata declaration, when the view declares it.
+priv fn ck_metadata_decl(text: str, name: str) -> Option<(str, u64)> {
+    let prefix_pub = "pub const "
+    prefix_pub.push(name)
+    let prefix_plain = "const "
+    prefix_plain.push(name)
+    let line_no: u64 = 0
+    for raw in text.lines() {
+        line_no += 1
+        let trimmed = raw.trim()
+        let is_decl = trimmed.starts_with(prefix_pub) || trimmed.starts_with(prefix_plain)
+        if is_decl {
+            let eq = try {
+                trimmed.find("=")?
+            } catch {
+                NotFound { .. } => 999999999,
+            }
+            if eq >= trimmed.len() {
+                return .Some(("", line_no))
+            }
+            let after = trimmed[eq + 1..].clone()
+            let open = try {
+                after.find("\"")?
+            } catch {
+                NotFound { .. } => 999999999,
+            }
+            if open >= after.len() {
+                return .Some(("", line_no))
+            }
+            let close = try {
+                after.find_from("\"", open + 1)?
+            } catch {
+                NotFound { .. } => 999999999,
+            }
+            if close >= after.len() {
+                return .Some(("", line_no))
+            }
+            return .Some((after[open + 1..close].clone(), line_no))
+        }
+    }
+    .None
+}
+
+priv fn ck_char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for c in s.chars() {
+        if c > 0 {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn ck_diag_patch(code: str, message: str, file: str, line: u64, contract: Option<Contract>, hint: Option<str>, patch: Option<Patch>) -> Diagnostic {
+    Diagnostic {
+        code: code.clone(),
+        severity: .Error,
+        message: message.clone(),
+        file: file.clone(),
+        line: if line == 0 { 1 } else { line },
+        column: 1,
+        symbol: .None,
+        contract: contract.clone(),
+        hint: hint.clone(),
+        patch: patch.clone(),
+    }
+}
+
+priv fn ck_verb_lower(method: str) -> str {
+    match method {
+        "GET" => "get",
+        "POST" => "post",
+        "PUT" => "put",
+        "PATCH" => "patch",
+        "DELETE" => "delete",
+        "HEAD" => "head",
+        "OPTIONS" => "options",
+        _ => "get",
+    }
+}
+
+// Effective duplicate-route key (D-34/D-06): routes, channels, and streams
+// all lower to GET in pkg/http (HEAD shares the GET fallback), so duplicate
+// detection keys on the effective method plus the normalized pattern —
+// kind-prefixed keys (CHANNEL/STREAM) would let cross-kind collisions pass
+// check and fail at RouterBuilder.compile boot instead.
+priv fn ck_effective_route_key(effective_method: str, path: str) -> str {
+    let key = effective_method.clone()
+    key.push(" ")
+    key.push(path)
+    key
+}
+
+// Duplicate-detection shape (CR-01): the normalized pattern with param names
+// erased (`{name}` -> `{}`, terminal `*name` -> `{*}`), matching how pkg/http
+// compiles routes — same-method routes differing only in param name are
+// compile-time Duplicates there. Invalid patterns fall back to the raw path
+// (already diagnosed as invalid separately).
+priv fn ck_route_shape(path: str) -> str {
+    let normalized: str = normalize_route_pattern(path) ?? path.clone()
+    if normalized.len() < 2u64 {
+        return normalized
+    }
+    let body = normalized[1..].clone()
+    let segs = body.split("/")
+    let shape = ""
+    for seg in segs.clone() {
+        shape.push("/")
+        if seg.starts_with("{") {
+            shape.push("{}")
+        } else if seg.starts_with("*") {
+            shape.push("{*}")
+        } else {
+            shape.push(seg)
+        }
+    }
+    shape
+}
+
+// Param-slot entries for CR-01's cross-method AmbiguousParam guard: one
+// "prefix_shape|index|kind|name" entry per param segment of the normalized
+// pattern. The slot registry compares (prefix, index, kind) across every
+// route/channel/stream regardless of method — pkg/http's trie has one
+// method-agnostic param slot per position.
+priv fn ck_param_slots(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let normalized: str = normalize_route_pattern(path) ?? path.clone()
+    if normalized.len() < 2u64 {
+        return out
+    }
+    let body = normalized[1..].clone()
+    let segs = body.split("/")
+    let count = segs.len()
+    let prefix = ""
+    let idx: u64 = 0
+    while idx < count {
+        let seg = segs.get_cloned(idx) ?? ""
+        if seg.starts_with("{") {
+            let name = seg[1..seg.len() - 1].clone()
+            let entry = prefix.clone()
+            entry.push("|")
+            entry.push(ck_u64_text(idx))
+            entry.push("|:|")
+            entry.push(name)
+            out.push(entry)
+            prefix.push("/{}")
+        } else if seg.starts_with("*") {
+            let entry = prefix.clone()
+            entry.push("|")
+            entry.push(ck_u64_text(idx))
+            entry.push("|*|")
+            entry.push(seg[1..].clone())
+            out.push(entry)
+            prefix.push("/{*}")
+        } else {
+            prefix.push("/")
+            prefix.push(seg)
+        }
+        idx += 1
+    }
+    out
+}
+
+priv fn ck_u64_text(n: u64) -> str {
+    let out = ""
+    std.text.push_u64(mut out, n)
+    out
+}
+
+priv fn ck_arrow_line(kind: str, method: str, path: str, handler: str) -> str {
+    let out = if kind == "channel" {
+        "channel"
+    } else if kind == "stream" {
+        "stream"
+    } else {
+        ck_verb_lower(method)
+    }
+    out.push(" \"")
+    out.push(path)
+    out.push("\" => ")
+    out.push(handler)
+    out
+}
+
+priv fn ck_leading_spaces(line: str) -> str {
+    let n: u64 = 0
+    while n < line.len() && line.byte(n) == ' ' {
+        n += 1
+    }
+    line[0..n].clone()
+}
+
+priv fn ck_first_quoted(s: str) -> Option<str> {
+    let open = try { s.find("\"")? } catch { NotFound { .. } => 999999999 }
+    if open >= s.len() {
+        return .None
+    }
+    let rest = s[open + 1..].clone()
+    let close = try { rest.find("\"")? } catch { NotFound { .. } => 999999999 }
+    if close >= rest.len() {
+        return .None
+    }
+    .Some(rest[0..close].clone())
+}
+
+priv fn ck_replace_span(original: str, start_line: u64, end_line: u64, replacement: str) -> Option<str> {
+    let lines = original.split("\n")
+    if start_line == 0 || end_line < start_line || start_line > lines.len() {
+        return .None
+    }
+    let start_idx = start_line - 1
+    let end_idx = end_line - 1
+    if end_idx >= lines.len() {
+        return .None
+    }
+    let first_raw = lines.get_cloned(start_idx) ?? ""
+    let replacement_line = ck_leading_spaces(first_raw)
+    replacement_line.push(replacement)
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < lines.len() {
+        if i == start_idx {
+            out.push(replacement_line.clone())
+            i = end_idx + 1
+            continue
+        }
+        out.push(lines.get_cloned(i) ?? "")
+        i += 1
+    }
+    .Some(std.text.join(out, "\n"))
+}
+
+priv fn ck_remove_line_patch(original: str, line: u64, rel: str) -> Option<Patch> {
+    let lines = original.split("\n")
+    if line == 0 || line > lines.len() {
+        return .None
+    }
+    let raw = lines.get_cloned(line - 1) ?? ""
+    let trimmed = raw.trim()
+    if trimmed.contains("{") || trimmed.contains("}") || !trimmed.contains("=") {
+        return .None
+    }
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < lines.len() {
+        if i != line - 1 {
+            out.push(lines.get_cloned(i) ?? "")
+        }
+        i += 1
+    }
+    let edited = std.text.join(out, "\n")
+    make_verified_patch(original, edited, rel)
+}
+
+priv fn ck_remove_one_line_block_patch(original: str, line: u64, rel: str) -> Option<Patch> {
+    let lines = original.split("\n")
+    if line == 0 || line > lines.len() {
+        return .None
+    }
+    let raw = lines.get_cloned(line - 1) ?? ""
+    let trimmed = raw.trim()
+    if !(trimmed.contains("{") && trimmed.contains("}")) {
+        return .None
+    }
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < lines.len() {
+        if i != line - 1 {
+            out.push(lines.get_cloned(i) ?? "")
+        }
+        i += 1
+    }
+    let edited = std.text.join(out, "\n")
+    make_verified_patch(original, edited, rel)
+}
+
+priv fn ck_fails_unmapped_diags(
+    root: str,
+    handler_rel: str,
+    handler: str,
+    route_line: u64,
+    mapping: kardio.FailsMapping,
+) -> Vec<Diagnostic> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let diags: Vec<Diagnostic> = []
+    let htext: str = match ck_read(root, handler_rel)? {
+        .Some(t) => t,
+        .None => return diags,
+    }
+    let sig = match parse_handler_signature(handler_rel, htext, handler) {
+        .Some(s) => s,
+        .None => return diags,
+    }
+    if sig.fails.is_empty() {
+        return diags
+    }
+    let missing: Vec<str> = []
+    for fail_type in sig.fails.clone() {
+        if !kardio.fail_is_mapped(mapping, fail_type) {
+            missing.push(fail_type.clone())
+        }
+    }
+    if missing.is_empty() {
+        return diags
+    }
+    let message: str = "handler "
+    message.push(handler)
+    message.push(" declares fails type(s) without a deterministic HTTP status mapping: ")
+    message.push(std.text.join(missing, ", "))
+    let hint: str = "Use a canonical kardio error type (ValidationError, NotFound, Unauthorized, Forbidden, Conflict, RateLimited) or declare a group-level `errors { <Type> => <status> }` mapping in app/routes.blood."
+    diags.push(ck_diag(
+        CODE_FAILS_UNMAPPED.clone(),
+        message,
+        "app/routes.blood",
+        route_line,
+        .Some(ck_contract(.Fails, sig.fails, sig.fails, missing, [])),
+        .Some(hint),
+    ))
+    diags
+}
+
+priv fn ck_legacy_diag(original: str, kind: str, method: str, path: str, handler: str, line: u64, end_line: u64, handler_rel: str, handler_resolved: bool) -> Diagnostic {
+    let lines = original.split("\n")
+    let raw_start = lines.get_cloned(line - 1) ?? ""
+    let raw_path = match ck_first_quoted(raw_start) {
+        .Some(p) => p,
+        .None => path.clone(),
+    }
+    let arrow = ck_arrow_line(kind, method, raw_path, handler)
+    let found: Vec<str> = [raw_start.trim().clone()]
+    let unexpected: Vec<str> = []
+    let stop = if end_line < line { line } else { end_line }
+    let i: u64 = line
+    while i < stop && i < lines.len() {
+        let t = (lines.get_cloned(i) ?? "").trim().clone()
+        if !t.is_empty() {
+            unexpected.push(t.clone())
+        }
+        i += 1
+    }
+    let patch: Option<Patch> = if handler_resolved {
+        match ck_replace_span(original, line, stop, arrow) {
+            .Some(edited) => make_verified_patch(original, edited, "app/routes.blood"),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    let message = "legacy inline "
+    message.push(kind)
+    message.push(" declaration for ")
+    message.push(path)
+    message.push(" with handler ")
+    message.push(handler)
+    message.push(" must use the single-declaration arrow form")
+    let hint = "Move the handler signature to "
+    hint.push(handler_rel)
+    hint.push(" and replace the declaration with `")
+    hint.push(arrow)
+    hint.push("`.")
+    let expected: Vec<str> = [arrow.clone()]
+    let missing: Vec<str> = [arrow.clone()]
+    ck_diag_patch(
+        CODE_ROUTE_LEGACY_SIGNATURE.clone(),
+        message,
+        "app/routes.blood",
+        line,
+        .Some(ck_contract(.Route, expected, found, missing, unexpected)),
+        .Some(hint),
+        patch,
+    )
+}
+
+priv fn ck_pattern_diag(kind: str, path: str, line: u64) -> Diagnostic {
+    let message = "invalid "
+    message.push(kind)
+    message.push(" pattern \"")
+    message.push(path)
+    message.push("\"")
+    let expected: Vec<str> = ["valid route pattern"]
+    let found: Vec<str> = [path.clone()]
+    let unexpected: Vec<str> = [path.clone()]
+    ck_diag_patch(
+        CODE_ROUTE_INVALID_PATTERN.clone(),
+        message,
+        "app/routes.blood",
+        line,
+        .Some(ck_contract(.Route, expected, found, [], unexpected)),
+        .Some("Use :name for single-segment params, at most one terminal *name catch-all, unique ASCII param names and a single leading slash."),
+        .None,
+    )
+}
+
+priv fn ck_param_mismatch_diag(rel: str, handler_text: str, handler: str, path: str, line: u64) -> Option<Diagnostic> {
+    let path_params = route_pattern_params(path)
+    if path_params.is_empty() {
+        return .None
+    }
+    match parse_handler_signature(rel, handler_text, handler) {
+        .Some(_) => {},
+        .None => return .None,
+    }
+    let params = parse_handler_params(rel, handler_text, handler)
+    let names: Vec<str> = []
+    for p in params {
+        names.push(p.name.clone())
+    }
+    let missing: Vec<str> = []
+    for pp in path_params.clone() {
+        if !names.contains(pp.clone()) {
+            missing.push(pp.clone())
+        }
+    }
+    if missing.is_empty() {
+        return .None
+    }
+    let message = "path params for handler "
+    message.push(handler)
+    message.push(" do not match the route pattern \"")
+    message.push(path)
+    message.push("\"")
+    let hint = "Add the missing parameters to "
+    hint.push(rel)
+    hint.push(" or rename the path params in app/routes.blood.")
+    .Some(ck_diag_patch(
+        CODE_ROUTE_PARAM_MISMATCH.clone(),
+        message,
+        "app/routes.blood",
+        line,
+        .Some(ck_contract(.Route, path_params, names, missing, [])),
+        .Some(hint),
+        .None,
+    ))
+}
+
+priv fn ck_try_route_scan(text: str) -> Option<RouteFileScan> {
+    let res = try {
+        (parse_route_file_lenient("app/routes.blood", text)?, true)
+    } catch {
+        CliError { .. } => (RouteFileScan {
+            routes: [],
+            channels: [],
+            streams: [],
+            blocks: [],
+            error_maps: [],
+            route_limits: [],
+            channel_limits: [],
+            stream_limits: [],
+        }, false),
+    }
+    if res.1 {
+        .Some(res.0)
+    } else {
+        .None
+    }
+}
+
+priv fn ck_limits_target_count(routes: Vec<RouteDecl>, channels: Vec<ChannelDecl>, streams: Vec<StreamDecl>, method: str, path: str) -> u64 {
+    let count: u64 = 0
+    if method == "CHANNEL" {
+        for c in channels {
+            if c.path == path {
+                count += 1
+            }
+        }
+        return count
+    }
+    if method == "STREAM" {
+        for s in streams {
+            if s.path == path {
+                count += 1
+            }
+        }
+        return count
+    }
+    for r in routes {
+        if r.method == method && r.path == path {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn ck_limits_issue_diag(original: str, rel: str, issue: LimitIssue) -> Diagnostic {
+    let message = "invalid limits override: "
+    message.push(issue.message)
+    let found: Vec<str> = [issue.message.clone()]
+    let unexpected: Vec<str> = [issue.message.clone()]
+    let patch = match ck_remove_line_patch(original, issue.line, rel) {
+        .Some(p) => Option.Some(p),
+        .None => ck_block_removal_patch(original, issue.line, rel),
+    }
+    ck_diag_patch(
+        CODE_ROUTE_INVALID_LIMITS.clone(),
+        message,
+        rel,
+        issue.line,
+        .Some(ck_contract(.Route, ["valid limits override"], found, [], unexpected)),
+        .Some("Use max_body, max_chunked_wire, body_buffer_bytes, body_spool_bytes, body_plan, read_progress_ms and write_ms with non-negative integers and body_plan \"buffer\"|\"spool\"|\"pipe\"|\"worker\"."),
+        patch,
+    )
+}
+
+priv fn ck_limits_target_diag(original: str, rel: str, block: LimitBlock, count: u64) -> Diagnostic {
+    let label = block.target_method.clone()
+    label.push(" \"")
+    label.push(block.target_path)
+    label.push("\"")
+    let message = "limits target "
+    message.push(label)
+    message.push(" matches ")
+    message.push(ck_u64_text(count))
+    message.push(" declarations; expected exactly one")
+    let expected: Vec<str> = ["exactly one matching declaration"]
+    let found: Vec<str> = [label.clone()]
+    let missing: Vec<str> = if count == 0 { [label.clone()] } else { [] }
+    let unexpected: Vec<str> = if count > 1 { [label.clone()] } else { [] }
+    let patch = ck_remove_one_line_block_patch(original, block.line, rel)
+    ck_diag_patch(
+        CODE_ROUTE_INVALID_LIMITS.clone(),
+        message,
+        rel,
+        block.line,
+        .Some(ck_contract(.Route, expected, found, missing, unexpected)),
+        .Some("Match the targeted limits block to exactly one declared route, channel or stream, or remove the block."),
+        patch,
+    )
+}
+
+priv fn ck_limits_spool_diag(original: str, rel: str, line: u64) -> Diagnostic {
+    let message = "limits override body_plan \"spool\" requires a positive body_spool_bytes bound"
+    let missing: Vec<str> = ["body_spool_bytes"]
+    let found: Vec<str> = ["body_plan \"spool\" without body_spool_bytes"]
+    let patch = ck_block_removal_patch(original, line, rel)
+    ck_diag_patch(
+        CODE_ROUTE_INVALID_LIMITS.clone(),
+        message,
+        rel,
+        line,
+        .Some(ck_contract(.Route, ["positive body_spool_bytes with body_plan \"spool\""], found, missing, [])),
+        .Some("Set body_spool_bytes to a positive byte count, or choose body_plan \"buffer\", \"pipe\" or \"worker\"."),
+        patch,
+    )
+}
+
+priv fn ck_spool_block_source(blocks: Vec<LimitBlock>, method: str, path: str, line: u64) -> u64 {
+    let src: u64 = line
+    let i: u64 = 0
+    while i < blocks.len() {
+        match blocks.get_view(i) {
+            .Some(b) => {
+                let applies = if b.targeted {
+                    b.target_method == method && b.target_path == path
+                } else if b.scope_start == 0 && b.scope_end == 0 {
+                    true
+                } else {
+                    line > b.scope_start && line < b.scope_end
+                }
+                if applies && b.values.body_plan == .Some("spool") {
+                    src = b.line
+                }
+            },
+            .None => {},
+        }
+        i += 1
+    }
+    src
+}
+
+priv fn ck_file_stem(rel: str) -> str {
+    let base = ""
+    for seg in rel.split("/") {
+        if !seg.is_empty() {
+            base = seg.clone()
+        }
+    }
+    if base.ends_with(".blood") {
+        return base[0..base.len() - 6].clone()
+    }
+    base
+}
+
+priv fn ck_channel_diag(code: str, message: str, file: str, line: u64, expected: Vec<str>, found: Vec<str>, missing: Vec<str>, unexpected: Vec<str>, hint: str) -> Diagnostic {
+    ck_diag(
+        code,
+        message,
+        file,
+        line,
+        .Some(ck_contract(.Hub, expected, found, missing, unexpected)),
+        .Some(hint.clone()),
+    )
+}
+
+priv fn ck_channel_leaf(type_name: str) -> str {
+    let text = type_name.trim().clone()
+    let at = try {
+        text.rfind(".")?
+    } catch {
+        std.NotFound { .. } => text.len(),
+    }
+    if at < text.len() {
+        text[at + 1u64..].trim().clone()
+    } else {
+        text
+    }
+}
+
+priv fn ck_channel_type_is(type_name: str, leaf: str) -> bool {
+    ck_channel_leaf(type_name) == leaf
+}
+
+priv fn ck_channel_outcome_ok(type_name: str) -> bool {
+    let text = type_name.trim().clone()
+    let marker = "ChannelOutcome<"
+    let at = try {
+        text.find_from(marker, 0)?
+    } catch {
+        std.NotFound { .. } => 999999999,
+    }
+    if at >= text.len() || !text.ends_with(">") {
+        return false
+    }
+    let inner = text[at + marker.len()..text.len() - 1u64].trim().clone()
+    let comma = try {
+        inner.find(",")?
+    } catch {
+        std.NotFound { .. } => 999999999,
+    }
+    if comma >= inner.len() {
+        return false
+    }
+    let state_part = inner[0..comma].trim().clone()
+    let server_part = inner[comma + 1u64..].trim().clone()
+    ck_channel_type_is(state_part, "State") && ck_channel_type_is(server_part, "ServerEvent")
+}
+
+priv fn ck_channel_has_param(sig: ChannelLifecycleInfo, leaf: str) -> bool {
+    for p in sig.params.clone() {
+        if ck_channel_type_is(p.type_name, leaf) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ck_channel_lifecycle_diags(rel: str, sig: ChannelLifecycleInfo) -> Vec<Diagnostic> {
+    let out: Vec<Diagnostic> = []
+    if !sig.found {
+        let message = "channel module "
+        message.push(rel)
+        message.push(" is missing lifecycle function ")
+        message.push(sig.name)
+        let expected = "pub fn "
+        expected.push(sig.name)
+        expected.push("(...)")
+        let hint = "Declare "
+        hint.push(expected)
+        hint.push(" with explicit needs { ... } fails { ... } in ")
+        hint.push(rel)
+        hint.push(".")
+        out.push(ck_channel_diag(
+            CODE_CHANNEL_INVALID_CONTRACT.clone(),
+            message,
+            rel,
+            1,
+            [expected.clone()],
+            [],
+            [sig.name.clone()],
+            [],
+            hint,
+        ))
+        return out
+    }
+    if !sig.has_needs_row {
+        let message = "channel lifecycle "
+        message.push(sig.name)
+        message.push(" in ")
+        message.push(rel)
+        message.push(" must declare needs { ... }")
+        let hint = "Add a needs { ... } row to "
+        hint.push(sig.name)
+        hint.push(" in ")
+        hint.push(rel)
+        hint.push(".")
+        out.push(ck_channel_diag(
+            CODE_CHANNEL_INVALID_CONTRACT.clone(),
+            message,
+            rel,
+            sig.line,
+            ["needs { ... }"],
+            [],
+            ["needs"],
+            [],
+            hint,
+        ))
+    }
+    if !sig.has_fails_row {
+        let message = "channel lifecycle "
+        message.push(sig.name)
+        message.push(" in ")
+        message.push(rel)
+        message.push(" must declare fails { ... }")
+        let hint = "Add a fails { ... } row to "
+        hint.push(sig.name)
+        hint.push(" in ")
+        hint.push(rel)
+        hint.push(".")
+        out.push(ck_channel_diag(
+            CODE_CHANNEL_INVALID_CONTRACT.clone(),
+            message,
+            rel,
+            sig.line,
+            ["fails { ... }"],
+            [],
+            ["fails"],
+            [],
+            hint,
+        ))
+    }
+    if sig.name == "connect" {
+        if !ck_channel_type_is(sig.return_type, "State") {
+            let message = "channel lifecycle connect in "
+            message.push(rel)
+            message.push(" must return State")
+            out.push(ck_channel_diag(
+                CODE_CHANNEL_INVALID_CONTRACT.clone(),
+                message,
+                rel,
+                sig.line,
+                ["State"],
+                [sig.return_type.clone()],
+                ["State"],
+                [],
+                "Declare connect(...) -> State with needs/fails in the channel module.",
+            ))
+        }
+        return out
+    }
+    if sig.name == "handle_event" {
+        if !ck_channel_outcome_ok(sig.return_type) {
+            let message = "channel lifecycle handle_event in "
+            message.push(rel)
+            message.push(" must return kardio.ChannelOutcome<State, ServerEvent>")
+            out.push(ck_channel_diag(
+                CODE_CHANNEL_INVALID_CONTRACT.clone(),
+                message,
+                rel,
+                sig.line,
+                ["kardio.ChannelOutcome<State, ServerEvent>"],
+                [sig.return_type.clone()],
+                ["ChannelOutcome<State, ServerEvent>"],
+                [],
+                "Return kardio.ChannelOutcome<State, ServerEvent> from handle_event (direct replies plus next state/close).",
+            ))
+        }
+        let has_state = ck_channel_has_param(sig, "State")
+        let has_event = ck_channel_has_param(sig, "ClientEvent")
+        if !has_state || !has_event {
+            let missing: Vec<str> = []
+            if !has_state {
+                missing.push("State")
+            }
+            if !has_event {
+                missing.push("ClientEvent")
+            }
+            let found: Vec<str> = []
+            for p in sig.params.clone() {
+                found.push(p.type_name.clone())
+            }
+            let message = "channel lifecycle handle_event in "
+            message.push(rel)
+            message.push(" must receive State and ClientEvent parameters")
+            out.push(ck_channel_diag(
+                CODE_CHANNEL_INVALID_CONTRACT.clone(),
+                message,
+                rel,
+                sig.line,
+                ["State", "ClientEvent"],
+                found,
+                missing,
+                [],
+                "Declare handle_event(state: State, event: ClientEvent, ...) in the channel module.",
+            ))
+        }
+        return out
+    }
+    if sig.name == "disconnect" {
+        if sig.return_type.trim() != "()" {
+            let message = "channel lifecycle disconnect in "
+            message.push(rel)
+            message.push(" must return ()")
+            out.push(ck_channel_diag(
+                CODE_CHANNEL_INVALID_CONTRACT.clone(),
+                message,
+                rel,
+                sig.line,
+                ["()"],
+                [sig.return_type.clone()],
+                ["()"],
+                [],
+                "Declare disconnect(state: State, ...) -> () in the channel module.",
+            ))
+        }
+        if !ck_channel_has_param(sig, "State") {
+            let found: Vec<str> = []
+            for p in sig.params.clone() {
+                found.push(p.type_name.clone())
+            }
+            let message = "channel lifecycle disconnect in "
+            message.push(rel)
+            message.push(" must receive the final State parameter")
+            out.push(ck_channel_diag(
+                CODE_CHANNEL_INVALID_CONTRACT.clone(),
+                message,
+                rel,
+                sig.line,
+                ["State"],
+                found,
+                ["State"],
+                [],
+                "Declare disconnect(state: State, ...) -> () in the channel module.",
+            ))
+        }
+    }
+    out
+}
+
+priv fn ck_channel_module_diags(rel: str, text: str) -> Vec<Diagnostic> {
+    let out: Vec<Diagnostic> = []
+    let info = parse_channel_module(rel, text)
+    let expected_ns = "app.channels."
+    expected_ns.push(ck_file_stem(rel))
+    match info.module_namespace.clone() {
+        .Some(ns) => {
+            if ns != expected_ns {
+                let message = "channel module "
+                message.push(rel)
+                message.push(" must declare namespace ")
+                message.push(expected_ns)
+                let found_ns: Vec<str> = [ns.clone()]
+                out.push(ck_channel_diag(
+                    CODE_CHANNEL_INVALID_CONTRACT.clone(),
+                    message,
+                    rel,
+                    1,
+                    [expected_ns.clone()],
+                    found_ns,
+                    [],
+                    [],
+                    "Declare the channel module namespace as app.channels.<name>.",
+                ))
+            }
+        },
+        .None => {
+            let message = "channel module "
+            message.push(rel)
+            message.push(" is missing namespace ")
+            message.push(expected_ns)
+            out.push(ck_channel_diag(
+                CODE_CHANNEL_INVALID_CONTRACT.clone(),
+                message,
+                rel,
+                1,
+                [expected_ns.clone()],
+                [],
+                [expected_ns.clone()],
+                [],
+                "Start the channel module with `namespace app.channels.<name>`.",
+            ))
+        },
+    }
+    if !info.has_state {
+        let message = "channel module "
+        message.push(rel)
+        message.push(" is missing pub struct State")
+        let hint = "Declare pub struct State in "
+        hint.push(rel)
+        hint.push(".")
+        out.push(ck_channel_diag(
+            CODE_CHANNEL_INVALID_CONTRACT.clone(),
+            message,
+            rel,
+            1,
+            ["pub struct State"],
+            [],
+            ["State"],
+            [],
+            hint,
+        ))
+    }
+    if !info.has_client_event {
+        let message = "channel module "
+        message.push(rel)
+        message.push(" is missing pub enum ClientEvent")
+        out.push(ck_channel_diag(
+            CODE_CHANNEL_INVALID_CONTRACT.clone(),
+            message,
+            rel,
+            1,
+            ["pub enum ClientEvent"],
+            [],
+            ["ClientEvent"],
+            [],
+            "Declare pub enum ClientEvent in the channel module.",
+        ))
+    } else if !info.client_event_json {
+        let message = "channel enum ClientEvent in "
+        message.push(rel)
+        message.push(" must derive std.Json")
+        out.push(ck_channel_diag(
+            CODE_CHANNEL_INVALID_CONTRACT.clone(),
+            message,
+            rel,
+            info.client_event_line,
+            ["@derive(std.Json)", "pub enum ClientEvent"],
+            [],
+            ["std.Json"],
+            [],
+            "Add @derive(std.Json) above pub enum ClientEvent.",
+        ))
+    }
+    if !info.has_server_event {
+        let message = "channel module "
+        message.push(rel)
+        message.push(" is missing pub enum ServerEvent")
+        out.push(ck_channel_diag(
+            CODE_CHANNEL_INVALID_CONTRACT.clone(),
+            message,
+            rel,
+            1,
+            ["pub enum ServerEvent"],
+            [],
+            ["ServerEvent"],
+            [],
+            "Declare pub enum ServerEvent in the channel module.",
+        ))
+    } else if !info.server_event_json {
+        let message = "channel enum ServerEvent in "
+        message.push(rel)
+        message.push(" must derive std.Json")
+        out.push(ck_channel_diag(
+            CODE_CHANNEL_INVALID_CONTRACT.clone(),
+            message,
+            rel,
+            info.server_event_line,
+            ["@derive(std.Json)", "pub enum ServerEvent"],
+            [],
+            ["std.Json"],
+            [],
+            "Add @derive(std.Json) above pub enum ServerEvent.",
+        ))
+    }
+    for d in ck_channel_lifecycle_diags(rel, info.connect) {
+        out.push(d.clone())
+    }
+    for d in ck_channel_lifecycle_diags(rel, info.handle_event) {
+        out.push(d.clone())
+    }
+    for d in ck_channel_lifecycle_diags(rel, info.disconnect) {
+        out.push(d.clone())
+    }
+    out
+}
+
+priv fn ck_channel_model_spec_diags(
+    root: str,
+    files: Vec<str>,
+    handler: str,
+) -> Vec<Diagnostic> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<Diagnostic> = []
+    let spec_rel = "tests/channels/"
+    spec_rel.push(handler)
+    spec_rel.push("_model_tests.blood")
+    if !files.contains(spec_rel) {
+        let scaffold = gen_channel_model_spec_content(handler)
+        let diff_text = build_create_diff(spec_rel, scaffold)?
+        let patch = Patch {
+            format: "unified_diff",
+            diff: diff_text,
+        }
+        let message = "realtime channel "
+        message.push(handler)
+        message.push(" requires companion verify model spec ")
+        message.push(spec_rel)
+        let hint = "Add "
+        hint.push(spec_rel)
+        hint.push(" using pkg/verify verify.Model and verify.spec bound to app.channels.")
+        hint.push(handler)
+        hint.push(".State, ClientEvent and ServerEvent, or set [channels] mode = \"basic\" in kardio.toml.")
+        out.push(ck_diag_patch(
+            CODE_CHANNEL_MISSING_MODEL_SPEC.clone(),
+            message,
+            spec_rel,
+            1,
+            .Some(ck_contract(.Hub, [spec_rel.clone()], [], [spec_rel.clone()], [])),
+            .Some(hint),
+            .Some(patch),
+        ))
+        return out
+    }
+    let spec_text = match ck_read(root, spec_rel)? {
+        .Some(t) => t,
+        .None => "",
+    }
+    let binding = parse_model_spec_binding(spec_rel, spec_text, handler)
+    if !binding.bound {
+        let base = "app.channels."
+        base.push(handler)
+        let state_ref = base.clone()
+        state_ref.push(".State")
+        let client_ref = base.clone()
+        client_ref.push(".ClientEvent")
+        let server_ref = base.clone()
+        server_ref.push(".ServerEvent")
+        let expected: Vec<str> = ["verify.Model", "verify.spec", state_ref.clone(), client_ref.clone(), server_ref.clone()]
+        let found: Vec<str> = []
+        let missing: Vec<str> = []
+        if binding.has_verify_model {
+            found.push("verify.Model")
+        } else {
+            missing.push("verify.Model")
+        }
+        if binding.has_verify_spec {
+            found.push("verify.spec")
+        } else {
+            missing.push("verify.spec")
+        }
+        if binding.binds_state {
+            found.push(state_ref.clone())
+        } else {
+            missing.push(state_ref.clone())
+        }
+        if binding.binds_client_event {
+            found.push(client_ref.clone())
+        } else {
+            missing.push(client_ref.clone())
+        }
+        if binding.binds_server_event {
+            found.push(server_ref.clone())
+        } else {
+            missing.push(server_ref.clone())
+        }
+        let message = "channel "
+        message.push(handler)
+        message.push(" model spec ")
+        message.push(spec_rel)
+        message.push(" must bind app.channels.")
+        message.push(handler)
+        message.push(".State, ClientEvent and ServerEvent through verify.Model and verify.spec")
+        let hint = "Use real pkg/verify Model/spec generics for app.channels."
+        hint.push(handler)
+        hint.push(".State and ClientEvent and reference app.channels.")
+        hint.push(handler)
+        hint.push(".ServerEvent in the spec; no custom DSL.")
+        out.push(ck_diag(
+            CODE_CHANNEL_MISSING_MODEL_SPEC.clone(),
+            message,
+            spec_rel,
+            1,
+            .Some(ck_contract(.Hub, expected, found, missing, [])),
+            .Some(hint),
+        ))
+    }
+    out
+}
+
+priv fn ck_count_byte(line: str, ch: u8) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < line.len() {
+        if line.byte(i) == ch {
+            n += 1
+        }
+        i += 1
+    }
+    n
+}
+
+priv fn ck_strip_pub(trimmed: str) -> str {
+    if trimmed.starts_with("pub ") {
+        trimmed[4..].trim().clone()
+    } else {
+        trimmed.clone()
+    }
+}
+
+priv fn ck_ident_run(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if !ck_ident_char(b) && b != '.' {
+            break
+        }
+        out.push(s[i..i + 1].clone())
+        i += 1
+    }
+    out
+}
+
+priv fn ck_qualify(ns: str, name: str) -> str {
+    if name.contains(".") || ns.is_empty() {
+        return name.clone()
+    }
+    let q = ns.clone()
+    q.push(".")
+    q.push(name)
+    q
+}
+
+priv fn ck_fn_line(text: str, name: str) -> u64 {
+    let line_no: u64 = 0
+    for raw in text.lines() {
+        line_no += 1
+        let trimmed = raw.trim()
+        match ck_pub_fn_name(trimmed) {
+            .Some(found) => {
+                if found == name {
+                    return line_no
+                }
+            },
+            .None => {},
+        }
+    }
+    1
+}
+
+priv fn ck_needs_row_line(text: str, fn_line: u64) -> u64 {
+    let line_no: u64 = 0
+    for raw in text.lines() {
+        line_no += 1
+        if line_no < fn_line {
+            continue
+        }
+        if line_no > fn_line + 8u64 {
+            break
+        }
+        let trimmed = raw.trim()
+        if trimmed.starts_with("needs") {
+            return line_no
+        }
+        if line_no > fn_line && trimmed == "{" {
+            break
+        }
+    }
+    fn_line
+}
+
+priv fn ck_replace_on_line(original: str, line: u64, find: str, repl: str) -> Option<str> {
+    let lines = original.split("\n")
+    if line == 0 || line > lines.len() {
+        return .None
+    }
+    let raw = lines.get_cloned(line - 1) ?? ""
+    if !raw.contains(find) {
+        return .None
+    }
+    let new_line = raw.replace(find, repl)
+    ck_replace_span(original, line, line, new_line.trim())
+}
+
+priv fn ck_starts_keyword(trimmed: str, keyword: str) -> bool {
+    if !trimmed.starts_with(keyword) {
+        return false
+    }
+    if trimmed.len() == keyword.len() {
+        return true
+    }
+    let b = trimmed.byte(keyword.len())
+    b == ' ' || b == '\t'
+}
+
+priv fn ck_health_reserved_diag(routes_text: str, label: str, method: str, path: str, line: u64) -> Diagnostic {
+    let token = method.clone()
+    token.push(" ")
+    token.push(path)
+    let message = label.clone()
+    message.push(" declaration of reserved health route ")
+    message.push(token)
+    let hint = "Remove the user declaration; kardio.Http registers GET /health/live and GET /health/ready automatically."
+    let patch = ck_remove_line_patch(routes_text, line, "app/routes.blood")
+    let expected: Vec<str> = ["no user declaration for /health/live or /health/ready"]
+    let found: Vec<str> = [token.clone()]
+    let unexpected: Vec<str> = [token.clone()]
+    ck_diag_patch(
+        CODE_ROUTE_HEALTH_RESERVED.clone(),
+        message,
+        "app/routes.blood",
+        line,
+        .Some(ck_contract(.Route, expected, found, [], unexpected)),
+        .Some(hint),
+        patch,
+    )
+}
+
+priv fn ck_mw_ref_push(mut refs: Vec<CkMiddlewareRef>, name: str, line: u64) {
+    for r in refs.clone() {
+        if r.name == name {
+            return
+        }
+    }
+    refs.push(CkMiddlewareRef { name: name.clone(), line })
+}
+
+priv fn ck_collect_middleware_refs(
+    routes_text: str,
+    routes: Vec<RouteDecl>,
+    channels: Vec<ChannelDecl>,
+    streams: Vec<StreamDecl>,
+) -> Vec<CkMiddlewareRef> {
+    let out: Vec<CkMiddlewareRef> = []
+    let line_no: u64 = 0
+    for raw in routes_text.lines() {
+        line_no += 1
+        let trimmed = raw.trim()
+        if !ck_starts_keyword(trimmed, "middleware") {
+            continue
+        }
+        match ck_first_quoted(trimmed) {
+            .Some(name) => ck_mw_ref_push(mut out, name, line_no),
+            .None => {},
+        }
+    }
+    for r in routes {
+        for name in r.middleware {
+            ck_mw_ref_push(mut out, name, r.line)
+        }
+    }
+    for c in channels {
+        for name in c.middleware {
+            ck_mw_ref_push(mut out, name, c.line)
+        }
+    }
+    for s in streams {
+        for name in s.middleware {
+            ck_mw_ref_push(mut out, name, s.line)
+        }
+    }
+    out
+}
+
+priv fn ck_mw_type_is(type_name: str, leaf: str) -> bool {
+    let text = type_name.trim().clone()
+    if text.starts_with("view ") {
+        text = text[5..].trim().clone()
+    }
+    ck_channel_leaf(text) == leaf
+}
+
+priv fn ck_middleware_diags(root: str, files: Vec<str>, mw: CkMiddlewareRef) -> Vec<Diagnostic> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<Diagnostic> = []
+    let rel = "app/middleware/"
+    rel.push(mw.name)
+    rel.push(".blood")
+    if !files.contains(rel.clone()) {
+        let message = "middleware \""
+        message.push(mw.name)
+        message.push("\" has no module at ")
+        message.push(rel)
+        let hint = "Create app/middleware/<name>.blood with `pub fn run(req: kardio.Request, next: kardio.Next) -> kardio.HttpOutcome needs { .. } fails { .. }`, or remove the middleware block from app/routes.blood."
+        let expected: Vec<str> = [rel.clone()]
+        let missing: Vec<str> = [rel.clone()]
+        out.push(ck_diag(
+            CODE_MIDDLEWARE_MISSING.clone(),
+            message,
+            "app/routes.blood",
+            mw.line,
+            .Some(ck_contract(.Route, expected, [], missing, [])),
+            .Some(hint),
+        ))
+        return out
+    }
+    let text = match ck_read(root, rel)? {
+        .Some(t) => t,
+        .None => "",
+    }
+    let expected_ns = "app.middleware."
+    expected_ns.push(mw.name)
+    match parse_namespace_name(text) {
+        .Some(ns) => {
+            if ns != expected_ns {
+                let message = "middleware module "
+                message.push(rel)
+                message.push(" must declare namespace ")
+                message.push(expected_ns)
+                out.push(ck_diag(
+                    CODE_MIDDLEWARE_INVALID_CONTRACT.clone(),
+                    message,
+                    rel,
+                    1,
+                    .Some(ck_contract(.Route, [expected_ns.clone()], [ns.clone()], [], [])),
+                    .Some("Declare the middleware module namespace as app.middleware.<name>."),
+                ))
+            }
+        },
+        .None => {
+            let message = "middleware module "
+            message.push(rel)
+            message.push(" is missing namespace ")
+            message.push(expected_ns)
+            let missing: Vec<str> = [expected_ns.clone()]
+            out.push(ck_diag(
+                CODE_MIDDLEWARE_INVALID_CONTRACT.clone(),
+                message,
+                rel,
+                1,
+                .Some(ck_contract(.Route, [expected_ns.clone()], [], missing, [])),
+                .Some("Start the middleware module with `namespace app.middleware.<name>`."),
+            ))
+        },
+    }
+    match parse_handler_signature(rel, text, "run") {
+        .None => {
+            let message = "middleware module "
+            message.push(rel)
+            message.push(" is missing pub fn run(req: kardio.Request, next: kardio.Next) -> kardio.HttpOutcome")
+            let expected_fn = "pub fn run(req: kardio.Request, next: kardio.Next) -> kardio.HttpOutcome"
+            let expected: Vec<str> = [expected_fn]
+            let missing: Vec<str> = ["run"]
+            let hint = "Declare pub fn run(req: kardio.Request, next: kardio.Next) -> kardio.HttpOutcome needs { .. } fails { .. } in the middleware module."
+            out.push(ck_diag(
+                CODE_MIDDLEWARE_INVALID_CONTRACT.clone(),
+                message,
+                rel,
+                1,
+                .Some(ck_contract(.Route, expected, [], missing, [])),
+                .Some(hint),
+            ))
+        },
+        .Some(sig) => {
+            let run_line = ck_fn_line(text, "run")
+            let expected_sig: Vec<str> = ["req: kardio.Request", "next: kardio.Next", "-> kardio.HttpOutcome"]
+            let found_sig: Vec<str> = []
+            let missing_sig: Vec<str> = []
+            let unexpected_sig: Vec<str> = []
+            let dummy_param = HandlerParam { name: "", type_name: "" }
+            let p0 = sig.params.get_cloned(0) ?? dummy_param.clone()
+            let p1 = sig.params.get_cloned(1) ?? dummy_param.clone()
+            let p0_ok = sig.params.len() >= 1u64 && ck_mw_type_is(p0.type_name, "Request")
+            let p1_ok = sig.params.len() >= 2u64 && ck_mw_type_is(p1.type_name, "Next")
+            let ret_ok = ck_mw_type_is(sig.output_type, "HttpOutcome")
+            if sig.params.len() > 0u64 {
+                found_sig.push(p0.type_name.clone())
+            }
+            if sig.params.len() > 1u64 {
+                found_sig.push(p1.type_name.clone())
+            }
+            if !sig.output_type.is_empty() {
+                let ret_text = "-> "
+                ret_text.push(sig.output_type)
+                found_sig.push(ret_text.clone())
+            }
+            if p0_ok {
+                found_sig.push("req: kardio.Request")
+            } else {
+                missing_sig.push("req: kardio.Request")
+                if sig.params.len() > 0u64 {
+                    unexpected_sig.push((sig.params.get_cloned(0) ?? HandlerParam { name: "", type_name: "" }).type_name.clone())
+                }
+            }
+            if p1_ok {
+                found_sig.push("next: kardio.Next")
+            } else {
+                missing_sig.push("next: kardio.Next")
+                if sig.params.len() > 1u64 {
+                    unexpected_sig.push((sig.params.get_cloned(1) ?? HandlerParam { name: "", type_name: "" }).type_name.clone())
+                }
+            }
+            if ret_ok {
+                found_sig.push("-> kardio.HttpOutcome")
+            } else {
+                missing_sig.push("-> kardio.HttpOutcome")
+                if !sig.output_type.is_empty() {
+                    unexpected_sig.push(sig.output_type.clone())
+                }
+            }
+            if !p0_ok || !p1_ok || !ret_ok {
+                let message = "middleware module "
+                message.push(rel)
+                message.push(" must declare pub fn run(req: kardio.Request, next: kardio.Next) -> kardio.HttpOutcome")
+                let hint = "Use the kardio.Next continuation signature: pub fn run(req: kardio.Request, next: kardio.Next) -> kardio.HttpOutcome needs { .. } fails { .. }."
+                out.push(ck_diag(
+                    CODE_MIDDLEWARE_INVALID_CONTRACT.clone(),
+                    message,
+                    rel,
+                    run_line,
+                    .Some(ck_contract(.Route, expected_sig, found_sig, missing_sig, unexpected_sig)),
+                    .Some(hint),
+                ))
+            }
+            if !sig.has_needs_row {
+                let message = "middleware run in "
+                message.push(rel)
+                message.push(" must declare needs { ... }")
+                let hint = "Add a needs { ... } row to run in "
+                hint.push(rel)
+                hint.push(".")
+                let expected: Vec<str> = ["needs { ... }"]
+                let missing: Vec<str> = ["needs"]
+                out.push(ck_diag(
+                    CODE_MIDDLEWARE_INVALID_CONTRACT.clone(),
+                    message,
+                    rel,
+                    run_line,
+                    .Some(ck_contract(.Route, expected, [], missing, [])),
+                    .Some(hint),
+                ))
+            }
+            if !sig.has_fails_row {
+                let message = "middleware run in "
+                message.push(rel)
+                message.push(" must declare fails { ... }")
+                let hint = "Add a fails { ... } row to run in "
+                hint.push(rel)
+                hint.push(".")
+                let expected: Vec<str> = ["fails { ... }"]
+                let missing: Vec<str> = ["fails"]
+                out.push(ck_diag(
+                    CODE_MIDDLEWARE_INVALID_CONTRACT.clone(),
+                    message,
+                    rel,
+                    run_line,
+                    .Some(ck_contract(.Route, expected, [], missing, [])),
+                    .Some(hint),
+                ))
+            }
+        },
+    }
+    out
+}
+
+priv fn ck_misplaced_middleware_diags(root: str, files: Vec<str>) -> Vec<Diagnostic> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<Diagnostic> = []
+    for rel in files.clone() {
+        if rel == "app/routes.blood" || !rel.ends_with(".blood") {
+            continue
+        }
+        let text = match ck_read(root, rel)? {
+            .Some(t) => t,
+            .None => continue,
+        }
+        let line_no: u64 = 0
+        for raw in text.lines() {
+            line_no += 1
+            let trimmed = raw.trim()
+            if !ck_starts_keyword(trimmed, "middleware") {
+                continue
+            }
+            let message = "middleware declaration in "
+            message.push(rel)
+            message.push(" must live in app/routes.blood")
+            let hint = "Move `middleware \"<name>\" { ... }` blocks to app/routes.blood and keep the module in app/middleware/<name>.blood."
+            let expected: Vec<str> = ["app/routes.blood"]
+            let found: Vec<str> = [rel.clone()]
+            let unexpected: Vec<str> = [rel.clone()]
+            out.push(ck_diag(
+                CODE_MIDDLEWARE_INVALID_CONTRACT.clone(),
+                message,
+                rel,
+                line_no,
+                .Some(ck_contract(.Route, expected, found, [], unexpected)),
+                .Some(hint),
+            ))
+        }
+    }
+    out
+}
+
+priv fn ck_topic_ref_push(mut refs: Vec<CkTopicRef>, rel: str, line: u64, value: str) {
+    for r in refs.clone() {
+        if r.file == rel && r.line == line && r.value == value {
+            return
+        }
+    }
+    refs.push(CkTopicRef { value: value.clone(), file: rel.clone(), line })
+}
+
+priv fn ck_scan_call_literals(raw: str, marker: str, mut vals: Vec<str>) {
+    let from: u64 = 0
+    let n = raw.len()
+    while from < n {
+        let pos = try {
+            raw.find_from(marker, from)?
+        } catch {
+            std.NotFound { .. } => 999999999u64,
+        }
+        if pos >= n {
+            break
+        }
+        let prev_ident = pos > 0u64 && ck_ident_char(raw.byte(pos - 1u64))
+        let before = raw[0..pos].clone()
+        if before.contains("//") {
+            break
+        }
+        if !prev_ident {
+            let k = pos + marker.len()
+            while k < n && (raw.byte(k) == ' ' || raw.byte(k) == '\t') {
+                k += 1
+            }
+            if k < n && raw.byte(k) == '(' {
+                let m = k + 1u64
+                while m < n && (raw.byte(m) == ' ' || raw.byte(m) == '\t') {
+                    m += 1
+                }
+                if m < n && raw.byte(m) == '"' {
+                    let q = m + 1u64
+                    let val = ""
+                    while q < n && raw.byte(q) != '"' {
+                        val.push(raw[q..q + 1u64].clone())
+                        q += 1
+                    }
+                    if q < n {
+                        vals.push(val.clone())
+                    }
+                }
+            }
+        }
+        from = pos + 1u64
+    }
+}
+
+priv fn ck_collect_topic_refs(rel: str, text: str) -> Vec<CkTopicRef> {
+    let out: Vec<CkTopicRef> = []
+    let line_no: u64 = 0
+    for raw in text.lines() {
+        line_no += 1
+        let trimmed = raw.trim()
+        if trimmed.starts_with("//") {
+            continue
+        }
+        let vals: Vec<str> = []
+        ck_scan_call_literals(raw, "topic_from_key", mut vals)
+        ck_scan_call_literals(raw, "Hub.subscribe", mut vals)
+        ck_scan_call_literals(raw, "Hub.broadcast", mut vals)
+        for v in vals.clone() {
+            ck_topic_ref_push(mut out, rel, line_no, v)
+        }
+    }
+    out
+}
+
+priv fn ck_topic_key_matches(key: str, route_path: str) -> bool {
+    let body: str = if route_path.starts_with("/") { route_path[1..].clone() } else { route_path.clone() }
+    let lit: str = if key.len() == 0u64 { "root" } else { key.clone() }
+    if lit.contains("*") {
+        return false
+    }
+    if body.len() == 0u64 {
+        return lit == "root"
+    }
+    let route_segs = body.split("/")
+    let lit_segs = lit.split("/")
+    if route_segs.len() != lit_segs.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < route_segs.len() {
+        let rs = route_segs.get_cloned(i) ?? ""
+        let ls = lit_segs.get_cloned(i) ?? ""
+        if rs.starts_with(":") || rs.starts_with("*") {
+            if ls.len() == 0u64 {
+                return false
+            }
+        } else if rs != ls {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn ck_topic_known(key: str, paths: Vec<str>) -> bool {
+    for p in paths {
+        if ck_topic_key_matches(key, p) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ck_topic_diags(
+    root: str,
+    files: Vec<str>,
+    channels: Vec<ChannelDecl>,
+    streams: Vec<StreamDecl>,
+) -> Vec<Diagnostic> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<Diagnostic> = []
+    let paths: Vec<str> = []
+    for c in channels {
+        if !paths.contains(c.path.clone()) {
+            paths.push(c.path.clone())
+        }
+    }
+    for s in streams {
+        if !paths.contains(s.path.clone()) {
+            paths.push(s.path.clone())
+        }
+    }
+    paths.sort()
+    let expected: Vec<str> = if paths.is_empty() {
+        ["declared channel or stream route"]
+    } else {
+        paths.clone()
+    }
+    for rel in files.clone() {
+        if !rel.starts_with("app/") || !rel.ends_with(".blood") {
+            continue
+        }
+        let text = match ck_read(root, rel)? {
+            .Some(t) => t,
+            .None => continue,
+        }
+        for r in ck_collect_topic_refs(rel, text) {
+            if ck_topic_known(r.value, paths) {
+                continue
+            }
+            let shown: str = if r.value.is_empty() { "(empty)" } else { r.value.clone() }
+            let message = "unknown Hub topic key \""
+            message.push(shown)
+            message.push("\"; no declared channel or stream route derives this topic")
+            let hint = "Use a generated route topic constructor (for example orders_id_events_topic(id)) or a literal key matching a declared channel/stream route path."
+            let found: Vec<str> = [r.value.clone()]
+            let unexpected: Vec<str> = [r.value.clone()]
+            out.push(ck_diag(
+                CODE_HUB_UNKNOWN_TOPIC.clone(),
+                message,
+                r.file,
+                r.line,
+                .Some(ck_contract(.Hub, expected, found, [], unexpected)),
+                .Some(hint),
+            ))
+        }
+    }
+    out
+}
+
+priv fn ck_known_shareable(need: str) -> bool {
+    let known: Vec<str> = [
+        "kardio.Crypto",
+        "kardio.Db",
+        "kardio.Health",
+        "kardio.Hub",
+        "kardio.Queue",
+        "kardio.SessionStore",
+        "kardio.Telemetry",
+        "std.sys.Clock",
+        "std.sys.Fs",
+        "std.sys.Net",
+        "std.sys.Random",
+        "std.tasks.Tasks",
+    ]
+    known.contains(need.clone())
+}
+
+priv fn ck_state_type_safe(ty: str) -> bool {
+    let text = ty.trim().clone()
+    if text.is_empty() {
+        return false
+    }
+    let root = try {
+        text.find("<")?
+    } catch {
+        std.NotFound { .. } => text.len(),
+    }
+    let base = text[0..root].trim().clone()
+    if base.is_empty() {
+        return false
+    }
+    let leaf = ck_channel_leaf(base)
+    leaf == "Mutex" || leaf == "Shared" || leaf == "Atomic" || leaf == "Channel" || leaf == "Semaphore"
+}
+
+priv fn ck_collect_services(file: str, text: str, ns: str, mut out: Vec<CkServiceDecl>) {
+    let line_no: u64 = 0
+    for raw in text.lines() {
+        line_no += 1
+        let trimmed = raw.trim()
+        if trimmed.is_empty() || trimmed.starts_with("//") {
+            continue
+        }
+        let work = ck_strip_pub(trimmed)
+        let is_sh = work.starts_with("shareable ")
+        let rest = if is_sh { work[10..].trim().clone() } else { work.clone() }
+        if !rest.starts_with("service ") {
+            continue
+        }
+        let after = rest[8..].trim().clone()
+        let name = ck_ident_run(after)
+        if name.is_empty() {
+            continue
+        }
+        let qualified = ck_qualify(ns, name)
+        let leaf = ck_channel_leaf(name)
+        out.push(CkServiceDecl {
+            qualified,
+            leaf,
+            file: file.clone(),
+            line: line_no,
+            is_shareable: is_sh,
+        })
+    }
+}
+
+priv fn ck_collect_layers(file: str, text: str, ns: str) -> Vec<CkLayerDecl> {
+    let out: Vec<CkLayerDecl> = []
+    let lines = text.lines()
+    let idx: u64 = 0
+    while idx < lines.len() {
+        let raw = lines.get_cloned(idx) ?? ""
+        let trimmed = raw.trim().clone()
+        idx += 1
+        if trimmed.is_empty() || trimmed.starts_with("//") {
+            continue
+        }
+        let work = ck_strip_pub(trimmed)
+        if !work.starts_with("layer ") {
+            continue
+        }
+        let after = work[6..].trim().clone()
+        let colon = try {
+            after.find(":")?
+        } catch {
+            std.NotFound { .. } => 999999999u64,
+        }
+        if colon >= after.len() {
+            continue
+        }
+        let target_raw = after[colon + 1u64..].trim().clone()
+        let target = ck_ident_run(target_raw)
+        if target.is_empty() {
+            continue
+        }
+        let service_qualified = ck_qualify(ns, target)
+        let line_no = idx
+        let open = ck_count_byte(raw, '{')
+        let close = ck_count_byte(raw, '}')
+        let depth0 = if open > close { open - close } else { 0u64 }
+        let depth = depth0
+        let state_safe = true
+        while idx < lines.len() && depth > 0u64 {
+            let body_raw = lines.get_cloned(idx) ?? ""
+            let body_trim = body_raw.trim().clone()
+            if depth == 1u64 && body_trim.starts_with("let ") {
+                let after_let = body_trim[4..].trim().clone()
+                let c = try {
+                    after_let.find(":")?
+                } catch {
+                    std.NotFound { .. } => 999999999u64,
+                }
+                let eq = try {
+                    after_let.find("=")?
+                } catch {
+                    std.NotFound { .. } => 999999999u64,
+                }
+                if c >= after_let.len() || eq >= after_let.len() || c >= eq {
+                    state_safe = false
+                } else {
+                    let ty = after_let[c + 1u64..eq].trim().clone()
+                    if !ck_state_type_safe(ty) {
+                        state_safe = false
+                    }
+                }
+            }
+            let bo = ck_count_byte(body_raw, '{')
+            let bc = ck_count_byte(body_raw, '}')
+            if bc > depth + bo {
+                depth = 0
+            } else {
+                depth = depth + bo - bc
+            }
+            idx += 1
+        }
+        out.push(CkLayerDecl {
+            service_qualified,
+            file: file.clone(),
+            line: line_no,
+            state_safe,
+        })
+    }
+    out
+}
+
+priv fn ck_app_service_shareable(need: str, services: Vec<CkServiceDecl>, layers: Vec<CkLayerDecl>) -> bool {
+    for s in services {
+        if s.qualified == need || s.leaf == need {
+            if s.is_shareable {
+                return true
+            }
+            let layer_count: u64 = 0
+            let all_safe = true
+            for l in layers.clone() {
+                if l.service_qualified == s.qualified {
+                    layer_count += 1
+                    if !l.state_safe {
+                        all_safe = false
+                    }
+                }
+            }
+            return layer_count > 0u64 && all_safe
+        }
+    }
+    false
+}
+
+priv fn ck_service_shareable(need: str, services: Vec<CkServiceDecl>, layers: Vec<CkLayerDecl>) -> bool {
+    if ck_known_shareable(need) {
+        return true
+    }
+    ck_app_service_shareable(need, services, layers)
+}
+
+priv fn ck_shareable_expected(services: Vec<CkServiceDecl>, layers: Vec<CkLayerDecl>) -> Vec<str> {
+    let out: Vec<str> = [
+        "kardio.Crypto",
+        "kardio.Db",
+        "kardio.Health",
+        "kardio.Hub",
+        "kardio.Queue",
+        "kardio.SessionStore",
+        "kardio.Telemetry",
+        "std.sys.Clock",
+        "std.sys.Fs",
+        "std.sys.Net",
+        "std.sys.Random",
+        "std.tasks.Tasks",
+    ]
+    for s in services {
+        if ck_app_service_shareable(s.qualified, services, layers) {
+            if !out.contains(s.qualified.clone()) {
+                out.push(s.qualified.clone())
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn ck_check_needs_rows(
+    rel: str,
+    text: str,
+    fn_name: str,
+    fn_line: u64,
+    needs: Vec<str>,
+    services: Vec<CkServiceDecl>,
+    layers: Vec<CkLayerDecl>,
+    expected: Vec<str>,
+    mut diags: Vec<Diagnostic>,
+) {
+    let seen: Vec<str> = []
+    for svc in needs {
+        if seen.contains(svc.clone()) {
+            continue
+        }
+        seen.push(svc.clone())
+        if ck_service_shareable(svc, services, layers) {
+            continue
+        }
+        let row_line = ck_needs_row_line(text, fn_line)
+        let message = "worker-reachable function "
+        message.push(fn_name)
+        message.push(" needs ")
+        message.push(svc)
+        message.push(" which is not a shareable service")
+        let hint = "Use a shareable service (kardio.Db, kardio.Queue, kardio.Hub, kardio.Crypto, kardio.SessionStore, kardio.Telemetry, kardio.Health, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, std.tasks.Tasks), declare the app service as `shareable service`, or keep only std.sync.Mutex/Shared/Atomic/Channel/Semaphore state in its layers; never expose std.sys.Env, std.sys.Process or sql.Db to handlers."
+        let found: Vec<str> = [svc.clone()]
+        let unexpected: Vec<str> = [svc.clone()]
+        let patch: Option<Patch> = if svc == "sql.Db" {
+            match ck_replace_on_line(text, row_line, "sql.Db", "kardio.Db") {
+                .Some(edited) => make_verified_patch(text, edited, rel),
+                .None => .None,
+            }
+        } else {
+            .None
+        }
+        diags.push(ck_diag_patch(
+            CODE_NEEDS_NOT_SHAREABLE.clone(),
+            message,
+            rel,
+            row_line,
+            .Some(ck_contract(.Needs, expected, found, [], unexpected)),
+            .Some(hint),
+            patch,
+        ))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `kardio check --deploy` production preflight (Plan 02-18, HTTP-10/HTTP-12,
+// D-19/D-20/D-29/D-30). All diagnostics are errors with stable codes,
+// `.Tls`/`.Route` contracts, kardio.toml line pointers and verified patches.
+// Secret values are never echoed in messages, hints or patches.
+// ---------------------------------------------------------------------------
+
+/// Injected environment/file lookups for deploy secret resolution. Tests
+/// inject deterministic maps instead of mutating the process environment;
+/// `deploy_checks` builds the same structure from `std.sys.Env`/`std.sys.Fs`.
+@derive(Show, Eq)
+pub struct DeployLookups {
+    pub env: Map<str, str>,
+    pub files: Map<str, Vec<u8>>,
+}
+
+/// Empty injected lookups (no env vars, `env:VAR` refs unresolved).
+pub fn empty_deploy_lookups() -> DeployLookups {
+    let env: Map<str, str> = Map.new()
+    let files: Map<str, Vec<u8>> = Map.new()
+    DeployLookups { env, files }
+}
+
+priv fn ck_deploy_diag(
+    code: str,
+    message: str,
+    file: str,
+    line: u64,
+    kind: ContractKind,
+    expected: Vec<str>,
+    found: Vec<str>,
+    hint: str,
+    patch: Option<Patch>,
+) -> Diagnostic {
+    Diagnostic {
+        code: code.clone(),
+        severity: .Error,
+        message: message.clone(),
+        file: file.clone(),
+        line: if line == 0u64 { 1u64 } else { line },
+        column: 1u64,
+        symbol: .None,
+        contract: .Some(ck_contract(kind, expected, found, [], [])),
+        hint: .Some(hint.clone()),
+        patch: patch.clone(),
+    }
+}
+
+priv fn ck_patch_string_site(text: str, site: TomlKeySite, value: str) -> Option<Patch> {
+    if !site.found {
+        return .None
+    }
+    match toml_edit_string_value(text, site.path, value) {
+        .Some(edited) => make_verified_patch(text, edited, "kardio.toml"),
+        .None => .None,
+    }
+}
+
+priv fn ck_patch_raw_site(text: str, site: TomlKeySite, raw: str) -> Option<Patch> {
+    if !site.found {
+        return .None
+    }
+    match toml_edit_raw_value(text, site.path, raw) {
+        .Some(edited) => make_verified_patch(text, edited, "kardio.toml"),
+        .None => .None,
+    }
+}
+
+priv fn ck_replace_toml_line(text: str, line_no: u64, new_line: str) -> Option<str> {
+    let lines = text.split("\n")
+    if line_no == 0u64 || line_no > lines.len() {
+        return .None
+    }
+    let idx = line_no - 1u64
+    let raw = lines.get_cloned(idx) ?? ""
+    let full = ck_leading_spaces(raw)
+    full.push(new_line)
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < idx {
+        out.push(lines.get_cloned(i) ?? "")
+        i += 1u64
+    }
+    out.push(full)
+    i = idx + 1u64
+    while i < lines.len() {
+        out.push(lines.get_cloned(i) ?? "")
+        i += 1u64
+    }
+    .Some(std.text.join(out, "\n"))
+}
+
+/// Verified patch replacing the effective prod `[security] secret_refs` with
+/// the deterministic reference `["env:KARDIO_SECRET_KEY"]` (never a literal
+/// secret value): edits the winning existing key, or inserts it under
+/// `[profiles.prod.security]` when absent.
+priv fn ck_secret_refs_patch(text: str) -> Option<Patch> {
+    let site = toml_key_site(text, prod_key_paths("security", "secret_refs"))
+    let raw = "[\"env:KARDIO_SECRET_KEY\"]"
+    if site.found {
+        match toml_edit_raw_value(text, site.path, raw) {
+            .Some(edited) => return make_verified_patch(text, edited, "kardio.toml"),
+            .None => {},
+        }
+        match ck_replace_toml_line(text, site.line, "secret_refs = [\"env:KARDIO_SECRET_KEY\"]") {
+            .Some(edited) => return make_verified_patch(text, edited, "kardio.toml"),
+            .None => return .None,
+        }
+    }
+    let paths = prod_key_paths("security", "secret_refs")
+    if paths.len() == 0u64 {
+        return .None
+    }
+    match toml_insert_assignment(text, paths.get_cloned(0u64) ?? "", "secret_refs = [\"env:KARDIO_SECRET_KEY\"]") {
+        .Some(edited) => make_verified_patch(text, edited, "kardio.toml"),
+        .None => .None,
+    }
+}
+
+/// Empty, short (<32 bytes) or placeholder secret values fail production
+/// preflight; the value itself is never returned or echoed.
+priv fn ck_secret_value_placeholder(value: Vec<u8>) -> bool {
+    if value.len() < 32u64 {
+        return true
+    }
+    let parsed = try {
+        (std.text.from_utf8(value)?, true)
+    } catch {
+        std.Malformed { .. } => ("", false),
+    }
+    if !parsed.1 {
+        return false
+    }
+    let trimmed = parsed.0.trim().clone()
+    if trimmed.len() < 32u64 {
+        return true
+    }
+    let lower = std.text.ascii_lower_str(trimmed)
+    ck_placeholder_value(lower)
+}
+
+/// Placeholder shapes on the normalized (trimmed, lowercased) value, checked
+/// independent of the 32-byte gate (WR-07; convergent with
+/// `boot_secret_placeholder` in bootstrap): exact literals, repeated-token
+/// forms, and substring containment of the distinctive tokens. Common words
+/// (`test`, `secret`) match only exactly or repeated. Never echoes the value.
+priv fn ck_placeholder_value(lower: str) -> bool {
+    if lower == "change-me" || lower == "changeme" || lower == "change_me" || lower == "example" || lower == "test" || lower == "placeholder" || lower == "secret" {
+        return true
+    }
+    if lower.contains("change-me") || lower.contains("changeme") || lower.contains("change_me") || lower.contains("placeholder") {
+        return true
+    }
+    ck_placeholder_repeated(lower, "change-me") || ck_placeholder_repeated(lower, "changeme") || ck_placeholder_repeated(lower, "change_me") || ck_placeholder_repeated(lower, "example") || ck_placeholder_repeated(lower, "test") || ck_placeholder_repeated(lower, "placeholder") || ck_placeholder_repeated(lower, "secret")
+}
+
+priv fn ck_placeholder_repeated(lower: str, token: str) -> bool {
+    let rest: str = lower.clone()
+    let count: u64 = 0u64
+    while rest.starts_with(token) {
+        rest = rest[token.len()..].clone()
+        if rest.starts_with("-") {
+            rest = rest[1..].clone()
+        }
+        count += 1u64
+    }
+    count >= 2u64 && rest.is_empty()
+}
+
+/// Production secret policy: the effective prod profile's `secret_refs` must
+/// resolve once through the startup seam, never be literal/invalid, and never
+/// resolve to empty/placeholder/short values. Dev with an empty list emits
+/// the stable ephemeral-key warning (`kardio::security::ephemeral_key_dev`);
+/// test is deterministic and exempt.
+pub fn secret_policy_diagnostics(text: str, eff: EffectiveConfig, lookups: DeployLookups) -> Vec<Diagnostic> {
+    let out: Vec<Diagnostic> = []
+    let site = toml_key_site(text, prod_key_paths("security", "secret_refs"))
+    if eff.profile == "dev" && eff.security.secret_refs.is_empty() {
+        out.push(Diagnostic {
+            code: CODE_SECURITY_EPHEMERAL_KEY_DEV.clone(),
+            severity: .Warning,
+            message: "dev profile has no [security] secret_refs; an ephemeral key will be generated at startup",
+            file: "kardio.toml",
+            line: site.line,
+            column: 1u64,
+            symbol: .None,
+            contract: .Some(ck_contract(.Tls, ["env:VAR", "file:/path"], ["ephemeral"], [], [])),
+            hint: .Some("Add env:VAR or file:/path to [security] secret_refs for a stable key; production always requires an explicit secret."),
+            patch: .None,
+        })
+        return out
+    }
+    if eff.profile == "test" {
+        return out
+    }
+    if eff.security.secret_refs.is_empty() {
+        let line = site.line
+        out.push(ck_deploy_diag(
+            CODE_SECURITY_SECRET_MISSING.clone(),
+            "production profile requires a [security] secret_refs entry",
+            "kardio.toml",
+            line,
+            .Tls,
+            ["env:VAR", "file:/path"],
+            [],
+            "Add a reference such as env:KARDIO_SECRET_KEY to [profiles.prod.security] secret_refs; literal secret values are never stored in kardio.toml.",
+            ck_secret_refs_patch(text),
+        ))
+        return out
+    }
+    let line = site.line
+    for raw in eff.security.secret_refs.clone() {
+        match parse_secret_ref(raw) {
+            .Some(parsed) => {
+                match resolve_secret_ref_with(parsed, lookups.env, lookups.files) {
+                    .Ok(bytes) => {
+                        if ck_secret_value_placeholder(bytes) {
+                            out.push(ck_deploy_diag(
+                                CODE_SECURITY_SECRET_PLACEHOLDER.clone(),
+                                "production secret resolves to an empty, placeholder, or short value",
+                                "kardio.toml",
+                                line,
+                                .Tls,
+                                ["non-placeholder value of at least 32 bytes"],
+                                ["placeholder"],
+                                "Set the referenced secret to a non-placeholder value of at least 32 bytes before production startup; the value is never printed.",
+                                .None,
+                            ))
+                        }
+                    },
+                    .Err(err) => {
+                        out.push(ck_deploy_diag(
+                            err.code,
+                            err.message,
+                            "kardio.toml",
+                            line,
+                            .Tls,
+                            ["resolvable env:VAR or file:/path secret"],
+                            ["unresolved"],
+                            "Set the referenced secret in the environment or file before production startup, or fix the reference.",
+                            .None,
+                        ))
+                    },
+                }
+            },
+            .None => {
+                for d in validate_secret_refs_list([raw.clone()], "kardio.toml", line) {
+                    out.push(d.clone())
+                }
+            },
+        }
+    }
+    out
+}
+
+/// Production crypto-layer selection: `Crypto.Memory` is the deterministic
+/// test layer and never allowed for prod (or dev); `crypto = "live"` passes.
+pub fn crypto_layer_diagnostics(text: str, eff: EffectiveConfig) -> Vec<Diagnostic> {
+    let out: Vec<Diagnostic> = []
+    if eff.security.crypto == "memory" && eff.profile != "test" {
+        let site = toml_key_site(text, prod_key_paths("security", "crypto"))
+        let line = site.line
+        let patch = ck_patch_string_site(text, site, "live")
+        out.push(ck_deploy_diag(
+            CODE_SECURITY_CRYPTO_MEMORY_IN_PROD.clone(),
+            "production profile selects [security] crypto = \"memory\" (Crypto.Memory is a test-only layer)",
+            "kardio.toml",
+            line,
+            .Tls,
+            ["live"],
+            ["memory"],
+            "Set crypto = \"live\" in [security] or [profiles.prod.security]; Crypto.Memory is test-only and never selected in production (D-30).",
+            patch,
+        ))
+    }
+    out
+}
+
+priv fn ck_security_basics(text: str, eff: EffectiveConfig) -> Vec<Diagnostic> {
+    let out: Vec<Diagnostic> = []
+    if !eff.security.cookie_secure {
+        let site = toml_key_site(text, prod_key_paths("security", "cookie_secure"))
+        let line = site.line
+        let patch = ck_patch_raw_site(text, site, "true")
+        out.push(ck_deploy_diag(
+            CODE_SECURITY_COOKIE_INSECURE.clone(),
+            "production profile disables Secure cookies (cookie_secure = false)",
+            "kardio.toml",
+            line,
+            .Tls,
+            ["true"],
+            ["false"],
+            "Set cookie_secure = true in [security] or [profiles.prod.security].",
+            patch,
+        ))
+    }
+    if eff.security.csp != "nonce" {
+        let site = toml_key_site(text, prod_key_paths("security", "csp"))
+        let line = site.line
+        let hurt = eff.security.csp.clone()
+        let patch = ck_patch_string_site(text, site, "nonce")
+        out.push(ck_deploy_diag(
+            CODE_SECURITY_CSP_DISABLED.clone(),
+            "production profile disables the Content-Security-Policy (csp is not \"nonce\")",
+            "kardio.toml",
+            line,
+            .Tls,
+            ["nonce"],
+            [hurt],
+            "Set csp = \"nonce\" in [security] or [profiles.prod.security]; csp = \"off\" is dev-only.",
+            patch,
+        ))
+    }
+    if eff.security.csrf != "token_origin" {
+        let site = toml_key_site(text, prod_key_paths("security", "csrf"))
+        let line = site.line
+        let found = eff.security.csrf.clone()
+        let patch = ck_patch_string_site(text, site, "token_origin")
+        out.push(ck_deploy_diag(
+            CODE_SECURITY_CSRF_WEAK.clone(),
+            "production profile weakens CSRF protection (csrf is not \"token_origin\")",
+            "kardio.toml",
+            line,
+            .Tls,
+            ["token_origin"],
+            [found],
+            "Set csrf = \"token_origin\" in [security] or [profiles.prod.security].",
+            patch,
+        ))
+    }
+    if eff.security.csrf_allow_same_site {
+        let site = toml_key_site(text, prod_key_paths("security", "csrf_allow_same_site"))
+        let line = site.line
+        let patch = ck_patch_raw_site(text, site, "false")
+        out.push(ck_deploy_diag(
+            CODE_SECURITY_CSRF_WEAK.clone(),
+            "production profile allows same-site CSRF requests (csrf_allow_same_site = true)",
+            "kardio.toml",
+            line,
+            .Tls,
+            ["false"],
+            ["true"],
+            "Set csrf_allow_same_site = false in [security] or [profiles.prod.security].",
+            patch,
+        ))
+    }
+    out
+}
+
+priv fn ck_host_entry_valid(raw: str) -> bool {
+    let t = raw.trim().clone()
+    if t.is_empty() || t.contains("*") || t.contains("/") || t.contains("://") || t.contains("@") || t.contains(" ") || t.contains("\t") {
+        return false
+    }
+    if t.starts_with(":") {
+        return false
+    }
+    if t.contains(":") && !t.starts_with("[") {
+        let at = try {
+            t.rfind(":")?
+        } catch {
+            NotFound { .. } => t.len(),
+        }
+        if at >= t.len() {
+            return false
+        }
+        let port = t[at + 1u64..].clone()
+        if port.is_empty() {
+            return false
+        }
+        for c in port.chars() {
+            if c < 48 || c > 57 {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn ck_origin_entry_valid(raw: str) -> bool {
+    let t = raw.trim().clone()
+    if t.is_empty() || t.contains("*") || t.contains(" ") || t.contains("\t") || t.contains("?") || t.contains("#") {
+        return false
+    }
+    let rest = ""
+    if t.starts_with("https://") {
+        rest = t[8..].clone()
+    } else if t.starts_with("http://") {
+        rest = t[7..].clone()
+    } else {
+        return false
+    }
+    if rest.is_empty() || rest.contains("/") || rest.starts_with(":") {
+        return false
+    }
+    true
+}
+
+priv fn ck_base_url_valid(raw: str) -> bool {
+    let t = raw.trim().clone()
+    if t.is_empty() || t.contains("*") || t.contains(" ") || t.contains("\t") {
+        return false
+    }
+    let rest = ""
+    if t.starts_with("https://") {
+        rest = t[8..].clone()
+    } else if t.starts_with("http://") {
+        rest = t[7..].clone()
+    } else {
+        return false
+    }
+    if rest.is_empty() || rest.starts_with("/") || rest.starts_with(":") {
+        return false
+    }
+    let cut = rest.len()
+    let i: u64 = 0
+    while i < rest.len() {
+        let b = rest.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            cut = i
+            break
+        }
+        i += 1u64
+    }
+    if cut == 0u64 {
+        return false
+    }
+    let host = rest[0..cut].clone()
+    !host.is_empty() && !host.starts_with(":")
+}
+
+priv fn ck_trusted_proxy_entry_ok(raw: str) -> bool {
+    let t = raw.trim().clone()
+    if t.is_empty() || t.len() > 64u64 || t.contains("*") || t.contains(" ") || t.contains("\t") {
+        return false
+    }
+    let addr = t.clone()
+    let slash = try {
+        t.find("/")?
+    } catch {
+        NotFound { .. } => 999999999u64,
+    }
+    let prefix_opt: Option<u64> = .None
+    if slash < t.len() {
+        addr = t[0..slash].clone()
+        let ps = t[slash + 1u64..].clone()
+        if ps.is_empty() || ps.contains("/") {
+            return false
+        }
+        let parsed = try {
+            (std.num.parse_u64(ps)?, true)
+        } catch {
+            std.Malformed { .. } => (0u64, false),
+            std.Overflow { .. } => (0u64, false),
+        }
+        if !parsed.1 {
+            return false
+        }
+        prefix_opt = .Some(parsed.0)
+    }
+    let max_prefix: u64 = if addr.contains(":") { 128u64 } else { 32u64 }
+    match prefix_opt {
+        .Some(p) => {
+            if p == 0u64 || p > max_prefix {
+                return false
+            }
+        },
+        .None => {},
+    }
+    match http.parse_ip(addr) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn ck_toml_array_raw(items: Vec<str>) -> str {
+    let out = "["
+    let i: u64 = 0
+    while i < items.len() {
+        if i > 0u64 {
+            out.push(", ")
+        }
+        let item = items.get_cloned(i) ?? ""
+        out.push("\"")
+        let k: u64 = 0
+        while k < item.len() {
+            let b = item.byte(k)
+            if b == '\\' || b == '"' {
+                out.push("\\")
+            }
+            out.push(item[k..k + 1u64].clone())
+            k += 1u64
+        }
+        out.push("\"")
+        i += 1u64
+    }
+    out.push("]")
+    out
+}
+
+priv fn ck_array_patch(text: str, site: TomlKeySite, key_name: str, items: Vec<str>) -> Option<Patch> {
+    if !site.found {
+        return .None
+    }
+    let raw = ck_toml_array_raw(items)
+    match toml_edit_raw_value(text, site.path, raw) {
+        .Some(edited) => make_verified_patch(text, edited, "kardio.toml"),
+        .None => {
+            let line = key_name.clone()
+            line.push(" = ")
+            line.push(raw)
+            match ck_replace_toml_line(text, site.line, line) {
+                .Some(edited) => make_verified_patch(text, edited, "kardio.toml"),
+                .None => .None,
+            }
+        },
+    }
+}
+
+priv fn ck_base_url_diags(text: str, eff: EffectiveConfig) -> Vec<Diagnostic> {
+    let out: Vec<Diagnostic> = []
+    let site = toml_key_site(text, prod_key_paths("app", "base_url"))
+    let site_found = site.found
+    let line = site.line
+    let value = eff.base_url.clone()
+    if site_found && ck_base_url_valid(value) {
+        return out
+    }
+    let patch: Option<Patch> = if site_found {
+        ck_patch_string_site(text, site, "https://127.0.0.1:4000")
+    } else {
+        match toml_insert_assignment(text, "app.base_url", "base_url = \"https://127.0.0.1:4000\"") {
+            .Some(edited) => make_verified_patch(text, edited, "kardio.toml"),
+            .None => Option.None,
+        }
+    }
+    let message = if site_found {
+        "production profile [app] base_url is not an absolute http(s) URL"
+    } else {
+        "production profile is missing [app] base_url"
+    }
+    let found: Vec<str> = if !site_found {
+        ["missing"]
+    } else if value.trim().is_empty() {
+        ["empty"]
+    } else {
+        [value.clone()]
+    }
+    out.push(ck_deploy_diag(
+        CODE_SECURITY_HOST_ORIGIN_MISSING.clone(),
+        message,
+        "kardio.toml",
+        line,
+        .Tls,
+        ["absolute http(s) base_url"],
+        found,
+        "Set [app] base_url to the public absolute http(s) URL used for production Host/Origin validation (replace the placeholder host).",
+        patch,
+    ))
+    out
+}
+
+priv fn ck_allowed_list_diags(text: str, eff: EffectiveConfig) -> Vec<Diagnostic> {
+    let out: Vec<Diagnostic> = []
+    let hosts = eff.server.allowed_hosts.clone()
+    if !hosts.is_empty() {
+        let site = toml_key_site(text, prod_key_paths("server", "allowed_hosts"))
+        let line = site.line
+        let wild: Vec<str> = []
+        let invalid: Vec<str> = []
+        let keep: Vec<str> = []
+        for h in hosts.clone() {
+            let t = h.trim().clone()
+            if t.contains("*") {
+                wild.push(h.clone())
+            } else if !ck_host_entry_valid(h) {
+                invalid.push(h.clone())
+            } else {
+                keep.push(h.clone())
+            }
+        }
+        if !wild.is_empty() {
+            let patch = ck_array_patch(text, site, "allowed_hosts", keep)
+            out.push(ck_deploy_diag(
+                CODE_SECURITY_CORS_WILDCARD.clone(),
+                "production [server] allowed_hosts contains a wildcard entry",
+                "kardio.toml",
+                line,
+                .Tls,
+                ["explicit host allowlist entries"],
+                wild,
+                "Remove wildcard entries from [server] allowed_hosts; list exact hosts or leave the list empty to derive from [app] base_url.",
+                patch,
+            ))
+        }
+        if !invalid.is_empty() {
+            let patch = ck_array_patch(text, site, "allowed_hosts", keep)
+            out.push(ck_deploy_diag(
+                CODE_SECURITY_HOST_ORIGIN_MISSING.clone(),
+                "production [server] allowed_hosts contains an empty or invalid host entry",
+                "kardio.toml",
+                line,
+                .Tls,
+                ["host or host:port entries"],
+                invalid,
+                "List exact host or host:port entries in [server] allowed_hosts; remove empty/invalid entries.",
+                patch,
+            ))
+        }
+    }
+    let origins = eff.server.allowed_origins.clone()
+    if !origins.is_empty() {
+        let site = toml_key_site(text, prod_key_paths("server", "allowed_origins"))
+        let line = site.line
+        let wild: Vec<str> = []
+        let invalid: Vec<str> = []
+        let keep: Vec<str> = []
+        for o in origins.clone() {
+            let t = o.trim().clone()
+            if t.contains("*") {
+                wild.push(o.clone())
+            } else if !ck_origin_entry_valid(o) {
+                invalid.push(o.clone())
+            } else {
+                keep.push(o.clone())
+            }
+        }
+        if !wild.is_empty() {
+            let patch = ck_array_patch(text, site, "allowed_origins", keep)
+            out.push(ck_deploy_diag(
+                CODE_SECURITY_CORS_WILDCARD.clone(),
+                "production [server] allowed_origins contains a wildcard origin",
+                "kardio.toml",
+                line,
+                .Tls,
+                ["explicit origin allowlist entries"],
+                wild,
+                "Remove wildcard origins from [server] allowed_origins; CORS is deny-by-default and never wildcard in production.",
+                patch,
+            ))
+        }
+        if !invalid.is_empty() {
+            let patch = ck_array_patch(text, site, "allowed_origins", keep)
+            out.push(ck_deploy_diag(
+                CODE_SECURITY_HOST_ORIGIN_MISSING.clone(),
+                "production [server] allowed_origins contains an empty or invalid origin",
+                "kardio.toml",
+                line,
+                .Tls,
+                ["absolute http(s) origin entries"],
+                invalid,
+                "List exact absolute http(s) origins in [server] allowed_origins; remove empty/invalid entries.",
+                patch,
+            ))
+        }
+    }
+    out
+}
+
+priv fn ck_trusted_proxy_diags(text: str, eff: EffectiveConfig) -> Vec<Diagnostic> {
+    let out: Vec<Diagnostic> = []
+    let list = eff.server.trusted_proxy_cidrs.clone()
+    if list.is_empty() {
+        return out
+    }
+    let site = toml_key_site(text, prod_key_paths("server", "trusted_proxy_cidrs"))
+    let line = site.line
+    let bad: Vec<str> = []
+    let keep: Vec<str> = []
+    for raw in list.clone() {
+        if ck_trusted_proxy_entry_ok(raw) {
+            keep.push(raw.clone())
+        } else {
+            bad.push(raw.clone())
+        }
+    }
+    if !bad.is_empty() {
+        let patch = ck_array_patch(text, site, "trusted_proxy_cidrs", keep)
+        out.push(ck_deploy_diag(
+            CODE_SECURITY_TRUSTED_PROXY_INVALID.clone(),
+            "production [server] trusted_proxy_cidrs contains an invalid or overly broad CIDR",
+            "kardio.toml",
+            line,
+            .Tls,
+            ["explicit CIDR ranges narrower than /0"],
+            bad,
+            "List explicit proxy CIDR ranges (for example 10.0.0.0/8); invalid entries and 0.0.0.0/0 or ::/0 are rejected in production.",
+            patch,
+        ))
+    }
+    out
+}
+
+@derive(Show, Eq)
+priv struct CkDeployLimitRule {
+    key: str,
+    value: u64,
+    default_value: u64,
+    max_value: u64,
+    zero_disallowed: bool,
+}
+
+priv fn ck_server_limit_diags(text: str, eff: EffectiveConfig) -> Vec<Diagnostic> {
+    let out: Vec<Diagnostic> = []
+    let d: kardio.ServerLimits = kardio.ServerLimits {}
+    let rules: Vec<CkDeployLimitRule> = [
+        CkDeployLimitRule { key: "max_head", value: eff.limits.max_head, default_value: d.max_head, max_value: 65_536u64, zero_disallowed: true },
+        CkDeployLimitRule { key: "max_headers", value: eff.limits.max_headers, default_value: d.max_headers, max_value: 256u64, zero_disallowed: true },
+        CkDeployLimitRule { key: "max_body", value: eff.limits.max_body, default_value: d.max_body, max_value: 1_073_741_824u64, zero_disallowed: true },
+        CkDeployLimitRule { key: "max_chunked_wire", value: eff.limits.max_chunked_wire, default_value: d.max_chunked_wire, max_value: 16_777_216u64, zero_disallowed: true },
+        CkDeployLimitRule { key: "idle_ms", value: eff.limits.idle_ms, default_value: d.idle_ms, max_value: 600_000u64, zero_disallowed: true },
+        CkDeployLimitRule { key: "read_progress_ms", value: eff.limits.read_progress_ms, default_value: d.read_progress_ms, max_value: 600_000u64, zero_disallowed: true },
+        CkDeployLimitRule { key: "write_ms", value: eff.limits.write_ms, default_value: d.write_ms, max_value: 600_000u64, zero_disallowed: true },
+        CkDeployLimitRule { key: "compress_max_ratio", value: eff.limits.compress_max_ratio, default_value: d.compress_max_ratio, max_value: 1_000u64, zero_disallowed: true },
+        CkDeployLimitRule { key: "ws_max_frame_bytes", value: eff.limits.ws_max_frame_bytes, default_value: d.ws_max_frame_bytes, max_value: 16_777_216u64, zero_disallowed: true },
+        CkDeployLimitRule { key: "ws_max_message_bytes", value: eff.limits.ws_max_message_bytes, default_value: d.ws_max_message_bytes, max_value: 67_108_864u64, zero_disallowed: true },
+        CkDeployLimitRule { key: "ws_max_queue_bytes", value: eff.limits.ws_max_queue_bytes, default_value: d.ws_max_queue_bytes, max_value: 16_777_216u64, zero_disallowed: true },
+        CkDeployLimitRule { key: "sse_max_queue_bytes", value: eff.limits.sse_max_queue_bytes, default_value: d.sse_max_queue_bytes, max_value: 16_777_216u64, zero_disallowed: true },
+        CkDeployLimitRule { key: "sse_heartbeat_ms", value: eff.limits.sse_heartbeat_ms, default_value: d.sse_heartbeat_ms, max_value: 600_000u64, zero_disallowed: true },
+        CkDeployLimitRule { key: "h2_max_streams", value: eff.limits.h2_max_streams, default_value: d.h2_max_streams, max_value: 4_096u64, zero_disallowed: true },
+        CkDeployLimitRule { key: "h2_max_body", value: eff.limits.h2_max_body, default_value: d.h2_max_body, max_value: 1_073_741_824u64, zero_disallowed: true },
+        CkDeployLimitRule { key: "h2_max_buffered", value: eff.limits.h2_max_buffered, default_value: d.h2_max_buffered, max_value: 1_073_741_824u64, zero_disallowed: true },
+    ]
+    for rule in rules {
+        if !rule.zero_disallowed && rule.value == 0u64 {
+            continue
+        }
+        if rule.value != 0u64 && rule.value <= rule.max_value {
+            continue
+        }
+        let site = toml_key_site(text, prod_key_paths("limits", rule.key.clone()))
+        let line = site.line
+        let found_text = ck_u64_text(rule.value)
+        let expected = "1..="
+        std.text.push_u64(mut expected, rule.max_value)
+        let message = if rule.value == 0u64 {
+            let m = "production [server.limits] `"
+            m.push(rule.key)
+            m.push("` is 0 (explicitly disabled/unbounded)")
+            m
+        } else {
+            let m = "production [server.limits] `"
+            m.push(rule.key)
+            m.push("` = ")
+            m.push(found_text)
+            m.push(" exceeds the safe maximum ")
+            std.text.push_u64(mut m, rule.max_value)
+            m
+        }
+        let hint = "Set `"
+        hint.push(rule.key)
+        hint.push("` to a positive bounded value such as ")
+        std.text.push_u64(mut hint, rule.default_value)
+        hint.push(" in [server.limits] (the template default).")
+        let patch = ck_patch_raw_site(text, site, ck_u64_text(rule.default_value))
+        out.push(ck_deploy_diag(
+            CODE_LIMITS_WEAKENED.clone(),
+            message,
+            "kardio.toml",
+            line,
+            .Tls,
+            [expected],
+            [found_text.clone()],
+            hint,
+            patch,
+        ))
+    }
+    out
+}
+
+priv fn ck_route_cap(server_value: u64, safe_max: u64) -> u64 {
+    if server_value > 0u64 && server_value < safe_max {
+        server_value
+    } else {
+        safe_max
+    }
+}
+
+priv fn ck_remove_lines_patch(original: str, start_line: u64, end_line: u64, rel: str) -> Option<Patch> {
+    let lines = original.split("\n")
+    if start_line == 0u64 || end_line < start_line || start_line > lines.len() || end_line > lines.len() {
+        return .None
+    }
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < lines.len() {
+        let line_no = i + 1u64
+        if line_no >= start_line && line_no <= end_line {
+            i += 1u64
+            continue
+        }
+        out.push(lines.get_cloned(i) ?? "")
+        i += 1u64
+    }
+    make_verified_patch(original, std.text.join(out, "\n"), rel)
+}
+
+priv fn ck_block_removal_patch(original: str, line: u64, rel: str) -> Option<Patch> {
+    let lines = original.split("\n")
+    if line == 0u64 || line > lines.len() {
+        return .None
+    }
+    let start_idx = line - 1u64
+    let raw = lines.get_cloned(start_idx) ?? ""
+    if raw.contains("{") && raw.contains("}") {
+        return ck_remove_lines_patch(original, line, line, rel)
+    }
+    if !raw.contains("{") {
+        return .None
+    }
+    let depth: u64 = 0
+    let j = start_idx
+    while j < lines.len() {
+        let l = lines.get_cloned(j) ?? ""
+        let k: u64 = 0
+        while k < l.len() {
+            let b = l.byte(k)
+            if b == '{' {
+                depth += 1u64
+            } else if b == '}' {
+                if depth > 0u64 {
+                    depth -= 1u64
+                }
+            }
+            k += 1u64
+        }
+        if depth == 0u64 && j >= start_idx {
+            return ck_remove_lines_patch(original, line, j + 1u64, rel)
+        }
+        j += 1u64
+    }
+    .None
+}
+
+priv fn ck_route_limit_diags(root: str, eff: EffectiveConfig) -> Vec<Diagnostic> needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+    let out: Vec<Diagnostic> = []
+    let text = match ck_read(root, "app/routes.blood")? {
+        .Some(t) => t,
+        .None => return out,
+    }
+    let scan = match ck_try_route_scan(text) {
+        .Some(s) => s,
+        .None => return out,
+    }
+    let max_body_cap = ck_route_cap(eff.limits.max_body, 1_073_741_824u64)
+    let chunked_cap = ck_route_cap(eff.limits.max_chunked_wire, 16_777_216u64)
+    for b in scan.blocks.clone() {
+        let line = b.line
+        let vals = b.values.clone()
+        let patch = ck_block_removal_patch(text, line, "app/routes.blood")
+        match vals.max_body {
+            .Some(v) => {
+                if v == 0u64 || v > max_body_cap {
+                    let expected = "0 < max_body <= "
+                    std.text.push_u64(mut expected, max_body_cap)
+                    let message = if v == 0u64 {
+                        "production route/group limits override max_body = 0 disables the body cap"
+                    } else {
+                        let m = "production route/group limits override max_body = "
+                        std.text.push_u64(mut m, v)
+                        m.push(" exceeds the effective server cap ")
+                        std.text.push_u64(mut m, max_body_cap)
+                        m
+                    }
+                    let hint = "Remove the weakened limits override in app/routes.blood or keep max_body at or below "
+                    std.text.push_u64(mut hint, max_body_cap)
+                    hint.push(".")
+                    out.push(ck_deploy_diag(
+                        CODE_LIMITS_WEAKENED.clone(),
+                        message,
+                        "app/routes.blood",
+                        line,
+                        .Route,
+                        [expected],
+                        [ck_u64_text(v)],
+                        hint,
+                        patch,
+                    ))
+                }
+            },
+            .None => {},
+        }
+        match vals.max_chunked_wire {
+            .Some(v) => {
+                if v == 0u64 || v > chunked_cap {
+                    let expected = "0 < max_chunked_wire <= "
+                    std.text.push_u64(mut expected, chunked_cap)
+                    let message = if v == 0u64 {
+                        "production route/group limits override max_chunked_wire = 0 disables the chunked-wire cap"
+                    } else {
+                        let m = "production route/group limits override max_chunked_wire = "
+                        std.text.push_u64(mut m, v)
+                        m.push(" exceeds the effective server cap ")
+                        std.text.push_u64(mut m, chunked_cap)
+                        m
+                    }
+                    let hint = "Remove the weakened limits override in app/routes.blood or keep max_chunked_wire at or below "
+                    std.text.push_u64(mut hint, chunked_cap)
+                    hint.push(".")
+                    out.push(ck_deploy_diag(
+                        CODE_LIMITS_WEAKENED.clone(),
+                        message,
+                        "app/routes.blood",
+                        line,
+                        .Route,
+                        [expected],
+                        [ck_u64_text(v)],
+                        hint,
+                        patch,
+                    ))
+                }
+            },
+            .None => {},
+        }
+        match vals.read_progress_ms {
+            .Some(0u64) => {
+                out.push(ck_deploy_diag(
+                    CODE_LIMITS_WEAKENED.clone(),
+                    "production route/group limits override read_progress_ms = 0 disables the read-progress timeout",
+                    "app/routes.blood",
+                    line,
+                    .Route,
+                    ["read_progress_ms > 0"],
+                    ["0"],
+                    "Remove the override or set read_progress_ms to a positive timeout in app/routes.blood.",
+                    patch,
+                ))
+            },
+            _ => {},
+        }
+        match vals.write_ms {
+            .Some(0u64) => {
+                out.push(ck_deploy_diag(
+                    CODE_LIMITS_WEAKENED.clone(),
+                    "production route/group limits override write_ms = 0 disables the write timeout",
+                    "app/routes.blood",
+                    line,
+                    .Route,
+                    ["write_ms > 0"],
+                    ["0"],
+                    "Remove the override or set write_ms to a positive timeout in app/routes.blood.",
+                    patch,
+                ))
+            },
+            _ => {},
+        }
+    }
+    out
+}
+
+priv fn ck_deploy_policy_diagnostics(root: str, text: str, eff: EffectiveConfig, lookups: DeployLookups) -> Vec<Diagnostic> needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+    let out: Vec<Diagnostic> = []
+    for d in tls_diagnostics_from(text, eff, .Error) {
+        out.push(d.clone())
+    }
+    for d in secret_policy_diagnostics(text, eff, lookups) {
+        out.push(d.clone())
+    }
+    for d in crypto_layer_diagnostics(text, eff) {
+        out.push(d.clone())
+    }
+    for d in ck_security_basics(text, eff) {
+        out.push(d.clone())
+    }
+    for d in ck_base_url_diags(text, eff) {
+        out.push(d.clone())
+    }
+    for d in ck_allowed_list_diags(text, eff) {
+        out.push(d.clone())
+    }
+    for d in ck_trusted_proxy_diags(text, eff) {
+        out.push(d.clone())
+    }
+    for d in ck_server_limit_diags(text, eff) {
+        out.push(d.clone())
+    }
+    for d in ck_route_limit_diags(root, eff)? {
+        out.push(d.clone())
+    }
+    out
+}
+
+/// Reads `kardio.toml` under `root` and resolves the effective prod profile
+/// (`[profiles.prod]` over base incl. nested overrides). `None` when the file
+/// is absent. Malformed UTF-8 fails `kardio::config::invalid`.
+priv fn ck_deploy_read_text(root: str) -> Option<str> needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+    let path = std.path.join(root, "kardio.toml")
+    if !std.sys.Fs.exists(path)? {
+        return .None
+    }
+    let result = try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.Malformed { .. } => fail CliError {
+            kind: .Config,
+            code: CODE_CONFIG_INVALID.clone(),
+            message: "kardio.toml is not valid UTF-8",
+            hint: "fix the TOML syntax in kardio.toml",
+        },
+        _ => ?,
+    }
+    result
+}
+
+/// Build live env/file lookups for the effective prod secret references.
+/// `std.sys.Env`/`std.sys.Fs` reads happen here (CLI startup seam), never in
+/// runtime layers or handlers; missing sources are simply absent from the
+/// maps so resolution fails closed with `kardio::security::secret_missing`.
+priv fn ck_live_lookups(refs: Vec<str>) -> DeployLookups needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let env: Map<str, str> = Map.new()
+    let files: Map<str, Vec<u8>> = Map.new()
+    for raw in refs {
+        match parse_secret_ref(raw) {
+            .Some(SecretRef.Env { var }) => {
+                match std.sys.Env.var(var) {
+                    .Some(value) => {
+                        env.insert(var.clone(), value)
+                    },
+                    .None => {},
+                }
+            },
+            .Some(SecretRef.File { path }) => {
+                let normalized = std.path.normalize(path)
+                let paths: Vec<str> = if normalized == path { [path.clone()] } else { [normalized.clone(), path.clone()] }
+                for p in paths {
+                    if std.sys.Fs.exists(p)? {
+                        let read: (Vec<u8>, bool) = try {
+                            (std.sys.Fs.read(p)?, true)
+                        } catch {
+                            std.sys.IoError { .. } => ([], false),
+                        }
+                        if read.1 {
+                            files.insert(p.clone(), read.0)
+                        }
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+    DeployLookups { env, files }
+}
+
+/// `check --deploy` policy checks with injected secret lookups (deterministic
+/// tests and fixtures). Evaluates the effective prod profile over base.
+pub fn deploy_checks_with(root: str, config: ProjectConfig, lookups: DeployLookups) -> Vec<Diagnostic> needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+    let _ = config
+    let text = match ck_deploy_read_text(root)? {
+        .Some(t) => t,
+        .None => return [],
+    }
+    let eff: EffectiveConfig = parse_prod_effective_config(text)?
+    ck_deploy_policy_diagnostics(root, text, eff, lookups)?
+}
+
+/// `check --deploy` policy checks with live env/file lookups for production
+/// secret references.
+pub fn deploy_checks(root: str, config: ProjectConfig) -> Vec<Diagnostic> needs { std.sys.Fs, std.sys.Env } fails { CliError, std.sys.IoError } {
+    let _ = config
+    let text = match ck_deploy_read_text(root)? {
+        .Some(t) => t,
+        .None => return [],
+    }
+    let eff: EffectiveConfig = parse_prod_effective_config(text)?
+    let lookups = ck_live_lookups(eff.security.secret_refs)?
+    ck_deploy_policy_diagnostics(root, text, eff, lookups)?
+}
+
+/// Kardio's own check rules over the project tree: route table validity,
+/// layout conventions, and app-mode artifact rejection. Returns error
+/// diagnostics (warnings come from `tls_warnings`).
+/// Version-marker info parsed from `app/startup.blood` `contract_version()`.
+priv struct CkStartupVersion {
+    found_fn: bool,
+    uses_constant: bool,
+    literal: str,
+    line: u64,
+}
+
+priv fn ck_package_entry(text: str) -> Option<str> {
+    for raw in text.lines() {
+        let t = raw.trim()
+        if t.starts_with("entry") {
+            let colon = try {
+                t.find(":")?
+            } catch {
+                NotFound { .. } => 999999999,
+            }
+            if colon < t.len() {
+                match ck_first_quoted(t[colon + 1u64..].clone()) {
+                    .Some(v) => return .Some(v),
+                    .None => {},
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn ck_startup_version_info(text: str) -> CkStartupVersion {
+    let info = CkStartupVersion { found_fn: false, uses_constant: false, literal: "", line: 0u64 }
+    let line_no: u64 = 0
+    let in_fn: bool = false
+    let seen: u64 = 0
+    for raw in text.lines() {
+        line_no += 1u64
+        let t = raw.trim()
+        if !info.found_fn && t.contains("fn contract_version") {
+            info.found_fn = true
+            in_fn = true
+            continue
+        }
+        if in_fn {
+            if t.contains("kardio.STARTUP_CONTRACT_VERSION") {
+                info.uses_constant = true
+                break
+            }
+            if info.literal.len() == 0u64 && t.contains("\"") {
+                match ck_first_quoted(t) {
+                    .Some(v) => {
+                        info.literal = v.clone()
+                        info.line = line_no
+                    },
+                    .None => {},
+                }
+            }
+            if t.contains("}") {
+                break
+            }
+            seen += 1u64
+            if seen > 8u64 {
+                break
+            }
+        }
+    }
+    info
+}
+
+priv fn ck_startup_diag(
+    code: str,
+    message: str,
+    file: str,
+    line: u64,
+    expected: Vec<str>,
+    found: Vec<str>,
+    missing: Vec<str>,
+    hint: str,
+    patch: Option<Patch>,
+) -> Diagnostic {
+    Diagnostic {
+        code: code.clone(),
+        severity: .Error,
+        message: message.clone(),
+        file: file.clone(),
+        line: if line == 0u64 { 1u64 } else { line },
+        column: 1u64,
+        symbol: .None,
+        contract: .Some(ck_contract(.Mode, expected, found, missing, [])),
+        hint: .Some(hint.clone()),
+        patch: patch.clone(),
+    }
+}
+
+/// Runtime/bootstrap checks (D-31): `[server] runtime = "generated" | "custom"`
+/// validation, generated server entry requirement in generated mode, and
+/// `app/startup.blood` `kardio.Startup` contract/version-marker validation
+/// (stale/older version fails with a verified patch when mechanical).
+/// Projects with no generated runtime artifacts (neither app/startup.blood nor
+/// app/generated/server.blood nor a generated package entry) are legacy/partial
+/// fixtures and are not flagged.
+priv fn ck_startup_runtime_diags(root: str, config: ProjectConfig) -> Vec<Diagnostic> needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+    let diags: Vec<Diagnostic> = []
+    let runtime = config.runtime.clone()
+    let startup_opt = ck_read(root, "app/startup.blood")?
+    let server_exists = std.sys.Fs.exists(std.path.join(root, "app/generated/server.blood"))?
+    let pkg_opt = ck_read(root, "package.blood")?
+    let entry_opt: Option<str> = match pkg_opt.clone() {
+        .Some(p) => ck_package_entry(p),
+        .None => .None,
+    }
+    let managed: bool = runtime == "generated" && (startup_opt.is_some() || server_exists || entry_opt == .Some("app.generated.main"))
+    let expected_startup: Vec<str> = ["kardio.Startup layer with contract_version() and configure()"]
+    let expected_version: Vec<str> = ["kardio.STARTUP_CONTRACT_VERSION (\"1\")"]
+
+    if runtime == "custom" {
+        match pkg_opt.clone() {
+            .None => {
+                diags.push(ck_startup_diag(
+                    CODE_STARTUP_INVALID_ENTRY.clone(),
+                    "custom runtime requires package.blood with an app-owned entry",
+                    "package.blood",
+                    1u64,
+                    ["package.blood with an app-owned entry"],
+                    ["missing package.blood"],
+                    ["package.blood"],
+                    "Set [server] runtime = \"custom\" only after adding a package.blood with an app-owned entry (for example app.server.main).",
+                    .None,
+                ))
+            },
+            .Some(pkg) => {
+                match entry_opt.clone() {
+                    .None => {
+                        diags.push(ck_startup_diag(
+                            CODE_STARTUP_INVALID_ENTRY.clone(),
+                            "custom runtime requires an app-owned package.blood entry",
+                            "package.blood",
+                            1u64,
+                            ["app-owned package.blood entry"],
+                            ["no entry"],
+                            ["entry"],
+                            "Add `entry: \"app.server.main\"` (your app-owned entry) to package.blood, or set [server] runtime = \"generated\".",
+                            .None,
+                        ))
+                    },
+                    .Some(entry) => {
+                        let _ = pkg
+                        if entry == "app.generated.main" {
+                            diags.push(ck_startup_diag(
+                                CODE_STARTUP_INVALID_ENTRY.clone(),
+                                "custom runtime requires an app-owned package.blood entry, not app.generated.main",
+                                "package.blood",
+                                1u64,
+                                ["app-owned package.blood entry"],
+                                [entry.clone()],
+                                ["entry"],
+                                "Point package.blood `entry` at your own main, or set [server] runtime = \"generated\".",
+                                .None,
+                            ))
+                        }
+                    },
+                }
+            },
+        }
+        match startup_opt.clone() {
+            .Some(_) => {},
+            .None => {
+                diags.push(ck_startup_diag(
+                    CODE_STARTUP_INVALID_CONTRACT.clone(),
+                    "custom runtime requires app/startup.blood implementing kardio.Startup",
+                    "app/startup.blood",
+                    1u64,
+                    expected_startup,
+                    ["missing app/startup.blood"],
+                    ["app/startup.blood"],
+                    "Add app/startup.blood with `pub layer Layers: kardio.Startup` returning kardio.STARTUP_CONTRACT_VERSION from contract_version().",
+                    .None,
+                ))
+            },
+        }
+    } else if managed {
+        if !server_exists {
+            diags.push(ck_startup_diag(
+                CODE_STARTUP_INVALID_ENTRY.clone(),
+                "generated runtime requires app/generated/server.blood",
+                "app/generated/server.blood",
+                1u64,
+                ["app/generated/server.blood"],
+                ["missing"],
+                ["app/generated/server.blood"],
+                "Run `kardio gen` or `kardio sync` to regenerate the generated server entry, or set [server] runtime = \"custom\" with your own entry.",
+                .None,
+            ))
+        }
+        match pkg_opt.clone() {
+            .Some(_) => match entry_opt.clone() {
+                .None => {
+                    diags.push(ck_startup_diag(
+                        CODE_STARTUP_INVALID_ENTRY.clone(),
+                        "generated runtime requires package.blood entry app.generated.main",
+                        "package.blood",
+                        1u64,
+                        ["app.generated.main"],
+                        ["no entry"],
+                        ["entry"],
+                        "Set `entry: \"app.generated.main\"` in package.blood or rename the entry to match the generated server.",
+                        .None,
+                    ))
+                },
+                .Some(entry) => {
+                    if entry != "app.generated.main" {
+                        diags.push(ck_startup_diag(
+                            CODE_STARTUP_INVALID_ENTRY.clone(),
+                            "generated runtime requires package.blood entry app.generated.main",
+                            "package.blood",
+                            1u64,
+                            ["app.generated.main"],
+                            [entry.clone()],
+                            ["entry"],
+                            "Set `entry: \"app.generated.main\"` in package.blood, or set [server] runtime = \"custom\" and keep your own entry.",
+                            .None,
+                        ))
+                    }
+                },
+            },
+            .None => {},
+        }
+        match startup_opt.clone() {
+            .Some(_) => {},
+            .None => {
+                diags.push(ck_startup_diag(
+                    CODE_STARTUP_INVALID_CONTRACT.clone(),
+                    "generated runtime requires app/startup.blood implementing kardio.Startup",
+                    "app/startup.blood",
+                    1u64,
+                    expected_startup,
+                    ["missing app/startup.blood"],
+                    ["app/startup.blood"],
+                    "Add app/startup.blood with `pub layer Layers: kardio.Startup` returning kardio.STARTUP_CONTRACT_VERSION from contract_version().",
+                    .None,
+                ))
+            },
+        }
+    }
+
+    match startup_opt.clone() {
+        .Some(text) => {
+            let has_layer: bool = text.contains("kardio.Startup") && text.contains("layer Layers")
+            let has_version: bool = text.contains("fn contract_version")
+            let has_configure: bool = text.contains("fn configure")
+            if !has_layer || !has_version || !has_configure {
+                diags.push(ck_startup_diag(
+                    CODE_STARTUP_INVALID_CONTRACT.clone(),
+                    "app/startup.blood does not implement the kardio.Startup contract",
+                    "app/startup.blood",
+                    1u64,
+                    expected_startup,
+                    ["incomplete kardio.Startup layer"],
+                    ["pub layer Layers: kardio.Startup with contract_version() and configure()"],
+                    "Implement `pub layer Layers: kardio.Startup` with `contract_version()` and pass-through `configure(move spec: kardio.ServerSpec) -> kardio.ServerSpec`.",
+                    .None,
+                ))
+            } else {
+                let info = ck_startup_version_info(text)
+                if info.uses_constant {
+                    // Fresh template marker matches kardio.STARTUP_CONTRACT_VERSION.
+                } else if info.literal.len() == 0u64 {
+                    diags.push(ck_startup_diag(
+                        CODE_STARTUP_INVALID_CONTRACT.clone(),
+                        "app/startup.blood contract_version() has no readable version marker",
+                        "app/startup.blood",
+                        if info.line == 0u64 { 1u64 } else { info.line },
+                        expected_version,
+                        ["unreadable"],
+                        ["1"],
+                        "Return kardio.STARTUP_CONTRACT_VERSION from contract_version().",
+                        .None,
+                    ))
+                } else if info.literal != kardio.STARTUP_CONTRACT_VERSION {
+                    let edited_opt = ck_replace_span(text, info.line, info.line, "kardio.STARTUP_CONTRACT_VERSION")
+                    let patch: Option<Patch> = match edited_opt {
+                        .Some(edited) => make_verified_patch(text, edited, "app/startup.blood"),
+                        .None => .None,
+                    }
+                    let message = "app/startup.blood contract_version() is stale; expected "
+                    message.push(kardio.STARTUP_CONTRACT_VERSION)
+                    let message2 = message.clone()
+                    message2.push(" but found \"")
+                    message2.push(info.literal)
+                    message2.push("\"")
+                    let hint = "Update contract_version() to return kardio.STARTUP_CONTRACT_VERSION or \""
+                    hint.push(kardio.STARTUP_CONTRACT_VERSION)
+                    hint.push("\".")
+                    diags.push(ck_startup_diag(
+                        CODE_STARTUP_INVALID_CONTRACT.clone(),
+                        message2,
+                        "app/startup.blood",
+                        info.line,
+                        expected_version,
+                        [info.literal.clone()],
+                        [kardio.STARTUP_CONTRACT_VERSION.clone()],
+                        hint,
+                        patch,
+                    ))
+                }
+            }
+        },
+        .None => {},
+    }
+    diags
+}
+
+/// True when a line builds SQL dynamically: a `sql.` call, or an SQL
+/// keyword string concatenated with `.push(` / `+` / `$` interpolation.
+priv fn ck_line_dynamic_sql(line: str) -> bool {
+    let trimmed = line.trim()
+    if trimmed.starts_with("//") {
+        return false
+    }
+    if line.contains("sql.") {
+        return true
+    }
+    let has_sql = line.contains("SELECT ") || line.contains("select ") ||
+        line.contains("INSERT INTO") || line.contains("insert into") ||
+        line.contains("UPDATE ") || line.contains("update ") ||
+        line.contains("DELETE FROM") || line.contains("delete from")
+    if !has_sql {
+        return false
+    }
+    // Only a quoted SQL string is a query fragment; require a quote
+    // before the keyword, then a dynamic append on the line or the
+    // next two lines (handled by the caller via lookahead).
+    if !line.contains("\"") {
+        return false
+    }
+    line.contains(".push(") || line.contains(" + ") || line.contains("$")
+}
+
+/// Dynamic-SQL diagnostics for `kardio check` (DB-02, D-13): generated
+/// operations are typed fragments with bound values only. Hand-written
+/// SQL strings built by concatenation, or `sql.*` calls in app code
+/// (including `sql.Db` in `needs`), are rejected. Generated files are
+/// exempt: they are regenerated by `kardio gen`.
+priv fn ck_dynamic_sql_diags(root: str) -> Vec<Diagnostic> needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+    let diags: Vec<Diagnostic> = []
+    for rel in walk_project_files(root)? {
+        if !rel.ends_with(".blood") || rel.starts_with("app/generated/") || rel == "package.blood" || rel == "workspace.blood" {
+            continue
+        }
+        let text = match ck_read(root, rel)? {
+            .Some(t) => t,
+            .None => continue,
+        }
+        let lines = text.split("\n")
+        let i: u64 = 0
+        while i < lines.len() {
+            let line = lines[i]
+            if ck_line_dynamic_sql(line) {
+                diags.push(ck_diag(
+                    CODE_DB_DYNAMIC_SQL.clone(),
+                    "dynamic SQL detected in ${rel}; use typed Db operations with bound values",
+                    rel,
+                    i + 1,
+                    .None,
+                    .Some("Remove the string-built SQL and use a generated Db.insert_/get_/update_/delete_/query_ operation."),
+                ))
+            } else if line.contains("\"SELECT") || line.contains("\"select") || line.contains("\"INSERT INTO") || line.contains("\"UPDATE") || line.contains("\"DELETE FROM") {
+                // Multi-line build: SQL literal on one line, `.push(` on a following line.
+                let j = i + 1
+                while j < lines.len() && j <= i + 2 {
+                    if lines[j].contains(".push(") {
+                        diags.push(ck_diag(
+                            CODE_DB_DYNAMIC_SQL.clone(),
+                            "dynamic SQL detected in ${rel}; use typed Db operations with bound values",
+                            rel,
+                            i + 1,
+                            .None,
+                            .Some("Remove the string-built SQL and use a generated Db.insert_/get_/update_/delete_/query_ operation."),
+                        ))
+                        break
+                    }
+                    j += 1
+                }
+            }
+            i += 1
+        }
+    }
+    diags
+}
+
+/// Drift diagnostics for `kardio check` (MIG-02, D-11): reuse the shared
+/// `compute_drift` helper from `dbcmd.blood` to compare each parsed
+/// `ModelDecl` against its migration column set (`kardio db status` compares
+/// the database; a check opens no connection), emitting one error diagnostic per
+/// drifted table with a patch that adds the missing migration. Drift is an error, never a warning, so
+/// `run_check` exits 1 whenever drift is present.
+priv fn ck_drift_diags(root: str, config: ProjectConfig) -> Vec<Diagnostic> needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+    let models = db_load_models(root)?
+    let files = db_load_migration_files(root)?
+    let schema = db_schema_of(files)
+    let dialect = if config.db_driver == "postgres" { "postgres" } else { "sqlite" }
+    let out: Vec<Diagnostic> = []
+    let sets = db_column_sets(files)
+    for entry in compute_drift(models, sets, []) {
+        let found: Vec<str> = []
+        for set in sets {
+            if set.table == entry.table { found = set.columns.clone() }
+        }
+        let changed_in = ""
+        for t in schema {
+            if t.table == entry.table { changed_in = t.file.clone() }
+        }
+        for decl in models {
+            if decl.table != entry.table { continue }
+            // An applied migration must not change, so the fix is a new one.
+            let number = gen_next_migration_number(files)
+            let (path, content): (str, str) = if changed_in.is_empty() {
+                ("migrations/${number}_create_${entry.table}.sql", gen_migration_content_for(decl, dialect))
+            } else {
+                ("migrations/${number}_change_${entry.table}.sql", gen_change_migration_for(decl, dialect, entry.missing_columns, entry.extra_columns))
+            }
+            let message = "schema drift for table ${entry.table}"
+            if changed_in.is_empty() { message.push(": no migration creates it") } else {
+                if !entry.missing_columns.is_empty() { message.push(": missing columns ${std.text.join(entry.missing_columns, ", ")}") }
+                if !entry.extra_columns.is_empty() { message.push(": extra columns ${std.text.join(entry.extra_columns, ", ")}") }
+            }
+            out.push(ck_diag_patch(
+                CODE_DB_DRIFT.clone(),
+                message,
+                if changed_in.is_empty() { decl.file.clone() } else { changed_in.clone() },
+                1,
+                .Some(ck_contract(.Sql, db_expected_columns(decl), found, entry.missing_columns, entry.extra_columns)),
+                .Some("Add the migration $path, or change the model."),
+                .Some(Patch { format: "unified_diff", diff: build_create_diff(path, content)? }),
+            ))
+        }
+    }
+    out
+}
+
+pub fn own_checks(root: str, config: ProjectConfig) -> Vec<Diagnostic> needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+    let diags: Vec<Diagnostic> = []
+    let files = walk_project_files(root)?
+
+    let routes_text = ""
+    let routes: Vec<RouteDecl> = []
+    let channels: Vec<ChannelDecl> = []
+    let streams: Vec<StreamDecl> = []
+    let blocks: Vec<LimitBlock> = []
+    let error_maps: Vec<ErrorMapBlock> = []
+    if files.contains("app/routes.blood") {
+        match ck_read(root, "app/routes.blood")? {
+            .Some(t) => {
+                routes_text = t.clone()
+                match ck_try_route_scan(t) {
+                    .Some(scan) => {
+                        for r in scan.routes.clone() {
+                            routes.push(r.clone())
+                        }
+                        for c in scan.channels.clone() {
+                            channels.push(c.clone())
+                        }
+                        for s in scan.streams.clone() {
+                            streams.push(s.clone())
+                        }
+                        for b in scan.blocks.clone() {
+                            blocks.push(b.clone())
+                        }
+                        for em in scan.error_maps.clone() {
+                            error_maps.push(em.clone())
+                        }
+                    },
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+    }
+
+    let defs = ck_collect_defs(root, files)?
+
+    let mw_refs = ck_collect_middleware_refs(routes_text, routes, channels, streams)
+    for d in ck_misplaced_middleware_diags(root, files)? {
+        diags.push(d.clone())
+    }
+    for mw in mw_refs.clone() {
+        for d in ck_middleware_diags(root, files, mw)? {
+            diags.push(d.clone())
+        }
+    }
+
+    let seen_keys: Vec<str> = []
+    let slot_entries: Vec<str> = []
+    let handler_names: Vec<str> = []
+    let channel_handlers: Vec<str> = []
+
+    for r in routes.clone() {
+        let effective_method = if r.method == "HEAD" { "GET" } else { r.method.clone() }
+        let token = ck_effective_route_key(effective_method, ck_route_shape(r.path))
+        let token_dup: bool = false
+        if seen_keys.contains(token.clone()) {
+            token_dup = true
+            let message = "duplicate route "
+            message.push(token)
+            diags.push(ck_diag(
+                CODE_ROUTE_DUPLICATE.clone(),
+                message,
+                "app/routes.blood",
+                r.line,
+                .Some(ck_contract(.Route, ["unique method+path"], [token.clone()], [], [token.clone()])),
+                .Some("Remove or rename the duplicate route in app/routes.blood."),
+            ))
+        } else {
+            seen_keys.push(token.clone())
+        }
+        for slot_entry in ck_param_slots(r.path) {
+            let last_pipe: u64 = 0u64
+            for i in 0..slot_entry.len() {
+                if slot_entry.byte(i) == '|' {
+                    last_pipe = i
+                }
+            }
+            let slot_prefix = slot_entry[0..last_pipe + 1].clone()
+            let slot_conflict: bool = false
+            for seen_entry in slot_entries.clone() {
+                if seen_entry.starts_with(slot_prefix) && seen_entry != slot_entry {
+                    slot_conflict = true
+                }
+            }
+            if slot_conflict && !token_dup {
+                let message = "duplicate route "
+                message.push(token)
+                diags.push(ck_diag(
+                    CODE_ROUTE_DUPLICATE.clone(),
+                    message,
+                    "app/routes.blood",
+                    r.line,
+                    .Some(ck_contract(.Route, ["unique method+path"], [token.clone()], [], [token.clone()])),
+                    .Some("Remove or rename the duplicate route in app/routes.blood."),
+                ))
+            } else if !slot_entries.contains(slot_entry.clone()) {
+                slot_entries.push(slot_entry.clone())
+            }
+        }
+        let normalized_path: str = normalize_route_pattern(r.path) ?? r.path.clone()
+        if kardio.health_route_reserved(r.method, normalized_path) {
+            diags.push(ck_health_reserved_diag(routes_text, "route", r.method, r.path, r.line))
+        }
+        if !handler_names.contains(r.handler.clone()) {
+            handler_names.push(r.handler.clone())
+        }
+        let handler_rel = "app/actions/"
+        handler_rel.push(r.handler)
+        handler_rel.push(".blood")
+        let handler_exists = files.contains(handler_rel.clone())
+        if !handler_exists {
+            let message = "route "
+            message.push(token)
+            message.push(" uses handler ")
+            message.push(r.handler)
+            message.push(" with no definition in app/actions/")
+            let hint = "Add "
+            hint.push(handler_rel)
+            hint.push(" or fix the handler name.")
+            diags.push(ck_diag(
+                CODE_ROUTE_UNKNOWN_ACTION.clone(),
+                message,
+                "app/routes.blood",
+                r.line,
+                .Some(ck_contract(.Route, [handler_rel.clone()], [], [handler_rel.clone()], [])),
+                .Some(hint),
+            ))
+        }
+        if normalize_route_pattern(r.path).is_none() {
+            diags.push(ck_pattern_diag("route", r.path, r.line))
+        } else if handler_exists {
+            match ck_read(root, handler_rel)? {
+                .Some(htext) => {
+                    match ck_param_mismatch_diag(handler_rel, htext, r.handler, r.path, r.line) {
+                        .Some(d) => diags.push(d),
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+        }
+        if r.legacy {
+            let resolved = if handler_exists {
+                match ck_read(root, handler_rel)? {
+                    .Some(htext) => parse_handler_signature(handler_rel, htext, r.handler).is_some(),
+                    .None => false,
+                }
+            } else {
+                false
+            }
+            diags.push(ck_legacy_diag(routes_text, "route", r.method, r.path, r.handler, r.line, r.legacy_end_line, handler_rel, resolved))
+        }
+        if handler_exists {
+            let mapping: kardio.FailsMapping = resolve_error_mappings(error_maps, r.line)
+            for d in ck_fails_unmapped_diags(root, handler_rel, r.handler, r.line, mapping)? {
+                diags.push(d.clone())
+            }
+        }
+    }
+
+    for c in channels.clone() {
+        let token = ck_effective_route_key("GET", ck_route_shape(c.path))
+        let token_dup: bool = false
+        if seen_keys.contains(token.clone()) {
+            token_dup = true
+            let message = "duplicate route "
+            message.push(token)
+            diags.push(ck_diag(
+                CODE_ROUTE_DUPLICATE.clone(),
+                message,
+                "app/routes.blood",
+                c.line,
+                .Some(ck_contract(.Route, ["unique method+path"], [token.clone()], [], [token.clone()])),
+                .Some("Remove or rename the duplicate route in app/routes.blood."),
+            ))
+        } else {
+            seen_keys.push(token.clone())
+        }
+        for slot_entry in ck_param_slots(c.path) {
+            let last_pipe: u64 = 0u64
+            for i in 0..slot_entry.len() {
+                if slot_entry.byte(i) == '|' {
+                    last_pipe = i
+                }
+            }
+            let slot_prefix = slot_entry[0..last_pipe + 1].clone()
+            let slot_conflict: bool = false
+            for seen_entry in slot_entries.clone() {
+                if seen_entry.starts_with(slot_prefix) && seen_entry != slot_entry {
+                    slot_conflict = true
+                }
+            }
+            if slot_conflict && !token_dup {
+                let message = "duplicate route "
+                message.push(token)
+                diags.push(ck_diag(
+                    CODE_ROUTE_DUPLICATE.clone(),
+                    message,
+                    "app/routes.blood",
+                    c.line,
+                    .Some(ck_contract(.Route, ["unique method+path"], [token.clone()], [], [token.clone()])),
+                    .Some("Remove or rename the duplicate route in app/routes.blood."),
+                ))
+            } else if !slot_entries.contains(slot_entry.clone()) {
+                slot_entries.push(slot_entry.clone())
+            }
+        }
+        let normalized_channel_path: str = normalize_route_pattern(c.path) ?? c.path.clone()
+        if kardio.health_route_reserved("GET", normalized_channel_path) {
+            diags.push(ck_health_reserved_diag(routes_text, "channel", "GET", c.path, c.line))
+        }
+        if !channel_handlers.contains(c.handler.clone()) {
+            channel_handlers.push(c.handler.clone())
+        }
+        let channel_rel = "app/channels/"
+        channel_rel.push(c.handler)
+        channel_rel.push(".blood")
+        let channel_exists = files.contains(channel_rel)
+        if !channel_exists {
+            let message = "channel "
+            message.push(c.path)
+            message.push(" uses handler ")
+            message.push(c.handler)
+            message.push(" with no definition in app/channels/")
+            let hint = "Add "
+            hint.push(channel_rel)
+            hint.push(" with State/ClientEvent/ServerEvent and connect/handle_event/disconnect lifecycle functions, or fix the handler name.")
+            diags.push(ck_channel_diag(
+                CODE_CHANNEL_MISSING_MODULE.clone(),
+                message,
+                "app/routes.blood",
+                c.line,
+                [channel_rel.clone()],
+                [],
+                [channel_rel.clone()],
+                [],
+                hint,
+            ))
+        }
+        if normalize_route_pattern(c.path).is_none() {
+            diags.push(ck_pattern_diag("channel", c.path, c.line))
+        } else if channel_exists {
+            match ck_read(root, channel_rel)? {
+                .Some(ctext) => {
+                    for d in ck_channel_module_diags(channel_rel, ctext) {
+                        diags.push(d.clone())
+                    }
+                },
+                .None => {},
+            }
+        }
+        if c.legacy {
+            diags.push(ck_legacy_diag(routes_text, "channel", "", c.path, c.handler, c.line, c.legacy_end_line, channel_rel, channel_exists))
+        }
+    }
+
+    // A channel module must live in app/channels/<handler>.blood, not in
+    // app/actions/ or another directory that looks like an HTTP handler.
+    for d in defs.clone() {
+        if d.file.starts_with("app/channels/") || !channel_handlers.contains(d.name) {
+            continue
+        }
+        let channel_rel = "app/channels/"
+        channel_rel.push(d.name)
+        channel_rel.push(".blood")
+        let message = "channel definition "
+        message.push(d.name)
+        message.push(" in ")
+        message.push(d.file)
+        message.push(" must live in ")
+        message.push(channel_rel)
+        diags.push(ck_channel_diag(
+            CODE_CHANNEL_INVALID_CONTRACT.clone(),
+            message,
+            d.file,
+            d.line,
+            [channel_rel.clone()],
+            [d.file.clone()],
+            [],
+            [d.file.clone()],
+            "Move the channel module to app/channels/ and keep routes in app/routes.blood.",
+        ))
+    }
+
+    if config.channels_mode == "realtime" {
+        for c in channels.clone() {
+            for d in ck_channel_model_spec_diags(root, files, c.handler)? {
+                diags.push(d.clone())
+            }
+        }
+    }
+
+    for st in streams.clone() {
+        let token = ck_effective_route_key("GET", ck_route_shape(st.path))
+        let token_dup: bool = false
+        if seen_keys.contains(token.clone()) {
+            token_dup = true
+            let message = "duplicate route "
+            message.push(token)
+            diags.push(ck_diag(
+                CODE_ROUTE_DUPLICATE.clone(),
+                message,
+                "app/routes.blood",
+                st.line,
+                .Some(ck_contract(.Route, ["unique method+path"], [token.clone()], [], [token.clone()])),
+                .Some("Remove or rename the duplicate route in app/routes.blood."),
+            ))
+        } else {
+            seen_keys.push(token.clone())
+        }
+        for slot_entry in ck_param_slots(st.path) {
+            let last_pipe: u64 = 0u64
+            for i in 0..slot_entry.len() {
+                if slot_entry.byte(i) == '|' {
+                    last_pipe = i
+                }
+            }
+            let slot_prefix = slot_entry[0..last_pipe + 1].clone()
+            let slot_conflict: bool = false
+            for seen_entry in slot_entries.clone() {
+                if seen_entry.starts_with(slot_prefix) && seen_entry != slot_entry {
+                    slot_conflict = true
+                }
+            }
+            if slot_conflict && !token_dup {
+                let message = "duplicate route "
+                message.push(token)
+                diags.push(ck_diag(
+                    CODE_ROUTE_DUPLICATE.clone(),
+                    message,
+                    "app/routes.blood",
+                    st.line,
+                    .Some(ck_contract(.Route, ["unique method+path"], [token.clone()], [], [token.clone()])),
+                    .Some("Remove or rename the duplicate route in app/routes.blood."),
+                ))
+            } else if !slot_entries.contains(slot_entry.clone()) {
+                slot_entries.push(slot_entry.clone())
+            }
+        }
+        let normalized_stream_path: str = normalize_route_pattern(st.path) ?? st.path.clone()
+        if kardio.health_route_reserved("GET", normalized_stream_path) {
+            diags.push(ck_health_reserved_diag(routes_text, "stream", "GET", st.path, st.line))
+        }
+        if !handler_names.contains(st.handler.clone()) {
+            handler_names.push(st.handler.clone())
+        }
+        let handler_rel = "app/actions/"
+        handler_rel.push(st.handler)
+        handler_rel.push(".blood")
+        let handler_exists = files.contains(handler_rel.clone())
+        if !handler_exists {
+            let message = "route "
+            message.push(token)
+            message.push(" uses handler ")
+            message.push(st.handler)
+            message.push(" with no definition in app/actions/")
+            let hint = "Add "
+            hint.push(handler_rel)
+            hint.push(" or fix the handler name.")
+            diags.push(ck_diag(
+                CODE_ROUTE_UNKNOWN_ACTION.clone(),
+                message,
+                "app/routes.blood",
+                st.line,
+                .Some(ck_contract(.Route, [handler_rel.clone()], [], [handler_rel.clone()], [])),
+                .Some(hint),
+            ))
+        }
+        if normalize_route_pattern(st.path).is_none() {
+            diags.push(ck_pattern_diag("stream", st.path, st.line))
+        } else if handler_exists {
+            match ck_read(root, handler_rel)? {
+                .Some(htext) => {
+                    match ck_param_mismatch_diag(handler_rel, htext, st.handler, st.path, st.line) {
+                        .Some(d) => diags.push(d),
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+        }
+        if st.legacy {
+            let resolved = if handler_exists {
+                match ck_read(root, handler_rel)? {
+                    .Some(htext) => parse_handler_signature(handler_rel, htext, st.handler).is_some(),
+                    .None => false,
+                }
+            } else {
+                false
+            }
+            diags.push(ck_legacy_diag(routes_text, "stream", "", st.path, st.handler, st.line, st.legacy_end_line, handler_rel, resolved))
+        }
+        if handler_exists {
+            let mapping: kardio.FailsMapping = resolve_error_mappings(error_maps, st.line)
+            for d in ck_fails_unmapped_diags(root, handler_rel, st.handler, st.line, mapping)? {
+                diags.push(d.clone())
+            }
+        }
+    }
+
+    for d in ck_topic_diags(root, files, channels, streams)? {
+        diags.push(d.clone())
+    }
+
+    let services: Vec<CkServiceDecl> = []
+    let layers: Vec<CkLayerDecl> = []
+    for rel in files.clone() {
+        if !rel.starts_with("app/") || !rel.ends_with(".blood") {
+            continue
+        }
+        if rel.starts_with("app/generated/") {
+            continue
+        }
+        let text = match ck_read(root, rel)? {
+            .Some(t) => t,
+            .None => continue,
+        }
+        let ns = match parse_namespace_name(text) {
+            .Some(n) => n,
+            .None => "",
+        }
+        ck_collect_services(rel, text, ns, mut services)
+        for l in ck_collect_layers(rel, text, ns) {
+            layers.push(l.clone())
+        }
+    }
+    let expected_shareable = ck_shareable_expected(services, layers)
+    for handler in handler_names.clone() {
+        let actions_rel = "app/actions/"
+        actions_rel.push(handler)
+        actions_rel.push(".blood")
+        if !files.contains(actions_rel.clone()) {
+            continue
+        }
+        let text = match ck_read(root, actions_rel)? {
+            .Some(t) => t,
+            .None => continue,
+        }
+        match parse_handler_signature(actions_rel, text, handler) {
+            .Some(sig) => {
+                let fn_line = ck_fn_line(text, handler)
+                ck_check_needs_rows(
+                    actions_rel,
+                    text,
+                    handler,
+                    fn_line,
+                    sig.needs,
+                    services,
+                    layers,
+                    expected_shareable,
+                    mut diags,
+                )
+            },
+            .None => {},
+        }
+    }
+    let seen_channel_files: Vec<str> = []
+    for c in channels.clone() {
+        let channel_rel = "app/channels/"
+        channel_rel.push(c.handler)
+        channel_rel.push(".blood")
+        if seen_channel_files.contains(channel_rel.clone()) || !files.contains(channel_rel.clone()) {
+            continue
+        }
+        seen_channel_files.push(channel_rel.clone())
+        let ctext = match ck_read(root, channel_rel)? {
+            .Some(t) => t,
+            .None => continue,
+        }
+        let info = parse_channel_module(channel_rel, ctext)
+        let lifecycles: Vec<ChannelLifecycleInfo> = [info.connect.clone(), info.handle_event.clone(), info.disconnect.clone()]
+        for lc in lifecycles {
+            if !lc.found {
+                continue
+            }
+            ck_check_needs_rows(
+                channel_rel,
+                ctext,
+                lc.name,
+                lc.line,
+                lc.needs,
+                services,
+                layers,
+                expected_shareable,
+                mut diags,
+            )
+        }
+    }
+    for mw in mw_refs.clone() {
+        let rel = "app/middleware/"
+        rel.push(mw.name)
+        rel.push(".blood")
+        if !files.contains(rel.clone()) {
+            continue
+        }
+        let text = match ck_read(root, rel)? {
+            .Some(t) => t,
+            .None => continue,
+        }
+        match parse_middleware_signature(rel, text, mw.name) {
+            .Some(sig) => {
+                let fn_line = ck_fn_line(text, "run")
+                ck_check_needs_rows(
+                    rel,
+                    text,
+                    "run",
+                    fn_line,
+                    sig.needs,
+                    services,
+                    layers,
+                    expected_shareable,
+                    mut diags,
+                )
+            },
+            .None => {},
+        }
+    }
+    for d in validate_secret_refs(root)? {
+        diags.push(d.clone())
+    }
+    for d in ck_startup_runtime_diags(root, config)? {
+        diags.push(d.clone())
+    }
+
+    for em in error_maps.clone() {
+        for issue in em.issues.clone() {
+            let message: str = "invalid error mapping: "
+            message.push(issue.message)
+            let expected: Vec<str> = ["<Type> => <status in 400..599>"]
+            let found: Vec<str> = [issue.message.clone()]
+            let unexpected: Vec<str> = [issue.message.clone()]
+            let hint: str = "Use `errors { <Type> => <status> }` with a qualified type identifier and status 400..599 in app/routes.blood."
+            diags.push(ck_diag(
+                CODE_PARSE_INVALID_DECLARATION.clone(),
+                message,
+                "app/routes.blood",
+                issue.line,
+                .Some(ck_contract(.Fails, expected, found, [], unexpected)),
+                .Some(hint),
+            ))
+        }
+    }
+
+    for b in blocks.clone() {
+        for issue in b.issues.clone() {
+            diags.push(ck_limits_issue_diag(routes_text, "app/routes.blood", issue))
+        }
+        if b.targeted {
+            let count = ck_limits_target_count(routes, channels, streams, b.target_method, b.target_path)
+            if count != 1 {
+                diags.push(ck_limits_target_diag(routes_text, "app/routes.blood", b, count))
+            }
+        }
+    }
+
+    let spool_lines: Vec<u64> = []
+    for r in routes.clone() {
+        let eff = resolve_limits(blocks, r.line, r.method, r.path)
+        if eff.body_plan == .Some("spool") && (eff.body_spool_bytes.is_none() || eff.body_spool_bytes == .Some(0)) {
+            let src = ck_spool_block_source(blocks, r.method, r.path, r.line)
+            if !spool_lines.contains(src) {
+                spool_lines.push(src)
+                diags.push(ck_limits_spool_diag(routes_text, "app/routes.blood", src))
+            }
+        }
+    }
+    for c in channels.clone() {
+        let eff = resolve_limits(blocks, c.line, "CHANNEL", c.path)
+        if eff.body_plan == .Some("spool") && (eff.body_spool_bytes.is_none() || eff.body_spool_bytes == .Some(0)) {
+            let src = ck_spool_block_source(blocks, "CHANNEL", c.path, c.line)
+            if !spool_lines.contains(src) {
+                spool_lines.push(src)
+                diags.push(ck_limits_spool_diag(routes_text, "app/routes.blood", src))
+            }
+        }
+    }
+    for st in streams.clone() {
+        let eff = resolve_limits(blocks, st.line, "STREAM", st.path)
+        if eff.body_plan == .Some("spool") && (eff.body_spool_bytes.is_none() || eff.body_spool_bytes == .Some(0)) {
+            let src = ck_spool_block_source(blocks, "STREAM", st.path, st.line)
+            if !spool_lines.contains(src) {
+                spool_lines.push(src)
+                diags.push(ck_limits_spool_diag(routes_text, "app/routes.blood", src))
+            }
+        }
+    }
+    if routes.is_empty() && channels.is_empty() && streams.is_empty() {
+        for b in blocks.clone() {
+            if b.values.body_plan == .Some("spool") && (b.values.body_spool_bytes.is_none() || b.values.body_spool_bytes == .Some(0)) {
+                if !spool_lines.contains(b.line) {
+                    spool_lines.push(b.line)
+                    diags.push(ck_limits_spool_diag(routes_text, "app/routes.blood", b.line))
+                }
+            }
+        }
+    }
+
+    for handler in handler_names.clone() {
+        let actions_file = "app/actions/"
+        actions_file.push(handler)
+        actions_file.push(".blood")
+        if files.contains(actions_file.clone()) {
+            continue
+        }
+        let found = false
+        let di: u64 = 0
+        while di < defs.len() {
+            match defs.get_cloned(di) {
+                .Some(d) => {
+                    if !found && d.name == handler && !d.file.starts_with("app/actions/") {
+                        let message = "handler "
+                        message.push(handler)
+                        message.push(" must live in app/actions/")
+                        let snake_file = "app/actions/"
+                        snake_file.push(to_snake_case(handler))
+                        snake_file.push(".blood")
+                        let hint = "Move "
+                        hint.push(handler)
+                        hint.push(" to ")
+                        hint.push(snake_file)
+                        hint.push(".")
+                        diags.push(ck_diag(
+                            CODE_LAYOUT_HANDLER_OUTSIDE_ACTIONS.clone(),
+                            message,
+                            d.file,
+                            d.line,
+                            .Some(ck_contract(.Route, [snake_file.clone()], [d.file.clone()], [], [d.file.clone()])),
+                            .Some(hint),
+                        ))
+                        found = true
+                    }
+                },
+                .None => {},
+            }
+            di += 1
+        }
+    }
+
+    for rel in files.clone() {
+        if !rel.starts_with("app/actions/") || !rel.ends_with(".blood") {
+            continue
+        }
+        let names: Vec<str> = []
+        let second_name = ""
+        let second_line: u64 = 0
+        let di: u64 = 0
+        while di < defs.len() {
+            match defs.get_cloned(di) {
+                .Some(d) => {
+                    if d.file == rel {
+                        names.push(d.name.clone())
+                        if names.len() == 2 {
+                            second_name = d.name.clone()
+                            second_line = d.line
+                        }
+                    }
+                },
+                .None => {},
+            }
+            di += 1
+        }
+        if names.len() > 1 {
+            let message = rel.clone()
+            message.push(" declares multiple handlers; keep one handler per file")
+            let hint = "Split "
+            hint.push(second_name)
+            hint.push(" into its own file in app/actions/.")
+            let unexpected: Vec<str> = []
+            let skip_first = true
+            for n in names.clone() {
+                if skip_first {
+                    skip_first = false
+                    continue
+                }
+                unexpected.push(n.clone())
+            }
+            diags.push(ck_diag(
+                CODE_LAYOUT_HANDLER_OUTSIDE_ACTIONS.clone(),
+                message,
+                rel,
+                second_line,
+                .Some(ck_contract(.Route, ["one handler per file"], names, [], unexpected)),
+                .Some(hint),
+            ))
+        }
+    }
+
+    for rel in files.clone() {
+        if !rel.starts_with("app/actions/") || !rel.ends_with(".blood") {
+            continue
+        }
+        let di: u64 = 0
+        while di < defs.len() {
+            match defs.get_cloned(di) {
+                .Some(d) => {
+                    if d.file == rel && !handler_names.contains(d.name.clone()) {
+                        let message = "handler "
+                        message.push(d.name)
+                        message.push(" in ")
+                        message.push(rel)
+                        message.push(" has no route in app/routes.blood")
+                        let hint = "Add a route for "
+                        hint.push(d.name)
+                        hint.push(" to app/routes.blood or remove ")
+                        hint.push(rel)
+                        hint.push(".")
+                        diags.push(ck_diag(
+                            CODE_ROUTE_HANDLER_WITHOUT_ROUTE.clone(),
+                            message,
+                            rel,
+                            d.line,
+                            .Some(ck_contract(.Route, ["a route entry referencing the handler"], ["no route entry"], [d.name.clone()], [])),
+                            .Some(hint),
+                        ))
+                    }
+                },
+                .None => {},
+            }
+            di += 1
+        }
+    }
+
+    for rel in files.clone() {
+        if !rel.starts_with("app/channels/") || !rel.ends_with(".blood") {
+            continue
+        }
+        let stem = ck_file_stem(rel)
+        if !channel_handlers.contains(stem.clone()) {
+            let message = "channel module "
+            message.push(rel)
+            message.push(" has no channel route in app/routes.blood")
+            let hint = "Add a `channel` entry for "
+            hint.push(stem)
+            hint.push(" to app/routes.blood or remove ")
+            hint.push(rel)
+            hint.push(".")
+            diags.push(ck_diag(
+                CODE_ROUTE_HANDLER_WITHOUT_ROUTE.clone(),
+                message,
+                rel,
+                1,
+                .Some(ck_contract(.Route, ["a channel entry referencing the module"], ["no channel entry"], [stem.clone()], [])),
+                .Some(hint),
+            ))
+        }
+    }
+
+    for rel in files.clone() {
+        if rel == "app/routes.blood" || !rel.ends_with(".blood") {
+            continue
+        }
+        let text = match ck_read(root, rel)? {
+            .Some(t) => t,
+            .None => continue,
+        }
+        let line_no: u64 = 0
+        for raw in text.lines() {
+            line_no += 1
+            let trimmed = raw.trim()
+            if trimmed.starts_with("//") {
+                continue
+            }
+            if ck_line_route_attr(raw) {
+                let message = "route declaration in "
+                message.push(rel)
+                message.push(" must live in app/routes.blood")
+                diags.push(ck_diag(
+                    CODE_LAYOUT_ROUTE_OUTSIDE_ROUTES.clone(),
+                    message,
+                    rel,
+                    line_no,
+                    .Some(ck_contract(.Route, ["app/routes.blood"], [rel.clone()], [], [rel.clone()])),
+                    .Some("Move the route declaration to app/routes.blood."),
+                ))
+            }
+        }
+    }
+
+    if config.mode == .Api {
+        let hint = "Remove the artifact or set mode = \"fullstack\" in kardio.toml."
+        for rel in files.clone() {
+            let artifact = rel.starts_with("app/views/") || rel.starts_with("app/assets/") || rel == "sitemap.xml" || rel == "robots.txt"
+            if artifact {
+                let message = "fullstack-only artifact "
+                message.push(rel)
+                message.push(" is not allowed in mode \"api\"")
+                diags.push(ck_diag(
+                    CODE_MODE_FULLSTACK_ARTIFACT.clone(),
+                    message,
+                    rel,
+                    1,
+                    .Some(ck_contract(.Mode, ["api"], ["fullstack"], [], [rel.clone()])),
+                    .Some(hint.clone()),
+                ))
+            }
+        }
+        let keys = sorted_strings(ck_capability_keys(root)?)
+        for key in keys.clone() {
+            let message = "fullstack-only artifact "
+            message.push(key)
+            message.push(" is not allowed in mode \"api\"")
+            diags.push(ck_diag(
+                CODE_MODE_FULLSTACK_ARTIFACT.clone(),
+                message,
+                "kardio.toml",
+                1,
+                .Some(ck_contract(.Mode, ["api"], ["fullstack"], [], [key.clone()])),
+                .Some(hint.clone()),
+            ))
+        }
+    }
+
+    if config.mode == .Fullstack {
+        let view_hint = "Restore the fullstack scaffold or set mode = \"api\" in kardio.toml."
+        if !files.contains("app/views/index.blood") {
+            diags.push(ck_diag(
+                CODE_VIEW_MISSING.clone(),
+                "fullstack app is missing app/views/index.blood",
+                "app/views/index.blood",
+                1,
+                .Some(ck_contract(.View, ["app/views/index.blood"], [], ["app/views/index.blood"], [])),
+                .Some(view_hint.clone()),
+            ))
+        }
+        if !files.contains("app/assets/kardio.css") {
+            diags.push(ck_diag(
+                CODE_VIEW_MISSING.clone(),
+                "fullstack app is missing app/assets/kardio.css",
+                "app/assets/kardio.css",
+                1,
+                .Some(ck_contract(.View, ["app/assets/kardio.css"], [], ["app/assets/kardio.css"], [])),
+                .Some(view_hint.clone()),
+            ))
+        }
+        if files.contains("app/views/index.blood") {
+            match ck_read(root, "app/views/index.blood")? {
+                .Some(view_text) => {
+                    let seo_hint = "Declare PAGE_TITLE, PAGE_DESCRIPTION, and PAGE_LANG in the view."
+                    for name in ["PAGE_TITLE", "PAGE_DESCRIPTION", "PAGE_LANG"] {
+                        match ck_metadata_decl(view_text, name) {
+                            .Some(_) => {},
+                            .None => {
+                                let message = "view app/views/index.blood is missing "
+                                message.push(name)
+                                diags.push(ck_diag(
+                                    CODE_SEO_MISSING_METADATA.clone(),
+                                    message,
+                                    "app/views/index.blood",
+                                    1,
+                                    .Some(ck_contract(.Seo, [name.clone()], [], [name.clone()], [])),
+                                    .Some(seo_hint.clone()),
+                                ))
+                            },
+                        }
+                    }
+                    match ck_metadata_decl(view_text, "PAGE_DESCRIPTION") {
+                        .Some(decl) => {
+                            let n = ck_char_count(decl.0)
+                            if n < 70 || n > 155 {
+                                let found_text = ""
+                                std.text.push_u64(mut found_text, n)
+                                diags.push(ck_diag(
+                                    CODE_SEO_INVALID_METADATA.clone(),
+                                    "PAGE_DESCRIPTION must be 70-155 characters",
+                                    "app/views/index.blood",
+                                    decl.1,
+                                    .Some(ck_contract(.Seo, ["70-155 characters"], [found_text], [], [])),
+                                    .Some("Keep PAGE_DESCRIPTION between 70 and 155 characters."),
+                                ))
+                            }
+                        },
+                        .None => {},
+                    }
+                    match ck_metadata_decl(view_text, "PAGE_TITLE") {
+                        .Some(decl) => {
+                            let n = ck_char_count(decl.0)
+                            if n > 59 {
+                                let found_text = ""
+                                std.text.push_u64(mut found_text, n)
+                                diags.push(ck_diag(
+                                    CODE_SEO_INVALID_METADATA.clone(),
+                                    "PAGE_TITLE must be at most 59 characters",
+                                    "app/views/index.blood",
+                                    decl.1,
+                                    .Some(ck_contract(.Seo, ["<=59 characters"], [found_text], [], [])),
+                                    .Some("Shorten PAGE_TITLE to at most 59 characters."),
+                                ))
+                            }
+                        },
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+
+    for d in ck_drift_diags(root, config)? {
+        diags.push(d.clone())
+    }
+    for d in ck_dynamic_sql_diags(root)? {
+        diags.push(d.clone())
+    }
+    diags
+}

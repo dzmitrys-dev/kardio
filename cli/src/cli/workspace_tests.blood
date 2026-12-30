@@ -1,0 +1,448 @@
+namespace kardio.cli
+
+@derive(Copy, std.Json)
+priv struct WsTestReport {
+    pub ok: bool,
+    pub picked: u64,
+    pub passed: u64,
+    pub failed: u64,
+    pub skipped: u64,
+    pub refused: u64,
+}
+
+@derive(Copy, std.Json)
+priv struct WsLintReport {
+    pub count: u64,
+}
+
+@derive(std.Json)
+priv struct WsSchemaHeader {
+    pub title: str,
+}
+
+/// Marker file lives under the repo fixture so a test can assert no symlinks.
+priv const WS_FIXTURE_ROOT: str = "tests/fixtures/app_workspace"
+
+priv fn ws_copy_tree(src: str, dst: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dst)?
+    let entries = std.sys.Fs.list(src)?
+    for e in entries {
+        let from = std.path.join(src, e.name)
+        let to = std.path.join(dst, e.name)
+        if e.kind == .Dir {
+            ws_copy_tree(from, to)?
+        } else if e.kind == .File {
+            let data = std.sys.Fs.read(from)?
+            std.sys.Fs.write_atomic(to, data)?
+        } else {
+            // Symlinks and special entries are never used in a workspace copy.
+            assert false
+        }
+    }
+}
+
+priv fn ws_tree_has_symlink(root: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(root)?
+    for e in entries {
+        if e.kind == .Symlink {
+            return true
+        }
+        if e.kind == .Dir {
+            if ws_tree_has_symlink(std.path.join(root, e.name))? {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn ws_strip_grants(pkg_text: str) -> str {
+    let marker = "    grants: ["
+    let at = try {
+        pkg_text.find(marker)?
+    } catch {
+        std.NotFound { .. } => pkg_text.len(),
+    }
+    if at < pkg_text.len() {
+        let out = pkg_text[0..at].clone()
+        out.push("}\n")
+        out
+    } else {
+        pkg_text.clone()
+    }
+}
+
+/// Materialize a temporary real Blood workspace: a real copy of the `kardio`
+/// package (no symlinks), the committed `app_workspace` fixture app, the root
+/// workspace manifest and the generated v0.0.26 root `package.lock`.
+priv fn ws_materialize(base_dir: str) -> str needs { std.sys.Fs } fails { CliError, std.sys.IoError, std.Malformed } {
+    let ws = std.path.join(base_dir, "ws")
+    std.sys.Fs.make_dir_all(ws)?
+    let kardio_dir = std.path.join(ws, "kardio")
+    ws_copy_tree("src", std.path.join(kardio_dir, "src"))?
+    let pkg_text = std.sys.Fs.read_text("package.blood")?
+    write_atomic_text(std.path.join(kardio_dir, "package.blood"), ws_strip_grants(pkg_text))?
+    let ws_manifest = std.sys.Fs.read_text(std.path.join(WS_FIXTURE_ROOT, "workspace.blood"))?
+    write_atomic_text(std.path.join(ws, "workspace.blood"), ws_manifest)?
+    let ws_lock = std.sys.Fs.read(std.path.join(WS_FIXTURE_ROOT, "package.lock"))?
+    std.sys.Fs.write_atomic(std.path.join(ws, "package.lock"), ws_lock)?
+    write_atomic_text(std.path.join(ws, "blood-lint.json"), std.sys.Fs.read_text(std.path.join(WS_FIXTURE_ROOT, "blood-lint.json"))?)?
+    ws_copy_tree(std.path.join(WS_FIXTURE_ROOT, "app"), std.path.join(ws, "app"))?
+    ws
+}
+
+priv fn ws_blood_test_json(stdout: str) -> WsTestReport {
+    try {
+        std.json.decode<WsTestReport>(stdout)?
+    } catch {
+        std.json.Bad { .. } => WsTestReport { ok: false, picked: 0, passed: 0, failed: 1, skipped: 0, refused: 0 },
+    }
+}
+
+priv fn ws_lint_report(stdout: str) -> WsLintReport {
+    try {
+        std.json.decode<WsLintReport>(stdout)?
+    } catch {
+        std.json.Bad { .. } => WsLintReport { count: 999999u64 },
+    }
+}
+
+priv fn ws_has_diag_code(diags: Vec<Diagnostic>, code: str) -> bool {
+    for d in diags {
+        if d.code == code {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ws_diag_has_patch(diags: Vec<Diagnostic>, code: str) -> bool {
+    for d in diags {
+        if d.code == code {
+            return d.patch.is_some()
+        }
+    }
+    false
+}
+
+priv fn ws_lookups_with_secret(value: str) -> DeployLookups {
+    let env: Map<str, str> = Map.new()
+    env.insert("KARDIO_SECRET_KEY", value.clone())
+    let files: Map<str, Vec<u8>> = Map.new()
+    DeployLookups { env, files }
+}
+
+priv fn ws_assert_test_ok(out: ToolOutput, label: str) {
+    assert out.code == 0
+    let report = ws_blood_test_json(out.stdout)
+    assert report.ok
+    assert report.failed == 0u64
+    assert report.refused == 0u64
+    assert report.picked > 0u64
+    assert report.passed == report.picked
+    let _ = label
+}
+
+/// Committed fixture must stay symlink-free and materialize with real copies.
+test "workspace fixture has no symlinks and materializes cleanly" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-ws")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        assert !ws_tree_has_symlink(WS_FIXTURE_ROOT)?
+        let ws = ws_materialize(t.path())?
+        assert !ws_tree_has_symlink(ws)?
+        assert std.sys.Fs.exists(std.path.join(ws, "workspace.blood"))?
+        assert std.sys.Fs.exists(std.path.join(ws, "package.lock"))?
+        assert std.sys.Fs.exists(std.path.join(ws, "kardio/package.blood"))?
+        assert std.sys.Fs.exists(std.path.join(ws, "kardio/src/http/routes.blood"))?
+        assert std.sys.Fs.exists(std.path.join(ws, "app/package.blood"))?
+        assert std.sys.Fs.exists(std.path.join(ws, "app/app/routes.blood"))?
+        assert std.sys.Fs.exists(std.path.join(ws, "app/app/channels/room.blood"))?
+        assert std.sys.Fs.exists(std.path.join(ws, "app/app/middleware/auth.blood"))?
+        assert std.sys.Fs.exists(std.path.join(ws, "app/app/startup.blood"))?
+        assert std.sys.Fs.exists(std.path.join(ws, "app/tests/prelude.blood"))?
+        assert std.sys.Fs.exists(std.path.join(ws, "app/tests/http_memory_tests.blood"))?
+        assert std.sys.Fs.exists(std.path.join(ws, "app/tests/channels/room_model_tests.blood"))?
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+/// `blood check` and the in-memory tests accept code that `blood build` refuses, so the generated
+/// server entry must also be built: before this test `kardio.Http.run` did not build at all.
+@timeout(ms: 120000)
+test "generated server entry of the workspace fixture builds" {
+    provide { ToolRunner.Live, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-ws-build")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = ws_materialize(t.path())?
+        let out = run_tool(ws, "blood", ["build", "app.generated.main", "--dev", "-o", "./app-bin"])?
+        assert out.code == 0
+        assert std.sys.Fs.exists(std.path.join(ws, "app-bin"))?
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+/// The materialized generated-app fixture passes check/test/lint on Blood 0.0.26,
+/// executes its channel model spec and Http.Memory tests deterministically, and
+/// works through the kardio CLI functions with valid schema-shaped JSON results.
+@timeout(ms: 120000)
+test "workspace fixture app passes check test lint model spec and CLI checks" {
+    provide { ToolRunner.Live, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-ws")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = ws_materialize(t.path())?
+        let check = run_tool(ws, "blood", ["check", "--json", "app"])?
+        assert check.code == 0
+        assert check.stdout.contains("\"ok\":true")
+        let test_out = run_tool(ws, "blood", ["test", "--json", "app"])?
+        ws_assert_test_ok(test_out, "full app")
+        assert test_out.stdout.contains("room channel model explores")
+        assert test_out.stdout.contains("http memory create user returns 201")
+        let lint = run_tool(ws, "blood", ["lint", "--json", "app"])?
+        assert lint.code == 0
+        let lint_report = ws_lint_report(lint.stdout)
+        assert lint_report.count == 0u64
+        let root = std.path.join(ws, "app")
+        let cfg = load_config(root)?
+        let cli_check = run_check(root, cfg, .None, false)?
+        assert cli_check.ok
+        assert cli_check.schema_version == "1"
+        assert cli_check.command == "check"
+        let graph = analyze_project(root, cfg)?
+        let routes = build_routes_result(graph)
+        assert routes.schema_version == "1"
+        assert routes.command == "routes"
+        assert routes.ok
+        assert routes.routes.len() > 0u64
+        assert routes.channels.len() == 1u64
+        assert routes.streams.len() == 1u64
+        let map_result = build_map_result(graph)
+        assert map_result.schema_version == "1"
+        assert map_result.command == "map"
+        let init_out = run_tool(root, "git", ["init"])?
+        assert init_out.code == 0
+        let add_out = run_tool(root, "git", ["add", "."])?
+        assert add_out.code == 0
+        let commit_out = run_tool(root, "git", ["-c", "user.email=fixture@example.test", "-c", "user.name=Fixture", "commit", "-m", "fixture baseline"])?
+        assert commit_out.code == 0
+        let head_out = run_tool(root, "git", ["rev-parse", "HEAD"])?
+        assert head_out.code == 0
+        let head = head_out.stdout.trim().clone()
+        save_test_state(root, TestState {
+            schema_version: "1",
+            green_commit: head,
+            dirty: [],
+            fingerprint: fingerprint_of([]),
+        })?
+        let tested = run_test(root, ["tests"], true)?
+        assert tested.ok
+        assert tested.schema_version == "1"
+        assert tested.command == "test"
+        assert tested.failed == 0u64
+        assert tested.selected > 0u64
+        let _ = std.json.encode(routes)
+        let _ = std.json.encode(map_result)
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+/// Phase 2 acceptance gate: introspection contracts, strict map shape, template
+/// drift, schema JSON validity, deploy secure/fail-closed matrix with patches,
+/// and requirement-to-test coverage for every Phase 2 requirement ID.
+@timeout(ms: 120000)
+test "phase 2 acceptance gate routes map deploy templates schemas and coverage" {
+    provide { ToolRunner.Live, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-gate")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = ws_materialize(t.path())?
+        let root = std.path.join(ws, "app")
+        let cfg = load_config(root)?
+
+        // kardio routes --json: builtin health markers and DX-01 contract fields.
+        let routes = build_routes_result(analyze_project(root, cfg)?)
+        assert routes.schema_version == "1"
+        assert routes.command == "routes"
+        assert routes.ok
+        let live_builtin = false
+        let ready_builtin = false
+        let profile_auth = false
+        let create_contract = false
+        let room_topic = false
+        for r in routes.routes.clone() {
+            if r.path == "/health/live" && r.builtin && r.file == "kardio" && r.handler == "health_live" {
+                live_builtin = true
+            }
+            if r.path == "/health/ready" && r.builtin && r.file == "kardio" && r.handler == "health_ready" {
+                ready_builtin = true
+            }
+            if r.path == "/api/profile" && r.handler == "profile" && r.middleware == ["auth"] {
+                profile_auth = true
+            }
+            if r.path == "/users" && r.method == "POST" && r.handler == "create_user"
+                && r.input_type == .Some("kardio.Json<app.User>")
+                && r.output_type == .Some("kardio.Created<app.User>")
+                && r.needs == ["kardio.Db", "kardio.Queue", "std.sys.Clock"]
+                && r.fails == ["kardio.DbError", "kardio.QueueError", "kardio.ValidationErrors"] {
+                create_contract = true
+            }
+        }
+        assert live_builtin
+        assert ready_builtin
+        assert profile_auth
+        assert create_contract
+        assert routes.channels.len() == 1u64
+        assert routes.channels[0].path == "/rooms/:room_id"
+        assert routes.channels[0].handler == "room"
+        assert routes.channels[0].file == "app/channels/room.blood"
+        assert routes.channels[0].state_type == .Some("app.channels.room.State")
+        assert routes.channels[0].client_event_type == .Some("app.channels.room.ClientEvent")
+        assert routes.channels[0].server_event_type == .Some("app.channels.room.ServerEvent")
+        assert routes.channels[0].topic == .Some("rooms_room_id_topic")
+        room_topic = true
+        assert room_topic
+        assert routes.streams.len() == 1u64
+        assert routes.streams[0].path == "/events"
+        assert routes.streams[0].event_type == .Some("kardio.Sse<app.Health>")
+        assert routes.streams[0].topic == .Some("events_topic")
+        let routes_encoded = std.json.encode(routes)
+        assert routes_encoded.contains("\"builtin\":true")
+        assert routes_encoded.contains("\"route_kind\":\"reply\"")
+        assert routes_encoded.contains("\"route_kind\":\"sse\"")
+        assert routes_encoded.contains("\"route_kind\":\"upgrade\"")
+        assert routes_encoded.contains("\"limits\":")
+
+        // kardio map --json is strict schema v1 (decode + no forbidden extras).
+        let map_result = build_map_result(analyze_project(root, cfg)?)
+        let map_encoded = std.json.encode(map_result.clone())
+        let map_round: MapResult = std.json.decode<MapResult>(map_encoded.clone())?
+        assert map_round.schema_version == "1"
+        assert map_round.command == "map"
+        assert map_round.summary.routes >= 3u64
+        assert map_encoded.contains("\"schema_version\":\"1\"")
+        assert map_encoded.contains("\"app\":")
+        assert map_encoded.contains("\"summary\":")
+        assert !map_encoded.contains("\"builtin\"")
+        assert !map_encoded.contains("\"route_kind\"")
+        assert !map_encoded.contains("\"limits\"")
+        // Phase 3: map reports model-field refinements (see
+        // src/cli/map.blood ModelField.refinement and map_tests).
+        assert map_encoded.contains("\"refinement\"")
+
+        // Embedded templates stay byte-identical to templates/ files (drift).
+        let toml_text = std.sys.Fs.read_text("templates/kardio.toml")?
+        assert toml_text == KARDIO_TOML
+        let skills_text = std.sys.Fs.read_text("templates/SKILLS.md")?
+        assert skills_text == SKILLS_MD
+
+        // Every JSON schema in schemas/ parses as JSON object with a schema_version.
+        for schema_path in ["schemas/check.schema.json", "schemas/gen.schema.json", "schemas/map.schema.json", "schemas/assets.schema.json", "schemas/db-status.schema.json", "schemas/db-validate.schema.json", "schemas/db-diff.schema.json"] {
+            let text = std.sys.Fs.read_text(schema_path)?
+            let header = std.json.decode<WsSchemaHeader>(text)?
+            assert header.title.len() > 0u64
+            assert text.contains("\"schema_version\"")
+            assert text.contains("\"type\": \"object\"")
+        }
+
+        // Deploy gate: configured template prod profile passes; pristine fails closed.
+        let prod_secret = "phase2-fixture-secret-0123456789abcdef"
+        let secure = run_check_with_lookups(root, cfg, .None, true, ws_lookups_with_secret(prod_secret))?
+        assert secure.ok
+        assert secure.schema_version == "1"
+        assert secure.command == "check"
+        assert secure.summary.errors == 0u64
+        assert secure.summary.checked_contracts == 9u64
+        assert !ws_has_diag_code(secure.diagnostics, CODE_SECURITY_SECRET_MISSING)
+        let secure_encoded = std.json.encode(secure)
+        assert !secure_encoded.contains(prod_secret)
+
+        let pristine = run_check_with_lookups(root, cfg, .None, true, empty_deploy_lookups())?
+        assert !pristine.ok
+        assert ws_has_diag_code(pristine.diagnostics, CODE_SECURITY_SECRET_MISSING)
+
+        // Insecure prod fixture: stable codes and verified patches.
+        let original_toml = std.sys.Fs.read_text(std.path.join(root, "kardio.toml"))?
+        let weak_toml = original_toml.replace("cookie_secure = true", "cookie_secure = false").replace("csp = \"nonce\"", "csp = \"off\"").replace("csrf = \"token_origin\"", "csrf = \"off\"")
+        assert weak_toml != original_toml
+        write_atomic_text(std.path.join(root, "kardio.toml"), weak_toml)?
+        let insecure = run_check_with_lookups(root, cfg, .None, true, ws_lookups_with_secret(prod_secret))?
+        assert !insecure.ok
+        assert ws_has_diag_code(insecure.diagnostics, CODE_SECURITY_COOKIE_INSECURE)
+        assert ws_has_diag_code(insecure.diagnostics, CODE_SECURITY_CSP_DISABLED)
+        assert ws_has_diag_code(insecure.diagnostics, CODE_SECURITY_CSRF_WEAK)
+        assert ws_diag_has_patch(insecure.diagnostics, CODE_SECURITY_COOKIE_INSECURE)
+        assert ws_diag_has_patch(insecure.diagnostics, CODE_SECURITY_CSP_DISABLED)
+        assert ws_diag_has_patch(insecure.diagnostics, CODE_SECURITY_CSRF_WEAK)
+
+        // Prod crypto = "memory" is rejected with stable code and patch.
+        let mem_toml = original_toml.replace("crypto = \"live\"", "crypto = \"memory\"")
+        assert mem_toml != original_toml
+        write_atomic_text(std.path.join(root, "kardio.toml"), mem_toml)?
+        let mem = run_check_with_lookups(root, cfg, .None, true, ws_lookups_with_secret(prod_secret))?
+        assert !mem.ok
+        assert ws_has_diag_code(mem.diagnostics, CODE_SECURITY_CRYPTO_MEMORY_IN_PROD)
+        assert ws_diag_has_patch(mem.diagnostics, CODE_SECURITY_CRYPTO_MEMORY_IN_PROD)
+        write_atomic_text(std.path.join(root, "kardio.toml"), original_toml)?
+
+        // Requirement-to-test coverage: every Phase 2 requirement maps to an
+        // existing test file containing the named executed test.
+        let coverage: Vec<(str, str, str)> = [
+            ("HTTP-01", "src/http/runtime_tests.blood", "overload response carries 503"),
+            ("HTTP-02", "cli/src/cli/check_tests.blood", "duplicate route and unknown action are reported"),
+            ("HTTP-03", "cli/src/cli/routes_tests.blood", "generated fullstack routes carry mode and exact shape"),
+            ("HTTP-04", "src/http/extract_tests.blood", "extract json refined field valid decodes"),
+            ("HTTP-05", "src/http/middleware_tests.blood", "three nested middleware run outer to inner"),
+            ("HTTP-06", "src/http/scope_tests.blood", "scope token cancellation interrupts a sleeping child"),
+            ("HTTP-07", "src/http/runtime_tests.blood", "runtime settings defaults bind parsing and worker sizing"),
+            ("HTTP-08", "cli/src/cli/checks_phase2_tests.blood", "phase2 shareability accepts shareable"),
+            ("HTTP-09", "src/http/session_tests.blood", "session lazy anonymous reads set no cookie"),
+            ("HTTP-10", "src/http/limits_tests.blood", "route limits merge validates body plans"),
+            ("HTTP-11", "src/http/problem_tests.blood", "canonical fails table maps named types"),
+            ("HTTP-12", "src/http/security_tests.blood", "host allowlists derive per profile"),
+            ("HTTP-13", "src/http/upload_tests.blood", "multipart parser accepts valid forms"),
+            ("CRYPTO-01", "src/http/crypto_tests.blood", "crypto argon2id preset is bounded"),
+            ("HEALTH-01", "src/http/health_tests.blood", "health registry evaluates registered checks"),
+            ("OBS-01", "src/http/telemetry_tests.blood", "telemetry memory sink stores events"),
+            ("RT-01", "cli/src/cli/channel_tests.blood", "channel contract types close mapping"),
+            ("RT-02", "src/http/realtime_scope_tests.blood", "connection scope close cancels in-flight work"),
+            ("RT-03", "src/http/sse_tests.blood", "sse descriptors constructors metadata"),
+            ("DOCS-01", "cli/src/cli/templates_tests.blood", "embedded templates match templates files"),
+            ("DX-01", "cli/src/cli/parse_tests.blood", "arrow declarations parse lowercase verbs"),
+            ("TOOL-01", "cli/src/cli/toolchain_tests.blood", "SUPPORTED_BLOOD_VERSION is 0.0.26"),
+        ]
+        assert coverage.len() == 22u64
+        let covered_ids: Vec<str> = []
+        for item in coverage {
+            let (req_id, rel_path, marker) = item
+            assert !covered_ids.contains(req_id.clone())
+            covered_ids.push(req_id.clone())
+            assert std.sys.Fs.exists(rel_path)?
+            let text = std.sys.Fs.read_text(rel_path)?
+            assert text.contains(marker)
+        }
+        assert covered_ids.contains("HTTP-01")
+        assert covered_ids.contains("TOOL-01")
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+/// The shipped `GENERATED_SERVER` template text itself (with health token
+/// resolution) must compile as the generated entry of a materialized
+/// workspace app; the committed fixture is never edited by this test.
+@timeout(ms: 120000)
+test "generated server template with health_details_token builds in workspace" {
+    provide { ToolRunner.Live, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-ws-health")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = ws_materialize(t.path())?
+        let server_path = std.path.join(ws, "app/app/generated/server.blood")
+        write_atomic_text(server_path, GENERATED_SERVER)?
+        let written = std.sys.Fs.read_text(server_path)?
+        assert written == GENERATED_SERVER
+        assert written.contains("health_details_token_for")
+        assert written.contains("kardio.Health.Custom")
+        let out = run_tool(ws, "blood", ["build", "app.generated.main", "--dev", "-o", "./app-bin"])?
+        assert out.code == 0
+        assert std.sys.Fs.exists(std.path.join(ws, "app-bin"))?
+        // temp dir cleaned by the deferred close above
+    }
+}

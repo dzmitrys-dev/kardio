@@ -1,0 +1,336 @@
+namespace kardio.cli
+
+// Inline `kardio new` dialog (CLI-15, D-09/D-10/D-11/D-12): asks only for
+// values whose flags are absent, in fixed name -> mode -> database order,
+// defaults fullstack/sqlite pre-selected, invalid names re-asked inline,
+// Esc/Ctrl-C cancels with exit 2 and no writes, and completion prints the
+// equal command with all three values spelled out.
+
+pub const DLG_STEP_NAME: u64 = 0u64
+pub const DLG_STEP_MODE: u64 = 1u64
+pub const DLG_STEP_DB: u64 = 2u64
+pub const DLG_STEP_DONE: u64 = 3u64
+pub const DLG_STEP_CANCELLED: u64 = 4u64
+
+@derive(Show, Eq)
+pub struct DialogState {
+    pub step: u64,
+    pub name: str,
+    pub mode_idx: u64,
+    pub db_idx: u64,
+    pub given_mode: bool,
+    pub given_db: bool,
+    pub error: str,
+    pub echo: str,
+}
+
+@derive(Show, Eq)
+pub struct DialogAnswers {
+    pub name: str,
+    pub mode: str,
+    pub db: str,
+}
+
+pub fn dialog_mode_str(idx: u64) -> str {
+    if idx == 1u64 { "api" } else { "fullstack" }
+}
+
+pub fn dialog_db_str(idx: u64) -> str {
+    if idx == 1u64 { "postgres" } else { "sqlite" }
+}
+
+pub fn new_dialog_echo(name: str, mode_idx: u64, db_idx: u64) -> str {
+    "kardio new ${name} --mode ${dialog_mode_str(mode_idx)} --db ${dialog_db_str(db_idx)}"
+}
+
+/// The pinned equal-command echo always spells out all three values.
+pub fn new_dialog_state(mode: Option<str>, db: Option<str>) -> DialogState {
+    let mode_idx: u64 = match mode.clone() {
+        .Some("api") => 1u64,
+        _ => 0u64,
+    }
+    let db_idx: u64 = match db.clone() {
+        .Some("postgres") => 1u64,
+        _ => 0u64,
+    }
+    DialogState {
+        step: DLG_STEP_NAME,
+        name: "",
+        mode_idx,
+        db_idx,
+        given_mode: mode.is_some(),
+        given_db: db.is_some(),
+        error: "",
+        echo: "",
+    }
+}
+
+/// Whether dispatch opens the dialog: only for a missing app name on an
+/// interactive terminal, never for JSON or `--dry-run`.
+pub fn should_open_new_dialog(facts: Facts, app_name_missing: bool, dry_run: bool, json: bool) -> bool {
+    app_name_missing && !dry_run && !json && mode_of(facts) is .Interactive
+}
+
+/// The inline dialog layout: alt_screen false, five rows, no mouse.
+pub fn new_dialog_config() -> tui.RunConfig {
+    tui.RunConfig {
+        alt_screen: false,
+        inline_rows: 5u16,
+        mouse: false,
+        kitty: false,
+        probes: false,
+        tick_ms: 0u64,
+        title: "",
+        init_cap: 256u64,
+    }
+}
+
+/// True when the target directory already exists and is not empty.
+pub fn dialog_target_taken(name: str) -> bool needs { std.sys.Fs } {
+    if name.is_empty() {
+        return false
+    }
+    let resolved: Option<str> = try {
+        .Some(resolve_path_from_cwd(name)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match resolved {
+        .None => false,
+        .Some(path) => {
+            let exists: Option<bool> = try {
+                .Some(std.sys.Fs.exists(path)?)
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            match exists {
+                .Some(false) => false,
+                .Some(true) => {
+                    let entries: Option<u64> = try {
+                        .Some(std.sys.Fs.list(path)?.len())
+                    } catch {
+                        std.sys.IoError { .. } => .None,
+                    }
+                    match entries {
+                        .Some(n) => n > 0u64,
+                        .None => false,
+                    }
+                },
+                .None => false,
+            }
+        },
+    }
+}
+
+priv fn dialog_finish(mut s: DialogState) {
+    s.echo = new_dialog_echo(s.name, s.mode_idx, s.db_idx)
+    s.step = DLG_STEP_DONE
+}
+
+priv fn dialog_after_name(mut s: DialogState) {
+    if !s.given_mode {
+        s.step = DLG_STEP_MODE
+        return
+    }
+    if !s.given_db {
+        s.step = DLG_STEP_DB
+        return
+    }
+    dialog_finish(mut s)
+}
+
+/// Pure name submission: empty/invalid/taken names stay on the name step
+/// with an inline error; a valid name advances skipping given flags.
+pub fn dialog_submit_name(mut s: DialogState, target_taken: bool) -> tui.Action {
+    if s.name.is_empty() {
+        s.error = "enter an app name, for example shop"
+        return tui.Action.Redraw
+    }
+    if !validate_app_name(s.name) {
+        s.error = "invalid app name: use 1-50 characters: a lowercase letter or digit, then lowercase letters, digits, '-' or '_'"
+        return tui.Action.Redraw
+    }
+    if target_taken {
+        s.error = "directory \"${s.name}\" already exists and is not empty; choose another name"
+        return tui.Action.Redraw
+    }
+    s.error = ""
+    dialog_after_name(mut s)
+    if s.step == DLG_STEP_DONE { tui.Action.Quit } else { tui.Action.Redraw }
+}
+
+priv fn dialog_confirm_mode(mut s: DialogState) -> tui.Action {
+    if !s.given_db {
+        s.step = DLG_STEP_DB
+        tui.Action.Redraw
+    } else {
+        dialog_finish(mut s)
+        tui.Action.Quit
+    }
+}
+
+priv fn dialog_is_enter(code: u32) -> bool {
+    code == terminal.KEY_ENTER || code == 10u32 || code == 13u32
+}
+
+/// Handle one terminal event against the dialog state. Returns the tui
+/// action (Quit on done/cancel, Redraw otherwise).
+pub fn dialog_handle_event(mut s: DialogState, ev: terminal.Event, target_taken: bool) -> tui.Action {
+    match ev {
+        .Key { code, mods, kind, .. } => {
+            if kind == terminal.KEY_RELEASE {
+                return tui.Action.None
+            }
+            let ctrl = (mods & terminal.MOD_CTRL) != 0
+            if code == terminal.KEY_ESCAPE || (ctrl && (code == 'c' || code == 'C')) {
+                s.step = DLG_STEP_CANCELLED
+                return tui.Action.Quit
+            }
+            if s.step == DLG_STEP_NAME {
+                if dialog_is_enter(code) {
+                    return dialog_submit_name(mut s, target_taken)
+                }
+                if code == terminal.KEY_BACKSPACE || code == 127u32 {
+                    let n = s.name.len()
+                    if n > 0u64 {
+                        let cut = n - 1u64
+                        while cut > 0u64 && (s.name.byte(cut) & 0xC0u8) == 0x80u8 {
+                            cut -= 1u64
+                        }
+                        s.name = s.name[0..cut].clone()
+                    }
+                    return tui.Action.Redraw
+                }
+                if !ctrl && code >= 32u32 && code != 127u32 {
+                    s.name.push(std.text.from_scalar(code))
+                    return tui.Action.Redraw
+                }
+                return tui.Action.None
+            }
+            if s.step == DLG_STEP_MODE {
+                if dialog_is_enter(code) {
+                    return dialog_confirm_mode(mut s)
+                }
+                if code == terminal.KEY_UP || code == 'k' || code == terminal.KEY_DOWN || code == 'j' || code == terminal.KEY_TAB {
+                    s.mode_idx = if s.mode_idx == 0u64 { 1u64 } else { 0u64 }
+                    return tui.Action.Redraw
+                }
+                return tui.Action.None
+            }
+            if s.step == DLG_STEP_DB {
+                if dialog_is_enter(code) {
+                    dialog_finish(mut s)
+                    return tui.Action.Quit
+                }
+                if code == terminal.KEY_UP || code == 'k' || code == terminal.KEY_DOWN || code == 'j' || code == terminal.KEY_TAB {
+                    s.db_idx = if s.db_idx == 0u64 { 1u64 } else { 0u64 }
+                    return tui.Action.Redraw
+                }
+                return tui.Action.None
+            }
+            tui.Action.None
+        },
+        _ => tui.Action.None,
+    }
+}
+
+/// Draw one dialog frame (at most five rows).
+pub fn dialog_draw(s: DialogState, mut v: tui.View<u8>) {
+    v.col(tui.Box { width: .Fill }, { mut v =>
+        if s.step == DLG_STEP_NAME {
+            v.text("App name:", .{ bold: true })
+            if s.name.is_empty() {
+                v.text("> ", .{ dim: true })
+            } else {
+                v.text("> ${s.name}")
+            }
+            if !s.error.is_empty() {
+                v.text(s.error, .{ dim: true })
+            } else {
+                v.text("Enter to continue, Esc to cancel", .{ dim: true })
+            }
+        } else if s.step == DLG_STEP_MODE {
+            v.text("App mode:", .{ bold: true })
+            if s.mode_idx == 0u64 {
+                v.text("> fullstack")
+                v.text("  api")
+            } else {
+                v.text("  fullstack")
+                v.text("> api")
+            }
+            v.text("Up/Down or Tab to choose, Enter to continue, Esc to cancel", .{ dim: true })
+        } else if s.step == DLG_STEP_DB {
+            v.text("Database:", .{ bold: true })
+            if s.db_idx == 0u64 {
+                v.text("> sqlite")
+                v.text("  postgres")
+            } else {
+                v.text("  sqlite")
+                v.text("> postgres")
+            }
+            v.text("Up/Down or Tab to choose, Enter to continue, Esc to cancel", .{ dim: true })
+        } else if s.step == DLG_STEP_DONE {
+            v.text(s.echo)
+        } else {
+            v.text("kardio new cancelled")
+        }
+    })
+}
+
+/// The plain line printed after a cancelled dialog.
+pub fn new_dialog_cancel_line() -> str {
+    "kardio new cancelled"
+}
+
+pub fn new_dialog_cancelled_error() -> CliError {
+    CliError {
+        kind: .Usage,
+        code: CODE_NEW_CANCELLED.clone(),
+        message: "kardio new cancelled",
+        hint: "pass the app name plus --mode and --db to skip the questions",
+    }
+}
+
+/// Run the real inline dialog on pkg/tui. Returns the answers or fails
+/// with `kardio::new::cancelled` (Usage -> exit 2) when cancelled.
+pub fn run_new_dialog(mode: Option<str>, db: Option<str>) -> DialogAnswers needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } fails { CliError } {
+    let state = new_dialog_state(mode, db)
+    let config = new_dialog_config()
+    let app: tui.TestApp<u8> = tui.TestApp.new<u8>(80u16, 5u16)
+    let rt = app.rt
+    rt.set_theme(tui.Theme.dark(std.sys.ColorDepth.C16))
+    rt.modes.mouse = false
+    rt.modes.kitty = 0u8
+    rt.inline_rows = 5u16
+    terminal.encoder_inline(mut rt.enc)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let inbox = std.sync.Channel.new<u8>(16u64)
+    defer std.sync.Channel.release(inbox)
+    let status = tui.run(mut rt, mut state, config, wake, inbox,
+        { mut s, mut v => dialog_draw(s, mut v) },
+        { _, move _m => tui.Action.None },
+        { mut s, ev, _ => {
+            let taken = if s.step == DLG_STEP_NAME { dialog_target_taken(s.name) } else { false }
+            dialog_handle_event(mut s, ev, taken)
+        } })
+    if status != 0 {
+        fail CliError {
+            kind: .Internal,
+            code: CODE_INTERNAL_ERROR.clone(),
+            message: "the new dialog could not use the terminal",
+            hint: "pass the app name plus --mode and --db, for example kardio new myapp --mode fullstack --db sqlite",
+        }
+    }
+    if state.step == DLG_STEP_CANCELLED {
+        fail new_dialog_cancelled_error()
+    }
+    if state.step != DLG_STEP_DONE {
+        fail new_dialog_cancelled_error()
+    }
+    DialogAnswers {
+        name: state.name.clone(),
+        mode: dialog_mode_str(state.mode_idx),
+        db: dialog_db_str(state.db_idx),
+    }
+}

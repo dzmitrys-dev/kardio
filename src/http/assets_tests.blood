@@ -518,6 +518,31 @@ test "static assets select precompressed variants only for full GET" {
         assert head.body.is_empty()
         assert at_opt_eq(TestResponse.header(head, "ETag"), etag_id)
         assert TestResponse.header(head, "Content-Encoding") is .None
+
+        let br_excluded: TestResponse = Http.call("GET", "/assets/app-abc.js", [("Accept-Encoding", "br;q=0, *")], b"")
+        assert br_excluded.status == 200u16
+        assert TestResponse.body_text(br_excluded)? == "GZIP!"
+        assert TestResponse.header(br_excluded, "Content-Encoding") == Option.Some("gzip")
+        let all_excluded: TestResponse = Http.call("GET", "/assets/app-abc.js", [("Accept-Encoding", "gzip;q=0, br;q=0, *")], b"")
+        assert all_excluded.status == 200u16
+        assert TestResponse.body_text(all_excluded)? == "hello world"
+        assert TestResponse.header(all_excluded, "Content-Encoding") is .None
+        let star: TestResponse = Http.call("GET", "/assets/app-abc.js", [("Accept-Encoding", "*")], b"")
+        assert star.status == 200u16
+        assert TestResponse.body_text(star)? == "BR00"
+        assert TestResponse.header(star, "Content-Encoding") == Option.Some("br")
+
+        let if_match: TestResponse = Http.call("GET", "/assets/app-abc.js", [("If-Match", etag_id.clone())], b"")
+        assert if_match.status == 200u16
+        assert TestResponse.body_text(if_match)? == "hello world"
+        let if_match_bad: TestResponse = Http.call("GET", "/assets/app-abc.js", [("If-Match", "\"nope\"")], b"")
+        assert if_match_bad.status == 412u16
+        let if_range: TestResponse = Http.call("GET", "/assets/app-abc.js", [("Range", "bytes=0-4"), ("If-Range", etag_id.clone())], b"")
+        assert if_range.status == 206u16
+        assert TestResponse.body_text(if_range)? == "hello"
+        let if_range_bad: TestResponse = Http.call("GET", "/assets/app-abc.js", [("Range", "bytes=0-4"), ("If-Range", "\"stale\"")], b"")
+        assert if_range_bad.status == 200u16
+        assert TestResponse.body_text(if_range_bad)? == "hello world"
     }
 }
 
@@ -553,6 +578,45 @@ test "static assets deny escaping symlinks and missing files" {
         assert Http.call("GET", "/assets/leak.txt", [], b"").status == 404u16
         assert Http.call("GET", "/assets/missing.txt", [], b"").status == 404u16
         assert Http.call("GET", "/assets/other.txt", [], b"").status == 404u16
+    }
+}
+
+priv fn at_call_range(range: str) -> (u16, str) needs { Http } fails { std.Malformed } {
+    let headers: Vec<(str, str)> = if range.len() == 0u64 { [] } else { [("Range", range.clone())] }
+    let res: TestResponse = Http.call("GET", "/assets/app-abc.js", headers, b"")
+    (res.status, TestResponse.body_text(res)?)
+}
+
+test "static asset concurrent reads are independent per call" {
+    let h0: str = at_hex("sha384", 48u64, "00")
+    let entry_js: str = at_entry_json("/assets/app-abc.js", h0, 11u64, "text/javascript", "", "", 0u64, "", "", 0u64)
+    let manifest: AssetManifest = at_load_ok(at_manifest_of([("app/assets/app.js", entry_js)]))
+
+    provide {
+        SessionStore.Memory,
+        AtRoutes,
+        Crypto.Memory,
+        Security.Default,
+        Health.Memory,
+        Telemetry.None,
+        std.sys.Clock.Fixed,
+        std.sys.MemFs,
+        std.tasks.Tasks.Deterministic,
+        Http.Memory.Assets(manifest, "site"),
+    } {
+        at_mkdir("site/assets")?
+        at_write("site/assets/app-abc.js", "hello world")?
+
+        let got = all {
+            at_call_range("bytes=0-4")?,
+            at_call_range("bytes=6-")?,
+            at_call_range("")?,
+            at_call_range("bytes=0-0")?,
+        }
+        assert got.0 == (206u16, "hello")
+        assert got.1 == (206u16, "world")
+        assert got.2 == (200u16, "hello world")
+        assert got.3 == (206u16, "h")
     }
 }
 

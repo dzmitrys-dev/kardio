@@ -1,0 +1,580 @@
+namespace kardio.cli
+
+priv fn dt_write(root: str, rel: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_atomic_text(std.path.join(root, rel), text)?
+}
+
+priv fn dt_apply(original: str, patch_diff: str) -> str {
+    let applied = try {
+        (diff.apply_unified(std.bytes.of_str(original), std.bytes.of_str(patch_diff))?, true)
+    } catch {
+        diff.PatchError.NotAPatch => (std.bytes.Bytes.new(), false),
+        diff.PatchError.BadHunk { .. } => (std.bytes.Bytes.new(), false),
+        diff.PatchError.Mismatch { .. } => (std.bytes.Bytes.new(), false),
+        diff.PatchError.MultiFile { .. } => (std.bytes.Bytes.new(), false),
+    }
+    if !applied.1 {
+        return ""
+    }
+    let text = try {
+        (applied.0.to_str()?, true)
+    } catch {
+        std.Malformed { .. } => ("", false),
+    }
+    text.0
+}
+
+priv fn dt_dummy_contract() -> Contract {
+    Contract {
+        kind: .Route,
+        expected: [],
+        found: [],
+        missing: [],
+        unexpected: [],
+    }
+}
+
+priv fn dt_contract(diag: Diagnostic) -> Contract {
+    match diag.contract.clone() {
+        .Some(c) => c,
+        .None => dt_dummy_contract(),
+    }
+}
+
+priv fn dt_patch_diff(diag: Diagnostic) -> str {
+    match diag.patch.clone() {
+        .Some(p) => p.diff.clone(),
+        .None => ""
+    }
+}
+
+priv fn dt_result(diagnostics: Vec<Diagnostic>, files: u64, errors: u64, warnings: u64) -> CheckResult {
+    CheckResult {
+        schema_version: "1",
+        command: "check",
+        ok: errors == 0,
+        duration_ms: 0,
+        summary: CheckSummary {
+            files,
+            errors,
+            warnings,
+            checked_contracts: 8,
+        },
+        diagnostics: diagnostics.clone(),
+    }
+}
+
+priv fn dt_sample_diag() -> Diagnostic {
+    Diagnostic {
+        code: CODE_NEEDS_UNDECLARED.clone(),
+        severity: .Error,
+        message: "handler uses kardio.Queue but does not declare it in needs and keeps using helpers that also fail later on",
+        file: "app/actions/create_user.blood",
+        line: 3,
+        column: 1,
+        symbol: .Some("app.actions.create_user"),
+        contract: .Some(Contract {
+            kind: .Needs,
+            expected: ["kardio.Db", "kardio.Queue"],
+            found: ["kardio.Db"],
+            missing: ["kardio.Queue"],
+            unexpected: [],
+        }),
+        hint: .Some("Add kardio.Queue to the needs row."),
+        patch: .Some(Patch {
+            format: "unified_diff",
+            diff: "--- a/app/actions/create_user.blood\n+++ b/app/actions/create_user.blood\n@@ -2,7 +2,7 @@\n-    needs { kardio.Db }\n+    needs { kardio.Db, kardio.Queue }\n",
+        }),
+    }
+}
+
+test "parser reads check header symbol and arrow location" {
+    let raw = "[check] rejected service_wiring: this call needs `std.sys.Clock`, which the enclosing definition does not hold — write `needs { std.sys.Clock }` on it (eff.needs_missing) at eff.blood:13:13 (expr 1)\n  --> eff.blood:13:13\n   |\n13 |     let _ = std.sys.Clock.now()\n"
+    let parsed = parse_blood_diagnostic(raw)
+    assert parsed.parseable
+    assert parsed.blood_code == "service_wiring"
+    assert parsed.symbol == .Some("eff.needs_missing")
+    assert parsed.file == "eff.blood"
+    assert parsed.line == 13
+    assert parsed.column == 13
+    assert parsed.message.contains("this call needs `std.sys.Clock`")
+}
+
+test "parser reads load header with header location fallback" {
+    let raw = "[load] rejected duplicate_definition: diag.dup (first declared at errors.blood:18:1, duplicate at errors.blood:19:1) (errors.blood) at errors.blood:19:1\n"
+    let parsed = parse_blood_diagnostic(raw)
+    assert parsed.parseable
+    assert parsed.blood_code == "duplicate_definition"
+    assert parsed.symbol == .Some("errors.blood")
+    assert parsed.file == "errors.blood"
+    assert parsed.line == 19
+    assert parsed.column == 1
+}
+
+test "parser keeps unparseable text verbatim" {
+    let raw = "something odd happened\nsecond line\n"
+    let parsed = parse_blood_diagnostic(raw)
+    assert !parsed.parseable
+    assert parsed.blood_code == ""
+    assert parsed.message == raw
+    assert parsed.file == ""
+    assert parsed.line == 1
+    assert parsed.column == 1
+    assert parsed.symbol.is_none()
+}
+
+test "normalization maps service wiring to needs contract with row patch" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-diag")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = std.path.join(t.path(), "proj")
+        let original = "namespace app.actions\n\npub fn health() -> str\n    needs { kardio.Db }\n{\n    \"ok\"\n}\n"
+        dt_write(root, "app/actions/health.blood", original)?
+        let raw = "[check] rejected service_wiring: this call needs `std.sys.Clock`, which the enclosing definition does not hold — write `needs { std.sys.Clock }` on it (app.actions.health) at app/actions/health.blood:6:5 (expr 1)\n  --> app/actions/health.blood:6:5\n"
+        let diag = normalize_blood_diagnostic(root, raw)?
+        assert diag.code == CODE_NEEDS_UNDECLARED
+        assert diag.severity == .Error
+        assert diag.message == "handler uses std.sys.Clock but does not declare it in needs"
+        assert diag.hint == .Some("Add std.sys.Clock to the needs row.")
+        assert diag.symbol == .Some("app.actions.health")
+        assert diag.file == "app/actions/health.blood"
+        assert diag.line == 6
+        assert diag.column == 5
+        let contract = dt_contract(diag)
+        assert contract.kind == .Needs
+        assert contract.found == ["kardio.Db"]
+        assert contract.missing == ["std.sys.Clock"]
+        assert contract.expected == ["kardio.Db", "std.sys.Clock"]
+        assert contract.unexpected.is_empty()
+        let patch_text = dt_patch_diff(diag)
+        assert patch_text.contains("--- a/app/actions/health.blood")
+        let applied = dt_apply(original, patch_text)
+        assert applied == "namespace app.actions\n\npub fn health() -> str\n    needs { kardio.Db, std.sys.Clock }\n{\n    \"ok\"\n}\n"
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "normalization inserts a needs row when none exists" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-diag")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = std.path.join(t.path(), "proj")
+        let original = "namespace app.actions\n\npub fn other() -> str {\n    \"x\"\n}\n"
+        dt_write(root, "app/actions/other.blood", original)?
+        let raw = "[check] rejected service_wiring: this call needs `std.sys.Clock`, which the enclosing definition does not hold — write `needs { std.sys.Clock }` on it (app.actions.other) at app/actions/other.blood:4:5 (expr 1)\n  --> app/actions/other.blood:4:5\n"
+        let diag = normalize_blood_diagnostic(root, raw)?
+        assert diag.code == CODE_NEEDS_UNDECLARED
+        let contract = dt_contract(diag)
+        assert contract.found.is_empty()
+        assert contract.missing == ["std.sys.Clock"]
+        assert contract.expected == ["std.sys.Clock"]
+        let applied = dt_apply(original, dt_patch_diff(diag))
+        assert applied == "namespace app.actions\n\npub fn other() -> str\n    needs { std.sys.Clock }\n{\n    \"x\"\n}\n"
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "normalization maps unhandled failures to fails contract with row insert" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-diag")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = std.path.join(t.path(), "proj")
+        let original = "namespace app.actions\n\npub fn boom() -> u64\n    needs { kardio.Db }\n{\n    0\n}\n"
+        dt_write(root, "app/actions/boom.blood", original)?
+        let raw = "[check] rejected unhandled_failure: `app.actions.boom` raises `eff.BoomError`, which is not handled here — write `try ...`, or handle them with `catch` (app.actions.boom) at app/actions/boom.blood:6:5 (expr 0)\n  --> app/actions/boom.blood:6:5\n"
+        let diag = normalize_blood_diagnostic(root, raw)?
+        assert diag.code == CODE_FAILS_UNHANDLED
+        assert diag.message == "handler can fail with eff.BoomError but it is not declared in fails"
+        assert diag.hint == .Some("Add eff.BoomError to the fails row.")
+        let contract = dt_contract(diag)
+        assert contract.kind == .Fails
+        assert contract.found.is_empty()
+        assert contract.missing == ["eff.BoomError"]
+        assert contract.expected == ["eff.BoomError"]
+        let applied = dt_apply(original, dt_patch_diff(diag))
+        assert applied == "namespace app.actions\n\npub fn boom() -> u64\n    needs { kardio.Db }\n    fails { eff.BoomError }\n{\n    0\n}\n"
+        let raw2 = "[check] rejected undeclared_failure: `app.actions.boom` raises `eff.BoomError`, which is not handled here (app.actions.boom) at app/actions/boom.blood:6:5 (expr 0)\n  --> app/actions/boom.blood:6:5\n"
+        let diag2 = normalize_blood_diagnostic(root, raw2)?
+        assert diag2.code == CODE_FAILS_UNHANDLED
+        assert diag2.message == diag.message
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "normalization keeps generic errors generic without patch" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-diag")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = std.path.join(t.path(), "proj")
+        std.sys.Fs.make_dir_all(root)?
+        let raw = "[check] rejected type_mismatch: expected `u64` but found `str` (app.actions.health) at app/actions/health.blood:3:9 (expr 0)\n  --> app/actions/health.blood:3:9\n"
+        let diag = normalize_blood_diagnostic(root, raw)?
+        assert diag.code == CODE_BLOOD_ERROR
+        assert diag.message.contains("expected `u64` but found `str`")
+        assert diag.file == "app/actions/health.blood"
+        assert diag.line == 3
+        assert diag.column == 9
+        assert diag.symbol == .Some("app.actions.health")
+        assert diag.contract.is_none()
+        assert diag.hint.is_none()
+        assert diag.patch.is_none()
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "human renderer prints the exact empty success block" {
+    let plain = OutputStyle { width: 80, use_ansi: false }
+    let text = render_check_human(dt_result([], 2, 0, 0), plain)
+    assert text == "No diagnostics\n    The app satisfies the checked Kardio contracts.\n\nSummary: 2 files, 0 errors, 0 warnings, 8 contracts checked"
+    assert !text.contains("No diagnostics\n\n")
+    let singular = render_check_human(dt_result([], 1, 0, 0), plain)
+    assert singular.contains("Summary: 1 file, 0 errors, 0 warnings, 8 contracts checked")
+}
+
+test "human renderer wraps diagnostic blocks without truncation" {
+    let plain = OutputStyle { width: 80, use_ansi: false }
+    let text = render_check_human(dt_result([dt_sample_diag()], 12, 1, 0), plain)
+    assert text.contains("app/actions/create_user.blood:3:1: error [kardio::needs::undeclared]")
+    assert text.contains("\n    handler uses kardio.Queue but does not declare it in needs and keeps using")
+    assert text.contains("helpers that also fail later on")
+    assert text.contains("\n    hint: Add kardio.Queue to the needs row.")
+    assert text.contains("contract: expected [kardio.Db, kardio.Queue]; found [kardio.Db]; missing")
+    assert text.contains("\n        [kardio.Queue]; unexpected []")
+    assert text.contains("\n    patch:\n        --- a/app/actions/create_user.blood")
+    assert text.contains("\n        +    needs { kardio.Db, kardio.Queue }")
+    assert text.ends_with("Summary: 12 files, 1 error, 0 warnings, 8 contracts checked")
+    assert !text.contains("\x1b[")
+    let narrow = render_check_human(dt_result([dt_sample_diag()], 12, 1, 0), OutputStyle { width: 32, use_ansi: false })
+    assert narrow.contains("\n    hint: Add kardio.Queue to")
+    assert narrow.contains("\n    the needs row.")
+    assert narrow.contains("\n    --- a/app/actions/create_user.blood")
+    let first = true
+    for line in narrow.lines() {
+        let trimmed = line.trim()
+        let is_diff = trimmed.starts_with("--- a/") || trimmed.starts_with("+++ b/") || trimmed.starts_with("@@") || trimmed.starts_with("+    needs") || trimmed.starts_with("-    needs")
+        if first {
+            first = false
+            continue
+        }
+        if is_diff {
+            continue
+        }
+        if trimmed.starts_with("Summary:") {
+            continue
+        }
+        assert line.len() <= 32
+    }
+    let styled = render_check_human(dt_result([dt_sample_diag()], 12, 1, 0), OutputStyle { width: 80, use_ansi: true })
+    assert styled.contains("\x1b[31merror\x1b[0m")
+    assert styled.contains("\x1b[1mpatch:")
+}
+
+priv fn dt_queue_blood_ok(root: str) needs { ToolScript } {
+    ToolScript.queue(root, "blood", ["check", "--json"], ToolOutput {
+        code: 0,
+        stdout: "{\"ok\":true,\"diagnostics\":[]}",
+        stderr: "",
+    })
+}
+
+test "legacy declarations skip lowering refresh until the patch is applied" {
+    provide { ToolRunner.Fake, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-diag")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = std.path.join(t.path(), "proj")
+        let routes_rel = "app/routes.blood"
+        let original = "@kardio.get(\"/legacy\")\nfn legacy() -> str\n"
+        dt_write(root, "kardio.toml", "[app]\nname = \"legacyproj\"\nmode = \"api\"\nprofile = \"dev\"\n")?
+        dt_write(root, routes_rel, original)?
+        dt_write(root, "app/actions/legacy.blood", "namespace app.actions\n\npub fn legacy() -> str {\n    \"ok\"\n}\n")?
+        let sentinel = "namespace app\n\n// untouched sentinel\n"
+        dt_write(root, "app/generated/routes.blood", sentinel)?
+        let seed_manifest = load_manifest(root)?
+        save_manifest(root, manifest_upsert(seed_manifest, "app/generated/routes.blood", sentinel))?
+        let cfg = load_config(root)?
+        dt_queue_blood_ok(root)
+        let first = run_check(root, cfg, .None, false)?
+        assert !first.ok
+        let legacy = dt_find_code(first.diagnostics, CODE_ROUTE_LEGACY_SIGNATURE)
+        assert legacy.severity == .Error
+        assert legacy.file == routes_rel
+        assert legacy.line == 1
+        let contract = dt_contract(legacy)
+        assert contract.kind == .Route
+        assert contract.expected == ["get \"/legacy\" => legacy"]
+        let patch = match legacy.patch.clone() {
+            .Some(p) => p,
+            .None => Patch { format: "", diff: "" },
+        }
+        assert patch.format == "unified_diff"
+        let encoded = std.json.encode(legacy.clone())
+        assert encoded.contains("\"kind\":\"route\"")
+        assert encoded.contains("\"format\":\"unified_diff\"")
+        assert std.sys.Fs.read_text(std.path.join(root, "app/generated/routes.blood"))? == sentinel
+        assert dt_count(first.diagnostics, CODE_GENERATED_USER_EDITED) == 0
+        let applied = dt_apply(original, patch.diff)
+        assert applied == "get \"/legacy\" => legacy\n"
+        dt_write(root, routes_rel, applied)?
+        dt_queue_blood_ok(root)
+        let second = run_check(root, cfg, .None, false)?
+        assert second.ok
+        assert dt_count(second.diagnostics, CODE_ROUTE_LEGACY_SIGNATURE) == 0
+        let generated = std.sys.Fs.read_text(std.path.join(root, "app/generated/routes.blood"))?
+        assert generated.contains("path: \"/legacy\"")
+        assert generated.contains("GeneratedLimits")
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+priv fn dt_find_code(diags: Vec<Diagnostic>, code: str) -> Diagnostic {
+    for d in diags {
+        if d.code == code {
+            return d.clone()
+        }
+    }
+    dt_sample_diag()
+}
+
+priv fn dt_count(diags: Vec<Diagnostic>, code: str) -> u64 {
+    let n: u64 = 0
+    for d in diags {
+        if d.code == code {
+            n += 1
+        }
+    }
+    n
+}
+
+test "lowering emits fails catch arms with resolved limits deterministically" {
+    let routes_src = "group \"/shop\" {\n    limits { max_body = 4096 }\n    errors { app.OutOfStock => 409 }\n    post \"/orders\" => create_order\n}\nget \"/user/:id\" => get_user\n"
+    let scan = parse_route_file("app/routes.blood", routes_src)?
+    let create_sig = HandlerSig {
+        name: "create_order",
+        file: "app/actions/create_order.blood",
+        input_type: .None,
+        output_type: "str",
+        needs: [],
+        fails: ["app.OutOfStock", "kardio.Conflict", "kardio.RateLimited"],
+        params: [],
+    }
+    let get_sig = HandlerSig {
+        name: "get_user",
+        file: "app/actions/get_user.blood",
+        input_type: .Some("u64"),
+        output_type: "str",
+        needs: [],
+        fails: ["kardio.NotFound"],
+        params: [HandlerParam { name: "id", type_name: "u64" }],
+    }
+    let sigs: Vec<HandlerSig> = [create_sig, get_sig]
+    let lowered = lower_routes(scan.routes, scan.channels, scan.streams, scan.blocks, scan.error_maps, sigs, [])
+    assert lowered.contains("max_body: .Some(4096)")
+    assert lowered.contains("app.OutOfStock { .. } => kardio.HttpOutcome.Reply(kardio.problem_response_for_mapping(kardio.default_problem_profile(), \"app.OutOfStock\", 409u16, \"out_of_stock\"")
+    assert lowered.contains("kardio.Conflict { message } => kardio.HttpOutcome.Reply(kardio.problem_response_for_mapping(kardio.default_problem_profile(), \"kardio.Conflict\", 409u16, \"conflict\"")
+    assert lowered.contains("kardio.RateLimited { retry_after_secs } => kardio.HttpOutcome.Reply(kardio.problem_response_for_mapping(kardio.default_problem_profile(), \"kardio.RateLimited\", 429u16, \"rate_limited\"")
+    assert lowered.contains(".Some(retry_after_secs)")
+    assert lowered.contains("kardio.NotFound { .. } => kardio.HttpOutcome.Reply(kardio.problem_response_for_mapping(kardio.default_problem_profile(), \"kardio.NotFound\", 404u16, \"not_found\"")
+    assert lowered.contains("kardio.extract_path_u64(req, \"id\")")
+    assert lowered.contains("kind: kardio.RouteKind.Reply")
+    assert !lowered.contains("fn create_order")
+    assert !lowered.contains("needs {")
+    assert !lowered.contains("fails {")
+    let again = lower_routes(scan.routes, scan.channels, scan.streams, scan.blocks, scan.error_maps, sigs, [])
+    assert lowered == again
+}
+
+priv fn dt_diag_before(a: Diagnostic, b: Diagnostic) -> bool {
+    if a.file != b.file {
+        return a.file < b.file
+    }
+    if a.line != b.line {
+        return a.line < b.line
+    }
+    if a.column != b.column {
+        return a.column < b.column
+    }
+    a.code <= b.code
+}
+
+priv fn dt_find_message(diags: Vec<Diagnostic>, code: str, needle: str) -> Diagnostic {
+    for d in diags.clone() {
+        if d.code == code && d.message.contains(needle) {
+            return d.clone()
+        }
+    }
+    dt_sample_diag()
+}
+
+test "deprecation warnings merge with check diagnostics and sort deterministically" {
+    provide { ToolRunner.Fake, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-diag")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = std.path.join(t.path(), "proj")
+        dt_write(root, "kardio.toml", "[app]\nname = \"depdiag\"\nmode = \"api\"\nprofile = \"dev\"\n\n[server]\nlegacy_router_v0 = \"generated\"\n\n[security]\nwebhook_secret = \"old\"\n")?
+        dt_write(root, "app/routes.blood", "// no routes\n")?
+        dt_queue_blood_ok(root)
+        let cfg = load_config(root)?
+        let result = run_check(root, cfg, .None, false)?
+        assert !result.ok
+        assert result.schema_version == "1"
+        assert result.summary.errors >= 1u64
+        assert result.summary.warnings >= 1u64
+        let warn = dt_find_code(result.diagnostics, "kardio::deprecation::webhook_secret_key")
+        assert warn.severity == .Warning
+        let err = dt_find_code(result.diagnostics, "kardio::deprecation::legacy_router_v0")
+        assert err.severity == .Error
+        let i: u64 = 1u64
+        while i < result.diagnostics.len() {
+            let prev = result.diagnostics.get_cloned(i - 1u64) ?? dt_sample_diag()
+            let cur = result.diagnostics.get_cloned(i) ?? dt_sample_diag()
+            assert dt_diag_before(prev, cur)
+            i += 1u64
+        }
+        let encoded = std.json.encode(result)
+        assert encoded.contains("\"severity\":\"warning\"")
+        assert encoded.contains("\"severity\":\"error\"")
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "phase 2 diagnostics sort deterministically and needs patch rechecks clean" {
+    provide { ToolRunner.Fake, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-diag")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = std.path.join(t.path(), "proj")
+        dt_write(root, "kardio.toml", "[app]\nname = \"p2diag\"\nmode = \"api\"\nprofile = \"dev\"\n")?
+        dt_write(root, "app/routes.blood", "get \"/bad\" => bad\nget \"/bad2\" => bad2\n")?
+        dt_write(root, "app/actions/bad.blood", "namespace app.actions\n\npub fn bad() -> str\n    needs { sql.Db }\n    fails { kardio.NotFound }\n{\n    \"a\"\n}\n")?
+        dt_write(root, "app/actions/bad2.blood", "namespace app.actions\n\npub fn bad2() -> str\n    needs { std.sys.Env }\n    fails { kardio.NotFound }\n{\n    \"b\"\n}\n")?
+        dt_queue_blood_ok(root)
+        let cfg = load_config(root)?
+        let first = run_check(root, cfg, .None, false)?
+        assert !first.ok
+        assert first.schema_version == "1"
+        assert dt_count(first.diagnostics, CODE_NEEDS_NOT_SHAREABLE) == 2u64
+        let i: u64 = 1u64
+        while i < first.diagnostics.len() {
+            let prev = first.diagnostics.get_cloned(i - 1u64) ?? dt_sample_diag()
+            let cur = first.diagnostics.get_cloned(i) ?? dt_sample_diag()
+            assert dt_diag_before(prev, cur)
+            i += 1u64
+        }
+        let sql_diag = dt_find_message(first.diagnostics, CODE_NEEDS_NOT_SHAREABLE, "sql.Db")
+        assert sql_diag.code == CODE_NEEDS_NOT_SHAREABLE
+        assert dt_contract(sql_diag).kind == .Needs
+        let patch = match sql_diag.patch.clone() {
+            .Some(p) => p.diff.clone(),
+            .None => "",
+        }
+        assert patch.contains("a/app/actions/bad.blood")
+        let original = std.sys.Fs.read_text(std.path.join(root, "app/actions/bad.blood"))?
+        let applied = dt_apply(original, patch)
+        assert applied.contains("kardio.Db")
+        assert !applied.contains("sql.Db")
+        dt_write(root, "app/actions/bad.blood", applied)?
+        dt_queue_blood_ok(root)
+        let second = run_check(root, cfg, .None, false)?
+        assert dt_count(second.diagnostics, CODE_NEEDS_NOT_SHAREABLE) == 1u64
+        let still_sql = false
+        for d in second.diagnostics.clone() {
+            if d.code == CODE_NEEDS_NOT_SHAREABLE && d.message.contains("sql.Db") {
+                still_sql = true
+            }
+        }
+        assert !still_sql
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "run_check exits 1 on drift and reports it in sorted diagnostics" {
+    provide { ToolRunner.Fake, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-diag")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = std.path.join(t.path(), "proj")
+        dt_write(root, "kardio.toml", "[app]\nname = \"driftapp\"\nmode = \"api\"\nprofile = \"dev\"\n")?
+        dt_write(root, "app/models/widget.blood", "@derive(std.Json, kardio.Table(name: \"widgets\"))\nstruct Widget {\n    pub id: u64,\n    pub title: str,\n    pub total: u64,\n}\n")?
+        dt_write(root, "migrations/0001_create_widgets.sql", "CREATE TABLE widgets (id INTEGER PRIMARY KEY, title TEXT NOT NULL);\n")?
+        dt_queue_blood_ok(root)
+        let cfg = load_config(root)?
+        let result = run_check(root, cfg, .None, false)?
+        assert !result.ok
+        assert result.summary.errors >= 1
+        assert dt_count(result.diagnostics, CODE_DB_DRIFT) == 1u64
+        let drift = dt_find_code(result.diagnostics, CODE_DB_DRIFT)
+        assert drift.severity == .Error
+        assert dt_contract(drift).kind == .Sql
+        assert dt_contract(drift).missing == ["total"]
+        assert drift.hint.is_some()
+        assert drift.patch.is_some()
+        let i: u64 = 1u64
+        while i < result.diagnostics.len() {
+            let prev = result.diagnostics.get_cloned(i - 1u64) ?? dt_sample_diag()
+            let cur = result.diagnostics.get_cloned(i) ?? dt_sample_diag()
+            assert dt_diag_before(prev, cur)
+            i += 1u64
+        }
+        // Matching pair: no drift diagnostic and check is ok.
+        dt_write(root, "migrations/0001_create_widgets.sql", "CREATE TABLE widgets (id INTEGER PRIMARY KEY, title TEXT NOT NULL, total INTEGER NOT NULL);\n")?
+        dt_queue_blood_ok(root)
+        let clean = run_check(root, cfg, .None, false)?
+        assert clean.ok
+        assert dt_count(clean.diagnostics, CODE_DB_DRIFT) == 0u64
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "check excerpt carries arrow source line and caret row" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-excerpt")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.path()
+        dt_write(root, "app/actions/create_user.blood", "namespace app.actions\n\n    needs { kardio.Db }\n")?
+        let diag = Diagnostic {
+            code: CODE_NEEDS_UNDECLARED.clone(),
+            severity: .Error,
+            message: "handler uses kardio.Queue",
+            file: "app/actions/create_user.blood",
+            line: 3u64,
+            column: 5u64,
+            symbol: .Some("kardio.Db"),
+            contract: .None,
+            hint: .Some("Add kardio.Queue to the needs row."),
+            patch: .None,
+        }
+        let excerpts = collect_check_excerpts(root, [diag.clone()])
+        assert excerpts.len() == 1u64
+        assert excerpts[0].is_some()
+        let result = dt_result([diag], 1u64, 1u64, 0u64)
+        let plain = OutputStyle { width: 80u64, use_ansi: false }
+        let text = render_check_human_with_excerpts(result, excerpts, plain)
+        assert text.contains("  --> app/actions/create_user.blood:3:5")
+        assert text.contains("3 |     needs { kardio.Db }")
+        assert text.contains("\n        ^^^^^^^^^")
+        let styled = render_check_human_with_excerpts(dt_result([Diagnostic {
+            code: CODE_NEEDS_UNDECLARED.clone(),
+            severity: .Error,
+            message: "handler uses kardio.Queue",
+            file: "app/actions/create_user.blood",
+            line: 3u64,
+            column: 5u64,
+            symbol: .Some("kardio.Db"),
+            contract: .None,
+            hint: .Some("Add kardio.Queue to the needs row."),
+            patch: .None,
+        }], 1u64, 1u64, 0u64), collect_check_excerpts(root, [Diagnostic {
+            code: CODE_NEEDS_UNDECLARED.clone(),
+            severity: .Error,
+            message: "handler uses kardio.Queue",
+            file: "app/actions/create_user.blood",
+            line: 3u64,
+            column: 5u64,
+            symbol: .Some("kardio.Db"),
+            contract: .None,
+            hint: .Some("Add kardio.Queue to the needs row."),
+            patch: .None,
+        }]), OutputStyle { width: 80u64, use_ansi: true })
+        assert styled.contains("\x1b[")
+        assert styled.contains("  --> app/actions/create_user.blood:3:5")
+        assert styled.contains("3 |     needs { kardio.Db }")
+    }
+}

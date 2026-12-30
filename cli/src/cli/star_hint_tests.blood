@@ -1,0 +1,146 @@
+namespace kardio.cli
+
+priv fn sh_case(pairs: Vec<(str, str)>, tty: bool, passed: bool, json: bool, dry_run: bool) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { std.Malformed, std.sys.IoError } {
+    let env = std.sys.EnvMap.from(pairs)?
+    std.sys.Stdio.Capture.set_tty(tty)
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+    provide { std.sys.Env.Fixed(env) } {
+        star_hint_after_test(passed, json, dry_run)
+    }
+}
+
+priv fn sh_marker(xdg: str) -> str {
+    std.path.join(xdg, "kardio/star-hint")
+}
+
+test "star hint prints once after first passing human test" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            let t = std.r#test.TempDir.with_prefix("kardio-star")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let xdg = std.path.join(t.path(), "state")
+            let pairs: Vec<(str, str)> = [("XDG_STATE_HOME", xdg.clone())]
+            let first = sh_case(pairs, true, true, false, false)?
+            assert first
+            let err = std.sys.Stdio.Capture.stderr_text()?
+            assert err == "${STAR_HINT_LINE}\n"
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
+            // Marker was written under XDG state, never in the project.
+            assert std.sys.Fs.exists(sh_marker(xdg))?
+            let second = sh_case(pairs, true, true, false, false)?
+            assert !second
+            assert std.sys.Stdio.Capture.stderr_text()? == ""
+
+            // Failing test never consumes the hint.
+            let t2 = std.r#test.TempDir.with_prefix("kardio-star")?
+            defer std.r#test.TempDir.close_quiet(move t2)
+            let xdg2 = std.path.join(t2.path(), "state")
+            let pairs2: Vec<(str, str)> = [("XDG_STATE_HOME", xdg2.clone())]
+            assert !sh_case(pairs2, true, false, false, false)?
+            assert std.sys.Stdio.Capture.stderr_text()? == ""
+            assert !std.sys.Fs.exists(sh_marker(xdg2))?
+            assert sh_case(pairs2, true, true, false, false)?
+        }
+    }
+}
+
+test "star hint save failure is silent and never prints" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            let t = std.r#test.TempDir.with_prefix("kardio-star-fail")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let xdg = std.path.join(t.path(), "state")
+            std.sys.Fs.make_dir_all(xdg)?
+            // Make the kardio state directory a file so the marker write fails.
+            write_atomic_text(std.path.join(xdg, "kardio"), "not a directory")?
+            let pairs: Vec<(str, str)> = [("XDG_STATE_HOME", xdg.clone())]
+            assert !sh_case(pairs, true, true, false, false)?
+            assert std.sys.Stdio.Capture.stderr_text()? == ""
+            assert !sh_case(pairs, true, true, false, false)?
+            assert std.sys.Stdio.Capture.stderr_text()? == ""
+        }
+    }
+}
+
+test "star hint suppressor matrix never prints and consumes nothing" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            let t = std.r#test.TempDir.with_prefix("kardio-star-sup")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let xdg = std.path.join(t.path(), "state")
+            let base: Vec<(str, str)> = [("XDG_STATE_HOME", xdg.clone())]
+
+            // CI set and KARDIO_NO_HINTS=1 both suppress without a marker.
+            let with_ci: Vec<(str, str)> = [("XDG_STATE_HOME", xdg.clone()), ("CI", "1")]
+            assert !sh_case(with_ci, true, true, false, false)?
+            assert std.sys.Stdio.Capture.stderr_text()? == ""
+            assert !std.sys.Fs.exists(sh_marker(xdg))?
+
+            let with_no_hints: Vec<(str, str)> = [("XDG_STATE_HOME", xdg.clone()), ("KARDIO_NO_HINTS", "1")]
+            assert !sh_case(with_no_hints, true, true, false, false)?
+            assert std.sys.Stdio.Capture.stderr_text()? == ""
+            assert !std.sys.Fs.exists(sh_marker(xdg))?
+
+            // Dry-run and JSON passes do not consume the hint.
+            assert !sh_case(base, true, true, false, true)?
+            assert std.sys.Stdio.Capture.stderr_text()? == ""
+            assert !std.sys.Fs.exists(sh_marker(xdg))?
+            assert !sh_case(base, true, true, true, false)?
+            assert std.sys.Stdio.Capture.stderr_text()? == ""
+            assert !std.sys.Fs.exists(sh_marker(xdg))?
+
+            // Pipe stderr suppresses too.
+            assert !sh_case(base, false, true, false, false)?
+            assert std.sys.Stdio.Capture.stderr_text()? == ""
+            assert !std.sys.Fs.exists(sh_marker(xdg))?
+
+            // Empty KARDIO_NO_HINTS does NOT suppress; the hint prints once.
+            let empty_no_hints: Vec<(str, str)> = [("XDG_STATE_HOME", xdg.clone()), ("KARDIO_NO_HINTS", "")]
+            assert sh_case(empty_no_hints, true, true, false, false)?
+            assert std.sys.Stdio.Capture.stderr_text()? == "${STAR_HINT_LINE}\n"
+        }
+    }
+}
+
+test "star hint state path falls back from empty XDG_STATE_HOME to HOME" {
+    let env1 = std.sys.EnvMap.from([("XDG_STATE_HOME", ""), ("HOME", "/home/fake")])?
+    provide { std.sys.Env.Fixed(env1) } {
+        let p = star_state_path()
+        assert p == Option.Some(std.path.join("/home/fake", ".local/state/kardio/star-hint"))
+        assert p != Option.Some(std.path.join("", "kardio/star-hint"))
+    }
+    let env2 = std.sys.EnvMap.from([("XDG_STATE_HOME", "/custom/state"), ("HOME", "/home/fake")])?
+    provide { std.sys.Env.Fixed(env2) } {
+        assert star_state_path() == Option.Some(std.path.join("/custom/state", "kardio/star-hint"))
+    }
+    let env3 = std.sys.EnvMap.from([])?
+    provide { std.sys.Env.Fixed(env3) } {
+        assert star_state_path().is_none()
+    }
+}
+
+test "star eligibility matrix: ties and empties resolve deterministically" {
+    let base = StarFacts {
+        passed: true,
+        stdout_tty: true,
+        stderr_tty: true,
+        ci: false,
+        no_hints: false,
+        json: false,
+        dry_run: false,
+        marker_exists: false,
+        state_path_ok: true,
+    }
+    assert star_eligible(base)
+    assert star_eligible(base) == star_eligible(base)
+    assert !star_eligible(StarFacts { passed: false, ..base })
+    assert !star_eligible(StarFacts { stdout_tty: false, ..base })
+    assert !star_eligible(StarFacts { stderr_tty: false, ..base })
+    assert !star_eligible(StarFacts { ci: true, ..base })
+    assert !star_eligible(StarFacts { no_hints: true, ..base })
+    assert !star_eligible(StarFacts { json: true, ..base })
+    assert !star_eligible(StarFacts { dry_run: true, ..base })
+    assert !star_eligible(StarFacts { marker_exists: true, ..base })
+    assert !star_eligible(StarFacts { state_path_ok: false, ..base })
+}

@@ -1,0 +1,108 @@
+namespace kardio.cli
+
+/// Diagnostic severity in a `kardio check` result.
+@derive(Copy, Show, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Severity {
+    Error,
+    Warning,
+    Note,
+}
+
+/// Kind of contract a diagnostic diff describes.
+@derive(Copy, Show, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ContractKind {
+    Needs,
+    Fails,
+    Route,
+    Sql,
+    Schema,
+    Tls,
+    Mode,
+    View,
+    Seo,
+    Hub,
+}
+
+/// Contract diff attached to a diagnostic: what was expected, what the
+/// declaration holds, and what is missing or unexpected.
+@derive(std.Json)
+pub struct Contract {
+    pub kind: ContractKind,
+    pub expected: Vec<str>,
+    pub found: Vec<str>,
+    pub missing: Vec<str>,
+    pub unexpected: Vec<str>,
+}
+
+/// An applyable unified-diff patch attached to a diagnostic.
+@derive(std.Json)
+pub struct Patch {
+    pub format: str,
+    pub diff: str,
+}
+
+/// One schema-versioned check diagnostic (`schemas/check.schema.json`).
+@derive(std.Json)
+pub struct Diagnostic {
+    pub code: str,
+    pub severity: Severity,
+    pub message: str,
+    pub file: str,
+    pub line: u64,
+    pub column: u64,
+    @std.Json(omit_empty)
+    pub symbol: Option<str>,
+    @std.Json(omit_empty)
+    pub contract: Option<Contract>,
+    @std.Json(omit_empty)
+    pub hint: Option<str>,
+    @std.Json(omit_empty)
+    pub patch: Option<Patch>,
+}
+
+/// Build a unified-diff patch from `original` to `edited` for `rel`,
+/// attaching it only when `diff.apply_unified` reproduces `edited`
+/// exactly (T-01-16).
+pub fn make_verified_patch(original: str, edited: str, rel: str) -> Option<Patch> {
+    if original == edited {
+        return .None
+    }
+    let label_a = "a/"
+    label_a.push(rel)
+    let label_b = "b/"
+    label_b.push(rel)
+    let patch_bytes = diff.format_unified(std.bytes.of_str(original), std.bytes.of_str(edited), label_a, label_b, 3)
+    let applied = try {
+        (diff.apply_unified(std.bytes.of_str(original), patch_bytes.clone())?, true)
+    } catch {
+        diff.PatchError.NotAPatch => (std.bytes.Bytes.new(), false),
+        diff.PatchError.BadHunk { .. } => (std.bytes.Bytes.new(), false),
+        diff.PatchError.Mismatch { .. } => (std.bytes.Bytes.new(), false),
+        diff.PatchError.MultiFile { .. } => (std.bytes.Bytes.new(), false),
+    }
+    if !applied.1 {
+        return .None
+    }
+    let applied_text = try {
+        (applied.0.to_str()?, true)
+    } catch {
+        std.Malformed { .. } => ("", false),
+    }
+    if !applied_text.1 || applied_text.0 != edited {
+        return .None
+    }
+    let diff_text = try {
+        (patch_bytes.to_str()?, true)
+    } catch {
+        std.Malformed { .. } => ("", false),
+    }
+    if !diff_text.1 {
+        return .None
+    }
+    .Some(Patch {
+        format: "unified_diff",
+        diff: diff_text.0,
+    })
+}

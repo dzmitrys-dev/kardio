@@ -1,0 +1,146 @@
+namespace kardio.cli
+
+priv fn om_facts() -> Facts {
+    Facts {
+        json: false,
+        plain: false,
+        no_input: false,
+        stdout_tty: true,
+        stdin_tty: true,
+        ci: false,
+        dumb: false,
+        no_color_nonempty: false,
+        force_color: false,
+        color: true,
+        cols: 80u64,
+    }
+}
+
+priv fn om_parse(args: Vec<str>) -> ParsedCommand {
+    match try parse_args(args) {
+        .Ok(pc) => pc,
+        .Err(_) => ParsedCommand {
+            command: .Help,
+            json: false,
+            plain: false,
+            no_input: false,
+            dry_run: false,
+            check_flag: false,
+            changed: false,
+            force: false,
+            deploy: false,
+            help: true,
+            help_topic: .None,
+            app_name: .None,
+            path: .None,
+            kind: .None,
+            name: .None,
+            fields: .None,
+            mode: .None,
+            db: .None,
+            targets: [],
+            db_action: .None,
+            db_to: .None,
+        },
+    }
+}
+
+test "mode_of matrix: precedence, ties, empties and determinism" {
+    let base = om_facts()
+    // Interactive terminal.
+    assert mode_of(base) == .Interactive
+    assert mode_of(base) == mode_of(base)
+
+    // --json beats --plain and every terminal mode.
+    assert mode_of(Facts { json: true, plain: true, ..base }) == .Json
+    assert mode_of(Facts { json: true, stdout_tty: false, dumb: true, ..base }) == .Json
+
+    // Pipe and --plain beat interactive and styled, even with FORCE_COLOR.
+    assert mode_of(Facts { stdout_tty: false, force_color: true, ..base }) == .Plain
+    assert mode_of(Facts { stdout_tty: false, stdin_tty: false, ..base }) == .Plain
+    assert mode_of(Facts { plain: true, ..base }) == .Plain
+    assert mode_of(Facts { dumb: true, ..base }) == .Plain
+
+    // --no-input and CI turn the terminal into a styled (non-asking) mode.
+    assert mode_of(Facts { no_input: true, ..base }) == .Styled
+    assert mode_of(Facts { ci: true, ..base }) == .Styled
+    assert mode_of(Facts { stdin_tty: false, ..base }) == .Styled
+
+    // No colour (non-empty NO_COLOR) makes a non-interactive terminal plain.
+    assert mode_of(Facts { no_input: true, color: false, ..base }) == .Plain
+    assert mode_of(Facts { stdin_tty: false, color: false, ..base }) == .Plain
+
+    // Interactive needs stdin TTY, no --no-input and no CI.
+    assert mode_of(Facts { ci: false, no_input: false, stdin_tty: true, ..base }) == .Interactive
+    assert mode_of(Facts { no_input: true, stdin_tty: true, ..base }) == .Styled
+    assert mode_of(Facts { ci: true, stdin_tty: true, ..base }) == .Styled
+}
+
+test "empty environment values count as unset" {
+    assert !env_nonempty(.Some(""))
+    assert env_nonempty(.Some("1"))
+    assert env_nonempty(.Some("true"))
+    assert !env_nonempty(.None)
+
+    // Empty COLUMNS falls back to 80; winsize wins over COLUMNS.
+    assert resolve_width(0u64, .Some("")) == 80
+    assert resolve_width(0u64, .Some("   ")) == 80
+    assert resolve_width(0u64, .None) == 80
+    assert resolve_width(0u64, .Some("40")) == 40
+    assert resolve_width(0u64, .Some("500")) == 500
+    assert resolve_width(132u64, .Some("40")) == 132
+    assert resolve_width(160u64, .None) == 160
+
+    // Empty NO_COLOR leaves colour eligible; style_of follows the decision.
+    let base = om_facts()
+    assert style_of(Facts { no_color_nonempty: false, ..base }).use_ansi
+    assert !style_of(Facts { no_color_nonempty: true, color: false, ..base }).use_ansi
+    assert !style_of(Facts { plain: true, ..base }).use_ansi
+    assert !style_of(Facts { stdout_tty: false, force_color: true, ..base }).use_ansi
+    assert style_of(Facts { no_input: true, ..base }).use_ansi
+}
+
+test "plain and no-input parse on every command and json beats both" {
+    let cases: Vec<Vec<str>> = [
+        ["new", "shop", "--plain", "--no-input"],
+        ["check", "--plain", "--no-input"],
+        ["gen", "action", "CreateUser", "--plain", "--no-input"],
+        ["map", "--plain", "--no-input"],
+        ["routes", "--plain", "--no-input"],
+        ["sync", "--plain", "--no-input"],
+        ["test", "--plain", "--no-input"],
+        ["db", "status", "--plain", "--no-input"],
+    ]
+    for args in cases {
+        let pc = om_parse(args)
+        assert pc.plain
+        assert pc.no_input
+        assert !pc.help
+    }
+    let both = om_parse(["check", "--json", "--plain", "--no-input"])
+    assert both.json
+    assert both.plain
+    assert both.no_input
+    assert mode_of(Facts { json: both.json, plain: both.plain, no_input: both.no_input, ..om_facts() }) == .Json
+    // Value forms are not accepted for boolean flags.
+    let bad = try parse_args(["check", "--plain=1"])
+    assert bad.is_err()
+    let bad2 = try parse_args(["check", "--no-input=yes"])
+    assert bad2.is_err()
+}
+
+test "bare new parses to a missing-name state while flags still work" {
+    let pc = om_parse(["new"])
+    assert pc.command == .New
+    assert pc.app_name.is_none()
+    let pc = om_parse(["new", "--no-input"])
+    assert pc.app_name.is_none()
+    assert pc.no_input
+    let pc = om_parse(["new", "--json"])
+    assert pc.app_name.is_none()
+    assert pc.json
+    let pc = om_parse(["new", "shop", "--mode", "api", "--db", "postgres"])
+    assert pc.app_name == .Some("shop")
+    assert pc.mode == .Some("api")
+    assert pc.db == .Some("postgres")
+}

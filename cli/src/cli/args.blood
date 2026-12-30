@@ -1,0 +1,856 @@
+namespace kardio.cli
+
+/// The seven Phase 1 commands, the Phase 3 `db` command, plus help.
+@derive(Copy, Show, Eq)
+pub enum Command {
+    New,
+    Check,
+    Gen,
+    Map,
+    Routes,
+    Sync,
+    Test,
+    Db,
+    Help,
+}
+
+/// A parsed command line. Unset options stay at their zero values.
+@derive(Show, Eq)
+pub struct ParsedCommand {
+    pub command: Command,
+    pub json: bool,
+    pub plain: bool,
+    pub no_input: bool,
+    pub dry_run: bool,
+    pub check_flag: bool,
+    pub changed: bool,
+    pub force: bool,
+    pub deploy: bool,
+    pub help: bool,
+    pub help_topic: Option<str>,
+    pub app_name: Option<str>,
+    pub path: Option<str>,
+    pub kind: Option<str>,
+    pub name: Option<str>,
+    pub fields: Option<str>,
+    pub mode: Option<str>,
+    pub db: Option<str>,
+    pub targets: Vec<str>,
+    pub db_action: Option<str>,
+    pub db_to: Option<str>,
+}
+
+/// Stable command name used in envelopes, hints, and help.
+pub fn command_name(cmd: Command) -> str {
+    match cmd {
+        .New => "new",
+        .Check => "check",
+        .Gen => "gen",
+        .Map => "map",
+        .Routes => "routes",
+        .Sync => "sync",
+        .Test => "test",
+        .Db => "db",
+        .Help => "help",
+    }
+}
+
+priv fn command_from_name(name: str) -> Option<Command> {
+    match name {
+        "new" => .Some(.New),
+        "check" => .Some(.Check),
+        "gen" => .Some(.Gen),
+        "map" => .Some(.Map),
+        "routes" => .Some(.Routes),
+        "sync" => .Some(.Sync),
+        "test" => .Some(.Test),
+        "db" => .Some(.Db),
+        "help" => .Some(.Help),
+        _ => .None,
+    }
+}
+
+priv fn blank_parsed(command: Command, json: bool, help: bool, help_topic: Option<str>) -> ParsedCommand {
+    ParsedCommand {
+        command,
+        json,
+        plain: false,
+        no_input: false,
+        dry_run: false,
+        check_flag: false,
+        changed: false,
+        force: false,
+        deploy: false,
+        help,
+        help_topic: help_topic.clone(),
+        app_name: .None,
+        path: .None,
+        kind: .None,
+        name: .None,
+        fields: .None,
+        mode: .None,
+        db: .None,
+        targets: [],
+        db_action: .None,
+        db_to: .None,
+    }
+}
+
+priv fn quoted_message(prefix: str, value: str) -> str {
+    let m = prefix.clone()
+    m.push(" \"")
+    m.push(value)
+    m.push("\"")
+    m
+}
+
+priv fn usage_hint(cmd: Command) -> str {
+    let h = "run kardio "
+    h.push(command_name(cmd))
+    h.push(" --help for usage")
+    h
+}
+
+priv fn unknown_command_error(tok: str) -> CliError {
+    CliError {
+        kind: .Usage,
+        code: CODE_USAGE_UNKNOWN_COMMAND.clone(),
+        message: quoted_message("unknown command", tok),
+        hint: "run kardio --help to see available commands",
+    }
+}
+
+priv fn unknown_flag_error(tok: str, hint: str) -> CliError {
+    CliError {
+        kind: .Usage,
+        code: CODE_USAGE_UNKNOWN_FLAG.clone(),
+        message: quoted_message("unknown flag", tok),
+        hint: hint.clone(),
+    }
+}
+
+priv fn is_flag_like(tok: str) -> bool {
+    tok.starts_with("--") || tok == "-h"
+}
+
+priv fn split_eq(tok: str) -> Option<(str, str)> {
+    let pos = try {
+        tok.find("=")?
+    } catch {
+        NotFound { .. } => tok.len(),
+    }
+    if pos >= tok.len() {
+        return .None
+    }
+    .Some((tok[0..pos].clone(), tok[pos + 1..].clone()))
+}
+
+/// Take a flag value from `--flag=value` or the next token. A missing or
+/// flag-like next token is a missing-argument usage error.
+priv fn take_value(args: Vec<str>, idx: u64, flag: str, hint: str, has_eq: bool, eq_val: str) -> (str, u64) fails { CliError } {
+    let message = "flag \""
+    message.push(flag)
+    message.push("\" requires a value")
+    if has_eq {
+        if eq_val.is_empty() {
+            fail CliError {
+                kind: .Usage,
+                code: CODE_USAGE_MISSING_ARGUMENT.clone(),
+                message: message.clone(),
+                hint: hint.clone(),
+            }
+        }
+        return (eq_val.clone(), idx)
+    }
+    if idx >= args.len() {
+        fail CliError {
+            kind: .Usage,
+            code: CODE_USAGE_MISSING_ARGUMENT.clone(),
+            message: message.clone(),
+            hint: hint.clone(),
+        }
+    }
+    let next = args.get_cloned(idx) ?? ""
+    if next.is_empty() || is_flag_like(next) {
+        fail CliError {
+            kind: .Usage,
+            code: CODE_USAGE_MISSING_ARGUMENT.clone(),
+            message: message.clone(),
+            hint: hint.clone(),
+        }
+    }
+    (next, idx + 1)
+}
+
+priv fn help_request(args: Vec<str>, start_idx: u64, json_in: bool) -> ParsedCommand fails { CliError } {
+    let idx = start_idx
+    let json = json_in
+    if idx >= args.len() {
+        return blank_parsed(.Help, json, true, .None)
+    }
+    let topic_tok = args.get_cloned(idx) ?? ""
+    idx += 1
+    let topic_cmd = match command_from_name(topic_tok) {
+        .Some(c) => {
+            if c == .Help {
+                return blank_parsed(.Help, json, true, .None)
+            }
+            c
+        },
+        .None => fail unknown_command_error(topic_tok),
+    }
+    while idx < args.len() {
+        let t = args.get_cloned(idx) ?? ""
+        if t == "--json" {
+            json = true
+        } else {
+            fail unknown_flag_error(t, usage_hint(topic_cmd))
+        }
+        idx += 1
+    }
+    blank_parsed(.Help, json, true, .Some(command_name(topic_cmd)))
+}
+
+/// Parse argv (program name excluded) into a `ParsedCommand`. Flags may
+/// appear before or after positionals; repeated boolean flags are
+/// idempotent and repeated value flags keep the last value.
+pub fn parse_args(args: Vec<str>) -> ParsedCommand fails { CliError } {
+    if args.is_empty() {
+        return blank_parsed(.Help, false, true, .None)
+    }
+    let json = false
+    let idx: u64 = 0
+    while idx < args.len() {
+        let tok = args.get_cloned(idx) ?? ""
+        if tok != "--json" { break }
+        json = true
+        idx += 1
+    }
+    if idx >= args.len() {
+        return blank_parsed(.Help, json, true, .None)
+    }
+    let first = args.get_cloned(idx) ?? ""
+    idx += 1
+    if first == "--help" || first == "-h" || first == "help" {
+        return help_request(args, idx, json)?
+    }
+    let cmd = match command_from_name(first) {
+        .Some(c) => c,
+        .None => {
+            if first.starts_with("-") && first != "-" {
+                fail unknown_flag_error(first, "run kardio --help to see available commands")
+            } else {
+                fail unknown_command_error(first)
+            }
+        },
+    }
+    let plain = false
+    let no_input = false
+    let dry_run = false
+    let check_flag = false
+    let changed = false
+    let force = false
+    let deploy = false
+    let help = false
+    let app_name: Option<str> = .None
+    let path: Option<str> = .None
+    let kind: Option<str> = .None
+    let name: Option<str> = .None
+    let fields: Option<str> = .None
+    let mode: Option<str> = .None
+    let db: Option<str> = .None
+    let targets: Vec<str> = []
+    let db_action: Option<str> = .None
+    let db_to: Option<str> = .None
+    while idx < args.len() {
+        let tok = args.get_cloned(idx) ?? ""
+        idx += 1
+        if tok.starts_with("--") {
+            let flag_name = tok.clone()
+            let eq_val = ""
+            let has_eq = false
+            let eq = split_eq(tok)
+            if eq is .Some(pair) {
+                flag_name = pair.0.clone()
+                eq_val = pair.1.clone()
+                has_eq = true
+            }
+            match flag_name {
+                "--json" => {
+                    if has_eq {
+                        fail unknown_flag_error(tok, usage_hint(cmd))
+                    }
+                    json = true
+                },
+                "--plain" => {
+                    if has_eq {
+                        fail unknown_flag_error(tok, usage_hint(cmd))
+                    }
+                    plain = true
+                },
+                "--no-input" => {
+                    if has_eq {
+                        fail unknown_flag_error(tok, usage_hint(cmd))
+                    }
+                    no_input = true
+                },
+                "--help" => {
+                    if has_eq {
+                        fail unknown_flag_error(tok, usage_hint(cmd))
+                    }
+                    help = true
+                },
+                "--dry-run" => {
+                    if has_eq || (cmd != .New && cmd != .Gen) {
+                        fail unknown_flag_error(tok, usage_hint(cmd))
+                    }
+                    dry_run = true
+                },
+                "--force" => {
+                    if has_eq || (cmd != .Gen && cmd != .Db) {
+                        fail unknown_flag_error(tok, usage_hint(cmd))
+                    }
+                    force = true
+                },
+                "--to" => {
+                    if cmd != .Db {
+                        fail unknown_flag_error(tok, usage_hint(cmd))
+                    }
+                    let pair = take_value(args, idx, "--to", "pass --to VERSION, for example --to 0001", has_eq, eq_val)?
+                    db_to = .Some(pair.0)
+                    idx = pair.1
+                },
+                "--check" => {
+                    if has_eq || cmd != .Sync {
+                        fail unknown_flag_error(tok, usage_hint(cmd))
+                    }
+                    check_flag = true
+                },
+                "--changed" => {
+                    if has_eq || cmd != .Test {
+                        fail unknown_flag_error(tok, usage_hint(cmd))
+                    }
+                    changed = true
+                },
+                "--deploy" => {
+                    if has_eq || cmd != .Check {
+                        fail unknown_flag_error(tok, usage_hint(cmd))
+                    }
+                    deploy = true
+                },
+                "--mode" => {
+                    if cmd != .New {
+                        fail unknown_flag_error(tok, usage_hint(cmd))
+                    }
+                    let pair = take_value(args, idx, "--mode", "pass --mode fullstack or --mode api", has_eq, eq_val)?
+                    let val = pair.0
+                    idx = pair.1
+                    if val != "fullstack" && val != "api" {
+                        let m = "invalid value \""
+                        m.push(val)
+                        m.push("\" for --mode")
+                        fail CliError {
+                            kind: .Usage,
+                            code: CODE_USAGE_INVALID_VALUE.clone(),
+                            message: m,
+                            hint: "use --mode fullstack or --mode api",
+                        }
+                    }
+                    mode = .Some(val)
+                },
+                "--db" => {
+                    if cmd != .New && cmd != .Db {
+                        fail unknown_flag_error(tok, usage_hint(cmd))
+                    }
+                    let pair = take_value(args, idx, "--db", "pass --db sqlite or --db postgres", has_eq, eq_val)?
+                    let val = pair.0
+                    idx = pair.1
+                    if val != "sqlite" && val != "postgres" {
+                        let m = "invalid value \""
+                        m.push(val)
+                        m.push("\" for --db")
+                        fail CliError {
+                            kind: .Usage,
+                            code: CODE_USAGE_INVALID_VALUE.clone(),
+                            message: m,
+                            hint: "use --db sqlite or --db postgres",
+                        }
+                    }
+                    db = .Some(val)
+                },
+                "--fields" => {
+                    if cmd != .Gen {
+                        fail unknown_flag_error(tok, usage_hint(cmd))
+                    }
+                    let pair = take_value(args, idx, "--fields", "pass --fields \"title:str,total:u64\"", has_eq, eq_val)?
+                    fields = .Some(pair.0)
+                    idx = pair.1
+                },
+                _ => fail unknown_flag_error(tok, usage_hint(cmd)),
+            }
+        } else if tok == "-h" {
+            help = true
+        } else if tok.starts_with("-") && tok != "-" {
+            fail unknown_flag_error(tok, usage_hint(cmd))
+        } else if tok.is_empty() {
+            let m = "empty argument is not valid for command \""
+            m.push(command_name(cmd))
+            m.push("\"")
+            fail CliError {
+                kind: .Usage,
+                code: CODE_USAGE_INVALID_VALUE.clone(),
+                message: m,
+                hint: usage_hint(cmd),
+            }
+        } else {
+            match cmd {
+                .New => {
+                    if app_name.is_none() {
+                        app_name = .Some(tok)
+                    } else {
+                        fail extra_argument_error(cmd, tok)
+                    }
+                },
+                .Gen => {
+                    if kind.is_none() {
+                        kind = .Some(tok)
+                    } else if name.is_none() {
+                        name = .Some(tok)
+                    } else {
+                        fail extra_argument_error(cmd, tok)
+                    }
+                },
+                .Check => {
+                    if path.is_none() {
+                        path = .Some(tok)
+                    } else {
+                        fail extra_argument_error(cmd, tok)
+                    }
+                },
+                .Test => targets.push(tok),
+                .Db => {
+                    if db_action.is_none() {
+                        db_action = .Some(tok)
+                    } else {
+                        fail extra_argument_error(cmd, tok)
+                    }
+                },
+                .Map => fail extra_argument_error(cmd, tok),
+                .Routes => fail extra_argument_error(cmd, tok),
+                .Sync => fail extra_argument_error(cmd, tok),
+                .Help => fail extra_argument_error(cmd, tok),
+            }
+        }
+    }
+    if !help {
+        match cmd {
+            // A bare `new` is decided by dispatch: dialog on an interactive
+            // terminal, exit 2 `kardio::new::input_required` otherwise, and
+            // the existing envelope for `new --json`.
+            .New => {},
+            .Gen => {
+                if kind.is_none() {
+                    fail CliError {
+                        kind: .Usage,
+                        code: CODE_USAGE_MISSING_ARGUMENT.clone(),
+                        message: "command \"gen\" requires a kind and a name",
+                        hint: "pass a kind and name, for example kardio gen action CreateUser",
+                    }
+                }
+                let k = match kind {
+                    .Some(s) => s.clone(),
+                    .None => "",
+                }
+                if k != "action" && k != "model" && k != "job" && k != "channel" && k != "resource" {
+                    fail CliError {
+                        kind: .Usage,
+                        code: CODE_USAGE_INVALID_VALUE.clone(),
+                        message: quoted_message("invalid generator kind", k),
+                        hint: "use one of action, model, job, channel, resource",
+                    }
+                }
+                if name.is_none() {
+                    let m = "command \"gen\" requires a name for kind \""
+                    m.push(k)
+                    m.push("\"")
+                    let h = "pass a name, for example kardio gen "
+                    h.push(k)
+                    h.push(" Invoice")
+                    fail CliError {
+                        kind: .Usage,
+                        code: CODE_USAGE_MISSING_ARGUMENT.clone(),
+                        message: m,
+                        hint: h,
+                    }
+                }
+                if (k == "model" || k == "resource") && fields.is_none() {
+                    let m = "$k generator requires --fields"
+                    fail CliError {
+                        kind: .Usage,
+                        code: CODE_USAGE_MISSING_FIELDS.clone(),
+                        message: m,
+                        hint: "pass --fields \"title:str,total:u64\"",
+                    }
+                }
+            },
+            .Db => {
+                if db_action.is_none() {
+                    fail CliError {
+                        kind: .Usage,
+                        code: CODE_USAGE_MISSING_ARGUMENT.clone(),
+                        message: "command \"db\" requires a subcommand",
+                        hint: "pass one of migrate, rollback, status, validate, diff, squash",
+                    }
+                }
+                let a = match db_action {
+                    .Some(s) => s.clone(),
+                    .None => "",
+                }
+                if a != "migrate" && a != "rollback" && a != "status" && a != "validate" && a != "diff" && a != "squash" {
+                    fail CliError {
+                        kind: .Usage,
+                        code: CODE_USAGE_INVALID_VALUE.clone(),
+                        message: quoted_message("invalid db subcommand", a),
+                        hint: "use one of migrate, rollback, status, validate, diff, squash",
+                    }
+                }
+                if db_to.is_some() && a != "rollback" {
+                    fail CliError {
+                        kind: .Usage,
+                        code: CODE_USAGE_INVALID_VALUE.clone(),
+                        message: "--to is only valid for db rollback",
+                        hint: "use kardio db rollback --to VERSION",
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    let help_topic: Option<str> = if help { .Some(command_name(cmd)) } else { .None }
+    ParsedCommand {
+        command: cmd,
+        json,
+        plain,
+        no_input,
+        dry_run,
+        check_flag,
+        changed,
+        force,
+        deploy,
+        help,
+        help_topic,
+        app_name,
+        path,
+        kind,
+        name,
+        fields,
+        mode,
+        db,
+        targets,
+        db_action,
+        db_to,
+    }
+}
+
+priv fn extra_argument_error(cmd: Command, tok: str) -> CliError {
+    let m = "unexpected argument \""
+    m.push(tok)
+    m.push("\" for command \"")
+    m.push(command_name(cmd))
+    m.push("\"")
+    CliError {
+        kind: .Usage,
+        code: CODE_USAGE_INVALID_VALUE.clone(),
+        message: m,
+        hint: usage_hint(cmd),
+    }
+}
+
+priv fn spaces(n: u64) -> str {
+    let out = ""
+    loop (i: u64 = 0) {
+        if i >= n { break out }
+        out.push(" ")
+        continue(i + 1)
+    }
+}
+
+priv struct HelpEntry {
+    label: str,
+    desc: str,
+}
+
+priv fn global_commands() -> Vec<HelpEntry> {
+    [
+        HelpEntry { label: "new <app>", desc: "Scaffold a fullstack or API app" },
+        HelpEntry { label: "check [PATH]", desc: "Check types, routes, effects, contracts, TLS" },
+        HelpEntry { label: "gen <kind> <Name>", desc: "Scaffold an action, model, job, channel, resource" },
+        HelpEntry { label: "map", desc: "Print mode, routes, models, jobs, migrations, graph" },
+        HelpEntry { label: "routes", desc: "List compiled routes, channels, and streams" },
+        HelpEntry { label: "sync", desc: "Regenerate the managed sections of SKILLS.md" },
+        HelpEntry { label: "test [TARGET...]", desc: "Run reachable tests and invariant specs" },
+        HelpEntry { label: "db <subcommand>", desc: "Apply, roll back, inspect and validate ordered SQL migrations" },
+    ]
+}
+
+priv fn global_options() -> Vec<HelpEntry> {
+    [
+        HelpEntry { label: "--json", desc: "Emit one schema-versioned JSON object on stdout; human logs go to stderr." },
+        HelpEntry { label: "--plain", desc: "Plain text without colour; never asks questions" },
+        HelpEntry { label: "--no-input", desc: "Never ask questions; fail with exit 2 when a value is missing" },
+        HelpEntry { label: "--dry-run", desc: "Preview generated files and diffs without writing" },
+        HelpEntry { label: "--mode fullstack|api", desc: "Select app mode for new (default fullstack)" },
+        HelpEntry { label: "--db sqlite|postgres", desc: "Select database driver for new (default sqlite)" },
+        HelpEntry { label: "--fields \"...\"", desc: "Field list for model or resource" },
+        HelpEntry { label: "--check", desc: "Report drift without writing (sync)" },
+        HelpEntry { label: "--changed", desc: "Run tests affected since the last green run" },
+        HelpEntry { label: "--deploy", desc: "Evaluate the production profile for check" },
+        HelpEntry { label: "--force", desc: "Overwrite user-edited generated files" },
+        HelpEntry { label: "--to VERSION", desc: "Roll back down to VERSION (db rollback only)" },
+        HelpEntry { label: "--help", desc: "Show help for a command" },
+    ]
+}
+
+priv fn global_examples() -> Vec<str> {
+    [
+        "kardio new myapp --dry-run --json",
+        "kardio new api-app --mode api --dry-run --json",
+        "kardio new myapp",
+        "kardio check --json",
+        "kardio check --deploy --json",
+        "kardio map --json",
+        "kardio routes --json",
+        "kardio sync --check",
+        "kardio gen resource Invoice --fields \"title:str,total:u64\" --dry-run --json",
+        "kardio test --changed --json",
+        "kardio db migrate --json",
+        "kardio db rollback --to 0001 --json",
+        "kardio db status --json",
+    ]
+}
+
+priv fn command_examples(cmd: Command) -> Vec<str> {
+    match cmd {
+        .New => [
+            "kardio new myapp --dry-run --json",
+            "kardio new api-app --mode api --dry-run --json",
+            "kardio new myapp",
+        ],
+        .Check => ["kardio check --json", "kardio check --deploy --json"],
+        .Gen => ["kardio gen resource Invoice --fields \"title:str,total:u64\" --dry-run --json"],
+        .Map => ["kardio map --json"],
+        .Routes => ["kardio routes --json"],
+        .Sync => ["kardio sync --check"],
+        .Test => ["kardio test --changed --json"],
+        .Db => ["kardio db migrate --json", "kardio db rollback --to 0001 --json", "kardio db status --json"],
+        .Help => [],
+    }
+}
+
+priv fn command_description(cmd: Command) -> str {
+    match cmd {
+        .New => "Scaffold a fullstack or API app.",
+        .Check => "Check types, routes, effects, contracts, TLS.",
+        .Gen => "Scaffold an action, model, job, channel, resource.",
+        .Map => "Print mode, routes, models, jobs, migrations, graph.",
+        .Routes => "List compiled routes, channels, and streams.",
+        .Sync => "Regenerate the managed sections of SKILLS.md.",
+        .Test => "Run reachable tests and invariant specs.",
+        .Db => "Apply, roll back, inspect and validate ordered SQL migrations.",
+        .Help => "Show help for a command.",
+    }
+}
+
+priv fn command_signature(cmd: Command) -> str {
+    match cmd {
+        .New => " <app>",
+        .Check => " [PATH] [--deploy]",
+        .Gen => " <kind> <Name>",
+        .Map => "",
+        .Routes => "",
+        .Sync => "",
+        .Test => " [TARGET...]",
+        .Db => " <subcommand> [--to VERSION]",
+        .Help => "",
+    }
+}
+
+priv fn allowed_option_labels(cmd: Command) -> Vec<str> {
+    match cmd {
+        .New => ["--json", "--plain", "--no-input", "--dry-run", "--mode fullstack|api", "--db sqlite|postgres", "--help"],
+        .Check => ["--json", "--plain", "--no-input", "--deploy", "--help"],
+        .Gen => ["--json", "--plain", "--no-input", "--dry-run", "--fields \"...\"", "--force", "--help"],
+        .Map => ["--json", "--plain", "--no-input", "--help"],
+        .Routes => ["--json", "--plain", "--no-input", "--help"],
+        .Sync => ["--json", "--plain", "--no-input", "--check", "--help"],
+        .Test => ["--json", "--plain", "--no-input", "--changed", "--help"],
+        .Db => ["--json", "--plain", "--no-input", "--db sqlite|postgres", "--force", "--to VERSION", "--help"],
+        .Help => ["--json", "--plain", "--no-input", "--help"],
+    }
+}
+
+priv fn label_column(entries: Vec<HelpEntry>) -> u64 {
+    let max_len: u64 = 0
+    for e in entries {
+        if e.label.len() > max_len {
+            max_len = e.label.len()
+        }
+    }
+    if max_len > 24 { 24 } else { max_len }
+}
+
+priv fn stacked_indent(width: u64) -> u64 {
+    if width < 40 { 4 } else { 8 }
+}
+
+priv fn render_entry(entry: HelpEntry, width: u64, col_l: u64) -> str {
+    let si = stacked_indent(width)
+    if width >= 64 {
+        let desc_col = 4 + col_l + 4
+        if entry.label.len() <= col_l && width - desc_col >= 24 {
+            let wrapped = wrap_words(entry.desc, width, desc_col, desc_col)
+            let lines = wrapped.split("\n")
+            let first = lines.get_cloned(0) ?? ""
+            let out = spaces(4)
+            out.push(entry.label)
+            out.push(spaces(desc_col - 4 - entry.label.len()))
+            out.push(first[desc_col..].clone())
+            if lines.len() > 1 {
+                out.push("\n")
+                out.push(std.text.join(lines.slice(1, lines.len()), "\n"))
+            }
+            return out
+        }
+    }
+    let out = spaces(4)
+    out.push(entry.label)
+    out.push("\n")
+    out.push(wrap_words(entry.desc, width, si, si))
+    out
+}
+
+priv fn render_group(header: str, entries: Vec<HelpEntry>, width: u64) -> str {
+    let col_l = label_column(entries)
+    let out = header.clone()
+    for e in entries {
+        out.push("\n")
+        out.push(render_entry(e, width, col_l))
+    }
+    out
+}
+
+priv fn render_examples(examples: Vec<str>, width: u64) -> str {
+    let si = stacked_indent(width)
+    let out = "Examples:"
+    for ex in examples {
+        out.push("\n")
+        out.push(wrap_words(ex, width, 4, si))
+    }
+    out
+}
+
+priv fn global_help(width: u64) -> str {
+    let out = "Usage: kardio <command> [options]"
+    out.push("\n\nCreate, check, generate, map, and test a Kardio app.")
+    out.push("\n\n")
+    out.push(render_group("Commands:", global_commands(), width))
+    out.push("\n\n")
+    out.push(render_group("Options:", global_options(), width))
+    out.push("\n\n")
+    out.push(render_examples(global_examples(), width))
+    out.push("\n")
+    out
+}
+
+priv fn db_subcommands() -> Vec<HelpEntry> {
+    [
+        HelpEntry { label: "migrate", desc: "Apply the pending migrations" },
+        HelpEntry { label: "rollback", desc: "Undo the newest migration, or all above --to" },
+        HelpEntry { label: "status", desc: "List applied and pending migrations and drift" },
+        HelpEntry { label: "validate", desc: "Compare applied migrations with their files" },
+        HelpEntry { label: "diff", desc: "Compare the models with the migration files" },
+        HelpEntry { label: "squash", desc: "Replace all migrations with one baseline" },
+    ]
+}
+
+/// The meaning of an option for `cmd` where it differs from the global one.
+priv fn command_option_desc(cmd: Command, entry: HelpEntry) -> str {
+    match (cmd, entry.label.clone()) {
+        (.Db, "--db sqlite|postgres") => "Stop unless kardio.toml names this driver",
+        (.Db, "--force") => "Let squash drop data that no model holds",
+        _ => entry.desc.clone(),
+    }
+}
+
+priv fn command_help(cmd: Command, width: u64) -> str {
+    let out = "Usage: kardio "
+    out.push(command_name(cmd))
+    out.push(command_signature(cmd))
+    out.push(" [options]")
+    out.push("\n\n")
+    out.push(command_description(cmd))
+    let allowed = allowed_option_labels(cmd)
+    let opts: Vec<HelpEntry> = []
+    for e in global_options() {
+        if allowed.contains(e.label) {
+            opts.push(HelpEntry { label: e.label.clone(), desc: command_option_desc(cmd, e) })
+        }
+    }
+    if cmd == .Db {
+        out.push("\n\n")
+        out.push(render_group("Subcommands:", db_subcommands(), width))
+    }
+    out.push("\n\n")
+    out.push(render_group("Options:", opts, width))
+    out.push("\n\n")
+    out.push(render_examples(command_examples(cmd), width))
+    out.push("\n")
+    out
+}
+
+/// Render the UI-SPEC help surface. `topic` selects the per-command help
+/// when it names a command; anything else renders the global help.
+/// Width is used as given (no upper cap, minimum 1). The result ends with
+/// exactly one newline and contains no ANSI escapes.
+pub fn render_help(topic: Option<str>, width: u64) -> str {
+    let w = if width < 1 { 1 } else { width }
+    match topic {
+        .Some(t) => {
+            match command_from_name(t) {
+                .Some(c) => {
+                    if c == .Help {
+                        global_help(w)
+                    } else {
+                        command_help(c, w)
+                    }
+                },
+                .None => global_help(w),
+            }
+        },
+        .None => global_help(w),
+    }
+}
+
+/// Help as a printed block: headings bold on a terminal, exact plain text
+/// otherwise; rendered through the shared printer so width/sanitize hold.
+pub fn render_help_human(topic: Option<str>, width: u64, style: OutputStyle) -> str {
+    let text = render_help(topic, width)
+    let marked = ""
+    let first = true
+    for line in text.lines() {
+        if !first {
+            marked.push("\n")
+        }
+        first = false
+        let trimmed = line.trim()
+        if line.starts_with("Usage:") || trimmed == "Commands:" || trimmed == "Options:" || trimmed == "Examples:" || trimmed == "Subcommands:" {
+            marked.push(print_bold(line))
+        } else {
+            marked.push(line)
+        }
+    }
+    if text.ends_with("\n") {
+        marked.push("\n")
+    }
+    print_document(marked, style)
+}

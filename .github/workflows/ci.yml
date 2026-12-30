@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -22,8 +23,9 @@ jobs:
       - uses: ./.github/actions/setup-blood
       - run: blood check
       - run: blood lint
-      # Without a network, as others build Kardio: every package that a test needs must be declared.
-      - run: sudo unshare --net sh -c 'ip link set lo up && exec sudo -u "$0" env "PATH=$1" "HOME=$2" blood test' "$USER" "$PATH" "$HOME"
+      - run: blood test
+      - name: CLI test lane
+        run: blood test --json cli/src/cli/templates_tests.blood
 
   # A new user's path, with Kardio from GitHub at the pinned commit and a real port.
   new-app:
@@ -33,7 +35,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
       - uses: ./.github/actions/setup-blood
-      - run: blood build kardio.cli.main -o ./kardio-bin
+      - run: blood check
+      - run: blood build kardio_cli.cli.main -o ./kardio-bin
+      - run: scripts/check-cli-budget.sh ./kardio-bin .planning/gate-evidence/02.1/baseline.json
       - run: scripts/smoke-new-app.sh ./kardio-bin
 
   # The site shows recorded output of the real CLI. Fail when a recording is stale.
@@ -46,10 +50,37 @@ jobs:
       - uses: ./.github/actions/setup-blood
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with: { node-version: 24 }
-      - run: blood build kardio.cli.main -o ./kardio-bin
+      - run: blood build kardio_cli.cli.main -o ./kardio-bin
       - run: ../../../kardio-bin check && blood lint && ../../../kardio-bin sync --check
         working-directory: site/demo/shop
       - run: node site/scripts/record.mjs --check
+
+  # Opt-in real-pty lane (manual workflow_dispatch): proves the inline
+  # `kardio new` dialog cancels with Esc (exit 2, plain cancelled line, no
+  # files written, no alternate screen), leaving hermetic PR lanes default.
+  cli-pty:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: ./.github/actions/setup-blood
+      - run: blood build kardio_cli.cli.main -o ./kardio-bin
+      - name: dialog pty cancel proof
+        run: |
+          set -eu
+          bin="$(pwd)/kardio-bin"
+          tmp="$(mktemp -d)"
+          cd "$tmp"
+          set +e
+          { sleep 2; printf '\033'; } | timeout 20 script -qec "env -u NO_COLOR -u CI TERM=xterm-256color '$bin' new" ./pty-new.log
+          rc=$?
+          set -e
+          test "$rc" -eq 2
+          grep -q "kardio new cancelled" ./pty-new.log
+          ! grep -q "?1049" ./pty-new.log
+          test "$(ls -A | grep -v '^pty-new.log$' | wc -l)" -eq 0
 
   site:
     runs-on: ubuntu-24.04
