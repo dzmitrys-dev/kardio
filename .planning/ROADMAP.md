@@ -263,7 +263,7 @@ Plans:
 - [x] 02.2-06-PLAN.md — REL-02 upgrade engine, merge rules, upgrade schema
 
 **Wave 7** *(blocked on Wave 6 completion)*
-- [ ] 02.2-03-PLAN.md — DOCS-02 live orders recording and home page block
+- [x] 02.2-03-PLAN.md — DOCS-02 live orders recording and home page block
 - [ ] 02.2-07-PLAN.md — REL-02 `kardio upgrade` CLI command, verify, exit codes
 
 **Wave 8** *(blocked on Wave 7 completion)*
