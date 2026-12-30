@@ -274,7 +274,7 @@ Plans:
 - [x] 02.2-14-PLAN.md — REL-08 release-notes script and draft release workflow
 
 **Wave 10** *(blocked on Wave 9 completion)*
-- [ ] 02.2-15-PLAN.md — CI quickstart, API/upgrade gates, live PostgreSQL job
+- [x] 02.2-15-PLAN.md — CI quickstart, API/upgrade gates, live PostgreSQL job
 
 **Wave 11** *(blocked on Wave 10 completion)*
 - [ ] 02.2-16-PLAN.md — Docs, status, changelog, recordings, generated sync

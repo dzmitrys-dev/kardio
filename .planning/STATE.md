@@ -4,16 +4,16 @@ milestone: v0.4.1
 current_phase: "02.2"
 current_phase_name: Releases and Upgrades
 status: executing
-stopped_at: Completed 02.2-14-PLAN.md (REL-08 release-notes script and draft release workflow)
-last_updated: "2026-12-30T23:30:00.000Z"
+stopped_at: Completed 02.2-15-PLAN.md (CI quickstart, API/upgrade gates, live PostgreSQL job)
+last_updated: "2026-12-30T23:45:00.000Z"
 last_activity: 2026-12-30
-last_activity_desc: Plan 02.2-14 complete — release-notes.mjs with guide gate and Unreleased pre-release path, release.yml verify + draft jobs, STABILITY/AGENTS release-policy updates
-state_head: 4961c56
+last_activity_desc: Plan 02.2-15 complete — quickstart empty-HOME job, api-gates job, check-pg-lane.mjs and main-push postgres:17.12 job
+state_head: 61a0f8c
 progress:
   total_phases: 17
   completed_phases: 3
   total_plans: 84
-  completed_plans: 81
+  completed_plans: 82
 ---
 
 # Project State
