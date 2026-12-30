@@ -60,6 +60,16 @@ for (const file of config.install) {
   }
 }
 
+// The quickstart install text is one source: quickstart.mdx, README and the
+// home page must agree. --check-docs in quickstart-check.mjs is authoritative.
+if (existsSync('scripts/quickstart-check.mjs')) {
+  try {
+    execFileSync('node', ['scripts/quickstart-check.mjs', '--check-docs'], { encoding: 'utf8' });
+  } catch {
+    errors.push('scripts/quickstart-check.mjs --check-docs: quickstart, README and home page install text drifted');
+  }
+}
+
 // 4. Code samples come from files that the compiler checks.
 const flat = (code) => code.split('\n').map((l) => l.trim()).filter(Boolean).join('\n');
 const compiled = config.compiled.flatMap(walk).filter((f) => f.endsWith('.blood')).map((f) => flat(read(f)));
