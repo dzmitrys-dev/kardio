@@ -12,6 +12,32 @@ People and coding agents read the same text. `kardio upgrade` is planned (Phase 
   shard-qualified trace keys, fail-closed profiles, long placeholder secrets, `NO_COLOR` empty-value
   behaviour, and real terminal width without the old clamp.
 
+## Owner release procedure
+
+The owner cuts a release. The workflow never publishes.
+
+1. Promote `## Unreleased` in `CHANGELOG.md` to `## <version> - <date>`.
+   Add `docs/upgrade/<major.minor>.md` when the section has `**Breaking:**`
+   entries. `release-notes.mjs --check` enforces this for released headings.
+2. Run every command in `verify` in `presentation.json`, then
+   `node scripts/release-notes.mjs --check --tag v<version>`,
+   `node scripts/api-snapshot.mjs --check`,
+   `node scripts/upgrade-last-release.mjs`, and
+   `node scripts/check-schemas.mjs`.
+3. Create an annotated, signed tag yourself. Tag signing is an owner
+   process and a repository ruleset matter. The workflow verifies the tag
+   exists with `--verify-tag`; it cannot verify the signature without the
+   owner's public key. That limitation is recorded here. Machine signature
+   verification is a separate owner-approved task.
+4. Push the branch and the tag together:
+   `git push --atomic origin main v<version>`.
+5. The `Release` workflow runs all checks in a read-only `verify` job and
+   then creates a draft GitHub Release from the changelog section, with
+   `STABILITY.md` and `docs/upgrade/*.md` attached. Nothing is published
+   automatically.
+6. Read the draft, check the notes and the attached files, and publish it
+   yourself. Never move or delete a published tag.
+
 ## Write a guide
 
 - An entry comes in the same push as the change.
