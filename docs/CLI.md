@@ -106,7 +106,7 @@ Incremental, scope-aware check:
   must match a declared channel/stream route-derived topic (`kardio::hub::unknown_topic`);
   generated topic constructors and route-derived keys pass;
 - worker-reachable `needs`: handlers, streams, middleware and channel lifecycle functions may need
-  shareable services only — `kardio.Db`, `kardio.Queue`, `kardio.Hub`, `kardio.Crypto`,
+  shareable services only — `kardio.Db`, `kardio.DbModel`, `kardio.DbPaged`, `kardio.DbStore`, `kardio.Queue`, `kardio.Hub`, `kardio.Crypto`,
   `kardio.SessionStore`, `kardio.Telemetry`, `kardio.Health`, `std.sys.Clock`, `std.sys.Fs`,
   `std.sys.Net`, `std.sys.Random`, `std.tasks.Tasks`, `shareable service` app declarations, or plain
   app services whose layers use only `std.sync.Mutex`/`Shared`/`Atomic`/`Channel`/`Semaphore` state;

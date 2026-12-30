@@ -152,6 +152,8 @@ What changed for people who use Kardio. There is no release yet, and anything ca
 
 ### Fixed
 
+- `kardio check` accepts `kardio.DbModel`, `kardio.DbPaged` and `kardio.DbStore` in the `needs` of a handler. It refused the
+  handler of the [database guide](https://dzmitrys-dev.github.io/kardio/docs/database/).
 - Readiness evaluation no longer sleeps on the caller thread: a check slower
   than its timeout reports `timeout` by deadline comparison, with the status
   and detail shape unchanged (WR-08).
