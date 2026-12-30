@@ -564,6 +564,95 @@ pub layer Health.Custom(settings: HealthSettings): Health needs { std.sys.Clock 
     }
 }
 
+/// `Health` layer carrying startup-resolved settings AND a database readiness
+/// probe. Needs `{ Db, std.sys.Clock }`: registered checks are evaluated as in
+/// `Health.Custom`, plus a bounded `Db.probe` whose failure or timeout makes
+/// `ready()` false. `Health.Memory`/`Health.Custom` remain DB-free.
+pub layer Health.Database(settings: HealthSettings): Health needs { Db, std.sys.Clock } {
+    let state: std.sync.Mutex<HealthState> = new_health_state()
+
+    fn register_check(name: str, timeout_ms: u64, delay_ms: u64, passing: bool) -> bool {
+        health_register(state, name, timeout_ms, delay_ms, passing)
+    }
+
+    fn clear_checks() {
+        health_clear_registry(state)
+    }
+
+    fn check_count() -> u64 {
+        health_check_count_of(state)
+    }
+
+    fn live() -> bool {
+        health_live_flag(state)
+    }
+
+    fn ready() -> bool {
+        let base: HealthSnapshot = health_snapshot(state)
+        if base.draining || !base.live {
+            return false
+        }
+        if !base.ready {
+            return false
+        }
+        let probe_result: Result<(), DbError> = try Db.probe(HEALTH_DEFAULT_CHECK_TIMEOUT_MS)
+        match probe_result {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+    }
+
+    fn snapshot() -> HealthSnapshot {
+        let base: HealthSnapshot = health_snapshot(state)
+        let db_status: str = ""
+        let db_ok: bool = false
+        if base.draining || !base.live {
+            db_status = health_detail_status_text(3u8)
+            db_ok = false
+        } else {
+            let probe_result: Result<(), DbError> = try Db.probe(HEALTH_DEFAULT_CHECK_TIMEOUT_MS)
+            match probe_result {
+                .Ok(_) => {
+                    db_status = "pass"
+                    db_ok = true
+                },
+                .Err(e) => {
+                    db_ok = false
+                    if e.kind.contains("timeout") {
+                        db_status = "timeout"
+                    } else {
+                        db_status = "fail"
+                    }
+                },
+            }
+        }
+        let checks: Vec<HealthCheckDetail> = base.checks.clone()
+        checks.push(HealthCheckDetail { name: "database", status: db_status })
+        HealthSnapshot {
+            live: base.live,
+            ready: base.ready && db_ok,
+            draining: base.draining,
+            checks,
+        }
+    }
+
+    fn set_draining(draining: bool) {
+        health_set_draining_flag(state, draining)
+    }
+
+    fn is_draining() -> bool {
+        health_draining_flag(state)
+    }
+
+    fn mark_stopped() {
+        health_stop_serving(state)
+    }
+
+    fn details_allowed(token_header: Option<str>) -> bool {
+        health_details_allowed(settings, token_header)
+    }
+}
+
 /// Whether built-in health route metadata is reserved for `method` + `path`.
 /// Plan 02-17 uses this in `kardio check` duplicate/reservation validation.
 pub fn health_route_reserved(method: str, path: str) -> bool {

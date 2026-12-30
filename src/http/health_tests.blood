@@ -763,3 +763,69 @@ test "app health layer in generated composition position overrides config token"
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Health.Database: bounded DB readiness probe (D-27).
+// ---------------------------------------------------------------------------
+
+priv layer FailingDb: Db {
+    fn insert_user(body: NewUser) -> User fails { ValidationErrors, DbError } { fail DbError { message: "db unavailable", kind: "connection" } }
+    fn get_user(id: u64) -> User fails { DbError } { fail DbError { message: "db unavailable", kind: "connection" } }
+    fn update_user(id: u64, body: NewUser) -> User fails { ValidationErrors, DbError } { fail DbError { message: "db unavailable", kind: "connection" } }
+    fn delete_user(id: u64) -> () fails { DbError } { fail DbError { message: "db unavailable", kind: "connection" } }
+    fn query_user(q: QueryUser) -> Vec<User> fails { DbError } { fail DbError { message: "db unavailable", kind: "connection" } }
+    fn user_count() -> u64 fails { DbError } { fail DbError { message: "db unavailable", kind: "connection" } }
+    fn probe(timeout_ms: u64) -> () fails { DbError } { let _ = timeout_ms; fail DbError { message: "db unavailable", kind: "connection" } }
+}
+
+priv layer TimeoutDb: Db {
+    fn insert_user(body: NewUser) -> User fails { ValidationErrors, DbError } { fail DbError { message: "db slow", kind: "timeout" } }
+    fn get_user(id: u64) -> User fails { DbError } { fail DbError { message: "db slow", kind: "timeout" } }
+    fn update_user(id: u64, body: NewUser) -> User fails { ValidationErrors, DbError } { fail DbError { message: "db slow", kind: "timeout" } }
+    fn delete_user(id: u64) -> () fails { DbError } { fail DbError { message: "db slow", kind: "timeout" } }
+    fn query_user(q: QueryUser) -> Vec<User> fails { DbError } { fail DbError { message: "db slow", kind: "timeout" } }
+    fn user_count() -> u64 fails { DbError } { fail DbError { message: "db slow", kind: "timeout" } }
+    fn probe(timeout_ms: u64) -> () fails { DbError } { let _ = timeout_ms; fail DbError { message: "db slow", kind: "timeout" } }
+}
+
+test "Health.Database with Db.Memory reports ready and live" {
+    provide { SessionStore.Memory, HealthTestRoutes, Crypto.Memory, Security.Default, Http.Memory, Telemetry.None, std.sys.Clock.Fixed, Db.Memory, Health.Database(HealthSettings {}) } {
+        let live: TestResponse = Http.call("GET", "/health/live", [], b"")
+        assert live.status == 200u16
+        let ready: TestResponse = Http.call("GET", "/health/ready", [], b"")
+        assert ready.status == 200u16
+    }
+}
+
+test "Health.Database with failing Db reports 503 ready but live 200" {
+    provide { SessionStore.Memory, HealthTestRoutes, Crypto.Memory, Security.Default, Http.Memory, Telemetry.None, std.sys.Clock.Fixed, FailingDb, Health.Database(HealthSettings {}) } {
+        let live: TestResponse = Http.call("GET", "/health/live", [], b"")
+        assert live.status == 200u16
+        let ready: TestResponse = Http.call("GET", "/health/ready", [], b"")
+        assert ready.status == 503u16
+    }
+}
+
+test "Health.Database with timing-out Db reports 503 ready but live 200" {
+    provide { SessionStore.Memory, HealthTestRoutes, Crypto.Memory, Security.Default, Http.Memory, Telemetry.None, std.sys.Clock.Fixed, TimeoutDb, Health.Database(HealthSettings {}) } {
+        let live: TestResponse = Http.call("GET", "/health/live", [], b"")
+        assert live.status == 200u16
+        let ready: TestResponse = Http.call("GET", "/health/ready", [], b"")
+        assert ready.status == 503u16
+    }
+}
+
+test "Health.Database details token behavior preserved" {
+    provide { SessionStore.Memory, HealthTestRoutes, Crypto.Memory, Security.Default, Http.Memory, Telemetry.None, std.sys.Clock.Fixed, Db.Memory, Health.Database(HealthSettings { details_token: Option.Some("tok-abc-123") }) } {
+        let headers: Vec<(str, str)> = [("X-Health-Token", "tok-abc-123")]
+        let detailed: TestResponse = Http.call("GET", "/health/ready", headers, b"")
+        assert detailed.status == 200u16
+        let body: str = TestResponse.body_text(detailed)?
+        assert body.contains("database")
+        assert body.contains("pass")
+        let missing: TestResponse = Http.call("GET", "/health/ready", [], b"")
+        assert missing.status == 200u16
+        let mb: str = TestResponse.body_text(missing)?
+        assert !mb.contains("database")
+    }
+}
