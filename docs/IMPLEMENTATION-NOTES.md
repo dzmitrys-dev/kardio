@@ -1373,3 +1373,5 @@ landed fail-first. Break classification and upgrade entries:
 - Future releases append a new `ReleaseTemplates` entry to
   `release_template_table()` with the prior version's frozen snapshot; do not edit
   the `0.1.0` entry.
+
+- `kardio upgrade --json` result follows `schemas/upgrade.schema.json` (schema_version "1", open consumer schema): top-level `schema_version`, `command`, `ok`, `from`, `to`, `next`, `steps[]`; each step has `id`, `kind`, `silent`, `fix`, `files`, `guide`, `patch`.

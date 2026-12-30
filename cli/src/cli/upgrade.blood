@@ -1,0 +1,434 @@
+namespace kardio.cli
+
+/// One upgrade step in a `kardio upgrade` plan (D-14).
+@derive(std.Json)
+pub struct UpgradeStep {
+    pub id: str,
+    pub kind: str,
+    pub silent: bool,
+    pub fix: str,
+    pub files: Vec<str>,
+    pub guide: str,
+    pub patch: Option<str>,
+}
+
+/// A deterministic one-step upgrade plan (D-10/D-14).
+@derive(std.Json)
+pub struct UpgradePlan {
+    pub from: str,
+    pub to: str,
+    pub next: str,
+    pub steps: Vec<UpgradeStep>,
+}
+
+/// Options for planning/applying an upgrade.
+@derive(std.Json)
+pub struct UpgradeOptions {
+    pub allow_dirty: bool,
+    pub from_version: Option<str>,
+    pub to_version: Option<str>,
+}
+
+/// JSON result shape for `kardio upgrade --json` (D-14).
+@derive(std.Json)
+pub struct UpgradeResult {
+    pub schema_version: str,
+    pub command: str,
+    pub ok: bool,
+    pub from: str,
+    pub to: str,
+    pub next: str,
+    pub steps: Vec<UpgradeStep>,
+}
+
+/// Summary of an applied upgrade step.
+@derive(std.Json)
+pub struct UpgradeApplyResult {
+    pub applied: Vec<str>,
+    pub merged: Vec<str>,
+    pub conflicts: Vec<str>,
+    pub kept: Vec<str>,
+    pub deleted: Vec<str>,
+    pub manual: Vec<str>,
+}
+
+priv fn upg_empty_vec_str() -> Vec<str> { [] }
+
+priv fn upg_parse_version_ok(v: str) -> bool {
+    let parts = v.trim().split(".")
+    if parts.len() != 3u64 {
+        return false
+    }
+    for p in parts {
+        if p.len() == 0u64 {
+            return false
+        }
+        for i in 0..p.len() {
+            let b = p.byte(i)
+            if b < '0' || b > '9' {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn upg_version_parts(v: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for seg in v.trim().split(".") {
+        let n: u64 = try {
+            std.num.parse_u64(seg)?
+        } catch {
+            std.Malformed { .. } => 0u64,
+            std.Overflow { .. } => 0u64,
+        }
+        out.push(n)
+    }
+    out
+}
+
+/// Next one-step target for `version` (D-10).
+pub fn upgrade_one_step_target(version: str) -> str {
+    if !upg_parse_version_ok(version) {
+        return version.clone()
+    }
+    let parts = upg_version_parts(version)
+    let major = parts.get_cloned(0) ?? 0u64
+    if major >= 1u64 {
+        let next_major = major + 1u64
+        let out = std.text.show(next_major)
+        out.push(".0.0")
+        return out
+    }
+    // before 1.0: next minor boundary
+    let minor = if parts.len() >= 2u64 { parts.get_cloned(1) ?? 0u64 } else { 0u64 }
+    let next_minor = minor + 1u64
+    let out = "0.".clone()
+    out.push(std.text.show(next_minor))
+    out.push(".0")
+    out
+}
+
+priv fn upg_next_after(version: str) -> str {
+    if !upg_parse_version_ok(version) {
+        return "".clone()
+    }
+    upgrade_one_step_target(version)
+}
+
+priv fn upg_missing_version_error() -> CliError {
+    CliError {
+        kind: .Usage,
+        code: "kardio::upgrade::missing_version".clone(),
+        message: "the app has no kardio_version in .kardio/generated.json".clone(),
+        hint: "pass --from <version>".clone(),
+    }
+}
+
+priv fn upg_invalid_version_error() -> CliError {
+    CliError {
+        kind: .Usage,
+        code: "kardio::upgrade::invalid_version".clone(),
+        message: "invalid upgrade version".clone(),
+        hint: "use major.minor.patch (e.g. 0.1.0)".clone(),
+    }
+}
+
+priv fn upg_multi_step_error() -> CliError {
+    CliError {
+        kind: .Usage,
+        code: "kardio::upgrade::multi_step".clone(),
+        message: "upgrade --apply performs one step at a time".clone(),
+        hint: "run kardio upgrade --apply again for the next step".clone(),
+    }
+}
+
+priv fn upg_dirty_error() -> CliError {
+    CliError {
+        kind: .Usage,
+        code: "kardio::upgrade::dirty_tree".clone(),
+        message: "working tree is not clean".clone(),
+        hint: "commit or stash changes, or pass --allow-dirty".clone(),
+    }
+}
+
+/// Dirty paths (porcelain --untracked-files=all). `.None` when git cannot run
+/// or the tree is clean.
+pub fn upgrade_dirty(root: str) -> Option<Vec<str>> needs { ToolRunner } fails { std.sys.IoError } {
+    let out = try {
+        (ToolRunner.run(root, "git", ["status", "--porcelain", "--untracked-files=all"])?, true)
+    } catch {
+        std.sys.IoError { .. } => (ToolOutput { code: 0, stdout: "", stderr: "" }, false),
+    }
+    if !out.1 {
+        return .None
+    }
+    if out.0.code != 0 {
+        return .None
+    }
+    let paths: Vec<str> = []
+    for raw in out.0.stdout.lines() {
+        if raw.trim().is_empty() || raw.len() < 3u64 {
+            continue
+        }
+        let rest = raw[3..].clone()
+        let arrow_pos: u64 = 999999999
+        let ai: u64 = 0
+        // find " -> "
+        while ai + 4u64 <= rest.len() {
+            if rest[ai..ai + 4u64] == " -> " {
+                arrow_pos = ai
+                break
+            }
+            ai += 1u64
+        }
+        if arrow_pos < rest.len() {
+            rest = rest[arrow_pos + 4u64..].clone()
+        }
+        if rest.len() >= 2u64 && rest.starts_with("\"") && rest.ends_with("\"") {
+            rest = rest[1..rest.len() - 1].clone()
+        }
+        if !rest.ends_with("/") {
+            paths.push(rest.clone())
+        }
+    }
+    if paths.is_empty() {
+        .None
+    } else {
+        .Some(paths)
+    }
+}
+
+priv fn upg_is_dynamic_lowered(path: str) -> bool {
+    if path.starts_with("app/generated/") { return true }
+    if path.starts_with("migrations/") { return true }
+    false
+}
+
+priv fn upg_release_file_body(rel: ReleaseTemplates, path: str) -> Option<str> {
+    for f in rel.files {
+        if f.path == path {
+            return .Some(f.body.clone())
+        }
+    }
+    .None
+}
+
+priv fn upg_step_template_diff(from: str, to: str) -> Vec<UpgradeStep> {
+    let steps: Vec<UpgradeStep> = []
+    let from_rel = release_templates_for(from)
+    let to_rel = release_templates_for(to)
+    match (from_rel, to_rel) {
+        (.Some(fr), .Some(tr)) => {
+            // Collect changed paths
+            let changed: Vec<str> = []
+            for tf in tr.files {
+                let old_body = match upg_release_file_body(fr, tf.path) {
+                    .Some(b) => b,
+                    .None => "".clone(),
+                }
+                if old_body != tf.body {
+                    changed.push(tf.path.clone())
+                }
+            }
+            if !changed.is_empty() {
+                changed.sort()
+                steps.push(UpgradeStep {
+                    id: "kardio-template-diff".clone(),
+                    kind: "output".clone(),
+                    silent: false,
+                    fix: "partly".clone(),
+                    files: changed,
+                    guide: "docs/upgrade/README.md".clone(),
+                    patch: .None,
+                })
+            }
+        },
+        _ => {},
+    }
+    steps
+}
+
+/// Plan an upgrade (read-only). (D-09/D-10/D-14)
+pub fn upgrade_plan(root: str, options: UpgradeOptions) -> UpgradePlan needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+    let manifest = load_manifest(root)?
+    let from = match manifest.kardio_version.clone() {
+        v if v.trim().len() > 0u64 => v,
+        _ => match options.from_version.clone() {
+            .Some(v) => v,
+            .None => "".clone(),
+        },
+    }
+    if from.trim().is_empty() {
+        fail upg_missing_version_error()
+    }
+    if !upg_parse_version_ok(from) {
+        fail upg_invalid_version_error()
+    }
+    let to = match options.to_version.clone() {
+        .Some(v) => v,
+        .None => upgrade_one_step_target(from),
+    }
+    if !upg_parse_version_ok(to) {
+        fail upg_invalid_version_error()
+    }
+    // to >= from
+    if !version_at_least(to, from) {
+        fail upg_invalid_version_error()
+    }
+    // Build steps.
+    let steps: Vec<UpgradeStep> = []
+    // guide/deprecation entries: none statically available beyond template diff.
+    // Template diff steps.
+    let tdsteps = upg_step_template_diff(from, to)
+    for s in tdsteps {
+        steps.push(s.clone())
+    }
+    // Pending defaults note (D-16): always report when moving versions.
+    if from != to {
+        steps.push(UpgradeStep {
+            id: "kardio-defaults-pending".clone(),
+            kind: "default".clone(),
+            silent: false,
+            fix: "manual".clone(),
+            files: ["kardio.toml".clone()],
+            guide: "docs/upgrade/README.md".clone(),
+            patch: .None,
+        })
+    }
+    // Deterministic sort: manual/guide entries by id first, then template-diff by path.
+    // Here all are mixed; sort by (kind priority, id, files).
+    steps.sort_by { a, b => a.id.cmp(b.id) }
+    let next = upg_next_after(to)
+    UpgradePlan { from, to, next, steps }
+}
+
+/// Apply one upgrade step. (D-10/D-11/D-12)
+pub fn upgrade_apply(root: str, plan: UpgradePlan, options: UpgradeOptions) -> UpgradeApplyResult needs { ToolRunner, std.sys.Fs } fails { CliError, std.sys.IoError } {
+    // clean tree guard
+    if !options.allow_dirty {
+        match upgrade_dirty(root)? {
+            .Some(paths) => {
+                if !paths.is_empty() {
+                    fail upg_dirty_error()
+                }
+            },
+            .None => {},
+        }
+    }
+    // one-step guard
+    if plan.to != plan.from {
+        let one = upgrade_one_step_target(plan.from)
+        if plan.to != one {
+            fail upg_multi_step_error()
+        }
+    }
+    let manifest0 = load_manifest(root)?
+    let manifest = manifest0
+    let applied: Vec<str> = []
+    let merged: Vec<str> = []
+    let conflicts: Vec<str> = []
+    let kept: Vec<str> = []
+    let deleted: Vec<str> = []
+    let manual: Vec<str> = []
+    // old/new release templates
+    let from_rel = release_templates_for(plan.from)
+    let to_rel = release_templates_for(plan.to)
+    for f in manifest.files.clone() {
+        let path = f.path.clone()
+        // safety
+        let abs = try {
+            safe_join(root, path)?
+        } catch {
+            CliError { .. } => {
+                // skip unsafe
+                continue
+            }
+        }
+        // skip startup
+        if path == "app/startup.blood" {
+            continue
+        }
+        // read current
+        let current_text = if std.sys.Fs.exists(abs)? {
+            try { std.sys.Fs.read_text(abs)? } catch { std.sys.IoError { .. } => "".clone(), std.Malformed { .. } => "".clone() }
+        } else {
+            "".clone()
+        }
+        let file_exists = std.sys.Fs.exists(abs)?
+        let stored = manifest_hash(manifest, path)
+        // new content
+        let new_content = match to_rel {
+            .Some(tr) => match upg_release_file_body(tr, path) {
+                .Some(b) => b,
+                .None => current_text.clone(),
+            },
+            .None => current_text.clone(),
+        }
+        let old_template = match from_rel {
+            .Some(fr) => match upg_release_file_body(fr, path) {
+                .Some(b) => b,
+                .None => "".clone(),
+            },
+            .None => "".clone(),
+        }
+        if !file_exists {
+            deleted.push(path.clone())
+            continue
+        }
+        match stored {
+            .Some(stored_hash) => {
+                let current_hash = sha256_hex(current_text.clone())
+                if stored_hash == current_hash {
+                    // replace
+                    write_atomic_text(abs, new_content.clone())?
+                    manifest = manifest_upsert(manifest, path.clone(), new_content.clone())
+                    applied.push(path.clone())
+                } else {
+                    // user edited
+                    // template unchanged?
+                    if new_content == old_template || old_template.is_empty() {
+                        kept.push(path.clone())
+                    } else if upg_is_dynamic_lowered(path) {
+                        kept.push(path.clone())
+                        manual.push(path.clone())
+                    } else {
+                        // three-way merge via git merge-file
+                        let tmp_base = std.path.join(root, ".kardio/upg-base")
+                        let tmp_ours = std.path.join(root, ".kardio/upg-ours")
+                        let tmp_theirs = std.path.join(root, ".kardio/upg-theirs")
+                        write_atomic_text(tmp_base, old_template.clone())?
+                        write_atomic_text(tmp_ours, current_text.clone())?
+                        write_atomic_text(tmp_theirs, new_content.clone())?
+                        let out = try {
+                            (ToolRunner.run(root, "git", ["merge-file", "-p", tmp_ours, tmp_base, tmp_theirs])?, true)
+                        } catch {
+                            std.sys.IoError { .. } => (ToolOutput { code: 128u8, stdout: "", stderr: "" }, false),
+                        }
+                        if !out.1 {
+                            fail CliError { kind: .Internal, code: "kardio::upgrade::merge_failed".clone(), message: "git merge-file failed to run".clone(), hint: "ensure git is installed".clone() }
+                        }
+                        if out.0.code > 64u8 {
+                            fail CliError { kind: .Internal, code: "kardio::upgrade::merge_failed".clone(), message: "git merge-file error".clone(), hint: out.0.stderr.clone() }
+                        }
+                        write_atomic_text(abs, out.0.stdout.clone())?
+                        if out.0.code > 0 {
+                            conflicts.push(path.clone())
+                        }
+                        merged.push(path.clone())
+                        manifest = manifest_upsert(manifest, path.clone(), out.0.stdout.clone())
+                    }
+                }
+            },
+            .None => {
+                // untracked: leave as-is
+                kept.push(path.clone())
+            },
+        }
+    }
+    // cleanup temp files (best effort)
+    // update version stamp
+    manifest = manifest_set_version(manifest, plan.to)
+    save_manifest(root, manifest)?
+    UpgradeApplyResult { applied, merged, conflicts, kept, deleted, manual }
+}

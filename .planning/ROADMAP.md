@@ -260,7 +260,7 @@ Plans:
 
 **Wave 6** *(blocked on Wave 5 completion)*
 - [x] 02.2-02-PLAN.md — DOCS-02 demo normalized app (app.Orders, 404, HTML, 502)
-- [ ] 02.2-06-PLAN.md — REL-02 upgrade engine, merge rules, upgrade schema
+- [x] 02.2-06-PLAN.md — REL-02 upgrade engine, merge rules, upgrade schema
 
 **Wave 7** *(blocked on Wave 6 completion)*
 - [ ] 02.2-03-PLAN.md — DOCS-02 live orders recording and home page block
