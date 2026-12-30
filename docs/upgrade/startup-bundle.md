@@ -127,3 +127,8 @@ disappear.
 **Decision:** 1. Correctness fix — the reason is logged and shown in dev. 2. An addition (a
 separate debug route) does not solve it. 3. No code change — the runtime changes. 4. Tried on
 the demo app in `dev` and `prod`.
+
+## Changed without a break
+
+- `kardio.Request` has one more private field, the profile for error answers. New: `kardio.Request.with_profile` and
+  `kardio.Request.problem_profile`. The server sets it, also for routes with `body_plan = "worker"`.

@@ -1016,3 +1016,44 @@ test "multipart lowering classifies Multipart parameter and emits upload_problem
     assert upload_error_status(UploadError.SpoolIoFailed { detail: "x" }) == 500u16
     assert upload_error_code(UploadError.PartTooLarge { field: "f", limit: 1u64 }) == "upload_part_too_large"
 }
+
+/// Answers with the problem profile that the boundary bound to the request.
+priv layer UtProfileRoutes: Routes {
+    fn route_specs() -> Vec<RouteSpec> { [] }
+
+    fn dispatch(_route_id: u64, req: Request, _body: BodyState) -> HttpOutcome {
+        HttpOutcome.Reply(Response.text(200u16, "${Request.problem_profile(req)}"))
+    }
+}
+
+priv fn ut_worker_profile() -> str needs { http.WorkerHandler } {
+    let meta: http.RequestMeta = http.RequestMeta {
+        request_id: 1u64,
+        conn_id: http.ConnId { slot: 1u32, gen: 1u32 },
+        route_id: 3u32,
+    }
+    let req: http.Request = ut_worker_request("GET /spool HTTP/1.1\r\nHost: x\r\n\r\n", 3u32)
+    ut_outcome_text(http.WorkerHandler.handle(meta, mut req, http.CompletedBody.Buffered))
+}
+
+/// A route with `body_plan = "worker"` must report errors like any other route.
+test "every worker handler gives the request the configured problem profile" {
+    let dev: SecuritySettings = SecuritySettings { profile: SecurityProfile.Dev, ..default_security_settings() }
+    provide {
+        SessionStore.Memory,
+        UtProfileRoutes,
+        Crypto.Memory,
+        Security.Custom(dev),
+        Health.Memory,
+        Hub.Memory,
+        SseRuntime.Memory(default_sse_runtime_config()),
+        Telemetry.None,
+        std.sys.Clock.Fixed,
+        std.sys.MemFs,
+    } {
+        let limits: ServerLimits = default_server_limits()
+        provide { HttpWorkerHandler } { assert ut_worker_profile() == "ProblemProfile.Dev" }
+        provide { HttpWorkerHandler.Spooling(limits, "spool") } { assert ut_worker_profile() == "ProblemProfile.Dev" }
+        provide { HttpWorkerHandler.SpoolingSse(limits, "spool") } { assert ut_worker_profile() == "ProblemProfile.Dev" }
+    }
+}
