@@ -392,16 +392,64 @@ test "crypto pre-change hkdf fixture still derives" {
 }
 
 test "crypto raw aead pass through helpers round trip" {
-    let key = [5u8; 32]
-    let nonce = [7u8; 12]
-    let aad = std.bytes.of_str("raw-aad")
-    let plain = std.bytes.of_str("raw plain")
-    let sealed = raw_aes_gcm_seal(key, nonce, aad, plain)?
-    assert raw_aes_gcm_open(key, nonce, aad, sealed)? == plain
-    let wrong_aad = try raw_aes_gcm_open(key, nonce, std.bytes.of_str("wrong"), sealed)
-    assert wrong_aad.is_err()
-    let chacha_sealed = raw_chacha20_poly1305_seal(key, nonce, aad, plain)?
-    assert raw_chacha20_poly1305_open(key, nonce, aad, chacha_sealed)? == plain
-    let chacha_bad = try raw_chacha20_poly1305_open(key, nonce, aad, std.bytes.of_str("x"))
-    assert chacha_bad.is_err()
+    provide { crypto.Unaudited } {
+        let key = [5u8; 32]
+        let nonce = [7u8; 12]
+        let aad = std.bytes.of_str("raw-aad")
+        let plain = std.bytes.of_str("raw plain")
+        let sealed = raw_aes_gcm_seal(key, nonce, aad, plain)?
+        assert raw_aes_gcm_open(key, nonce, aad, sealed)? == plain
+        let wrong_aad = try raw_aes_gcm_open(key, nonce, std.bytes.of_str("wrong"), sealed)
+        assert wrong_aad.is_err()
+        let chacha_sealed = raw_chacha20_poly1305_seal(key, nonce, aad, plain)?
+        assert raw_chacha20_poly1305_open(key, nonce, aad, chacha_sealed)? == plain
+        let chacha_bad = try raw_chacha20_poly1305_open(key, nonce, aad, std.bytes.of_str("x"))
+        assert chacha_bad.is_err()
+    }
+}
+
+priv fn ct_repeat_bytes(value: u8, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < n {
+        out.push(value)
+        i += 1
+    }
+    out
+}
+
+priv fn ct_range_bytes(first: u8, last: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let v: u64 = first.to_u64()
+    while v <= last.to_u64() {
+        out.push(v.to_u8())
+        v += 1
+    }
+    out
+}
+
+test "crypto hkdf matches RFC 5869 test cases 1 to 3" {
+    provide { crypto.Unaudited } {
+        // Test Case 1: IKM 22 x 0x0b, salt 13 x 0x06, info 10 x 0x0f, L=42.
+        let okm1 = hkdf_sha256(ct_repeat_bytes(0x0bu8, 22), ct_repeat_bytes(0x06u8, 13), ct_repeat_bytes(0x0fu8, 10), 42)?
+        assert std.enc.hex_str(okm1) == "275e4db7684ab99bab5db9626058253886b93687691dcd4d0beb36eb7e64896fa76d01bcc9ab3325fc60"
+        // Test Case 2: IKM 0x01..0x51 (81 bytes), salt 0x01..0x0d, info 0x01..0x51, L=42.
+        let okm2 = hkdf_sha256(ct_range_bytes(1u8, 81u8), ct_range_bytes(1u8, 13u8), ct_range_bytes(1u8, 81u8), 42)?
+        assert std.enc.hex_str(okm2) == "c829a3346d64b21223865448387d9a80eb51554dee6c68b2de2ccfe67be9808a5f90c3bfaad239085933"
+        // Test Case 3: IKM 22 x 0x0c, empty salt and info, L=42.
+        let okm3 = hkdf_sha256(ct_repeat_bytes(0x0cu8, 22), [], [], 42)?
+        assert std.enc.hex_str(okm3) == "596899179ab1bc00a7c03786ff43ee535004be2bb9be68bc1406636f54bd338a66a237ba2acbcee3c9a7"
+    }
+}
+
+test "crypto hkdf empty salt uses 32 zero bytes and cap is enforced" {
+    provide { crypto.Unaudited, Crypto.Memory } {
+        // Empty salt, key "test" (0x41 x 32): expected value computed from RFC 5869.
+        let derived = Crypto.hkdf_derive("test", std.bytes.of_str(""), std.bytes.of_str("info-a"), 16)?
+        assert std.enc.hex_str(derived) == "2f546447e2674167366bcc758c670061"
+        let over_cap = try Crypto.hkdf_derive("test", std.bytes.of_str("salt"), std.bytes.of_str("info-a"), CRYPTO_MAX_HKDF_LEN + 1)
+        assert over_cap.is_err()
+        let direct_over_cap = try hkdf_sha256(ct_repeat_bytes(0x41u8, 32), std.bytes.of_str("salt"), std.bytes.of_str("info-a"), CRYPTO_MAX_HKDF_LEN + 1)
+        assert direct_over_cap.is_err()
+    }
 }

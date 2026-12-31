@@ -153,6 +153,41 @@ Planned: Phases 3.1 and 3.2 (`docs/research/twelve-factor.md`).
   These crypto primitives are available for auth/session/token/encrypted-field requirements
   (`CRYPTO-01`/`CRYPTO-02`, `AUTH-*`, `SEC-*`).
 
+### `kardio.Crypto` on `crypto.Crypto` (Phase 3.2, CRYPTO-03, D-01..D-04)
+
+`kardio.Crypto` (`src/http/crypto.blood`) declares `needs { crypto.Crypto }`
+(`Crypto.Live` also needs `std.sys.Random`). The generated `main` provides
+`crypto.awslc.Sys` / `crypto.awslc.Live` (AWS-LC FFI, `allow_ffi`); tests
+provide `crypto.Unaudited` (pure Blood, no C code) only. The library links no
+C code for cryptography. Decisions D-04 (hard failure) and D-02 (ChaCha
+retention) are recorded in
+`.planning/phases/03.2-production-foundations/03.2-CRYPTO-DECISIONS.md`.
+
+| Operation | Disposition | Why |
+|---|---|---|
+| Argon2id (`hash_password` / `verify_password` / `needs_rehash`) | Delegates to `crypto.Crypto.argon2_hash_into` with `crypto.argon2.Params { variant: .Argon2id }` | Covered by the layer; encoded-hash format `argon2id$m=...,t=...,p=...$<salt>$<tag>` stays byte-identical |
+| HMAC-SHA-256 (`hmac_sign` / `hmac_verify`) | Delegates to `crypto.Crypto.hmac_sha256`; constant-time compare retained | Covered by the layer; 32-byte tag unchanged |
+| AES-GCM (`seal` / `open`, envelope version 1; `raw_aes_gcm_*`) | Delegates to `crypto.Crypto.aes_gcm_seal_into` / `aes_gcm_open_into` | Covered by the layer; envelope header, nonce and tag layout unchanged |
+| HKDF (`hkdf_derive`, `hkdf_sha256`) | Rebuilt from `crypto.Crypto.hmac_sha256` only (RFC 5869 extract/expand; empty salt = 32 zero bytes; cap `CRYPTO_MAX_HKDF_LEN` = 4096) | `crypto.Crypto` has no HKDF primitive; the construction is HMAC-only |
+| SHA-256 / SHA-512 hex (`sha256_hex` / `sha512_hex`) | Retained on `std.crypto` | `crypto.Crypto` has no raw digest primitive; these are unkeyed hex digests |
+| ChaCha20-Poly1305 (`seal_chacha` / `open_chacha`, envelope version 2; `raw_chacha20_poly1305_*`) | Retained on `std.crypto` (D-02 keep-chacha, removal deferred past Phase 6) | `crypto.Crypto` has no ChaCha20-Poly1305; removing it would break stored version 2 envelopes |
+| Constant-time compare (`ct_equal`) | Retained as `std.crypto.ct_eq` | Stateless, no key material |
+| In-place wipe (`wipe`) | Retained as `std.crypto.Wipe.wipe_in_place` | No `crypto.Crypto` wipe primitive |
+| Random (`random_token` / `random_bytes`) | Unchanged: `std.sys.Random` (live) / SplitMix64 (memory) | CSPRNG is not a `crypto.Crypto` operation |
+
+After this phase the library never calls the covered primitives directly:
+`grep -nE 'std\.crypto\.(argon2id|hmac_sha256|aes_gcm|hkdf)' src/http/crypto.blood`
+finds no call. Every `crypto.Error` is mapped to the single `CryptoError`
+message struct; no backend diagnostics or key material leak. Stored
+pre-change Argon2id, HMAC, AES-GCM version 1 and ChaCha20-Poly1305 version 2
+fixtures still verify/open (D-03). A build target without an AWS-LC archive
+(musl, Windows on ARM, WASM) stops with
+`kardio: AWS-LC archive unavailable for target ${triple}: refusing to build
+without AWS-LC (no std.crypto or Unaudited fallback)` via
+`aws_lc_supported_target` / `aws_lc_target_error` in the generated `main` and
+`scripts/check-aws-lc-target.sh` (D-04, no fallback in any profile). Blood
+0.0.28 `crypto` / `crypto.awslc` bindings remain unaudited.
+
 ## Gaps versus the target surface
 
 | Target | Gap in Blood 0.0.28 | Current approach |

@@ -437,20 +437,61 @@ priv fn cp_hmac_verify_state(s: CryptoState, key_id: str, data: [u8], tag: [u8])
     std.crypto.ct_eq(computed.0, tag)
 }
 
-priv fn cp_hkdf_key(key: [u8; 32], salt: [u8], info: [u8], len: u64) -> Vec<u8> fails { CryptoError } {
+/// HKDF-SHA-256 (RFC 5869) rebuilt from `crypto.Crypto.hmac_sha256` only:
+/// extract = HMAC(key = salt, msg = ikm) with 32 zero bytes when `salt` is
+/// empty; expand = iterated HMAC with the counter byte. `len` is capped at
+/// `CRYPTO_MAX_HKDF_LEN`. No direct std HKDF call remains.
+pub fn hkdf_sha256(ikm: [u8], salt: [u8], info: [u8], len: u64) -> Vec<u8> needs { crypto.Crypto } fails { CryptoError } {
     if len > CRYPTO_MAX_HKDF_LEN {
         fail ce_err("hkdf output length exceeds cap")
     }
-    let prk = std.crypto.hkdf_sha256_extract(salt, key)
-    let result: (Vec<u8>, bool) = try {
-        (std.crypto.hkdf_sha256_expand(prk, info, len)?, true)
+    let effective_salt: Vec<u8> = if salt.is_empty() {
+        Vec.filled(32u64, 0u8)
+    } else {
+        salt.to_vec()
+    }
+    let prk: ([u8; 32], bool) = try {
+        (crypto.Crypto.hmac_sha256(effective_salt, ikm)?, true)
     } catch {
-        std.crypto.HkdfError.OutputTooLong => ([], false),
+        crypto.Error.AuthFailed | crypto.Error.InputTooLong | crypto.Error.InvalidKeyLength | crypto.Error.InvalidNonceLength | crypto.Error.InvalidSignatureLength | crypto.Error.InvalidOutputLength | crypto.Error.InvalidParams | crypto.Error.Unsupported | crypto.Error.Backend => ([0u8; 32], false),
     }
-    if !result.1 || result.0.len() != len {
-        fail ce_err("hkdf expansion failed")
+    if !prk.1 {
+        fail ce_err("hkdf extraction failed")
     }
-    result.0
+    let out: Vec<u8> = []
+    let t: Vec<u8> = []
+    let counter: u64 = 1
+    while out.len() < len {
+        let msg: Vec<u8> = []
+        for b in t {
+            msg.push(b)
+        }
+        for b in info {
+            msg.push(b)
+        }
+        msg.push(counter.to_u8())
+        let next: ([u8; 32], bool) = try {
+            (crypto.Crypto.hmac_sha256(prk.0, msg)?, true)
+        } catch {
+            crypto.Error.AuthFailed | crypto.Error.InputTooLong | crypto.Error.InvalidKeyLength | crypto.Error.InvalidNonceLength | crypto.Error.InvalidSignatureLength | crypto.Error.InvalidOutputLength | crypto.Error.InvalidParams | crypto.Error.Unsupported | crypto.Error.Backend => ([0u8; 32], false),
+        }
+        if !next.1 {
+            fail ce_err("hkdf expansion failed")
+        }
+        let next_vec = cp_tag32_vec(next.0)
+        t = next_vec.clone()
+        for b in next_vec {
+            if out.len() < len {
+                out.push(b)
+            }
+        }
+        counter += 1
+    }
+    out
+}
+
+priv fn cp_hkdf_key(key: [u8; 32], salt: [u8], info: [u8], len: u64) -> Vec<u8> needs { crypto.Crypto } fails { CryptoError } {
+    hkdf_sha256(key, salt, info, len)?
 }
 
 priv fn cp_slice_bytes(src: [u8], start: u64, len: u64) -> Vec<u8> {
@@ -662,55 +703,49 @@ priv fn cp_open_chacha_key(key: [u8; 32], key_id: str, aad: [u8], sealed: [u8]) 
     out.into_vec()
 }
 
-/// Raw AES-GCM seal pass-through to `std.crypto.aes_gcm_seal` (unaudited
-/// pre-alpha backend). Advanced callers manage nonce uniqueness and AAD; the
-/// result is ciphertext followed by a 16-byte tag.
-pub fn raw_aes_gcm_seal(key: [u8], nonce: [u8; 12], aad: [u8], plain: [u8]) -> Vec<u8> fails { CryptoError } {
+/// Raw AES-GCM seal pass-through to `crypto.Crypto.aes_gcm_seal_into`.
+/// Advanced callers manage nonce uniqueness and AAD; the result is
+/// ciphertext followed by a 16-byte tag.
+pub fn raw_aes_gcm_seal(key: [u8], nonce: [u8; 12], aad: [u8], plain: [u8]) -> Vec<u8> needs { crypto.Crypto } fails { CryptoError } {
     if aad.len() > CRYPTO_MAX_AAD_LEN {
         fail ce_err("aad exceeds cap")
     }
     if plain.len() > CRYPTO_MAX_AEAD_PLAIN_LEN {
         fail ce_err("plaintext exceeds cap")
     }
-    let out = std.bytes.Bytes.new()
+    let out: Vec<u8> = []
     let ok = try {
-        let _ = std.crypto.aes_gcm_seal(key, nonce, aad, plain, mut out)?
+        crypto.Crypto.aes_gcm_seal_into(key, nonce, aad, plain, mut out)?
         true
     } catch {
-        std.crypto.AeadError.BadTag
-        | std.crypto.AeadError.InvalidKeyLength
-        | std.crypto.AeadError.InvalidNonceLength
-        | std.crypto.AeadError.InputTooLong => false,
+        crypto.Error.AuthFailed | crypto.Error.InputTooLong | crypto.Error.InvalidKeyLength | crypto.Error.InvalidNonceLength | crypto.Error.InvalidSignatureLength | crypto.Error.InvalidOutputLength | crypto.Error.InvalidParams | crypto.Error.Unsupported | crypto.Error.Backend => false,
     }
     if !ok {
         fail ce_err("sealed encryption failed")
     }
-    out.into_vec()
+    out
 }
 
-/// Raw AES-GCM open pass-through to `std.crypto.aes_gcm_open`. Never reuse a
-/// nonce with a key; tampering fails `CryptoError`.
-pub fn raw_aes_gcm_open(key: [u8], nonce: [u8; 12], aad: [u8], sealed: [u8]) -> Vec<u8> fails { CryptoError } {
+/// Raw AES-GCM open pass-through to `crypto.Crypto.aes_gcm_open_into`. Never
+/// reuse a nonce with a key; tampering fails `CryptoError`.
+pub fn raw_aes_gcm_open(key: [u8], nonce: [u8; 12], aad: [u8], sealed: [u8]) -> Vec<u8> needs { crypto.Crypto } fails { CryptoError } {
     if aad.len() > CRYPTO_MAX_AAD_LEN {
         fail ce_err("aad exceeds cap")
     }
     if sealed.len() > CRYPTO_MAX_SEALED_LEN {
         fail ce_err("sealed ciphertext exceeds cap")
     }
-    let out = std.bytes.Bytes.new()
+    let out: Vec<u8> = []
     let ok = try {
-        let _ = std.crypto.aes_gcm_open(key, nonce, aad, sealed, mut out)?
+        crypto.Crypto.aes_gcm_open_into(key, nonce, aad, sealed, mut out)?
         true
     } catch {
-        std.crypto.AeadError.BadTag
-        | std.crypto.AeadError.InvalidKeyLength
-        | std.crypto.AeadError.InvalidNonceLength
-        | std.crypto.AeadError.InputTooLong => false,
+        crypto.Error.AuthFailed | crypto.Error.InputTooLong | crypto.Error.InvalidKeyLength | crypto.Error.InvalidNonceLength | crypto.Error.InvalidSignatureLength | crypto.Error.InvalidOutputLength | crypto.Error.InvalidParams | crypto.Error.Unsupported | crypto.Error.Backend => false,
     }
     if !ok {
         fail ce_err("sealed ciphertext failed authentication")
     }
-    out.into_vec()
+    out
 }
 
 /// Raw ChaCha20-Poly1305 seal pass-through to
