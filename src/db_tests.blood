@@ -419,6 +419,28 @@ test "Db.Sqlite probe fails on an unopenable path" {
     }
 }
 
+test "postgres_pool_config overrides max_size and acquire_timeout_ms from DbConfig" {
+    let parsed: pg.Config = pg.Config.from_url("postgres://user@localhost:5432/demo")?
+    let cfg = postgres_pool_config(DbConfig { pool_size: 3, acquire_wait_ms: 42 }, parsed)
+    assert cfg.max_size == 3
+    assert cfg.acquire_timeout_ms == 42
+    let defaults = postgres_pool_config(DbConfig {}, parsed)
+    assert defaults.max_size == 10
+    assert defaults.acquire_timeout_ms == 5_000
+    let options = postgres_session_options(DbConfig { statement_ms: 111, lock_ms: 222, idle_ms: 333 })
+    assert options.contains("statement_timeout=111")
+    assert options.contains("lock_timeout=222")
+    assert options.contains("idle_in_transaction_session_timeout=333")
+}
+
+test "pool acquire timeouts map to pool_timeout, distinct from statement and lock timeouts" {
+    assert store_pool_error("pool", .Timeout).kind == "pool_timeout"
+    assert store_pool_error("pool", .Busy).kind == "pool_timeout"
+    assert store_pool_error("pool", .Connection).kind == "connection"
+    assert store_sql_error("statement", .Timeout).kind == "statement_timeout"
+    assert store_sql_error("statement", .Busy).kind == "lock_timeout"
+}
+
 test "the profile replaces the place of the database as a group and each timeout on its own" {
     let file = "[db]\ndriver = \"sqlite\"\npath = \"var/dev.db\"\nlock_timeout_ms = 7\nidle_timeout_ms = 8\n\n[profiles.test.db]\nurl = \"memory://\"\n\n[profiles.prod.db]\nurl = \"postgres://db/prod\"\nlock_timeout_ms = 9\n"
     let dev = parse_db_config_with(file, "dev", .None)?
