@@ -1,0 +1,107 @@
+namespace kardio.cli
+
+/// `--tui` screen for `kardio dev` (Phase 3.1, Plan 05, Task 4, D-16,
+/// CLI-16). The TUI renders the same `DevEvent` stream as the line log
+/// (see `dev_watch.blood`), sectioned by the event kind prefix:
+/// `check:`, `server:`, `database:`, `worker:` and `log:`. Worker is
+/// absent or empty in 3.1 (Phase 7 owns it). `--tui` without a terminal
+/// exits 2 before any screen opens, and quitting restores the terminal
+/// (the `tui.run` host does this; `dev_child_supervise_drained` keeps
+/// the same shutdown order for the loop). Following `new_dialog.blood`
+/// and the output-mode patterns: a pipe stays plain, `--json` is not
+/// used for the loop, and events are rendered only from redacted
+/// fields (T-03.1-15).
+/// Exit-2 code for `--tui` without a terminal.
+pub const CODE_DEV_TUI_NO_TERMINAL: str = "kardio::dev::tui_no_terminal"
+
+/// TUI state: the event stream as accumulated by the watch loop.
+@derive(Show, Eq)
+pub struct DevTuiState {
+    pub events: Vec<DevEvent>,
+}
+
+pub fn dev_tui_state_from_events(events: Vec<DevEvent>) -> DevTuiState {
+    DevTuiState { events: events.clone() }
+}
+
+/// The TUI lines are exactly the line-log lines for the same events:
+/// styled output with escapes removed equals the plain log (TestApp
+/// capture is plain by construction).
+pub fn dev_tui_lines(state: DevTuiState) -> Vec<str> {
+    dev_events_line_log(state.events.clone())
+}
+
+/// The `--tui` screen layout: alternate screen, no mouse, no probes.
+/// Follows `new_dialog_config` with `alt_screen` on for a full screen.
+pub fn dev_tui_config() -> tui.RunConfig {
+    tui.RunConfig {
+        alt_screen: true,
+        inline_rows: 0u16,
+        mouse: false,
+        kitty: false,
+        probes: false,
+        tick_ms: 0u64,
+        title: "kardio dev",
+        init_cap: 256u64,
+    }
+}
+
+/// Draw one frame: one `v.text` row per event line.
+pub fn dev_tui_draw(state: DevTuiState, mut v: tui.View<u8>) {
+    v.col(tui.Box { width: .Fill }, { mut v =>
+        for line in dev_tui_lines(state) {
+            v.text(line)
+        }
+    })
+}
+
+/// Handle one terminal event: `q`, Esc or Ctrl-C quits (the host
+/// restores the terminal); any other key redraws.
+pub fn dev_tui_handle_event(mut state: DevTuiState, ev: terminal.Event) -> tui.Action {
+    match ev {
+        .Key { code, mods, kind, .. } => {
+            if kind == terminal.KEY_RELEASE {
+                return tui.Action.None
+            }
+            let ctrl = (mods & terminal.MOD_CTRL) != 0
+            if code == terminal.KEY_ESCAPE || (ctrl && (code == 'c' || code == 'C')) || code == 'q' {
+                tui.Action.Quit
+            } else {
+                tui.Action.Redraw
+            }
+        },
+        _ => tui.Action.None,
+    }
+}
+
+/// Exit code for `--tui`: 2 without a terminal (stdout not a TTY), 0
+/// otherwise. The guard runs before any screen opens.
+pub fn dev_tui_exit_code(facts: Facts, requested: bool) -> u8 {
+    if requested && !facts.stdout_tty {
+        2u8
+    } else {
+        0u8
+    }
+}
+
+/// The exit-2 error for `--tui` without a terminal.
+pub fn dev_tui_guard_error() -> CliError {
+    CliError {
+        kind: .Usage,
+        code: CODE_DEV_TUI_NO_TERMINAL.clone(),
+        message: "kardio dev --tui needs a terminal",
+        hint: "run kardio dev without --tui for the line log, or use a terminal",
+    }
+}
+
+/// Render the events through `tui.TestApp` and return the captured
+/// plain text, one row per line. Used by tests to prove the TUI and
+/// the line log render the same stream.
+pub fn dev_tui_render(events: Vec<DevEvent>) -> str {
+    let state = dev_tui_state_from_events(events)
+    let lines = dev_tui_lines(state)
+    let rows: u16 = if lines.len() > 0u64 { lines.len().to_u16() } else { 1u16 }
+    let app: tui.TestApp<u8> = tui.TestApp.new<u8>(80u16, rows)
+    let _ = app.draw { mut v => dev_tui_draw(state, mut v) }
+    app.text()
+}

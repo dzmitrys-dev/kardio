@@ -918,3 +918,59 @@ test "dev children: drained supervisor returns no steps on early child exit" {
         }
     }
 }
+
+test "dev tui: same events render as line log and as a screen" {
+    let events: Vec<DevEvent> = [
+        DevEvent { kind: .Check, status: "ok", message: "app/handlers.blood" },
+        DevEvent { kind: .Server, status: "restarting", message: "app/handlers.blood" },
+        DevEvent { kind: .Database, status: "migrating", message: "postgres:17" },
+        DevEvent { kind: .Log, status: "rebuild", message: "blood check passed" },
+    ]
+    let state = dev_tui_state_from_events(events)
+    assert dev_tui_lines(state) == dev_events_line_log(events)
+    let frame = dev_tui_render(events)
+    assert frame == std.text.join(dev_events_line_log(events), "\n")
+    assert frame.contains("check: ok app/handlers.blood")
+    assert frame.contains("server: restarting app/handlers.blood")
+    assert frame.contains("database: migrating postgres:17")
+    assert frame.contains("worker: absent")
+    assert frame.contains("log: rebuild blood check passed")
+    // A worker event replaces the absent line.
+    let with_worker: Vec<DevEvent> = [DevEvent { kind: .Worker, status: "empty", message: "phase 7" }]
+    assert dev_tui_render(with_worker) == "worker: empty phase 7"
+    assert dev_tui_config().alt_screen
+    assert !dev_tui_config().mouse
+}
+
+test "dev tui: q, Esc and Ctrl-C quit, other keys redraw" {
+    let state = dev_tui_state_from_events([])
+    assert dev_tui_handle_event(mut state, terminal.Event.Key { code: 'q', mods: 0u8, kind: terminal.KEY_PRESS }) is .Quit
+    assert dev_tui_handle_event(mut state, terminal.Event.Key { code: terminal.KEY_ESCAPE, mods: 0u8, kind: terminal.KEY_PRESS }) is .Quit
+    assert dev_tui_handle_event(mut state, terminal.Event.Key { code: 'c', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }) is .Quit
+    assert dev_tui_handle_event(mut state, terminal.Event.Key { code: 'x', mods: 0u8, kind: terminal.KEY_PRESS }) is .Redraw
+    assert dev_tui_handle_event(mut state, terminal.Event.Key { code: 'q', mods: 0u8, kind: terminal.KEY_RELEASE }) is .None
+}
+
+test "dev tui: without a terminal exits 2 before opening a screen" {
+    let no_tty = Facts {
+        json: false,
+        plain: false,
+        no_input: false,
+        stdout_tty: false,
+        stdin_tty: false,
+        ci: false,
+        dumb: false,
+        no_color_nonempty: false,
+        force_color: false,
+        color: false,
+        cols: 80u64,
+    }
+    assert dev_tui_exit_code(no_tty, true) == 2u8
+    assert dev_tui_exit_code(no_tty, false) == 0u8
+    assert dev_tui_exit_code(Facts { stdout_tty: true, ..no_tty }, true) == 0u8
+    let err = dev_tui_guard_error()
+    assert err.code == CODE_DEV_TUI_NO_TERMINAL
+    assert exit_code(err.kind) == 2u8
+    // The guard is checked in run_dev_command before dev_load_context,
+    // so no config, engine probe or screen happens on this path.
+}

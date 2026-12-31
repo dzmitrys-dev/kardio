@@ -610,7 +610,7 @@ Interactive development loop:
 2. only when the check is green, rebuild and restart the server;
 3. print the TLS boundary warning if the profile requests direct TLS in production.
 
-The watch loop arrives in Plan 05; the subcommands below work now. Databases named in
+Bare `kardio dev` prints the derived plan, then runs the watch loop until Ctrl-C/SIGTERM: on every save it runs `blood check` and rebuilds/restarts only when the check is green (a red check keeps the last working app running and logs the failure), auto-migrations run only after health on a database Kardio started, and `--tui` without a terminal exits 2 before any screen opens (the `--tui` screen renders check, server, database, worker and log from the same event stream; worker shows as absent in 3.1). Databases named in
 `kardio.toml` without a URL start in Docker or Podman, with separate data and ports for every
 project and worktree. `kardio dev plan`, `status` and `logs` accept `--json` and emit one
 schema-versioned object (`schemas/dev.schema.json`, `schema_version` `"1"`) with no secret

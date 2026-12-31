@@ -36,8 +36,9 @@ Available now:
   project/port and service state, recent log lines; no secret values. `kardio dev stop` stops without
   deleting volumes; `reset` removes only this project's labelled volumes; `prune` removes leftovers of
   deleted worktrees. A production profile and a remote engine are refused with exit 2 (the latter only
-  with `--allow-remote-engine`); `--profile` accepts only `dev`/`test`. The bare `kardio dev` watch loop
-  is not implemented yet.
+  with `--allow-remote-engine`); `--profile` accepts only `dev`/`test`. Bare `kardio dev` prints the
+  derived plan, then runs the watch loop until Ctrl-C/SIGTERM (check gate, auto-migration only after
+  health on a Kardio-started database, `--tui` without a terminal exits 2).
 
 Planned, not implemented yet. Do not call these:
 

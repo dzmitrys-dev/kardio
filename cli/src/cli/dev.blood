@@ -434,7 +434,11 @@ priv fn dev_direct_tls_warnings(root: str, config: ProjectConfig, profile: str) 
     }
 }
 
-pub fn run_dev_command(pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, ToolRunner } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+pub fn run_dev_command(pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, ToolRunner, std.sys.Clock, std.os.Libc, std.sys.Signals } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    // `--tui` without a terminal exits 2 before any side effect (D-16).
+    if pc.dev_tui && dev_tui_exit_code(facts, true) == 2u8 {
+        return dev_emit_failure(pc, facts, dev_tui_guard_error())?
+    }
     let ctx = try { dev_load_context(pc)? } catch {
         CliError { kind, code, message, hint } => {
             return dev_emit_failure(pc, facts, CliError { kind, code, message, hint })?
@@ -546,9 +550,12 @@ pub fn run_dev_command(pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.St
             },
         }
     }
-    // Bare dev: guards have run; the watch loop is Plan 05. Show the
-    // derived plan so the loop's inputs are inspectable. A dev direct-TLS
-    // warning prints and continues; prod was refused above, exit 2.
+    // Bare dev: guards have run. Show the derived plan, then run the
+    // watch loop until SIGINT/SIGTERM (max_rounds 0 = until signal).
+    // A dev direct-TLS warning prints and continues; prod was refused
+    // above, exit 2. The loop's shutdown plan (drain_ms + compose down)
+    // is assembled here so a future child supervisor can use it
+    // without re-deriving it.
     for diag in dev_direct_tls_warnings(ctx.root, ctx.config, ctx.resolved_profile)? {
         std.sys.Stdio.eprintln("warning [${diag.code}] ${diag.message}")
         match diag.hint {
@@ -558,5 +565,15 @@ pub fn run_dev_command(pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.St
     }
     dev_warn_docker_version(ctx.root)?
     std.sys.Stdio.write_out(dev_plan_text(ctx, pc.dev_port)?)?
+    let _shutdown = dev_shutdown_plan_from(ctx.identity.project.clone(), dev_generated_path(ctx.root), dev_user_compose_exists(ctx.root)?, dev_child_drain_ms(ctx.eff))
+    let loop_events = try { dev_watch_loop(ctx.root, 0u64)? } catch {
+        CliError { kind, code, message, hint } => {
+            return dev_emit_failure(pc, facts, CliError { kind, code, message, hint })?
+        },
+        _ => ?,
+    }
+    for line in dev_events_line_log(loop_events) {
+        std.sys.Stdio.write_out("${line}\n")?
+    }
     0
 }
