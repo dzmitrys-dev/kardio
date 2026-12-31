@@ -54,9 +54,12 @@ pub struct CryptoKeyMaterial {
     pub keys: Vec<CryptoKey>,
 }
 
-/// Vetted high-level cryptography over Blood 0.0.28 `std.crypto` (unaudited
-/// pre-alpha backend). No custom cryptographic algorithms: every operation
-/// delegates to `std.crypto`; key material lives in layer state only.
+/// High-level cryptography over Blood 0.0.28 `crypto.Crypto` (AWS-LC in a
+/// generated `main`, `crypto.Unaudited` in tests). No custom cryptographic
+/// algorithms: Argon2id, HMAC-SHA-256 and AES-GCM delegate to `crypto.Crypto`
+/// (HKDF is rebuilt from `hmac_sha256` in Phase 3.2); only documented
+/// `std.crypto` retentions remain (SHA hex, ChaCha20-Poly1305, `ct_eq`,
+/// `Wipe`). Key material lives in layer state only.
 /// Worker-reachable and `shareable`.
 pub shareable service Crypto {
     /// Hash `password` with Argon2id using a fresh CSPRNG salt and the bounded
@@ -305,25 +308,27 @@ priv fn cp_parse_encoded(encoded: str) -> Option<ParsedPasswordHash> {
     })
 }
 
-priv fn cp_argon2id(password: str, salt: [u8], mem_kib: u32, iterations: u32, parallelism: u32) -> Vec<u8> fails { CryptoError } {
-    let result: (Vec<u8>, bool) = try {
-        (std.crypto.argon2id(std.bytes.of_str(password), salt, mem_kib, iterations, parallelism, CRYPTO_ARGON2_TAG_LEN)?, true)
+priv fn cp_argon2id(password: str, salt: [u8], mem_kib: u32, iterations: u32, parallelism: u32) -> Vec<u8> needs { crypto.Crypto } fails { CryptoError } {
+    let out: [u8; 32] = [0u8; 32]
+    let ok: bool = try {
+        crypto.Crypto.argon2_hash_into(
+            std.bytes.of_str(password),
+            salt,
+            crypto.argon2.Params { mem_kib: mem_kib, iterations: iterations, parallelism: parallelism, variant: .Argon2id },
+            mut out,
+        )?
+        true
     } catch {
-        std.crypto.Argon2Error.InvalidParallelism
-        | std.crypto.Argon2Error.InvalidIterations
-        | std.crypto.Argon2Error.MemoryTooSmall
-        | std.crypto.Argon2Error.PasswordTooLong
-        | std.crypto.Argon2Error.SaltTooShort
-        | std.crypto.Argon2Error.SaltTooLong
-        | std.crypto.Argon2Error.SecretTooLong
-        | std.crypto.Argon2Error.AssociatedDataTooLong
-        | std.crypto.Argon2Error.TagTooShort
-        | std.crypto.Argon2Error.TagTooLong => ([], false),
+        crypto.Error.AuthFailed | crypto.Error.InputTooLong | crypto.Error.InvalidKeyLength | crypto.Error.InvalidNonceLength | crypto.Error.InvalidSignatureLength | crypto.Error.InvalidOutputLength | crypto.Error.InvalidParams | crypto.Error.Unsupported | crypto.Error.Backend => false,
     }
-    if !result.1 || result.0.len() != CRYPTO_ARGON2_TAG_LEN {
+    if !ok {
         fail ce_err("password hash computation failed")
     }
-    result.0
+    let result: Vec<u8> = []
+    for b in out {
+        result.push(b)
+    }
+    result
 }
 
 priv fn cp_format_hash(salt: Vec<u8>, tag: Vec<u8>) -> str {
@@ -340,7 +345,7 @@ priv fn cp_format_hash(salt: Vec<u8>, tag: Vec<u8>) -> str {
     out
 }
 
-priv fn cp_hash_password_with_salt(password: str, salt: Vec<u8>) -> str fails { CryptoError } {
+priv fn cp_hash_password_with_salt(password: str, salt: Vec<u8>) -> str needs { crypto.Crypto } fails { CryptoError } {
     let tag = cp_argon2id(
         password,
         salt,
@@ -351,7 +356,7 @@ priv fn cp_hash_password_with_salt(password: str, salt: Vec<u8>) -> str fails { 
     cp_format_hash(salt, tag)
 }
 
-priv fn cp_verify_password(password: str, encoded: str) -> bool {
+priv fn cp_verify_password(password: str, encoded: str) -> bool needs { crypto.Crypto } {
     if password.len() > CRYPTO_MAX_PASSWORD_LEN {
         return false
     }
@@ -359,37 +364,29 @@ priv fn cp_verify_password(password: str, encoded: str) -> bool {
         .Some(p) => p,
         .None => return false,
     }
-    let computed: (Vec<u8>, bool) = try {
-        (
-            std.crypto.argon2id(
-                std.bytes.of_str(password),
-                parsed.salt,
-                parsed.mem_kib,
-                parsed.iterations,
-                parsed.parallelism,
-                CRYPTO_ARGON2_TAG_LEN,
-            )?,
-            true,
-        )
+    let out: [u8; 32] = [0u8; 32]
+    let ok: bool = try {
+        crypto.Crypto.argon2_hash_into(
+            std.bytes.of_str(password),
+            parsed.salt,
+            crypto.argon2.Params { mem_kib: parsed.mem_kib, iterations: parsed.iterations, parallelism: parsed.parallelism, variant: .Argon2id },
+            mut out,
+        )?
+        true
     } catch {
-        std.crypto.Argon2Error.InvalidParallelism
-        | std.crypto.Argon2Error.InvalidIterations
-        | std.crypto.Argon2Error.MemoryTooSmall
-        | std.crypto.Argon2Error.PasswordTooLong
-        | std.crypto.Argon2Error.SaltTooShort
-        | std.crypto.Argon2Error.SaltTooLong
-        | std.crypto.Argon2Error.SecretTooLong
-        | std.crypto.Argon2Error.AssociatedDataTooLong
-        | std.crypto.Argon2Error.TagTooShort
-        | std.crypto.Argon2Error.TagTooLong => ([], false),
+        crypto.Error.AuthFailed | crypto.Error.InputTooLong | crypto.Error.InvalidKeyLength | crypto.Error.InvalidNonceLength | crypto.Error.InvalidSignatureLength | crypto.Error.InvalidOutputLength | crypto.Error.InvalidParams | crypto.Error.Unsupported | crypto.Error.Backend => false,
     }
-    if !computed.1 {
+    if !ok {
         return false
     }
-    if computed.0.len() != parsed.tag.len() {
+    let computed: Vec<u8> = []
+    for b in out {
+        computed.push(b)
+    }
+    if computed.len() != parsed.tag.len() {
         return false
     }
-    std.crypto.ct_eq(computed.0, parsed.tag)
+    std.crypto.ct_eq(computed, parsed.tag)
 }
 
 priv fn cp_needs_rehash(encoded: str) -> bool {
@@ -409,12 +406,19 @@ priv fn cp_tag32_vec(tag: [u8; 32]) -> Vec<u8> {
     out
 }
 
-priv fn cp_hmac_sign_key(key: [u8; 32], data: [u8]) -> Vec<u8> {
-    let tag = std.crypto.hmac_sha256(key, data)
-    cp_tag32_vec(tag)
+priv fn cp_hmac_sign_key(key: [u8; 32], data: [u8]) -> Vec<u8> needs { crypto.Crypto } fails { CryptoError } {
+    let tagged: (Vec<u8>, bool) = try {
+        (cp_tag32_vec(crypto.Crypto.hmac_sha256(key, data)?), true)
+    } catch {
+        crypto.Error.AuthFailed | crypto.Error.InputTooLong | crypto.Error.InvalidKeyLength | crypto.Error.InvalidNonceLength | crypto.Error.InvalidSignatureLength | crypto.Error.InvalidOutputLength | crypto.Error.InvalidParams | crypto.Error.Unsupported | crypto.Error.Backend => ([], false),
+    }
+    if !tagged.1 {
+        fail ce_err("hmac computation failed")
+    }
+    tagged.0
 }
 
-priv fn cp_hmac_verify_state(s: CryptoState, key_id: str, data: [u8], tag: [u8]) -> bool {
+priv fn cp_hmac_verify_state(s: CryptoState, key_id: str, data: [u8], tag: [u8]) -> bool needs { crypto.Crypto } {
     if tag.len() != CRYPTO_HMAC_TAG_LEN {
         return false
     }
@@ -422,8 +426,15 @@ priv fn cp_hmac_verify_state(s: CryptoState, key_id: str, data: [u8], tag: [u8])
         .Some(k) => k,
         .None => return false,
     }
-    let expected = std.crypto.hmac_sha256(key, data)
-    std.crypto.ct_eq(expected, tag)
+    let computed: ([u8; 32], bool) = try {
+        (crypto.Crypto.hmac_sha256(key, data)?, true)
+    } catch {
+        crypto.Error.AuthFailed | crypto.Error.InputTooLong | crypto.Error.InvalidKeyLength | crypto.Error.InvalidNonceLength | crypto.Error.InvalidSignatureLength | crypto.Error.InvalidOutputLength | crypto.Error.InvalidParams | crypto.Error.Unsupported | crypto.Error.Backend => ([0u8; 32], false),
+    }
+    if !computed.1 {
+        return false
+    }
+    std.crypto.ct_eq(computed.0, tag)
 }
 
 priv fn cp_hkdf_key(key: [u8; 32], salt: [u8], info: [u8], len: u64) -> Vec<u8> fails { CryptoError } {
@@ -552,22 +563,20 @@ priv fn cp_check_aead_inputs(key_id: str, aad: [u8], plain: [u8]) -> bool fails 
     true
 }
 
-priv fn cp_seal_aes_key(key: [u8; 32], key_id: str, aad: [u8], plain: [u8], nonce: Vec<u8>) -> Vec<u8> fails { CryptoError } {
+priv fn cp_seal_aes_key(key: [u8; 32], key_id: str, aad: [u8], plain: [u8], nonce: Vec<u8>) -> Vec<u8> needs { crypto.Crypto } fails { CryptoError } {
     let _ = cp_check_aead_inputs(key_id, aad, plain)?
     if nonce.len() != CRYPTO_AEAD_NONCE_LEN {
         fail ce_err("invalid nonce length")
     }
     let header = cp_header(CRYPTO_AEAD_VERSION_AES_GCM, key_id)
     let bound = cp_bound_aad(header, aad)
-    let out = std.bytes.Bytes.new()
+    let nonce_arr = cp_array12(nonce)?
+    let out: Vec<u8> = []
     let ok = try {
-        let _ = std.crypto.aes_gcm_seal(key, nonce, bound, plain, mut out)?
+        crypto.Crypto.aes_gcm_seal_into(key, nonce_arr, bound, plain, mut out)?
         true
     } catch {
-        std.crypto.AeadError.BadTag
-        | std.crypto.AeadError.InvalidKeyLength
-        | std.crypto.AeadError.InvalidNonceLength
-        | std.crypto.AeadError.InputTooLong => false,
+        crypto.Error.AuthFailed | crypto.Error.InputTooLong | crypto.Error.InvalidKeyLength | crypto.Error.InvalidNonceLength | crypto.Error.InvalidSignatureLength | crypto.Error.InvalidOutputLength | crypto.Error.InvalidParams | crypto.Error.Unsupported | crypto.Error.Backend => false,
     }
     if !ok {
         fail ce_err("sealed encryption failed")
@@ -579,32 +588,30 @@ priv fn cp_seal_aes_key(key: [u8; 32], key_id: str, aad: [u8], plain: [u8], nonc
     for b in nonce {
         sealed.push(b)
     }
-    for b in out.view_of() {
+    for b in out {
         sealed.push(b)
     }
     sealed
 }
 
-priv fn cp_open_aes_key(key: [u8; 32], key_id: str, aad: [u8], sealed: [u8]) -> Vec<u8> fails { CryptoError } {
+priv fn cp_open_aes_key(key: [u8; 32], key_id: str, aad: [u8], sealed: [u8]) -> Vec<u8> needs { crypto.Crypto } fails { CryptoError } {
     if aad.len() > CRYPTO_MAX_AAD_LEN {
         fail ce_err("aad exceeds cap")
     }
     let env = cp_parse_envelope(sealed, CRYPTO_AEAD_VERSION_AES_GCM, key_id)?
     let bound = cp_bound_aad(env.header, aad)
-    let out = std.bytes.Bytes.new()
+    let nonce_arr = cp_array12(env.nonce)?
+    let out: Vec<u8> = []
     let ok = try {
-        let _ = std.crypto.aes_gcm_open(key, env.nonce, bound, env.ciphertext, mut out)?
+        crypto.Crypto.aes_gcm_open_into(key, nonce_arr, bound, env.ciphertext, mut out)?
         true
     } catch {
-        std.crypto.AeadError.BadTag
-        | std.crypto.AeadError.InvalidKeyLength
-        | std.crypto.AeadError.InvalidNonceLength
-        | std.crypto.AeadError.InputTooLong => false,
+        crypto.Error.AuthFailed | crypto.Error.InputTooLong | crypto.Error.InvalidKeyLength | crypto.Error.InvalidNonceLength | crypto.Error.InvalidSignatureLength | crypto.Error.InvalidOutputLength | crypto.Error.InvalidParams | crypto.Error.Unsupported | crypto.Error.Backend => false,
     }
     if !ok {
         fail ce_err("sealed ciphertext failed authentication")
     }
-    out.into_vec()
+    out
 }
 
 priv fn cp_seal_chacha_key(key: [u8; 32], key_id: str, aad: [u8], plain: [u8], nonce: Vec<u8>) -> Vec<u8> fails { CryptoError } {
@@ -751,10 +758,10 @@ pub fn raw_chacha20_poly1305_open(key: [u8; 32], nonce: [u8; 12], aad: [u8], sea
     out.into_vec()
 }
 
-/// Production/dev `Crypto` layer over `std.crypto` and `std.sys.Random`.
+/// Production/dev `Crypto` layer over `crypto.Crypto` and `std.sys.Random`.
 /// Key material comes from startup bootstrap (`CryptoKeyMaterial`); this
 /// layer never reads the environment or filesystem.
-pub layer Crypto.Live(material: CryptoKeyMaterial): Crypto needs { std.sys.Random } {
+pub layer Crypto.Live(material: CryptoKeyMaterial): Crypto needs { std.sys.Random, crypto.Crypto } {
     let state: std.sync.Mutex<CryptoState> = cp_live_state(material)
 
     fn hash_password(password: str) -> str fails { CryptoError } {
@@ -790,7 +797,7 @@ pub layer Crypto.Live(material: CryptoKeyMaterial): Crypto needs { std.sys.Rando
 
     fn hmac_sign(key_id: str, data: [u8]) -> Vec<u8> fails { CryptoError } {
         let key = cp_key_or_fail(state, key_id)?
-        cp_hmac_sign_key(key, data)
+        cp_hmac_sign_key(key, data)?
     }
 
     fn hmac_verify(key_id: str, data: [u8], tag: [u8]) -> bool {
@@ -849,7 +856,7 @@ pub layer Crypto.Live(material: CryptoKeyMaterial): Crypto needs { std.sys.Rando
 /// `test-old`) and a seeded CSPRNG sequence. Never selected by a production
 /// profile: Plan 02-18's deploy check rejects prod `[security] crypto =
 /// "memory"` and Plan 02-19's bootstrap constructs only `Crypto.Live`.
-pub layer Crypto.Memory: Crypto {
+pub layer Crypto.Memory: Crypto needs { crypto.Crypto } {
     let state: std.sync.Mutex<CryptoState> = cp_memory_state(CRYPTO_MEMORY_SEED)
 
     fn hash_password(password: str) -> str fails { CryptoError } {
@@ -885,7 +892,7 @@ pub layer Crypto.Memory: Crypto {
 
     fn hmac_sign(key_id: str, data: [u8]) -> Vec<u8> fails { CryptoError } {
         let key = cp_key_or_fail(state, key_id)?
-        cp_hmac_sign_key(key, data)
+        cp_hmac_sign_key(key, data)?
     }
 
     fn hmac_verify(key_id: str, data: [u8], tag: [u8]) -> bool {
@@ -942,7 +949,7 @@ pub layer Crypto.Memory: Crypto {
 
 /// Test-only deterministic `Crypto` layer seeded with an explicit `seed`,
 /// for tests that need distinct reproducible streams.
-pub layer Crypto.Memory.Seeded(seed: u64): Crypto {
+pub layer Crypto.Memory.Seeded(seed: u64): Crypto needs { crypto.Crypto } {
     let state: std.sync.Mutex<CryptoState> = cp_memory_state(seed)
 
     fn hash_password(password: str) -> str fails { CryptoError } {
@@ -978,7 +985,7 @@ pub layer Crypto.Memory.Seeded(seed: u64): Crypto {
 
     fn hmac_sign(key_id: str, data: [u8]) -> Vec<u8> fails { CryptoError } {
         let key = cp_key_or_fail(state, key_id)?
-        cp_hmac_sign_key(key, data)
+        cp_hmac_sign_key(key, data)?
     }
 
     fn hmac_verify(key_id: str, data: [u8], tag: [u8]) -> bool {
