@@ -696,3 +696,113 @@ test "dev profile with direct TLS warns and prod profile is refused" {
     assert dev_profile_error(dev_resolved_profile(.None, .None, "dev")).is_none()
     assert dev_profile_error(dev_resolved_profile(.None, .Some("prod"), "dev")).is_some()
 }
+
+test "dev watch: source filter excludes .kardio, .git and target, dedupes" {
+    assert dev_watch_is_source_path("app/handlers.blood")
+    assert dev_watch_is_source_path("kardio.toml")
+    assert dev_watch_is_source_path("app/kardio.toml")
+    assert !dev_watch_is_source_path(".kardio/dev/state")
+    assert !dev_watch_is_source_path("app/.kardio/dev/state")
+    assert !dev_watch_is_source_path(".git/config")
+    assert !dev_watch_is_source_path("target/app.blood")
+    assert !dev_watch_is_source_path("README.md")
+    assert !dev_watch_is_source_path("app/generated/x.blood.tmp")
+    let batch: Vec<watch.Event> = [
+        watch.Event { path: "app/handlers.blood", kind: .Update },
+        watch.Event { path: "app/handlers.blood", kind: .Update },
+        watch.Event { path: ".kardio/dev/state", kind: .Create },
+        watch.Event { path: "kardio.toml", kind: .Update },
+        watch.Event { path: "README.md", kind: .Update },
+    ]
+    assert dev_watch_filter_events(batch) == ["app/handlers.blood", "kardio.toml"]
+    assert dev_watch_filter_events([]).is_empty()
+}
+
+test "dev watch: green check rebuilds, red check keeps the last working app" {
+    assert dev_watch_decision(0u8) is .RebuildRestart
+    assert dev_watch_decision(1u8) is .KeepRunning
+    assert dev_watch_decision(2u8) is .KeepRunning
+    provide { ToolRunner.Fake } {
+        ToolScript.queue(".", "blood", ["check"], ToolOutput { code: 0, stdout: "ok: check\n", stderr: "" })
+        let batch: Vec<watch.Event> = [watch.Event { path: "app/handlers.blood", kind: .Update }]
+        let (events, action) = dev_watch_process_batch(".", batch)?
+        assert action is .RebuildRestart
+        assert events.len() == 3u64
+        assert events[0].kind is .Check
+        assert events[0].status == "ok"
+        assert events[1].kind is .Server
+        assert events[2].kind is .Log
+        assert ToolScript.calls().len() == 1u64
+        assert ToolScript.calls()[0].program == "blood"
+        assert ToolScript.calls()[0].args == ["check"]
+    }
+    provide { ToolRunner.Fake } {
+        // A red check must never stop the running app: no server event.
+        ToolScript.queue(".", "blood", ["check"], ToolOutput { code: 1, stdout: "error\n", stderr: "SENTINEL_SECRET_999\n" })
+        let batch: Vec<watch.Event> = [watch.Event { path: "app/handlers.blood", kind: .Update }]
+        let (events, action) = dev_watch_process_batch(".", batch)?
+        assert action is .KeepRunning
+        assert events.len() == 1u64
+        assert events[0].status == "failed"
+        assert !std.text.show(events).contains("SENTINEL_SECRET_999")
+        assert !std.text.show(events).contains("error")
+    }
+    provide { ToolRunner.Fake } {
+        // A non-source batch never runs a check at all.
+        let batch: Vec<watch.Event> = [watch.Event { path: ".kardio/dev/state", kind: .Create }]
+        let (events, action) = dev_watch_process_batch(".", batch)?
+        assert action is .KeepRunning
+        assert events.is_empty()
+        assert ToolScript.calls().is_empty()
+    }
+}
+
+test "dev watch: auto-migration only after health on a Kardio-started database" {
+    let pg_started = dev_derive(DevDbInput { driver: .Some("postgres"), url: .None, path: .None, image: .None })
+    assert dev_should_auto_migrate(pg_started, false, true)
+    assert !dev_should_auto_migrate(pg_started, false, false)
+    assert !dev_should_auto_migrate(pg_started, true, true)
+    let pg_url = dev_derive(DevDbInput { driver: .Some("postgres"), url: .Some("postgres://localhost:5432/demo"), path: .None, image: .None })
+    assert !dev_should_auto_migrate(pg_url, true, true)
+    let sqlite = dev_derive(DevDbInput { driver: .Some("sqlite"), url: .None, path: .Some("var/dev.db"), image: .None })
+    assert !dev_should_auto_migrate(sqlite, false, true)
+    assert dev_watch_database_event(pg_started, false, true).status == "migrating"
+    assert dev_watch_database_event(pg_started, true, true).status == "skipped"
+    assert dev_watch_database_event(pg_started, false, false).status == "skipped"
+}
+
+test "dev watch: --port override is temporary, persisted port unchanged" {
+    let state = DevState { project: "shop-abc12345", port: 15432u16, password: "010203" }
+    assert dev_effective_port(state, .Some(9999u16)) == 9999u16
+    assert dev_effective_port(state, .None) == 15432u16
+    // The override is in-memory only: the stored state still says 15432.
+    assert state.port == 15432u16
+}
+
+test "dev watch: line log appends worker absent and names check, server, database" {
+    let events: Vec<DevEvent> = [
+        DevEvent { kind: .Check, status: "ok", message: "app/handlers.blood" },
+        DevEvent { kind: .Server, status: "restarting", message: "app/handlers.blood" },
+        DevEvent { kind: .Database, status: "migrating", message: "postgres:17" },
+    ]
+    let lines = dev_events_line_log(events)
+    assert lines.len() == 4u64
+    assert lines[0] == "check: ok app/handlers.blood"
+    assert lines[1] == "server: restarting app/handlers.blood"
+    assert lines[2] == "database: migrating postgres:17"
+    assert lines[3] == "worker: absent"
+    let with_worker: Vec<DevEvent> = [DevEvent { kind: .Worker, status: "absent", message: "phase 7" }]
+    assert dev_events_line_log(with_worker).len() == 1u64
+    assert dev_event_line(DevEvent { kind: .Log, status: "rebuild", message: "blood check passed" }) == "log: rebuild blood check passed"
+}
+
+test "dev watch: loop returns no events on injected SIGTERM" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemStdio, std.os.Libc, std.sys.Signals.Test, ToolRunner.Fake } {
+        let t: std.r#test.TempDir = std.r#test.TempDir.with_prefix("kardio-dev-watch")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.Signals.Test.inject(std.sys.Signal.Term)
+        let events = dev_watch_loop(t.path(), 1u64)?
+        assert events.is_empty()
+        assert std.sys.Signals.Test.open_count() == 0u64
+    }
+}
