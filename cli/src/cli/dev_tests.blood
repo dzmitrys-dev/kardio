@@ -269,3 +269,144 @@ test "dev stop and restart preserve data, reset and prune remove volumes" {
     let volumes: Vec<DevVolume> = [DevVolume { name: "kardio_pg17_shop-aaaa1111", labels: [dev_label_for_project("shop-aaaa1111")] }]
     assert dev_reset_targets("shop-aaaa1111", volumes).len() == 1u64
 }
+
+priv fn dev_ok_of(args: Vec<str>) -> ParsedCommand {
+    match try parse_args(args) {
+        .Ok(pc) => pc,
+        .Err(_) => ParsedCommand {
+            command: .Help,
+            json: false,
+            plain: false,
+            no_input: false,
+            dry_run: false,
+            check_flag: false,
+            changed: false,
+            force: false,
+            deploy: false,
+            help: true,
+            help_topic: .None,
+            app_name: .None,
+            path: .None,
+            kind: .None,
+            name: .None,
+            fields: .None,
+            mode: .None,
+            db: .None,
+            targets: [],
+            db_action: .None,
+            db_to: .None,
+            dev_action: .None,
+            dev_port: .None,
+            dev_profile: .None,
+            dev_tui: false,
+            dev_allow_remote: false,
+            apply: false,
+            verify: false,
+            allow_dirty: false,
+            from_version: .None,
+            to_version: .None,
+        },
+    }
+}
+
+priv fn dev_err_of(args: Vec<str>) -> CliError {
+    match try parse_args(args) {
+        .Ok(_) => CliError { kind: .Internal, code: "", message: "", hint: "" },
+        .Err(err) => err,
+    }
+}
+
+test "dev subcommands parse with --port, --profile, --tui and --allow-remote-engine" {
+    let pc = dev_ok_of(["dev", "plan"])
+    assert pc.command == .Dev
+    assert pc.dev_action == .Some("plan")
+    let pc = dev_ok_of(["dev", "plan", "--port", "15432"])
+    assert pc.dev_port == .Some(15432u16)
+    let pc = dev_ok_of(["dev", "status", "--port", "15433", "--profile", "test"])
+    assert pc.dev_action == .Some("status")
+    assert pc.dev_profile == .Some("test")
+    let pc = dev_ok_of(["dev", "--tui"])
+    assert pc.dev_action == .None
+    assert pc.dev_tui
+    let pc = dev_ok_of(["dev", "stop", "--allow-remote-engine"])
+    assert pc.dev_allow_remote
+    let pc = dev_ok_of(["dev", "logs", "--json"])
+    assert pc.json
+    let pc = dev_ok_of(["dev", "reset"])
+    assert pc.dev_action == .Some("reset")
+    let pc = dev_ok_of(["dev", "prune"])
+    assert pc.dev_action == .Some("prune")
+    // Flags only where valid.
+    assert dev_err_of(["dev", "plan", "--tui"]).code == "kardio::usage::invalid_value"
+    assert dev_err_of(["dev", "logs", "--port", "15432"]).code == "kardio::usage::invalid_value"
+    assert dev_err_of(["dev", "stop", "--port", "15432"]).code == "kardio::usage::invalid_value"
+    assert dev_err_of(["dev", "bogus"]).code == "kardio::usage::invalid_value"
+    assert dev_err_of(["dev", "plan", "--port", "99999"]).code == "kardio::usage::invalid_value"
+    assert dev_err_of(["dev", "plan", "--port", "0"]).code == "kardio::usage::invalid_value"
+    assert dev_err_of(["dev", "plan", "--port", "abc"]).code == "kardio::usage::invalid_value"
+    assert dev_err_of(["dev", "--tui", "plan"]).code == "kardio::usage::invalid_value"
+    assert exit_code(dev_err_of(["dev", "plan", "--tui"]).kind) == 2
+}
+
+test "dev profile and remote guards exit 2 before any side effect" {
+    let prod = dev_profile_error("prod")
+    assert prod.is_some()
+    match prod {
+        .Some(err) => {
+            assert exit_code(err.kind) == 2
+            assert err.code == CODE_DEV_PRODUCTION_PROFILE
+        },
+        .None => assert false,
+    }
+    assert dev_profile_error("production").is_some()
+    assert dev_profile_error("dev").is_none()
+    assert dev_profile_error("test").is_none()
+    // --profile accepts only dev and test at parse time.
+    assert dev_err_of(["dev", "--profile", "prod"]).code == "kardio::usage::invalid_value"
+    assert dev_err_of(["dev", "--profile", "production"]).code == "kardio::usage::invalid_value"
+    assert exit_code(dev_err_of(["dev", "--profile", "prod"]).kind) == 2
+    assert dev_resolved_profile(.None, .Some("prod"), "dev") == "prod"
+    assert dev_resolved_profile(.Some("dev"), .Some("prod"), "prod") == "dev"
+    assert dev_resolved_profile(.None, .None, "prod") == "prod"
+    // Remote engine: refused by default, allowed only with the opt-in.
+    assert dev_remote_error(true, false).is_some()
+    match dev_remote_error(true, false) {
+        .Some(err) => assert exit_code(err.kind) == 2,
+        .None => assert false,
+    }
+    assert dev_remote_error(true, true).is_none()
+    assert dev_remote_error(false, false).is_none()
+    assert dev_is_remote_host(.Some("tcp://192.168.1.10:2375"))
+    assert dev_is_remote_host(.Some("ssh://host.docker.internal"))
+    assert !dev_is_remote_host(.Some("tcp://127.0.0.1:2375"))
+    assert !dev_is_remote_host(.Some("tcp://localhost:2375"))
+    assert !dev_is_remote_host(.Some("unix:///var/run/docker.sock"))
+    assert !dev_is_remote_host(.None)
+    assert dev_engine_context(.None, .Some("tcp://10.0.0.1:2375")) == .Some("tcp://10.0.0.1:2375")
+    // No engine for PostgreSQL without a URL lists each way out.
+    let no_engine = dev_no_engine_error("postgres", false)
+    assert no_engine.is_some()
+    match no_engine {
+        .Some(err) => {
+            assert exit_code(err.kind) == 2
+            assert err.hint.contains("install Docker or Podman")
+            assert err.hint.contains("DATABASE_URL")
+            assert err.hint.contains("SQLite")
+        },
+        .None => assert false,
+    }
+    assert dev_no_engine_error("postgres", true).is_none()
+    assert dev_no_engine_error("sqlite", false).is_none()
+}
+
+test "bare dev rejects --json while plan, status and logs accept it" {
+    assert dev_err_of(["dev", "--json"]).code == "kardio::usage::invalid_value"
+    assert dev_err_of(["dev", "stop", "--json"]).code == "kardio::usage::invalid_value"
+    assert dev_err_of(["dev", "reset", "--json"]).code == "kardio::usage::invalid_value"
+    assert dev_err_of(["dev", "prune", "--json"]).code == "kardio::usage::invalid_value"
+    assert dev_ok_of(["dev", "plan", "--json"]).json
+    assert dev_ok_of(["dev", "status", "--json"]).json
+    assert dev_ok_of(["dev", "logs", "--json"]).json
+    assert dev_ok_of(["--json", "dev", "plan"]).json
+    assert exit_code(dev_err_of(["dev", "--json"]).kind) == 2
+}

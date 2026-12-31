@@ -1,0 +1,337 @@
+namespace kardio.cli
+
+/// `kardio dev` dispatch and guards (Phase 3.1, Plan 04). Guards run
+/// before any side effect: the production profile is refused, `--profile`
+/// is restricted to dev/test at parse time and again here, a remote
+/// engine is refused unless `--allow-remote-engine` is given, and a
+/// PostgreSQL app without an engine exits 2 listing each way out. The
+/// watch loop is Plan 05; this file only derives the plan, guards, and
+/// drives compose through `ToolRunner`.
+pub const CODE_DEV_PRODUCTION_PROFILE: str = "kardio::dev::production_profile"
+pub const CODE_DEV_REMOTE_ENGINE: str = "kardio::dev::remote_engine"
+pub const CODE_DEV_NO_ENGINE: str = "kardio::dev::no_engine"
+pub const CODE_DEV_NOT_IMPLEMENTED: str = "kardio::dev::not_implemented"
+
+/// `--profile` wins over `KARDIO_PROFILE`, which wins over `[app] profile`.
+pub fn dev_resolved_profile(flag: Option<str>, env: Option<str>, config_profile: str) -> str {
+    match flag {
+        .Some(v) => v.clone(),
+        .None => match env {
+            .Some(v) => v.clone(),
+            .None => config_profile.clone(),
+        },
+    }
+}
+
+/// Production (or `production`) is refused with exit 2, no override flag.
+pub fn dev_profile_error(profile: str) -> Option<CliError> {
+    if profile == "prod" || profile == "production" {
+        .Some(CliError {
+            kind: .Usage,
+            code: CODE_DEV_PRODUCTION_PROFILE.clone(),
+            message: "kardio dev refuses the production profile",
+            hint: "use --profile dev or --profile test, or set [app] profile to dev",
+        })
+    } else {
+        .None
+    }
+}
+
+/// A remote engine is refused by default; `--allow-remote-engine` is the
+/// only opt-in.
+pub fn dev_remote_error(is_remote: bool, allow_remote: bool) -> Option<CliError> {
+    if is_remote && !allow_remote {
+        .Some(CliError {
+            kind: .Env,
+            code: CODE_DEV_REMOTE_ENGINE.clone(),
+            message: "kardio dev refuses a remote container engine by default",
+            hint: "use a local Docker or Podman engine, or pass --allow-remote-engine to allow a remote engine",
+        })
+    } else {
+        .None
+    }
+}
+
+/// Whether an engine host names a remote engine: a `tcp://` host that is
+/// not loopback, an `ssh://` host, or any non-`unix://` remote socket.
+/// `unix://`, `podman.sock`, `docker.sock` and loopback TCP are local.
+pub fn dev_is_remote_host(host: Option<str>) -> bool {
+    match host {
+        .None => false,
+        .Some(h) => {
+            if h.is_empty() {
+                return false
+            }
+            if h.starts_with("unix://") || h.ends_with("docker.sock") || h.ends_with("podman.sock") {
+                return false
+            }
+            if h.starts_with("ssh://") {
+                return true
+            }
+            if h.starts_with("tcp://") || h.starts_with("http://") || h.starts_with("https://") {
+                let scheme_end: u64 = try {
+                    h.find("://")?
+                } catch {
+                    NotFound { .. } => h.len(),
+                }
+                let rest = if scheme_end + 3u64 <= h.len() { h[scheme_end + 3u64..].clone() } else { "" }
+                let slash: u64 = try {
+                    rest.find("/")?
+                } catch {
+                    NotFound { .. } => rest.len(),
+                }
+                let authority = rest[..slash].clone()
+                let colon: u64 = try {
+                    authority.find(":")?
+                } catch {
+                    NotFound { .. } => authority.len(),
+                }
+                let host_part = authority[..colon].clone()
+                return !(host_part == "localhost" || host_part == "127.0.0.1" || host_part == "::1")
+            }
+            false
+        },
+    }
+}
+
+/// The engine context to resolve: `DOCKER_HOST` first, then `PODMAN_HOST`.
+pub fn dev_engine_context(docker_host: Option<str>, podman_host: Option<str>) -> Option<str> {
+    match docker_host {
+        .Some(h) => if h.trim().is_empty() { podman_host.clone() } else { .Some(h.clone()) },
+        .None => podman_host.clone(),
+    }
+}
+
+/// Whether a driver name names PostgreSQL.
+pub fn dev_driver_is_postgres(driver: str) -> bool {
+    driver == "postgres" || driver == "postgresql"
+}
+
+/// A PostgreSQL app with no configured URL needs a container engine;
+/// without one there is no way out but install an engine, set a URL, or
+/// use a SQLite app. Never swap PostgreSQL for SQLite or memory.
+pub fn dev_no_engine_error(driver: str, has_url: bool) -> Option<CliError> {
+    if dev_driver_is_postgres(driver) && !has_url {
+        .Some(CliError {
+            kind: .Env,
+            code: CODE_DEV_NO_ENGINE.clone(),
+            message: "no Docker or Podman engine is available for the PostgreSQL app",
+            hint: "install Docker or Podman, set DATABASE_URL (or KARDIO_DB_URL) in the environment, or use a SQLite app",
+        })
+    } else {
+        .None
+    }
+}
+
+/// Probe one engine binary through `ToolRunner`; missing is `false`.
+priv fn dev_probe_one(root: str, program: str) -> bool needs { ToolRunner } fails { std.sys.IoError } {
+    try {
+        let out = ToolRunner.run(root, program, ["--version"])?
+        out.code == 0
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => false,
+        _ => ?,
+    }
+}
+
+/// Whether a Docker or Podman engine answers `--version`.
+pub fn dev_probe_engine(root: str) -> bool needs { ToolRunner } fails { std.sys.IoError } {
+    if dev_probe_one(root, "docker")? {
+        return true
+    }
+    dev_probe_one(root, "podman")?
+}
+
+priv struct DevContext {
+    root: str,
+    config: ProjectConfig,
+    eff: EffectiveConfig,
+    resolved_profile: str,
+    derivation: DevDerivation,
+    driver: str,
+    has_url: bool,
+    identity: DevIdentity,
+}
+
+priv fn dev_load_context(pc: ParsedCommand) -> DevContext needs { std.sys.Fs, std.sys.Env } fails { CliError, std.sys.IoError } {
+    let root = find_project_root("")?
+    let config = load_config(root)?
+    let text = try {
+        std.sys.Fs.read_text(std.path.join(root, "kardio.toml"))?
+    } catch {
+        std.Malformed { .. } => fail CliError { kind: .Config, code: CODE_CONFIG_INVALID, message: "kardio.toml is not valid UTF-8", hint: "Save the file as UTF-8." },
+        _ => ?,
+    }
+    let resolved = dev_resolved_profile(pc.dev_profile.clone(), profile_from_env(), config.profile.clone())
+    match dev_profile_error(resolved) {
+        .Some(err) => fail err,
+        .None => (),
+    }
+    let eff = load_effective_config_with_env(root, .Some(resolved.clone()))?
+    let driver = config.db_driver.clone()
+    let cfg: kardio.DbConfig = try {
+        db_config_with_env(text, resolved)?
+    } catch {
+        CliError { .. } => kardio.DbConfig {},
+    }
+    let input = dev_db_input_from_db_config(cfg, .Some(driver.clone()), eff.dev_db_image.clone())
+    DevContext {
+        root: root.clone(),
+        config: config.clone(),
+        eff: eff.clone(),
+        resolved_profile: resolved.clone(),
+        derivation: dev_derive(input),
+        driver: driver.clone(),
+        has_url: cfg.url.is_some(),
+        identity: dev_project_identity(config.name.clone(), root.clone()),
+    }
+}
+
+pub fn dev_compose_down_args(project: str, generated: str, user: Option<str>) -> Vec<str> {
+    let args: Vec<str> = ["compose", "-p", project.clone()]
+    for a in dev_compose_file_args(generated, user) {
+        args.push(a.clone())
+    }
+    args.push("down")
+    args
+}
+
+priv fn dev_generated_path(root: str) -> str {
+    std.path.join(root, ".kardio/dev/compose.yaml")
+}
+
+priv fn dev_user_compose_exists(root: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(std.path.join(root, "compose.dev.yaml"))? {
+        .Some("compose.dev.yaml")
+    } else {
+        .None
+    }
+}
+
+priv fn dev_redacted_port(ctx: DevContext, override_port: Option<u16>) -> u16 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    match try { dev_state_load(ctx.root)? } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    } {
+        .Some(state) => dev_effective_port(state, override_port),
+        .None => match override_port {
+            .Some(p) => p,
+            .None => 15432u16,
+        },
+    }
+}
+
+priv fn dev_plan_text(ctx: DevContext, override_port: Option<u16>) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let port = dev_redacted_port(ctx, override_port)?
+    let out = "kardio dev plan\n"
+    out.push("project: ")
+    out.push(ctx.identity.project)
+    out.push("\nprofile: ")
+    out.push(ctx.resolved_profile)
+    out.push("\nport: ")
+    out.push(std.text.show(port))
+    out.push("\nservice: ")
+    out.push(match ctx.derivation.service {
+        .Postgres => "postgres",
+        .None => "none",
+    })
+    out.push("\nauto_migrate: ")
+    out.push(if ctx.derivation.auto_migrate { "true" } else { "false" })
+    out.push("\nimage: ")
+    out.push(ctx.derivation.image)
+    out.push("\n")
+    out
+}
+
+priv fn dev_status_text(ctx: DevContext, override_port: Option<u16>) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let port = dev_redacted_port(ctx, override_port)?
+    let out = "kardio dev status\n"
+    out.push("project: ")
+    out.push(ctx.identity.project)
+    out.push("\nport: ")
+    out.push(std.text.show(port))
+    out.push("\nservice: ")
+    out.push(match ctx.derivation.service {
+        .Postgres => "postgres",
+        .None => "none",
+    })
+    out.push("\nstate: ")
+    out.push(if std.sys.Fs.exists(dev_state_path(ctx.root))? { "persisted" } else { "not-started" })
+    out.push("\n")
+    out
+}
+
+priv fn dev_emit_failure(pc: ParsedCommand, facts: Facts, err: CliError) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    emit_failure_json(pc.json, "dev", err, facts)?
+}
+
+pub fn run_dev_command(pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, ToolRunner } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let ctx = try { dev_load_context(pc)? } catch {
+        CliError { kind, code, message, hint } => {
+            return dev_emit_failure(pc, facts, CliError { kind, code, message, hint })?
+        },
+        _ => ?,
+    }
+    let action: str = pc.dev_action ?? ""
+    if action == "plan" || action == "status" || action == "logs" {
+        if action == "logs" {
+            std.sys.Stdio.write_out("kardio dev logs\n(no log lines recorded yet)\n")?
+            return 0
+        }
+        let text = if action == "plan" {
+            dev_plan_text(ctx, pc.dev_port)?
+        } else {
+            dev_status_text(ctx, pc.dev_port)?
+        }
+        std.sys.Stdio.write_out(text)?
+        return 0
+    }
+    // Engine actions (bare dev, stop, reset, prune) need the engine
+    // guard before any side effect; plan/status/logs never probe it.
+    if action == "stop" || action == "reset" || action == "prune" || action.is_empty() {
+        let present = dev_probe_engine(ctx.root)?
+        if !present {
+            match dev_no_engine_error(ctx.driver, ctx.has_url) {
+                .Some(err) => return dev_emit_failure(pc, facts, err)?,
+                .None => (),
+            }
+            if action == "stop" || action == "reset" || action == "prune" {
+                return dev_emit_failure(pc, facts, CliError {
+                    kind: .Env,
+                    code: CODE_DEV_NO_ENGINE.clone(),
+                    message: "no Docker or Podman engine is available",
+                    hint: "install Docker or Podman, then re-run the command",
+                })?
+            }
+        }
+        if present {
+            let remote = dev_is_remote_host(dev_engine_context(std.sys.Env.var("DOCKER_HOST"), std.sys.Env.var("PODMAN_HOST")))
+            match dev_remote_error(remote, pc.dev_allow_remote) {
+                .Some(err) => return dev_emit_failure(pc, facts, err)?,
+                .None => (),
+            }
+        }
+    }
+    if action == "stop" {
+        let out = try { run_tool(ctx.root, "docker", dev_compose_down_args(ctx.identity.project.clone(), dev_generated_path(ctx.root), dev_user_compose_exists(ctx.root)?))? } catch {
+            CliError { kind, code, message, hint } => {
+                return dev_emit_failure(pc, facts, CliError { kind, code, message, hint })?
+            },
+            _ => ?,
+        }
+        return out.code
+    }
+    if action == "reset" || action == "prune" {
+        return dev_emit_failure(pc, facts, CliError {
+            kind: .Env,
+            code: CODE_DEV_NOT_IMPLEMENTED.clone(),
+            message: "dev reset and dev prune land in Task 3 of this plan",
+            hint: "use kardio dev stop to stop without deleting volumes",
+        })?
+    }
+    // Bare dev: guards have run; the watch loop is Plan 05. Show the
+    // derived plan so the loop's inputs are inspectable.
+    std.sys.Stdio.write_out(dev_plan_text(ctx, pc.dev_port)?)?
+    0
+}

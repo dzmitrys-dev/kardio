@@ -11,6 +11,7 @@ pub enum Command {
     Sync,
     Test,
     Db,
+    Dev,
     Upgrade,
     Help,
 }
@@ -39,6 +40,11 @@ pub struct ParsedCommand {
     pub targets: Vec<str>,
     pub db_action: Option<str>,
     pub db_to: Option<str>,
+    pub dev_action: Option<str>,
+    pub dev_port: Option<u16>,
+    pub dev_profile: Option<str>,
+    pub dev_tui: bool,
+    pub dev_allow_remote: bool,
     pub apply: bool,
     pub verify: bool,
     pub allow_dirty: bool,
@@ -57,6 +63,7 @@ pub fn command_name(cmd: Command) -> str {
         .Sync => "sync",
         .Test => "test",
         .Db => "db",
+        .Dev => "dev",
         .Upgrade => "upgrade",
         .Help => "help",
     }
@@ -72,6 +79,7 @@ priv fn command_from_name(name: str) -> Option<Command> {
         "sync" => .Some(.Sync),
         "test" => .Some(.Test),
         "db" => .Some(.Db),
+        "dev" => .Some(.Dev),
         "upgrade" => .Some(.Upgrade),
         "help" => .Some(.Help),
         _ => .None,
@@ -101,6 +109,11 @@ priv fn blank_parsed(command: Command, json: bool, help: bool, help_topic: Optio
         targets: [],
         db_action: .None,
         db_to: .None,
+        dev_action: .None,
+        dev_port: .None,
+        dev_profile: .None,
+        dev_tui: false,
+        dev_allow_remote: false,
         apply: false,
         verify: false,
         allow_dirty: false,
@@ -275,6 +288,11 @@ pub fn parse_args(args: Vec<str>) -> ParsedCommand fails { CliError } {
     let targets: Vec<str> = []
     let db_action: Option<str> = .None
     let db_to: Option<str> = .None
+    let dev_action: Option<str> = .None
+    let dev_port: Option<u16> = .None
+    let dev_profile: Option<str> = .None
+    let dev_tui = false
+    let dev_allow_remote = false
     let apply = false
     let verify = false
     let allow_dirty = false
@@ -433,6 +451,69 @@ pub fn parse_args(args: Vec<str>) -> ParsedCommand fails { CliError } {
                     fields = .Some(pair.0)
                     idx = pair.1
                 },
+                "--tui" => {
+                    if has_eq || cmd != .Dev {
+                        fail unknown_flag_error(tok, usage_hint(cmd))
+                    }
+                    dev_tui = true
+                },
+                "--port" => {
+                    if cmd != .Dev {
+                        fail unknown_flag_error(tok, usage_hint(cmd))
+                    }
+                    let pair = take_value(args, idx, "--port", "pass --port N, for example --port 15432", has_eq, eq_val)?
+                    idx = pair.1
+                    let port: u16 = try {
+                        std.num.parse_u16(pair.0)?
+                    } catch {
+                        std.Malformed { .. } => fail CliError {
+                            kind: .Usage,
+                            code: CODE_USAGE_INVALID_VALUE.clone(),
+                            message: quoted_message("invalid value for --port", pair.0),
+                            hint: "pass --port N where N is a port number from 1 to 65535",
+                        },
+                        std.Overflow { .. } => fail CliError {
+                            kind: .Usage,
+                            code: CODE_USAGE_INVALID_VALUE.clone(),
+                            message: quoted_message("invalid value for --port", pair.0),
+                            hint: "pass --port N where N is a port number from 1 to 65535",
+                        },
+                    }
+                    if port == 0u16 {
+                        fail CliError {
+                            kind: .Usage,
+                            code: CODE_USAGE_INVALID_VALUE.clone(),
+                            message: quoted_message("invalid value for --port", pair.0),
+                            hint: "pass --port N where N is a port number from 1 to 65535",
+                        }
+                    }
+                    dev_port = .Some(port)
+                },
+                "--profile" => {
+                    if cmd != .Dev {
+                        fail unknown_flag_error(tok, usage_hint(cmd))
+                    }
+                    let pair = take_value(args, idx, "--profile", "pass --profile dev or --profile test", has_eq, eq_val)?
+                    idx = pair.1
+                    if pair.0 != "dev" && pair.0 != "test" {
+                        let m = "invalid value \""
+                        m.push(pair.0)
+                        m.push("\" for --profile")
+                        fail CliError {
+                            kind: .Usage,
+                            code: CODE_USAGE_INVALID_VALUE.clone(),
+                            message: m,
+                            hint: "use --profile dev or --profile test; production profiles are refused",
+                        }
+                    }
+                    dev_profile = .Some(pair.0.clone())
+                },
+                "--allow-remote-engine" => {
+                    if has_eq || cmd != .Dev {
+                        fail unknown_flag_error(tok, usage_hint(cmd))
+                    }
+                    dev_allow_remote = true
+                },
                 _ => fail unknown_flag_error(tok, usage_hint(cmd)),
             }
         } else if tok == "-h" {
@@ -478,6 +559,13 @@ pub fn parse_args(args: Vec<str>) -> ParsedCommand fails { CliError } {
                 .Db => {
                     if db_action.is_none() {
                         db_action = .Some(tok)
+                    } else {
+                        fail extra_argument_error(cmd, tok)
+                    }
+                },
+                .Dev => {
+                    if dev_action.is_none() {
+                        dev_action = .Some(tok)
                     } else {
                         fail extra_argument_error(cmd, tok)
                     }
@@ -571,6 +659,44 @@ pub fn parse_args(args: Vec<str>) -> ParsedCommand fails { CliError } {
                     }
                 }
             },
+            .Dev => {
+                let action: str = match dev_action {
+                    .Some(s) => s.clone(),
+                    .None => "",
+                }
+                if !action.is_empty() && action != "plan" && action != "status" && action != "logs" && action != "stop" && action != "reset" && action != "prune" {
+                    fail CliError {
+                        kind: .Usage,
+                        code: CODE_USAGE_INVALID_VALUE.clone(),
+                        message: quoted_message("invalid dev subcommand", action),
+                        hint: "use one of plan, status, logs, stop, reset, prune",
+                    }
+                }
+                if dev_tui && !action.is_empty() {
+                    fail CliError {
+                        kind: .Usage,
+                        code: CODE_USAGE_INVALID_VALUE.clone(),
+                        message: "--tui is only valid for bare kardio dev",
+                        hint: "run kardio dev --tui, or drop --tui for a dev subcommand",
+                    }
+                }
+                if dev_port.is_some() && action != "" && action != "plan" && action != "status" {
+                    fail CliError {
+                        kind: .Usage,
+                        code: CODE_USAGE_INVALID_VALUE.clone(),
+                        message: "--port is only valid for kardio dev, dev plan and dev status",
+                        hint: "pass --port for the dev loop, plan or status",
+                    }
+                }
+                if json && !(action == "plan" || action == "status" || action == "logs") {
+                    fail CliError {
+                        kind: .Usage,
+                        code: CODE_USAGE_INVALID_VALUE.clone(),
+                        message: "--json is only valid for dev plan, dev status and dev logs",
+                        hint: "run kardio dev plan --json, kardio dev status --json or kardio dev logs --json",
+                    }
+                }
+            },
             .Upgrade => {
                 if apply && verify {
                     fail CliError {
@@ -607,6 +733,11 @@ pub fn parse_args(args: Vec<str>) -> ParsedCommand fails { CliError } {
         targets,
         db_action,
         db_to,
+        dev_action,
+        dev_port,
+        dev_profile,
+        dev_tui,
+        dev_allow_remote,
         apply,
         verify,
         allow_dirty,
@@ -653,6 +784,7 @@ priv fn global_commands() -> Vec<HelpEntry> {
         HelpEntry { label: "sync", desc: "Regenerate the managed sections of SKILLS.md" },
         HelpEntry { label: "test [TARGET...]", desc: "Run reachable tests and invariant specs" },
         HelpEntry { label: "db <subcommand>", desc: "Apply, roll back, inspect and validate ordered SQL migrations" },
+        HelpEntry { label: "dev [subcommand]", desc: "Start the local development loop, or plan, status, logs, stop, reset, prune" },
         HelpEntry { label: "upgrade [--apply|--verify]", desc: "Plan or apply one Kardio version step" },
     ]
 }
@@ -675,6 +807,10 @@ priv fn global_options() -> Vec<HelpEntry> {
         HelpEntry { label: "--verify", desc: "Run check, lint and test and list remaining manual entries (upgrade only)" },
         HelpEntry { label: "--allow-dirty", desc: "Allow upgrade apply on a dirty working tree (upgrade only)" },
         HelpEntry { label: "--from VERSION", desc: "Supply the source Kardio version when the stamp is missing (upgrade only)" },
+        HelpEntry { label: "--tui", desc: "Render the dev loop as a TUI instead of a line log (bare dev only)" },
+        HelpEntry { label: "--port N", desc: "Temporary port override for dev, dev plan and dev status" },
+        HelpEntry { label: "--profile dev|test", desc: "Select the dev profile (dev only)" },
+        HelpEntry { label: "--allow-remote-engine", desc: "Allow a remote Docker or Podman engine (dev only)" },
         HelpEntry { label: "--help", desc: "Show help for a command" },
     ]
 }
@@ -694,6 +830,8 @@ priv fn global_examples() -> Vec<str> {
         "kardio db migrate --json",
         "kardio db rollback --to 0001 --json",
         "kardio db status --json",
+        "kardio dev plan --json",
+        "kardio dev status --json",
         "kardio upgrade --json",
         "kardio upgrade --apply --json",
     ]
@@ -713,6 +851,7 @@ priv fn command_examples(cmd: Command) -> Vec<str> {
         .Sync => ["kardio sync --check"],
         .Test => ["kardio test --changed --json"],
         .Db => ["kardio db migrate --json", "kardio db rollback --to 0001 --json", "kardio db status --json"],
+        .Dev => ["kardio dev", "kardio dev plan --json", "kardio dev status --json", "kardio dev logs --json", "kardio dev stop"],
         .Upgrade => ["kardio upgrade --json", "kardio upgrade --apply --json", "kardio upgrade --verify --json"],
         .Help => [],
     }
@@ -728,6 +867,7 @@ priv fn command_description(cmd: Command) -> str {
         .Sync => "Regenerate the managed sections of SKILLS.md.",
         .Test => "Run reachable tests and invariant specs.",
         .Db => "Apply, roll back, inspect and validate ordered SQL migrations.",
+        .Dev => "Start the local development loop, or plan, status, logs, stop, reset, prune.",
         .Upgrade => "Plan or apply one Kardio version step.",
         .Help => "Show help for a command.",
     }
@@ -743,6 +883,7 @@ priv fn command_signature(cmd: Command) -> str {
         .Sync => "",
         .Test => " [TARGET...]",
         .Db => " <subcommand> [--to VERSION]",
+        .Dev => " [subcommand] [--tui] [--port N] [--profile dev|test] [--allow-remote-engine]",
         .Upgrade => " [--apply] [--verify] [--allow-dirty] [--from VERSION] [--to VERSION]",
         .Help => "",
     }
@@ -758,6 +899,7 @@ priv fn allowed_option_labels(cmd: Command) -> Vec<str> {
         .Sync => ["--json", "--plain", "--no-input", "--check", "--help"],
         .Test => ["--json", "--plain", "--no-input", "--changed", "--help"],
         .Db => ["--json", "--plain", "--no-input", "--db sqlite|postgres", "--force", "--to VERSION", "--help"],
+        .Dev => ["--json", "--plain", "--no-input", "--tui", "--port N", "--profile dev|test", "--allow-remote-engine", "--help"],
         .Upgrade => ["--json", "--plain", "--no-input", "--apply", "--verify", "--allow-dirty", "--from VERSION", "--to VERSION", "--help"],
         .Help => ["--json", "--plain", "--no-input", "--help"],
     }
@@ -847,6 +989,17 @@ priv fn db_subcommands() -> Vec<HelpEntry> {
     ]
 }
 
+priv fn dev_subcommands() -> Vec<HelpEntry> {
+    [
+        HelpEntry { label: "plan", desc: "Show the derived dev plan without starting anything" },
+        HelpEntry { label: "status", desc: "Show project, port and service state without starting anything" },
+        HelpEntry { label: "logs", desc: "Show recent dev service log lines" },
+        HelpEntry { label: "stop", desc: "Stop the dev services without deleting volumes" },
+        HelpEntry { label: "reset", desc: "Remove only this project's labelled volumes" },
+        HelpEntry { label: "prune", desc: "Remove leftovers of deleted worktrees" },
+    ]
+}
+
 /// The meaning of an option for `cmd` where it differs from the global one.
 priv fn command_option_desc(cmd: Command, entry: HelpEntry) -> str {
     match (cmd, entry.label.clone()) {
@@ -873,6 +1026,10 @@ priv fn command_help(cmd: Command, width: u64) -> str {
     if cmd == .Db {
         out.push("\n\n")
         out.push(render_group("Subcommands:", db_subcommands(), width))
+    }
+    if cmd == .Dev {
+        out.push("\n\n")
+        out.push(render_group("Subcommands:", dev_subcommands(), width))
     }
     out.push("\n\n")
     out.push(render_group("Options:", opts, width))
