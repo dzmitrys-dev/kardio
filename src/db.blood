@@ -18,8 +18,18 @@ pub struct DbConfig {
     pub idle_ms: u64 = 60_000,
     pub transaction_ms: u64 = 120_000,
     pub busy_timeout_ms: u64 = 5_000,
+    /// Maximum connections held in the pool for either driver
+    /// (D-05); `0` (disabled) is refused for the `prod` profile.
+    pub pool_size: u64 = 10,
+    /// Maximum wait for a free pool connection (D-09); expiry
+    /// fails with a typed `pool_timeout` `DbError`. Separate
+    /// from `busy_timeout_ms`, which limits lock waits.
+    pub acquire_wait_ms: u64 = 5_000,
     pub path: Option<str> = .None,
     pub url: Option<str> = .None,
+    /// Direct database URL for `kardio db` only (D-06, Plan 03);
+    /// runtime layers keep using `url`.
+    pub direct_url: Option<str> = .None,
     /// Profile the layer is constructed for (`"test"` by default,
     /// so existing hermetic `DbConfig {}` constructions keep the
     /// explicitly gated deterministic test signing key). Startup
@@ -235,14 +245,23 @@ pub fn parse_db_config_with(text: str, profile: str, pg_url: Option<str>) -> DbC
     let path: Option<str> = db_config_str(place, "path")?
     let (resolved_path, resolved_url): (Option<str>, Option<str>) = resolve_db_location(driver, url, path)?
     let d: DbConfig = DbConfig {}
+    // `direct_url` follows the same profile-then-base rule as the
+    // timeouts: a profile override wins, otherwise the base table.
+    let direct_url: Option<str> = match db_config_str(over, "direct_url")? {
+        .Some(v) => .Some(v),
+        .None => db_config_str(base, "direct_url")?,
+    }
     DbConfig {
         statement_ms: db_config_int(over, "statement_timeout_ms", db_config_int(base, "statement_timeout_ms", d.statement_ms)?)?,
         lock_ms: db_config_int(over, "lock_timeout_ms", db_config_int(base, "lock_timeout_ms", d.lock_ms)?)?,
         idle_ms: db_config_int(over, "idle_timeout_ms", db_config_int(base, "idle_timeout_ms", d.idle_ms)?)?,
         transaction_ms: db_config_int(over, "transaction_timeout_ms", db_config_int(base, "transaction_timeout_ms", d.transaction_ms)?)?,
         busy_timeout_ms: db_config_int(over, "busy_timeout_ms", db_config_int(base, "busy_timeout_ms", d.busy_timeout_ms)?)?,
+        pool_size: db_config_int(over, "pool_size", db_config_int(base, "pool_size", d.pool_size)?)?,
+        acquire_wait_ms: db_config_int(over, "acquire_wait_ms", db_config_int(base, "acquire_wait_ms", d.acquire_wait_ms)?)?,
         path: resolved_path,
         url: resolved_url,
+        direct_url,
         profile: d.profile.clone(),
         signing_key: .None,
     }
@@ -291,6 +310,12 @@ pub fn validate_db_config_prod(config: DbConfig, profile: str) -> () fails { DbC
     }
     if config.busy_timeout_ms == 0u64 {
         fail DbConfigError { key: "busy_timeout_ms", message: "0 (disabled) is not accepted for the prod profile" }
+    }
+    if config.pool_size == 0u64 {
+        fail DbConfigError { key: "pool_size", message: "0 (disabled) is not accepted for the prod profile" }
+    }
+    if config.acquire_wait_ms == 0u64 {
+        fail DbConfigError { key: "acquire_wait_ms", message: "0 (disabled) is not accepted for the prod profile" }
     }
     ()
 }

@@ -2082,6 +2082,65 @@ pub fn parse_db_config_with_url(text: str, profile: str, pg_url: Option<str>) ->
     cfg
 }
 
+/// The `[db]` and `[profiles.<profile>.db]` tables of `text`, for the
+/// env-over-file resolution of `parse_db_config_with_env`.
+priv fn db_tables_for_env(text: str, profile: str) -> (Option<toml.Value>, Option<toml.Value>) fails { CliError } {
+    let parsed: toml.Value = try { toml.parse(text)? } catch {
+        toml.Error { .. } => fail config_invalid_error("kardio.toml is not valid TOML"),
+    }
+    let base: Option<toml.Value> = parsed.get_table("db")
+    let over: Option<toml.Value> = match parsed.get_table("profiles") {
+        .Some(all) => match all.get_table(profile) {
+            .Some(one) => one.get_table("db"),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    (over, base)
+}
+
+/// `parse_db_config_with_url` plus the D-05/D-09 environment layer:
+/// `KARDIO_DB_POOL_SIZE`, `KARDIO_DB_ACQUIRE_WAIT_MS` and
+/// `KARDIO_DB_DIRECT_URL` win over the file, which wins over the
+/// defaults (10 / 5000 / unset), through the same `eff_env_*`
+/// helpers as the rest of the effective config. Environment
+/// integers are parsed as non-negative integers; `0` is rejected
+/// in `prod` by `validate_db_config_prod` after the overlay.
+/// Empty environment values count as unset, and an empty
+/// `direct_url` resolves to `.None`.
+pub fn parse_db_config_with_env(text: str, profile: str, pg_url: Option<str>, env_lookup: Map<str, str>) -> kardio.DbConfig fails { CliError } {
+    let cfg: kardio.DbConfig = try {
+        kardio.parse_db_config_with(text, profile, pg_url)?
+    } catch {
+        kardio.DbConfigError { key, message } => {
+            fail CliError {
+                kind: .Config,
+                code: CODE_CONFIG_INVALID.clone(),
+                message: m_db_config(key, message),
+                hint: "fix [db] or [profiles.$profile.db] in kardio.toml",
+            }
+        },
+    }
+    let (over, base) = db_tables_for_env(text, profile)?
+    let pool_size: u64 = eff_env_u64(env_lookup, "KARDIO_DB_POOL_SIZE", eff_pick2(over, base, "pool_size"), "pool_size", 10)?
+    let acquire_wait_ms: u64 = eff_env_u64(env_lookup, "KARDIO_DB_ACQUIRE_WAIT_MS", eff_pick2(over, base, "acquire_wait_ms"), "acquire_wait_ms", 5_000)?
+    let direct_raw: str = eff_env_str(env_lookup, "KARDIO_DB_DIRECT_URL", eff_pick2(over, base, "direct_url"), "direct_url", "")?
+    cfg.pool_size = pool_size
+    cfg.acquire_wait_ms = acquire_wait_ms
+    cfg.direct_url = if direct_raw.trim().is_empty() { .None } else { .Some(direct_raw.trim().clone()) }
+    try { kardio.validate_db_config_prod(cfg, profile)? } catch {
+        kardio.DbConfigError { key, message } => {
+            fail CliError {
+                kind: .Config,
+                code: CODE_CONFIG_INVALID.clone(),
+                message: m_db_config(key, message),
+                hint: "fix the [db] driver/url/path in kardio.toml",
+            }
+        },
+    }
+    cfg
+}
+
 priv fn m_db_config(key: str, message: str) -> str {
     let m: str = "`[db] "
     m.push(key)

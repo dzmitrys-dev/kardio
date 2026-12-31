@@ -56,6 +56,102 @@ test "db config prod rejects busy_timeout_ms 0 and dev accepts it" {
     assert parsed.statement_ms == 30_000
 }
 
+priv fn db_env_map(pairs: Vec<(str, str)>) -> Map<str, str> {
+    let m: Map<str, str> = Map.new()
+    for (k, v) in pairs { m.insert(k.clone(), v.clone()) }
+    m
+}
+
+test "db config parses pool_size, acquire_wait_ms and direct_url with defaults" {
+    let cfg = parse_db_config_text("[db]\n")?
+    assert cfg.pool_size == 10
+    assert cfg.acquire_wait_ms == 5_000
+    assert cfg.direct_url is .None
+    let explicit = parse_db_config_text("[db]\npool_size = 3\nacquire_wait_ms = 250\ndirect_url = \"postgres://db/direct\"\n")?
+    assert explicit.pool_size == 3
+    assert explicit.acquire_wait_ms == 250
+    assert explicit.direct_url == .Some("postgres://db/direct")
+    let profile = parse_db_config_with("[db]\npool_size = 3\nacquire_wait_ms = 250\n\n[profiles.prod.db]\npool_size = 7\nacquire_wait_ms = 900\n", "prod", .None)?
+    assert profile.pool_size == 7
+    assert profile.acquire_wait_ms == 900
+    assert profile.direct_url is .None
+    // Env names follow the D-19 KARDIO_<PATH> rule.
+    assert kardio.cli.env_var_for_key("db", "pool_size") == "KARDIO_DB_POOL_SIZE"
+    assert kardio.cli.env_var_for_key("db", "acquire_wait_ms") == "KARDIO_DB_ACQUIRE_WAIT_MS"
+    assert kardio.cli.env_var_for_key("db", "direct_url") == "KARDIO_DB_DIRECT_URL"
+    assert kardio.cli.known_key("db", "pool_size")
+    assert kardio.cli.known_key("db", "acquire_wait_ms")
+    assert kardio.cli.known_key("db", "direct_url")
+}
+
+test "db pool env wins over file over default and rejects bad values naming the key" {
+    let file = "[db]\npool_size = 3\nacquire_wait_ms = 250\ndirect_url = \"postgres://db/file\"\n"
+    let from_file = kardio.cli.parse_db_config_with_env(file, "dev", .None, db_env_map([]))?
+    assert from_file.pool_size == 3
+    assert from_file.acquire_wait_ms == 250
+    assert from_file.direct_url == .Some("postgres://db/file")
+    let from_env = kardio.cli.parse_db_config_with_env(file, "dev", .None, db_env_map([("KARDIO_DB_POOL_SIZE", "9"), ("KARDIO_DB_ACQUIRE_WAIT_MS", "42"), ("KARDIO_DB_DIRECT_URL", "postgres://db/env")]))?
+    assert from_env.pool_size == 9
+    assert from_env.acquire_wait_ms == 42
+    assert from_env.direct_url == .Some("postgres://db/env")
+    let defaulted = kardio.cli.parse_db_config_with_env("[db]\n", "dev", .None, db_env_map([]))?
+    assert defaulted.pool_size == 10
+    assert defaulted.acquire_wait_ms == 5_000
+    assert defaulted.direct_url is .None
+    let bad_env = try {
+        kardio.cli.parse_db_config_with_env("[db]\n", "dev", .None, db_env_map([("KARDIO_DB_POOL_SIZE", "many")]))?
+        "ok"
+    } catch {
+        kardio.cli.CliError { message, .. } => message.clone(),
+    }
+    assert bad_env.contains("pool_size")
+    let neg_env = try {
+        kardio.cli.parse_db_config_with_env("[db]\n", "dev", .None, db_env_map([("KARDIO_DB_ACQUIRE_WAIT_MS", "-1")]))?
+        "ok"
+    } catch {
+        kardio.cli.CliError { message, .. } => message.clone(),
+    }
+    assert neg_env.contains("acquire_wait_ms")
+    let zero_prod = try {
+        kardio.cli.parse_db_config_with_env("[db]\npool_size = 0\n", "prod", .None, db_env_map([]))?
+        "ok"
+    } catch {
+        kardio.cli.CliError { message, .. } => message.clone(),
+    }
+    assert zero_prod.contains("pool_size")
+    let zero_env_prod = try {
+        kardio.cli.parse_db_config_with_env("[db]\n", "prod", .None, db_env_map([("KARDIO_DB_ACQUIRE_WAIT_MS", "0")]))?
+        "ok"
+    } catch {
+        kardio.cli.CliError { message, .. } => message.clone(),
+    }
+    assert zero_env_prod.contains("acquire_wait_ms")
+    let negative = try {
+        parse_db_config_text("[db]\npool_size = -1\n")?
+        "ok"
+    } catch {
+        DbConfigError { key, .. } => key,
+    }
+    assert negative == "pool_size"
+    let non_int = try {
+        parse_db_config_text("[db]\nacquire_wait_ms = \"fast\"\n")?
+        "ok"
+    } catch {
+        DbConfigError { key, .. } => key,
+    }
+    assert non_int == "acquire_wait_ms"
+    let bad_direct = try {
+        parse_db_config_text("[db]\ndirect_url = 42\n")?
+        "ok"
+    } catch {
+        DbConfigError { key, .. } => key,
+    }
+    assert bad_direct == "direct_url"
+    assert prod_rejects_zero(DbConfig { pool_size: 0 })
+    assert prod_rejects_zero(DbConfig { acquire_wait_ms: 0 })
+    assert !prod_rejects_zero(DbConfig { pool_size: 10, acquire_wait_ms: 5_000 })
+}
+
 test "db config parses driver/url/path into DbConfig path and url" {
     let sqlite = parse_db_config_text("[db]\ndriver = \"sqlite\"\nurl = \"sqlite://var/dev.db\"\n")?
     assert sqlite.path == .Some("var/dev.db")
