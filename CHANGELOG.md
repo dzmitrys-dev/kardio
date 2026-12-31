@@ -35,13 +35,13 @@ What changed for people who use Kardio. Anything can change before 1.0.
 
 ### Added
 
-- `kardio db seed [--seed N] [--reset] [--json]` runs deterministic, idempotent seeds on the memory,
-  SQLite and PostgreSQL layers; `--reset` removes only seed-created rows.
-- `kardio console`, `kardio run` and `kardio eval` use the app's real layers and profiles through
-  the effective-config seam, with `--read-only` and `--json` modes.
+- Experimental: `kardio db seed [--seed N] [--reset] [--json]` writes three sample rows into its own table `seed_users`
+  on memory, SQLite and PostgreSQL. It cannot fill the tables of your models yet.
+- Experimental: `kardio console`, `kardio run` and `kardio eval` read the config of a profile and evaluate arithmetic.
+  They cannot call your models, services or database yet.
 - `kardio dev` subcommands derive a local PostgreSQL plan with guards and redacted `--json`.
-  Bare `dev` runs the watch loop with the `blood check` gate; production profiles and remote
-  engines are refused (exit 2).
+  Production profiles and remote engines are refused (exit 2). Bare `dev` is experimental: it runs
+  `blood check` on every save and prints the results only when you stop it.
 - `[log] level` filters log events on stdout (`debug` / `info` / `warn` / `error`); `KARDIO_LOG_LEVEL`
   overrides it. The move of log events to stdout is documented in
   [kardio-log-stdout](docs/upgrade/log-stdout.md#kardio-log-stdout) (the events themselves moved to stdout in 0.1.0).
@@ -57,9 +57,8 @@ What changed for people who use Kardio. Anything can change before 1.0.
 ### Not yet
 
 - `kardio build`, relations in queries, sending the records of the outbox, login and access rules,
-  full production `kardio.Hub` adapters and the admin panel are still planned. `kardio dev` is
-  experimental (Phase 3.1): subcommands and the watch loop work; the live container start inside
-  the bare loop is being proven in the phase gate.
+  full production `kardio.Hub` adapters and the admin panel are still planned. So is a
+  `kardio dev` that starts the app and its database, seeds for your models, and a console that can use them (Phase 3.3).
 
 ## 0.1.0 - 2026-12-31
 

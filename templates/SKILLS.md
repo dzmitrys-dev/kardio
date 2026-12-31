@@ -31,21 +31,21 @@ Available now:
 - `kardio test [--changed] --json` — run tests (targets forwarded to `blood test`; `--changed` runs only affected tests from the green baseline, plus invariant checks).
 - `kardio db migrate`, `kardio db status --json` — apply migrations; list applied, pending and drift. Also
   `rollback [--to VERSION]`, `validate`, `diff`, `squash`. `kardio db seed [--seed N] [--reset] [--json]`
-  runs deterministic, idempotent seeds on the configured layer; `--reset` removes only seed-created rows.
+  is experimental: it writes three sample rows into its own table `seed_users`, not into the app's tables.
   `[db] pool_size` (default `10`) and `acquire_wait_ms` (default `5000`) tune the pool; `direct_url`
   is used by all seven `kardio db` actions when set (runtime keeps `url`; an unavailable `direct_url`
   exits `1` naming it, no fallback). After you change a model, add the migration that `kardio check`
   proposes; never edit an applied one.
 - `kardio console [--profile dev|test|prod] [--read-only] [--json]`, `kardio run <script> [...]` and
-  `kardio eval <expression> [...]` — session and one-shot evaluation on the app's real layers and
-  profiles through the same effective-config seam as a normal start.
+  `kardio eval <expression> [...]` — experimental: they read the config of the profile and evaluate
+  arithmetic only. They cannot call the app's models, services or database yet.
 - `kardio dev plan`, `kardio dev status --json`, `kardio dev logs --json` — derived dev plan, persisted
   project/port and service state, recent log lines; no secret values. `kardio dev stop` stops without
   deleting volumes; `reset` removes only this project's labelled volumes; `prune` removes leftovers of
   deleted worktrees. A production profile and a remote engine are refused with exit 2 (the latter only
-  with `--allow-remote-engine`); `--profile` accepts only `dev`/`test`. Bare `kardio dev` prints the
-  derived plan, then runs the watch loop until Ctrl-C/SIGTERM (check gate: restart only when green,
-  auto-migration only after health on a Kardio-started database, `--tui` without a terminal exits 2).
+  with `--allow-remote-engine`); `--profile` accepts only `dev`/`test`. Do not use bare
+  `kardio dev` yet: it runs `blood check` on every save, prints the results only after Ctrl-C, and starts neither
+  the app nor the database. Build with `blood build app.generated.main` and start the program instead.
 
 Planned, not implemented yet. Do not call these:
 
@@ -63,7 +63,7 @@ security headers/Host/Origin/CORS, HTTP limits, `problem+json` and content negot
 `kardio.Crypto` with deterministic `Crypto.Memory`, health/telemetry services, minimal `kardio.Hub`,
 SSE and WebSocket channel modules, and upload/static primitives. The generated
 `app/generated/server.blood` entry starts `kardio.Http.run`. Still planned: the Auth, Mail, Storage,
-Cache, RateLimit, full production Hub, jobs and admin batteries mentioned below, plus `kardio build`; implemented now: `kardio db seed [--seed N] [--reset]` and `kardio console` / `run` / `eval` on real layers and profiles. Blood's cryptography bindings remain unaudited (including the `crypto.Crypto` / AWS-LC backend); TLS stays at the proxy,
+Cache, RateLimit, full production Hub, jobs and admin batteries mentioned below, plus `kardio build`. Blood's cryptography bindings remain unaudited (including the `crypto.Crypto` / AWS-LC backend); TLS stays at the proxy,
 and direct-dev TLS WebSockets are unsupported in Blood 0.0.29.
 
 ## Layout

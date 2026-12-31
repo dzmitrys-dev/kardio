@@ -46,17 +46,17 @@ Phase 2 is implemented and accepted on Blood 0.0.25: repo, verify fixture and ge
 
 ## Phase 2.1 — CLI output and questions
 
-- [ ] Printed blocks and questions over `pkg/tui`; plain text for pipes and CI, `--json` for agents, never a question without a terminal.
+- [x] Printed blocks and questions over `pkg/tui`; plain text for pipes and CI, `--json` for agents, never a question without a terminal.
 
 ## Phase 2.2 — Releases and upgrades
 
-- [ ] An app names the layers of its own services once and starts; today it must edit a generated file, and `kardio check` refuses that.
-- [ ] The demo of the site starts like a new app, and the home page shows a real request and response.
-- [ ] Each app records the Kardio version that made it.
-- [ ] `kardio upgrade`: plan, apply one version step, verify; user edits are merged.
-- [ ] `[app] defaults` keeps the behavior of a version until you raise it.
-- [ ] Deprecation warnings with a removal version and date; warnings for unknown keys in `kardio.toml`.
-- [ ] CI upgrades an app of the previous release. What can break: [STABILITY.md](STABILITY.md).
+- [x] An app names the layers of its own services once and starts.
+- [x] The demo of the site starts like a new app, and the home page shows a real request and response.
+- [x] Each app records the Kardio version that made it.
+- [x] `kardio upgrade`: plan, apply one version step, verify. The old templates that a merge of your edits needs come with the next release (Phase 4).
+- [x] `[app] defaults` keeps the behavior of a version until you raise it.
+- [x] Deprecation warnings with a removal version and date; warnings for unknown keys in `kardio.toml`.
+- [x] CI upgrades an app of the previous release. What can break: [STABILITY.md](STABILITY.md).
 
 ## Phase 3 — Models, migrations, database, transactions
 
@@ -70,25 +70,28 @@ Phase 2 is implemented and accepted on Blood 0.0.25: repo, verify fixture and ge
 - [x] One call that locks a row, applies a function and saves it.
 - [x] `kardio db migrate|rollback|status|validate|diff|squash` for SQLite and PostgreSQL; schema drift.
 - [x] Time limits for statements, locks and transactions.
-- [ ] Later: relations in queries (Phase 4), the page component (Phase 5), seeds (Phase 3.1), the outbox worker (Phase 7).
+- [ ] Later: relations in queries (Phase 4), the page component (Phase 5), seeds (Phase 3.3), the outbox worker (Phase 7).
 
 ## Phase 3.1 — Local development
 
-- [ ] `kardio dev`: check on every save, rebuild on green, start missing databases in Docker or Podman from `kardio.toml`.
-- [ ] Separate data, ports and passwords for every project and worktree; SQLite apps need no containers.
-- [ ] `kardio dev --tui`: one screen for check, server, database, worker and log.
-- [ ] Refused in production: `kardio gen deploy` (Phase 7) writes ordinary systemd files there instead.
-- [ ] Seeds and factories, `kardio console`/`run`/`eval`.
+- [x] `kardio dev plan`, `status`, `logs`, `stop`, `reset` and `prune`, with separate data, ports and passwords for every project and worktree.
+- [x] Refused in production: `kardio gen deploy` (Phase 7) writes ordinary systemd files there instead.
 - [x] The profile from `KARDIO_PROFILE`; events on stdout.
-- [ ] Every other framework setting from the environment, also `PORT` and `DATABASE_URL`; a log level.
+- [x] Every other framework setting from the environment, also `PORT` and `DATABASE_URL`; a log level.
 
 ## Phase 3.2 — Production foundations
 
-- [ ] `kardio.Crypto` over AWS-LC through Blood's `crypto.Crypto`; values made earlier still verify.
-- [ ] Pool size and `direct_url` in `[db]`; migrations that are safe to start twice; time limits that hold behind a connection pooler.
-- [ ] First load numbers, with the script, the hardware and the raw data.
+- [x] `kardio.Crypto` over AWS-LC through Blood's `crypto.Crypto`; values made earlier still verify.
+- [x] Pool size and `direct_url` in `[db]`; migrations that are safe to start twice; time limits that hold behind a connection pooler.
 - [x] `kardio check --deploy` refuses an app that would start in `dev` or only answers to a loopback host.
-- [ ] A production start refuses the same.
+- [x] A production start refuses the same.
+
+## Phase 3.3 — One command starts the app; seeds and console
+
+- [ ] `kardio dev` starts the app and its missing database (Docker or Podman), checks on every save, and restarts the app when the check is green.
+- [ ] Each result appears at once; a failed check keeps the last working app running.
+- [ ] `kardio dev --tui`: one screen for check, server, database, worker and log.
+- [ ] Seeds and factories for your own models; `kardio console`/`run`/`eval` that can use your models and services.
 
 ## Phase 4 — Optional ActiveRecord-style query layer
 
@@ -139,6 +142,7 @@ Phase 2 is implemented and accepted on Blood 0.0.25: repo, verify fixture and ge
 
 ## Phase 7.1 — Load and failure
 
+- [ ] First load numbers, with the script, the hardware and the raw data.
 - [ ] Overload, slow clients, a slow or absent database, hours of load, and restarts behind Caddy and nginx.
 - [ ] Published results with raw data; CI blocks growth of instructions and allocations.
 

@@ -27,8 +27,9 @@ Decimal phases appear between their surrounding integers in numeric order.
 - [x] **Phase 2.1: CLI Output and Questions** (INSERTED) - Shared printed output and questions over `pkg/tui`, with plain text for pipes, CI and agents. (completed 2026-12-31)
 - [x] **Phase 2.2: Releases and Upgrades** (INSERTED) - An app with its own services starts without edits in generated files, the demo is a real running app, and `kardio upgrade`, version records, fixed defaults, deprecation dates and CI checks keep new versions from surprising users. (completed 2026-12-31, with disclosed debt)
 - [x] **Phase 3: Models, Migrations, and Database** - Lower models with relations/constraints to typed SQL over `pkg/sql`, shared migrations, transactions/outbox, pagination, seeds/factories, and drift checks across SQLite, PostgreSQL, and `Db.Memory`. (completed 2026-12-29)
-- [ ] **Phase 3.1: Local Development** (INSERTED) - One command after cloning an app gives a running app with its database; missing services start in containers, and the orchestrator is refused in production.
-- [ ] **Phase 3.2: Production Foundations** (INSERTED) - Passwords, cookies and tokens use AWS-LC; pool size and a direct database address are settings; the first load numbers exist.
+- [x] **Phase 3.1: Local Development** (INSERTED) - One command after cloning an app gives a running app with its database; missing services start in containers, and the orchestrator is refused in production. (closed 2026-12-31 with debt: DEV-01, DEV-02, CLI-16, DB-05 and CLI-10 go on in Phase 3.3)
+- [x] **Phase 3.2: Production Foundations** (INSERTED) - Passwords, cookies and tokens use AWS-LC; pool size and a direct database address are settings; the first load numbers exist. (closed 2026-12-31 with debt: LOAD-01 goes on in Phase 7.1)
+- [ ] **Phase 3.3: One Command Starts the App** (INSERTED) - `kardio dev` really starts the app and its database, shows each result at once and stops cleanly; seeds and the console work with the models of the app.
 - [ ] **Phase 4: Optional ActiveRecord-Style Query Layer** - Add an opt-in model-centric API and typed query composition with explicit preloads, joins, transactions, pagination, and no lazy loading or callbacks.
 - [ ] **Phase 5: Views, Forms, Components, and SEO** - Typed HTML views in Blood, generated list, show and form pages, library components, assets and SEO checks; everything works without JavaScript.
 - [ ] **Phase 5.1: Interactivity and Drop-in JavaScript** (INSERTED) - Parts of a page update through the same routes, with no app script; web components, islands and full JavaScript apps can be added.
@@ -371,16 +372,16 @@ Plans:
   14. A key under `[profiles.*]` that nothing reads is an error with its line, proved with `[profiles.prod.db]`.
   15. Log events go to stdout at the configured level; the change from stderr has an entry in `docs/upgrade/`.
 **Prototype first**: start, health wait and port discovery through Docker and Podman; clean shutdown of child processes from Blood.
-**Plans:** 7 plans
+**Plans:** 7/7 plans executed
 
 Plans:
-- [ ] 03.1-01-PLAN.md — Prototype: compose health/port and clean shutdown (checkpoint:decision)
-- [ ] 03.1-02-PLAN.md — Env overlay, start provenance, unknown profile key, log level
-- [ ] 03.1-03-PLAN.md — Pure dev core: derivation, worktree identity, compose generation
-- [ ] 03.1-04-PLAN.md — dev CLI dispatch, plan/status/logs JSON, stop/reset/prune
-- [ ] 03.1-05-PLAN.md — Watch loop, server child lifecycle, line log and --tui
-- [ ] 03.1-06-PLAN.md — db seed and console/run/eval on real layers
-- [ ] 03.1-07-PLAN.md — Docs in step, live Docker lane, phase gate
+- [x] 03.1-01-PLAN.md — Prototype: compose health/port and clean shutdown (checkpoint:decision)
+- [x] 03.1-02-PLAN.md — Env overlay, start provenance, unknown profile key, log level
+- [x] 03.1-03-PLAN.md — Pure dev core: derivation, worktree identity, compose generation
+- [x] 03.1-04-PLAN.md — dev CLI dispatch, plan/status/logs JSON, stop/reset/prune
+- [x] 03.1-05-PLAN.md — Watch loop, server child lifecycle, line log and --tui
+- [x] 03.1-06-PLAN.md — db seed and console/run/eval on real layers
+- [x] 03.1-07-PLAN.md — Docs in step, live Docker lane, phase gate
 **UI hint**: no
 
 ### Phase 3.2: Production Foundations (INSERTED)
@@ -410,10 +411,34 @@ Plans:
 - [x] 03.2-06-PLAN.md
 **UI hint**: no
 
+### Phase 3.3: One Command Starts the App (INSERTED)
+**Goal**: After cloning an app, `kardio dev` alone gives a running app with its database, and the author sees every result at once.
+**Depends on**: Phase 3.1, Phase 3.2
+**Requirements**: DEV-01, DEV-02, CLI-16, DB-05, CLI-10
+**Carry-over (Partly done — finish in this phase)**: debts 1 and 2 of `03.1-VERIFICATION.md`. Phase 3.2 should have closed them, but its report does not name them. Checked 2027-01-01 on Blood 0.0.29 with `site/demo/shop`: `kardio dev` prints the plan, nothing listens on port 4000, a save shows nothing, and `check: ok` and `server: restarting` are printed only after Ctrl-C, without a server. The parts exist with tests: `dev_compose_text`, `dev_compose_up_args`, `dev_watch_process_batch`, `dev_child_supervise_drained`, `dev_tui_draw`. DB-05 — `run_seed` (`src/dbseed.blood`) writes three fixed users into its own table `seed_users`; there are no factories for the models of an app and no fixtures. CLI-10 — `eval_expression` (`src/console.blood`) knows strings and integer arithmetic only, `console` prints one line and exits, and the read-only mode is a search for SQL words. The 3.1 report called both proved; they were not.
+**Research inputs**: `docs/research/local-development.md`, `.planning/phases/03.1-local-development/03.1-PROTOTYPE.md`.
+**Success Criteria** (what must be TRUE; criteria 1-9 on a live process, not only on the parts):
+  1. In a new SQLite app `kardio dev` builds and starts the app; `/health` answers, and no container engine is needed.
+  2. In a new PostgreSQL app without a `url` it starts the container, waits until the database is healthy, runs the migrations and starts the app against it. With a `url` it starts no container and runs no migration.
+  3. Each event is printed when it happens. A test reads the output while the process runs.
+  4. After a save with a green check the new code answers; after a save with a red check the error is shown and the old app goes on answering. If the build fails after a green check, the old app also goes on.
+  5. The word "restarting" is printed only when a process is really replaced.
+  6. After Ctrl-C and SIGTERM no child process remains, the containers are stopped and their data is kept. The next start uses the same data and password.
+  7. An app that cannot start (port in use, a missing setting, an exit at start) gives one clear error and the loop waits for the next save.
+  8. `kardio dev --tui` shows check, server, database, worker and log from the same events, and restores the terminal after quit, Ctrl-C and SIGTERM.
+  9. Two worktrees of one app run at the same time; `kardio dev reset` in one leaves the data of the other.
+  10. The same live test passes with Docker and with Podman in CI. If Podman cannot run there, the documentation names Docker only.
+  11. `scripts/dev-live-lane.sh` passes twice in a row on one machine; today the second run fails, because its volume keeps the old password.
+  12. The author writes seeds and factories in Blood for the models of the app; `kardio db seed` runs them through `kardio.Db` in one transaction, twice with the same result, and `--reset` removes only what the seeds made. Proved on the demo with a real model on SQLite and PostgreSQL. The table `seed_users` is gone.
+  13. `kardio eval` and `kardio run` call a model and a service of the app with its real layers, and `kardio console` keeps a session. The read-only mode refuses a write in the database layer, not by the words in the text; a test tries a write that contains no SQL word.
+  14. README, site, `docs/CLI.md` and `templates/SKILLS.md` say what runs, and a recording on the site shows a save and the new answer.
+**Plans**: TBD
+**UI hint**: yes
+
 ### Phase 4: Optional ActiveRecord-Style Query Layer
 **Status of `linq`**: optional but recommended dependency; `v0.5.0` (2026-12-29, Blood 0.0.26) is released with the SQL builder, 592 public names (24 of them ask for `std.Storable` since 0.5.0) and fail-closed `KeysetQ.where_required` ([linq#1](https://github.com/dzmitrys-dev/linq-blood-lang/issues/1)). `v0.5.0` is the pin candidate, because `v0.4.1` does not compile with Blood 0.0.26; it is not yet added to `package.blood` and not integrated.
 **Goal**: Apps can opt into `[db] style = "active_record"` for model-centric typed queries over `pkg/sql` and the separate `linq` package as the single typed query DSL once pinned, with explicit joins/preloads/transactions, while `mapper` remains the default and both styles share `kardio.Table` metadata and `kardio db` migrations.
-**Depends on**: Phase 3; owner approval of the `linq` v0.5.0 pin (upstream release condition already met: rows/relations, keyset paging, safe writes and fail-closed `KeysetQ.where_required` are in v0.5.0) plus the `kardio.Db`/`sql.Db` bridge prototype from Phase 3
+**Depends on**: Phase 3, Phase 3.3; owner approval of the `linq` v0.5.0 pin (upstream release condition already met: rows/relations, keyset paging, safe writes and fail-closed `KeysetQ.where_required` are in v0.5.0) plus the `kardio.Db`/`sql.Db` bridge prototype from Phase 3
 **Upstream check before planning (resolved)**: [linq#1](https://github.com/dzmitrys-dev/linq-blood-lang/issues/1) is fixed in `linq` `v0.4.1` (`KeysetQ.where_required`, guard preserved through `SelectQ.where_required(...).keyset()`; 592 public names, 0 removals). Pin `v0.5.0` before Phase 4: declare `sql` beside `linq` in `package.blood`, without the old `Grant` ([upgrade guide](https://dzmitrys-dev.github.io/linq-blood-lang/docs/upgrade/0-5/)), and cover fail-closed `query_as`/`each_batch` in Kardio's conformance suite (`AR-02`, `AR-06`); the Kardio integration itself is not implemented yet.
 **Requirements**: AR-01, AR-02, AR-03, AR-04, AR-05, AR-06, REL-07
 **Carry-over (Partly done — finish in this phase, before the query layer)**: REL-07 — `scripts/upgrade-last-release.mjs` passes, but `release_template_table()` (`src/release_templates.blood`) has one entry, "0.1.0", filled with the current templates; the templates of tag `v0.1.0` must be frozen before the version moves (criterion 7). WebSocket fix — a new connection got no answers after another one closed; fixed in `e6422c6` with tests, but still in tag `v0.1.0`; it must reach users in a release (criterion 8). Owner decision 2027-01-01.
@@ -541,7 +566,8 @@ Plans:
 ### Phase 7.1: Load and Failure (INSERTED)
 **Goal**: It is measured and published how a Kardio app behaves under too much load, with slow clients and with a slow or absent database, and CI keeps it that way.
 **Depends on**: Phase 3.2, Phase 7
-**Requirements**: LOAD-02, LOAD-03, LOAD-04, LOAD-05
+**Requirements**: LOAD-01, LOAD-02, LOAD-03, LOAD-04, LOAD-05
+**Carry-over (Partly done — finish in this phase)**: LOAD-01 — `scripts/load-baseline.sh` and `scripts/profile-gate.sh` exist, but no load run was made (k6 and vegeta were not installed), and `blood profile --compare` gave no instruction counts on the tested machine (debts 1 and 2 of `03.2-VERIFICATION.md`). Do the first run before the other criteria.
 **Research inputs**: `docs/research/load-and-production-readiness.md`.
 **Success Criteria** (what must be TRUE):
   1. Load arrives at a constant rate. A run with dropped iterations does not count, and two tools agree within the measured noise.
@@ -655,7 +681,7 @@ Plans:
 ## Progress
 
 **Execution Order:**
-1 → 2 → 2.1 → 2.2 → 3 → 3.1 → 3.2 → 4 → 5 → 5.1 → 5.2 → 6 → 7 → 7.1 → 9 → 10 → 12 → 8 → 11
+1 → 2 → 2.1 → 2.2 → 3 → 3.1 → 3.2 → 3.3 → 4 → 5 → 5.1 → 5.2 → 6 → 7 → 7.1 → 9 → 10 → 12 → 8 → 11
 
 Phases 8 and 11 keep their numbers but come last: neither a complete framework nor 1.0 needs brokers or microservices (`docs/research/laravel-rails-parity.md`).
 
@@ -663,11 +689,12 @@ Phases 8 and 11 keep their numbers but come last: neither a complete framework n
 |-------|----------------|--------|-----------|
 | 1. CLI and Agent Contract | 7/7 | Complete    | 2026-12-26 |
 | 2. HTTP, Routing, and Channels | 30/30 | Complete    | 2026-12-27 |
-| 2.1. CLI Output and Questions | 4/8 | In Progress | - |
-| 2.2. Releases and Upgrades | 16/17 | In Progress | - |
+| 2.1. CLI Output and Questions | 8/8 | Complete    | 2026-12-31 |
+| 2.2. Releases and Upgrades | 17/17 | Complete    | 2026-12-31 |
 | 3. Models, Migrations, and Database | 22/22 | Complete    | 2026-12-29 |
-| 3.1. Local Development | 0/0 | Not started | - |
-| 3.2. Production Foundations | 6/6 | In Progress | - |
+| 3.1. Local Development | 7/7 | Complete, debt in 3.3 | 2026-12-31 |
+| 3.2. Production Foundations | 6/6 | Complete, debt in 7.1 | 2026-12-31 |
+| 3.3. One Command Starts the App | 0/0 | Not started | - |
 | 4. Optional ActiveRecord-Style Query Layer | 0/0 | Not started | - |
 | 5. Views, Forms, Components, and SEO | 0/0 | Not started | - |
 | 5.1. Interactivity and Drop-in JavaScript | 0/0 | Not started | - |

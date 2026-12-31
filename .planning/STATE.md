@@ -1,19 +1,19 @@
 ---
 gsd_state_version: "1.0"
 milestone: v0.4.1
-current_phase: "03.1"
-current_phase_name: Local Development
-status: executing
-stopped_at: v0.1.0 released and pushed 2026-12-31 (tag v0.1.0 on 2003406); Phase 3.1 next
-last_updated: "2026-12-31T10:00:00.000Z"
-last_activity: 2026-12-31
-last_activity_desc: "Debt resolved: demo kardio_version stamped via save_manifest on empty stamp (2003406, blood test 815/815 incl. live PostgreSQL lane); CHANGELOG promoted to 0.1.0 and tag v0.1.0 pushed. STATE updated; stale worktrees (phase-02.1-cli-output, /tmp kardio-clean*) removed. Phase 3.1 Local Development is next; plans TBD."
-state_head: 2003406
+current_phase: "03.3"
+current_phase_name: One Command Starts the App
+status: ready_to_plan
+stopped_at: Phases 3.1 and 3.2 closed with debt; Phase 3.3 next, then 4. Tag v0.1.0 is on 2003406, its GitHub release is a draft
+last_updated: "2027-01-01T00:00:00.000Z"
+last_activity: 2027-01-01
+last_activity_desc: "Moved to Blood 0.0.29, fixed WebSocket sockets, closed 3.1 and 3.2, added Phase 3.3"
+state_head: 4b00592
 progress:
-  total_phases: 19
-  completed_phases: 5
-  total_plans: 84
-  completed_plans: 84
+  total_phases: 20
+  completed_phases: 7
+  total_plans: 97
+  completed_plans: 97
 ---
 
 # Project State
@@ -23,14 +23,14 @@ progress:
 See: .planning/PROJECT.md (updated 2026-12-27)
 
 **Core value:** A developer or coding agent can scaffold, check, test, and ship a full-stack Blood web app through one canonical layout and a stable machine-readable CLI, with every effect and failure declared in the function signature.
-**Current focus:** Phase 3.1 — Local Development
+**Current focus:** Phase 3.3 — One Command Starts the App
 
 ## Current Position
 
 Phases 2.1 and 2.2 closed 2026-12-31; first release v0.1.0 cut and pushed the same day (tag on 2003406).
-Phase: 3.2 — Production Foundations — complete (6/6 plans)
-Current Plan: 6 with Total Plans in Phase: 6
-Status: Phase 3.2 complete; 03.2-06 gate PASS_WITH_DISCLOSED_DEBT (criteria 1-7, 10, 11 proved; 8, 9 disclosed debt closing phase 7.1); full blood test 908 passed / 2 pre-existing failures, check ok, lint 0 on HEAD 54fc5e7
+Phase: 3.3 — One Command Starts the App — not planned yet
+Current Plan: none
+Status: Phases 3.1 and 3.2 are closed with debt: DEV-01, DEV-02, CLI-16, DB-05 and CLI-10 in Phase 3.3, REL-07 in Phase 4, LOAD-01 in Phase 7.1. Blood 0.0.29.
 
 Progress: [███░░░░░░░] 26%
 

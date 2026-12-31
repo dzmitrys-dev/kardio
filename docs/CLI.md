@@ -6,12 +6,11 @@ contract; the implementation follows it.
 - **Implemented (Phase 1 and Phase 2):** `new`, `gen` (action, model, job, channel, resource),
   `check` (including `--deploy`), `map`, `routes`, `sync`, `test` (including `--changed`), `db`
   (`migrate`, `status`, `validate`, `diff`, `squash`, `rollback`, `seed`), `upgrade`,
-  `console`, `run` and `eval`.
+  `console`, `run` and `eval` (the last three and `db seed` are experimental, see below).
 - **Implemented (Phase 3.1):** `dev` subcommands (`plan`, `status`, `logs`, `stop`, `reset`,
-  `prune`) with guards and `--json` for `plan`/`status`/`logs`, and the bare `dev` watch loop
-  with the `blood check` gate (rebuild/restart only when green). Starting the container and the
-  server child inside the bare loop is proven by the Phase 3.1 live gate; the `dev` sections
-  below describe exactly what runs today.
+  `prune`) with guards and `--json` for `plan`/`status`/`logs`. Bare `dev` is experimental: it
+  runs `blood check` on every save. Starting the database, building and starting the app, and the
+  `--tui` screen are planned (Phase 3.3).
 - **Implemented (Phase 3.2):** `[db] pool_size`, `acquire_wait_ms` and `direct_url` (see
   [`kardio db`](#kardio-db-migraterollbackstatusvalidatediffsquashseed--db-sqlitepostgres--json)),
   production-start refusal with exit `2` before binding, and `[server.limits] spool_root` with
@@ -407,7 +406,7 @@ re-check the applied-migration state after acquiring it, so each migration appli
 - `squash [--force]` — replace all migrations by one `0001_baseline.sql` made from the models. The file names the
   migrations that it replaces, so a database that has them does not run it again. Data that the models no longer
   hold needs `--force`.
-- `seed [--seed N] [--reset] [--json]` — deterministic, idempotent seeds over the configured database layer,
+- `seed [--seed N] [--reset] [--json]` — experimental: sample rows in the table `seed_users`,
   using `direct_url` like the other `kardio db` actions.
 
 Which migrations are applied is recorded only in the database, in the table `schema_migrations`.
@@ -639,17 +638,15 @@ and `map --json` channels remain schema-strict without `middleware`.
 Interactive development loop:
 
 1. watch source files and run `blood check` on every save (fast feedback);
-2. only when the check is green, rebuild and restart the server;
+2. only when the check is green, rebuild and restart the server (planned, Phase 3.3);
 3. a `dev`/`test` profile that requests direct TLS warns and continues; a production profile is
    refused with exit 2 (there is no direct-TLS warning in production, and no override flag).
 
-Bare `kardio dev` prints the derived plan, then runs the watch loop until Ctrl-C/SIGTERM: on every save it runs `blood check` and emits a restart event only when the check is green (a red check keeps the last working app running and logs the failure), auto-migrations are gated on health on a database Kardio started, and `--tui` without a terminal exits 2 before any screen opens (the `--tui` screen renders check, server, database, worker and log from the same event stream; worker shows as absent in 3.1). A PostgreSQL database named in
+Bare `kardio dev` prints the derived plan, then runs the watch loop until Ctrl-C/SIGTERM: on every save it runs `blood check` and records a restart event only when the check is green. **Today it prints these events only after it stops, and it starts no server, no container and no `--tui` screen (planned, Phase 3.3);** a line `server: restarting` names the event, not a real server. `--tui` without a terminal exits 2. A PostgreSQL database named in
 `kardio.toml` without a URL is derived as a `postgres:17` compose service (loopback-only binding,
 `pg_isready` healthcheck, volume named with the major version); `stop`/`reset`/`prune` drive
 `docker compose`/`podman compose` through that file, with separate data and ports for every
-project and worktree. Starting the container and the server child inside the bare loop is
-proven by the Phase 3.1 live gate; until then the loop emits the restart event and the
-supervisor seam drains and stops the child on Ctrl-C. `kardio dev plan`, `status` and `logs` accept `--json` and emit one
+project and worktree. `kardio dev plan`, `status` and `logs` accept `--json` and emit one
 schema-versioned object (`schemas/dev.schema.json`, `schema_version` `"1"`) with no secret
 values; bare `kardio dev` and `stop`/`reset`/`prune` reject `--json` with exit 2. `--port N`
 is a temporary override and never overwrites the persisted port; `--profile` accepts only
@@ -707,11 +704,11 @@ declared routes/channels/streams and OpenAPI.
 
 ### `kardio db seed`
 
-Implemented in Phase 3.1: `kardio db seed [--seed N] [--reset] [--json]` runs deterministic,
-idempotent seeds over the configured database layer (memory, SQLite or PostgreSQL) through the
-same layer selection as `migrate`. The seed value is explicit (default `42`); generated rows
-carry a `seeded` marker, so `--reset` removes only seed-created rows before re-running.
-Seeds stay manual: they never run in the `kardio dev` auto-migration path.
+Experimental: `kardio db seed [--seed N] [--reset] [--json]` writes three sample users into its own table
+`seed_users` on the configured database (memory, SQLite or PostgreSQL). It creates that table when it is missing.
+The seed value is explicit (default `42`), a second run changes nothing, and `--reset` removes only these rows
+before it writes them again. **It does not know your models or tables;** seeds and factories for them are planned
+(Phase 3.3). Seeds stay manual: they never run in the `kardio dev` auto-migration path.
 
 ### `kardio worker` / `kardio schedule` / `kardio jobs`
 
@@ -727,11 +724,11 @@ and deploy preflight; exits non-zero on production blockers with stable JSON dia
 
 ### `kardio console` / `kardio run` / `kardio eval`
 
-Implemented in Phase 3.1: `kardio console [--profile dev|test|prod] [--read-only] [--json]`,
-`kardio run <script> [...]` and `kardio eval <expression> [...]` resolve configuration through
-the same effective-config seam as a normal start, use the app's real layers for the selected
-profile, enforce read-only mode (writes are refused) and emit a single JSON object with
-`--json`. No ambient global state.
+Experimental: `kardio console [--profile dev|test|prod] [--read-only] [--json]`, `kardio run <script> [...]`
+and `kardio eval <expression> [...]` read the config of the profile in the same way as a normal start.
+`eval` and `run` accept a quoted string or integer arithmetic (`+ - * / %` and parentheses); `console` prints
+the profile and the driver, and exits. With `--json` each prints one object. **They cannot call the app's
+models, services or database;** that is planned (Phase 3.3).
 
 ### `kardio query --read-only --json` / `kardio mcp`
 

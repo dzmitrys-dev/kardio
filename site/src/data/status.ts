@@ -1,6 +1,6 @@
 // The single list of what works and what does not. Update it in the same commit as the code.
 export const summary =
-  'You can create, check and test an app, build it with blood build, serve HTTP, SSE and WebSocket, keep data in SQLite or PostgreSQL, name your own services in app/startup.blood, and upgrade with kardio upgrade. `kardio dev` subcommands and the watch loop work in Phase 3.1 (the live container start inside the bare loop is being proven in the phase gate). HTML pages, login and kardio build are planned.';
+  'You can create, check and test an app, build it with blood build, serve HTTP, SSE and WebSocket, keep data in SQLite or PostgreSQL, name your own services in app/startup.blood, and upgrade with kardio upgrade. A kardio dev that starts the app and its database, HTML pages, login and kardio build are planned.';
 
 export const works = [
   '`blood build` turns an app into a server that answers over HTTP, SSE and WebSocket and finishes open requests on SIGTERM',
@@ -19,14 +19,13 @@ export const works = [
   '`KARDIO_PROFILE` chooses the profile at start, `[profiles.<name>.db]` its database, and events go to stdout: text in `dev`, one JSON object per line in `prod`',
   '`/health/ready` probes the database (`SELECT 1`) and answers 503 while it is away; a handler 500 logs a sanitized `kardio::http::handler_error` event and `dev` responses expose `error_type` and `location`',
   'JSON schemas use versioned URLs and open fields; `api/public.txt` and `api/cli.txt` baselines and the demo quickstart are checked in CI, including a live PostgreSQL lane on main pushes',
-  '`kardio db` `seed [--seed N] [--reset]` runs deterministic, idempotent seeds; `kardio console` / `run` / `eval` use the app\u0027s real layers and profiles',
-  '`kardio dev` `plan` / `status` / `logs` / `stop` / `reset` / `prune` derive a local PostgreSQL plan with guards, redacted `--json` and loopback-only bindings; bare `kardio dev` runs the watch loop with the `blood check` gate',
+  '`kardio dev` `plan` / `status` / `logs` / `stop` / `reset` / `prune` derive a local PostgreSQL plan with guards, redacted `--json` and loopback-only bindings',
   '`kardio.Crypto` delegates Argon2id, HMAC and AES-GCM to `crypto.Crypto` (AWS-LC in the generated `main`); `[db] pool_size`/`acquire_wait_ms`/`direct_url` and `[server.limits] spool_root` are settings, and a production start refuses `dev`/loopback/missing-driver with exit 2',
 ];
 
 export const planned = [
-  { name: 'Local development (Phase 3.1, in progress)', what: 'Subcommands and the watch loop work; the live container start inside the bare loop is being proven in the phase gate. Refused in production.' },
-  { name: 'Production foundations (Phase 3.2, load baseline pending)', what: 'AWS-LC for passwords and cookies, pool settings, a direct address for migrations, production-start refusal and PID spool isolation work. The first load baseline is not yet run and the `blood profile` gate is not working on a free runner.' },
+  { name: 'One command for local work (Phase 3.3)', what: 'kardio dev starts the app and its database, checks on every save and restarts the app when the check is green. Seeds and a console work with your models. Today it only checks, and prints the results when you stop it.' },
+  { name: 'Load tests (Phase 7.1)', what: 'Published numbers for too much load, slow clients and a slow or absent database, and a check in CI that keeps them. No load test has run yet.' },
   { name: 'Pages and forms (Phase 5)', what: 'HTML views written in Blood, generated list, show and form pages, components, assets, translations and SEO checks.' },
   { name: 'Interactivity (Phase 5.1)', what: 'Parts of a page update through the same routes with no app script. Web components, React islands and other JavaScript can be added.' },
   { name: 'Mail, files and cache (Phase 5.2)', what: 'Mail (kardio.Mail), file storage, cache, rate limits, typed settings and a client for outside APIs.' },

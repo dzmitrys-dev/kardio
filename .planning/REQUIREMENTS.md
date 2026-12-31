@@ -112,18 +112,18 @@ The ideology in `PROJECT.md`, as testable requirements. Research: `docs/research
 
 - [x] **CRYPTO-01**: `kardio.Crypto` is a narrow `shareable service` adapter over Blood's cryptography primitives (`std.crypto`: Argon2id, CSPRNG, HMAC/HKDF, AES-GCM/ChaCha20-Poly1305, constant-time compare, key derivation/rotation); Blood cryptography is the trusted backend (no custom algorithms); secrets load once at startup; deterministic test layer via `provide`
 - [ ] **CRYPTO-02**: Passwords and tokens use Blood cryptography: Argon2id hashing with rehash-on-login, CSPRNG tokens ≥128 bits, hashed/expiring reset/verify/API tokens, key rotation, timing-safe comparisons; passphrases allow Unicode/long input with no composition rules or forced rotation and an optional breached-password hook Partial 2026-12-31: `kardio.Crypto` Argon2id hash/verify/needs_rehash and CSPRNG salts in `src/http/crypto.blood` (lines 10, 62-70, 354, 395) with tests; hashed/expiring token flow needs `kardio.Auth` (Phase 6).
-- [ ] **CRYPTO-03**: `kardio.Crypto` runs on Blood's `crypto.Crypto`, with AWS-LC in a real app; values made earlier still verify, and a target without AWS-LC is refused
+- [x] **CRYPTO-03**: `kardio.Crypto` runs on Blood's `crypto.Crypto`, with AWS-LC in a real app; values made earlier still verify, and a target without AWS-LC is refused
 - [ ] **SEC-02**: `kardio check --deploy` / `kardio doctor --profile prod` fail closed on insecure production defaults (placeholder/missing secrets, insecure cookie/TLS/proxy settings, missing CSP/rate limits on auth, weak crypto settings) with stable codes and patch hints Partial 2026-12-31: `kardio check --deploy` runs `deploy_checks` (`cli/src/cli/diagnostics.blood:1426-1427`); `kardio doctor` and auth rate limits still missing.
 - [ ] **SEC-03**: Secrets/config are read at startup into layer state (never via `std.sys.Env` in handlers), support key rotation with previous keys, redact secrets in logs/errors, and provide an explicit encrypted-field wrapper with opt-in deterministic mode and documented rotation
 - [ ] **SEC-04**: Security defaults shared across HTTP/views/Hub/Admin: security headers with nonce CSP, CORS/trusted proxy/Host/Origin allowlists, CSRF/Origin checks, secure cookie/session settings, and CSP-safe UI defaults; deviations require explicit config and are reported by `kardio check --deploy` Partial 2026-12-31: HTTP side done — nonce CSP, CORS, Host/Origin, CSRF, secure cookies in `src/http/security.blood` and `src/http/session.blood`; Hub/Admin sharing and CSP-safe UI defaults still missing.
 - [ ] **CONF-01**: `[settings]` in `kardio.toml` becomes a typed value at build time and is validated at start; the error names the key
-- [ ] **CONF-02**: Every framework setting can be set with an environment variable whose name is derived from its key; `PORT` and `DATABASE_URL` work too. Order: variable, file, default
-- [ ] **CONF-03**: The profile can be set from outside, and the start names the profile and the source of each changed setting, without secret values. Done 2026-12-31: `KARDIO_PROFILE` and the profile at start; the sources come with CONF-02
+- [x] **CONF-02**: Every framework setting can be set with an environment variable whose name is derived from its key; `PORT` and `DATABASE_URL` work too. Order: variable, file, default
+- [x] **CONF-03**: The profile can be set from outside, and the start names the profile and the source of each changed setting, without secret values.
 - [x] **CONF-04**: A key under `[profiles.*]` is applied or refused with its line, never ignored; the template names no driver that the server does not use. Done 2026-12-31
-- [ ] **CONF-05**: `kardio check --deploy` is not green for an app that would start in `dev`, has a loopback `base_url` or names a driver that does not exist; a production start refuses the same. Done 2026-12-31 for the check; the start only warns
-- [ ] **CONF-06**: The folder for spooled bodies is a setting, two processes never share a file name in it, and files left by a killed process are removed
+- [x] **CONF-05**: `kardio check --deploy` is not green for an app that would start in `dev`, has a loopback `base_url` or names a driver that does not exist; a production start refuses the same.
+- [x] **CONF-06**: The folder for spooled bodies is a setting, two processes never share a file name in it, and files left by a killed process are removed
 - [ ] **SCALE-01**: Two processes of one release share login, jobs and broadcasts, proved by one test
-- [ ] **OBS-06**: Log events go to stdout, and the level is a setting. Done 2026-12-31: stdout
+- [x] **OBS-06**: Log events go to stdout, and the level is a setting
 
 ### Auth & Account Security
 
@@ -230,8 +230,8 @@ The ideology in `PROJECT.md`, as testable requirements. Research: `docs/research
 - [x] **DB-04**: Typed pagination primitives `Page<T>`/`PageParams` support limit/offset and cursor modes with a mandatory max limit, deterministic ordering, JSON envelope, and a typed view component
 - [ ] **DB-05**: `kardio db seed [--reset]` offers idempotent seeds, generated factories with seedable RNG, and fixtures/snapshots that run deterministically against memory and SQL layers
 - [x] **DB-06**: Statement, lock, idle and transaction timeouts have safe defaults and end with a typed error
-- [ ] **DB-07**: The pool size and the wait for a free connection are settings, and time limits also hold behind a transaction pooler
-- [ ] **DB-08**: `direct_url` gives migrations a direct connection, and two migrations at the same time apply each file once
+- [x] **DB-07**: The pool size and the wait for a free connection are settings, and time limits also hold behind a transaction pooler
+- [x] **DB-08**: `direct_url` gives migrations a direct connection, and two migrations at the same time apply each file once
 - [ ] **DB-09**: `check --deploy` and `doctor` derive the advice about a connection pooler from facts of the driver and the deployment, without a product name in the code
 
 ### Background Jobs & Queue
@@ -278,10 +278,10 @@ The ideology in `PROJECT.md`, as testable requirements. Research: `docs/research
 - [ ] **DEPLOY-01**: `kardio ci` local pipeline (`check`/`test --changed`/lint/drift/security audit/seed-smoke) and deploy artifacts (multi-stage Dockerfile with non-root runner, systemd/Caddy/nginx examples, separate migrate command with no auto-migrate on boot, asset manifest/SRI, reproducible builds)
 - [ ] **DEPLOY-02**: Zero-downtime deployment/rollback recipe for future `[server] processes` mode (SO_REUSEPORT, readiness/drain alignment, rolling restart) and production preflight documentation
 - [ ] **DEV-02**: `kardio dev` derives services from `kardio.toml` and starts only those without a URL
-- [ ] **DEV-03**: Projects and worktrees get separate names, ports, volumes and passwords
-- [ ] **DEV-04**: `kardio dev plan`, `status` and `logs` have stable JSON without secret values
-- [ ] **DEV-05**: `kardio dev` refuses production profiles and, by default, remote container engines; release binaries contain no orchestrator code
-- [ ] **DEV-06**: An optional `compose.dev.yaml` adds services that Kardio does not know
+- [x] **DEV-03**: Projects and worktrees get separate names, ports, volumes and passwords
+- [x] **DEV-04**: `kardio dev plan`, `status` and `logs` have stable JSON without secret values
+- [x] **DEV-05**: `kardio dev` refuses production profiles and, by default, remote container engines; release binaries contain no orchestrator code
+- [x] **DEV-06**: An optional `compose.dev.yaml` adds services that Kardio does not know
 - [ ] **DEPLOY-03**: `kardio gen deploy` writes user-owned systemd and web server files that match `kardio.toml`
 - [ ] **DEPLOY-04**: A release app refuses to start with missing URLs, development credentials or memory drivers
 
@@ -386,7 +386,7 @@ Which phases cover which requirements. Updated during roadmap creation.
 | CLI-07 | Phase 1 | Complete |
 | CLI-08 | Phase 1 | Complete |
 | CLI-09 | Phase 1 | Complete |
-| CLI-10 | Phase 3.1 | Pending |
+| CLI-10 | Phase 3.3 | Partly done |
 | CLI-11 | Phase 12 | Pending |
 | DOCS-01 | Phase 2 | Complete |
 | DOCS-02 | Phase 2.2 | Complete |
@@ -478,7 +478,7 @@ Which phases cover which requirements. Updated during roadmap creation.
 | MIG-02 | Phase 3 | Complete |
 | DB-03 | Phase 3 | Complete |
 | DB-04 | Phase 3 | Complete |
-| DB-05 | Phase 3.1 | Pending |
+| DB-05 | Phase 3.3 | Partly done |
 | JOB-01 | Phase 7 | Pending |
 | JOB-02 | Phase 7 | Pending |
 | JOB-03 | Phase 7 | Pending |
@@ -499,7 +499,7 @@ Which phases cover which requirements. Updated during roadmap creation.
 | SVC-04 | Phase 11 | Pending |
 | SVC-05 | Phase 11 | Pending |
 | SVC-06 | Phase 11 | Pending |
-| DEV-01 | Phase 3.1 | Pending |
+| DEV-01 | Phase 3.3 | Partly done |
 | BUILD-01 | Phase 7 | Pending |
 | BUILD-02 | Phase 7 | Pending |
 | BUILD-03 | Phase 7 | Pending |
@@ -528,13 +528,13 @@ Which phases cover which requirements. Updated during roadmap creation.
 | DB-06 | Phase 3 | Complete |
 | HTTP-14 | Phase 5.2 | Pending |
 | CONF-01 | Phase 5.2 | Pending |
-| CONF-02 | Phase 3.1 | Pending |
-| CONF-03 | Phase 3.1 | Partly done |
+| CONF-02 | Phase 3.1 | Complete |
+| CONF-03 | Phase 3.1 | Complete |
 | CONF-04 | Phase 3.1 | Complete |
-| CONF-05 | Phase 3.2 | Partly done |
-| CONF-06 | Phase 3.2 | Pending |
+| CONF-05 | Phase 3.2 | Complete |
+| CONF-06 | Phase 3.2 | Complete |
 | SCALE-01 | Phase 9 | Pending |
-| OBS-06 | Phase 3.1 | Partly done |
+| OBS-06 | Phase 3.1 | Complete |
 | CACHE-03 | Phase 5.2 | Pending |
 | OUT-01 | Phase 5.2 | Pending |
 | I18N-01 | Phase 5 | Pending |
@@ -549,11 +549,11 @@ Which phases cover which requirements. Updated during roadmap creation.
 | SVC-07 | Phase 11 | Pending |
 | SVC-08 | Phase 11 | Pending |
 | API-03 | Phase 12 | Pending |
-| DEV-02 | Phase 3.1 | Pending |
-| DEV-03 | Phase 3.1 | Pending |
-| DEV-04 | Phase 3.1 | Pending |
-| DEV-05 | Phase 3.1 | Pending |
-| DEV-06 | Phase 3.1 | Pending |
+| DEV-02 | Phase 3.3 | Partly done |
+| DEV-03 | Phase 3.1 | Complete |
+| DEV-04 | Phase 3.1 | Complete |
+| DEV-05 | Phase 3.1 | Complete |
+| DEV-06 | Phase 3.1 | Complete |
 | DEPLOY-03 | Phase 7 | Pending |
 | DEPLOY-04 | Phase 7 | Pending |
 | CLI-12 | Phase 2.1 | Complete |
@@ -561,7 +561,7 @@ Which phases cover which requirements. Updated during roadmap creation.
 | CLI-14 | Phase 2.1 | Complete |
 | CLI-15 | Phase 2.1 | Complete |
 | CLI-17 | Phase 2.1 | Complete |
-| CLI-16 | Phase 3.1 | Pending |
+| CLI-16 | Phase 3.3 | Partly done |
 | WEB-04 | Phase 5 | Pending |
 | WEB-05 | Phase 5 | Pending |
 | WEB-06 | Phase 5 | Pending |
@@ -587,10 +587,10 @@ Which phases cover which requirements. Updated during roadmap creation.
 | REL-08 | Phase 2.2 | Complete |
 | REL-09 | Phase 7 | Pending |
 | REL-10 | Phase 12 | Pending |
-| CRYPTO-03 | Phase 3.2 | Pending |
-| DB-07 | Phase 3.2 | Pending |
-| DB-08 | Phase 3.2 | Pending |
-| LOAD-01 | Phase 3.2 | Pending |
+| CRYPTO-03 | Phase 3.2 | Complete |
+| DB-07 | Phase 3.2 | Complete |
+| DB-08 | Phase 3.2 | Complete |
+| LOAD-01 | Phase 7.1 | Partly done |
 | DX-06 | Phase 5 | Partly done |
 | TEST-02 | Phase 5.1 | Pending |
 | AUTH-09 | Phase 6 | Pending |
