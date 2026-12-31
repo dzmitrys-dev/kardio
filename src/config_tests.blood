@@ -108,6 +108,34 @@ test "every known key has a KARDIO_<PATH> mapping, and resolver keys honour env 
     assert image_file.dev_db_image == .Some("postgres:15")
 }
 
+test "unknown key under [profiles.prod.db] is a Findings error naming the line" {
+    let file = "[app]\nprofile = \"dev\"\n\n[profiles.prod.db]\ndriver = \"postgres\"\nbogus = 1\n"
+    let assert .Err(err) = ct_parse(file, ct_map([]))
+    assert err.kind == .Findings
+    assert exit_code(err.kind) == 1u8
+    assert err.code == CODE_CONFIG_UNKNOWN_KEY.clone()
+    assert err.message.contains("profiles.prod.db")
+    assert err.message.contains("bogus")
+    assert err.message.contains("line 6")
+    // A known profile key is still applied, not rejected.
+    let assert .Ok(prod) = ct_parse("[app]\nprofile = \"dev\"\n\n[profiles.prod.server]\nmax_conns = 42\n", ct_map([("KARDIO_PROFILE", "prod")]))
+    assert prod.profile == "prod"
+    assert prod.server.max_conns == 42u64
+}
+
+test "[log] level and [dev.db] image are known keys" {
+    assert known_section("log")
+    assert known_key("log", "level")
+    assert !known_key("log", "verbose")
+    assert known_section("dev.db")
+    assert known_key("dev.db", "image")
+    assert !known_key("dev.db", "port")
+    for level in ["debug", "info", "warn", "error"] {
+        let assert .Ok(eff) = ct_parse("[log]\nlevel = \"${level}\"\n", ct_map([]))
+        assert eff.log_level == level
+    }
+}
+
 test "db URL precedence is DATABASE_URL over KARDIO_DB_URL over KARDIO_PG_URL" {
     provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("DATABASE_URL", "postgres://db/from-database-url"), ("KARDIO_DB_URL", "postgres://db/from-kardio-db-url"), ("KARDIO_PG_URL", "postgres://db/from-pg-url")])?) } {
         let cfg = db_config_with_env("[db]\ndriver = \"postgres\"\nurl = \"postgres://db/from-file\"\n", "dev")?

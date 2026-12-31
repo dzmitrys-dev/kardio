@@ -18,6 +18,8 @@ pub fn ck_base_sections() -> Vec<str> {
         "security",
         "admin",
         "capabilities",
+        "log",
+        "dev.db",
     ]
 }
 
@@ -60,6 +62,12 @@ pub fn ck_section_keys(section: str) -> Vec<str> {
     }
     if section == "capabilities" {
         return ["http", "channels", "jobs", "views", "assets", "seo", "forms", "sessions", "auth", "authz", "mail", "storage", "cache", "rate_limit", "observability", "health", "admin", "ai"]
+    }
+    if section == "log" {
+        return ["level"]
+    }
+    if section == "dev.db" {
+        return ["image"]
     }
     if section == "profiles.root" {
         let out: Vec<str> = ["log"]
@@ -365,6 +373,50 @@ pub fn unused_settings(text: str) -> Vec<UnusedSetting> {
         }
     }
     out
+}
+
+/// Hard error for an unknown key under any `[profiles.*]` section (D-22).
+/// Non-profile unknown keys stay a warning in `config_unknown_key_diagnostics`
+/// with a nearest-known-key suggestion; profile keys are read by the resolver,
+/// so a typo there would silently do nothing. The error carries the file line
+/// and uses `ErrorKind.Findings` so the process exits 1.
+pub fn validate_profile_keys(text: str) -> () fails { CliError } {
+    let section = ""
+    let line_no: u64 = 0
+    for raw in text.split("\n") {
+        line_no += 1u64
+        let trimmed = raw.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") {
+            continue
+        }
+        if trimmed.starts_with("[") && trimmed.ends_with("]") && trimmed.len() > 2u64 {
+            section = trimmed[1..trimmed.len() - 1].trim().clone()
+            continue
+        }
+        if !section.starts_with("profiles.") || !known_section(section) {
+            continue
+        }
+        let eq = trimmed.find("=") ?? trimmed.len()
+        if eq >= trimmed.len() {
+            continue
+        }
+        let key = trimmed[..eq].trim().clone()
+        if key.is_empty() || known_key(section, key) {
+            continue
+        }
+        let message = "unknown key `"
+        message.push(key)
+        message.push("` in section [")
+        message.push(section)
+        message.push("] in kardio.toml at line ")
+        std.text.push_u64(mut message, line_no)
+        fail CliError {
+            kind: .Findings,
+            code: CODE_CONFIG_UNKNOWN_KEY.clone(),
+            message,
+            hint: "Fix the key name in kardio.toml; profile keys that nothing reads are an error.",
+        }
+    }
 }
 
 /// `[mail] driver, from: not used by this version; there is no mail service yet`
