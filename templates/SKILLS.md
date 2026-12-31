@@ -153,7 +153,7 @@ stream "/orders/:id/events" => order_events
   `[channels] mode = "basic" | "realtime"`. `KARDIO_PROFILE` replaces `[app] profile` at start, and
   `[profiles.<name>.db]` replaces `[db]`. `[server.limits] spool_root` (default `var/spool`, env
   `KARDIO_SERVER_LIMITS_SPOOL_ROOT`) sets the spool folder; spool files carry the process PID. The
-  generated server refuses a `dev` profile, loopback `base_url` or missing `[db]` driver with exit `2`
+  generated server refuses a production start (profile `prod`) with a loopback `base_url` or a missing `[db]` driver, exit `2`
   before starting. Write only settings that work: `kardio check` names the others.
 - Logs: events go to stdout (text in `dev`, JSON in `prod`), filtered by `[log] level` (`KARDIO_LOG_LEVEL`
   overrides it); start messages and errors go to stderr. See `docs/upgrade/log-stdout.md`.

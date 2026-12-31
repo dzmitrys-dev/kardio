@@ -674,11 +674,11 @@ is passed.
 
 ### Production start refusal (Phase 3.2)
 
-The generated server refuses to start, with exit `2` and no server started, when the effective
-profile is `dev`, the `base_url` is loopback, or no `[db]` driver (`url` or `path`) is configured —
-the same conditions `kardio check --deploy` fails on, with the offending setting named in the
-message. This is a refusal, not a warning. `kardio check --deploy` itself still exits `1` on error
-diagnostics.
+The generated server refuses a production start (effective profile `prod`) with exit `2` and no
+server started when the `base_url` is loopback or no `[db]` driver (`url` or `path`) is configured,
+with the offending setting named in the message. This is a refusal, not a warning. `dev`/`test`
+starts proceed; the `dev` profile condition is enforced by `kardio check --deploy`, which still
+exits `1` on error diagnostics.
 
 ## Later-phase commands and flags (Phase 2+)
 

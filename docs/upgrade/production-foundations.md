@@ -21,10 +21,11 @@ unaudited; this guide does not change that.
 
 ## kardio-prod-refusal
 
-**Changed:** the generated server now refuses to start with exit code `2` and no server
-started. It refuses when the effective profile is `dev`, the `base_url` is loopback, or no
+**Changed:** the generated server now refuses a production start (effective profile `prod`)
+with exit code `2` and no server started. It refuses when the `base_url` is loopback or no
 `[db]` driver (`url` or `path`) is configured. The message names the offending setting.
-Before, `kardio check --deploy` failed on the same conditions but the start only warned.
+`dev`/`test` starts proceed. Before, `kardio check --deploy` failed on the same conditions
+but the start only warned.
 `kardio check --deploy` itself still exits `1` on error diagnostics.
 
 **Search:** `KARDIO_PROFILE` and `base_url` in your deploy scripts and CI jobs. It does not
@@ -32,8 +33,8 @@ find a start that a wrapper runs without a profile set.
 
 **Before:** the server starts on a loopback `base_url` and serves requests.
 
-**After:** the server prints, for example, `production start refused: [app] profile is
-"dev" — set KARDIO_PROFILE=prod or profile = "prod" in kardio.toml` and exits `2`.
+**After:** the server prints, for example, `production start refused: [app] base_url is
+loopback (http://127.0.0.1:4000) — set [app] base_url to the public URL` and exits `2`.
 
 **Keep the old behavior:** not possible. Set the public `base_url` and a real profile.
 
