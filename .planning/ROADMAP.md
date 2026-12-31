@@ -352,6 +352,7 @@ Plans:
 **Goal**: After cloning an app, one command gives a running app with its database. The author writes no container files, and nothing of this can reach production.
 **Depends on**: Phase 2, Phase 3
 **Requirements**: DEV-01, DEV-02, DEV-03, DEV-04, DEV-05, DEV-06, CLI-16, DB-05, CLI-10, CONF-02, CONF-03, CONF-04, OBS-06
+**Carry-over (Partly done — finish in this phase)**: CONF-03 — `KARDIO_PROFILE` and the profile at start exist; the start must still name the source of each changed setting (with CONF-02). OBS-06 — log events already go to stdout; the level must become a setting (criterion 15 covers stdout only).
 **Research inputs**: `docs/research/local-development.md` (.NET Aspire, Quarkus Dev Services, Spring Boot, Encore, Kamal, Compose), `docs/research/twelve-factor.md`.
 **Success Criteria** (what must be TRUE):
   1. A new PostgreSQL app runs with `kardio dev` and no edits; a SQLite app runs with no container engine installed.
@@ -377,6 +378,7 @@ Plans:
 **Goal**: Passwords, cookies and tokens use AWS-LC, database connections can be tuned and pooled without losing their time limits, and the first load numbers exist.
 **Depends on**: Phase 3, Phase 3.1, Blood 0.0.28 in `package.blood`
 **Requirements**: CRYPTO-03, DB-07, DB-08, LOAD-01, CONF-05, CONF-06
+**Carry-over (Partly done — finish in this phase)**: CONF-05 — `kardio check --deploy` already fails; a production start must refuse the same (criterion 10), not only warn. CONF-06 — spool root default and cleanup on exit exist; the folder as a setting and killed-process cleanup are still missing.
 **Research inputs**: `docs/research/load-and-production-readiness.md`, `docs/research/database-connections.md`.
 **Success Criteria** (what must be TRUE):
   1. `kardio.Crypto` asks for Blood's `crypto.Crypto` for Argon2id, HMAC and AES-GCM. The generated `main` provides AWS-LC, tests can provide the layer without C code, and the library itself links no C code for cryptography.
@@ -414,6 +416,7 @@ Plans:
 **Goal**: A generated resource is usable and indexable with no JavaScript. Pages are typed Blood functions over `pkg/html`; the app owns its views, and the library keeps controls, field errors, flash and pagination. API-mode apps stay free of all this.
 **Depends on**: Phase 2, Phase 3
 **Requirements**: WEB-01, WEB-02, WEB-03, WEB-04, WEB-05, WEB-06, WEB-07, SEO-01, SEO-02, SEO-03, SEO-04, SEC-04, I18N-01, DX-03, DX-06
+**Carry-over (Partly done — finish in this phase)**: SEC-04 — HTTP side exists (nonce CSP, CORS, Host/Origin, CSRF, secure cookies); Hub/Admin sharing and CSP-safe UI defaults still missing, and no success criterion covers it yet. WEB-02 — fingerprint + ETag/immutable exist; `kardio build --release` embedding still missing (Phase 7 BUILD-01). DX-06 — dev error page exists; SQL, suggested fix and dev-only restriction still missing (criterion 13).
 **Research inputs**: `docs/research/views-and-interactivity.md` (Rails and Phoenix scaffolds, Django partials, Blood `pkg/html` and `pkg/ui`).
 **Success Criteria** (what must be TRUE):
   1. Fullstack HTML routes return server-rendered HTML from typed Blood view functions in `app/views/` over `pkg/html` with no separate template DSL; `kardio.Html` responses, layouts, and escaping are type-checked, and view errors are reported by `kardio check` with file/line diagnostics.
@@ -454,6 +457,7 @@ Plans:
 **Goal**: Apps get mail, file storage, a cache, rate limits, a client for outside APIs, typed settings and a security preflight, all as explicit effects with memory layers for tests.
 **Depends on**: Phase 5
 **Requirements**: SEC-02, SEC-03, MAIL-01, MAIL-02, MAIL-04, FILE-01, FILE-02, FILE-03, CACHE-01, CACHE-02, RATE-01, RATE-02, OUT-01, CONF-01, CACHE-03, HTTP-14
+**Carry-over (Partly done — finish in this phase)**: SEC-02 — `kardio check --deploy` already runs `deploy_checks`; `kardio doctor` and auth rate limits still missing (criterion 1).
 **Research inputs**: mail, storage, cache, rate limit and security standards (OWASP ASVS); `docs/research/cloud-patterns.md`; Blood cryptography trusted via `kardio.Crypto`.
 **Success Criteria** (what must be TRUE):
   1. Security posture holds: `kardio check --deploy` fails closed on placeholder secrets, insecure cookies/TLS/proxy config, missing CSP/rate limits on auth, and weak crypto config with patch hints; startup secrets/key rotation/encrypted-field wrapper/redaction work without `std.sys.Env` in handlers; security headers/CSP nonce/CORS/trusted proxy/Host/Origin defaults are enforced.
@@ -471,6 +475,7 @@ Plans:
 **Goal**: An app gets login, OAuth and SSO with one command and a few config lines, and protects its data with short typed rules. Both modules are optional but recommended. Protocol, token, session and password logic stays in the library, so security fixes arrive with an upgrade.
 **Depends on**: Phase 2, Phase 3, Phase 5, Phase 5.2
 **Requirements**: CRYPTO-02, AUTH-01, AUTH-02, AUTH-03, AUTH-04, AUTH-05, AUTH-06, AUTH-07, AUTH-08, AUTH-09, AUTHZ-01, AUTHZ-02, AUTHZ-03, AUTHZ-04, AUTHZ-05, AUTHZ-06
+**Carry-over (Partly done — finish in this phase)**: CRYPTO-02 — Argon2id hash/verify/needs_rehash and CSPRNG salts exist; hashed/expiring reset/verify/API tokens, key rotation and Unicode passphrases still missing (criteria 8-9 cover only the flood limit and TOTP/API tokens).
 **Research inputs**: `docs/research/authentication.md`, `docs/research/authorization.md`.
 **Prototype first**: middleware that declares its own `needs` (debt from Phase 2: `kardio.Next` is a stored `fn`, which cannot carry them), SQL generated from the body of a rule function, library routes with ejected overrides, and an RS256/ES256 adapter for ID tokens. No sample in the research has been compiled.
 **Success Criteria** (what must be TRUE):
