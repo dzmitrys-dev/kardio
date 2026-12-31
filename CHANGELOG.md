@@ -1,9 +1,9 @@
 # Changelog
 
-What changed for people who use Kardio. There is no release yet, and anything can change before 1.0.
+What changed for people who use Kardio. Anything can change before 1.0.
 [STABILITY.md](STABILITY.md) says what you can rely on, and from when.
 
-## Unreleased
+## 0.1.0 - 2026-12-31
 
 ### Breaking
 
