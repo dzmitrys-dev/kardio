@@ -806,3 +806,115 @@ test "dev watch: loop returns no events on injected SIGTERM" {
         assert std.sys.Signals.Test.open_count() == 0u64
     }
 }
+
+test "dev children: shutdown plan carries drain_ms and compose down without -v" {
+    let plan = dev_shutdown_plan_from("shop-abc12345", ".kardio/dev/compose.yaml", .Some("compose.dev.yaml"), 250u64)
+    assert plan.drain_ms == 250u64
+    assert plan.steps == [.Drain, .StopChild, .RestoreTerminal, .PrintLastLines]
+    assert plan.compose_down_args == ["compose", "-p", "shop-abc12345", "-f", ".kardio/dev/compose.yaml", "-f", "compose.dev.yaml", "down"]
+    assert !plan.compose_down_args.contains("-v")
+    assert !plan.compose_down_args.contains("--volumes")
+    let eff = EffectiveConfig {
+        app_name: "shop",
+        profile: "dev",
+        base_url: "",
+        server: ServerSettingsConfig { drain_ms: 250u64 },
+        limits: kardio.ServerLimits {},
+        channels: ChannelsConfig {},
+        security: SecurityConfig {},
+        zero_flags: [],
+    }
+    assert dev_child_drain_ms(eff) == 250u64
+    assert dev_child_shutdown_plan(250u64, plan.compose_down_args.clone()).drain_ms == 250u64
+}
+
+test "dev children: shutdown on signal with drain, non-shutdown signal untouched" {
+    let child = DevChildState { running: true, exit: .None, last_lines: ["last line"] }
+    let (plan, stopped) = dev_child_shutdown_on_signal_with_drain(child, .Int, 5000u64)
+    assert plan.drain_ms == 5000u64
+    assert plan.steps == [.Drain, .StopChild, .RestoreTerminal, .PrintLastLines]
+    assert !stopped.running
+    assert stopped.last_lines == ["last line"]
+    let (plan_term, stopped_term) = dev_child_shutdown_on_signal_with_drain(child, .Term, 5000u64)
+    assert plan_term.steps == plan.steps
+    assert !stopped_term.running
+    let (ignored, untouched) = dev_child_shutdown_on_signal_with_drain(child, .Hup, 5000u64)
+    assert ignored.steps.is_empty()
+    assert ignored.drain_ms == 0u64
+    assert untouched.running
+}
+
+test "dev children: drained supervisor runs compose down on SIGINT, no orphan" {
+    provide { std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Signals.Test, ToolRunner.Fake } {
+        ToolScript.queue(".", "docker", ["compose", "-p", "shop-abc12345", "-f", ".kardio/dev/compose.yaml", "down"], ToolOutput { code: 0, stdout: "", stderr: "" })
+        let opened: Option<std.sys.SignalWatcher> = try {
+            Option.Some(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        let watcher: std.sys.SignalWatcher = match opened {
+            .Some(w) => w,
+            .None => {
+                assert false
+                return
+            },
+        }
+        let cmd: std.sys.Command = std.sys.command("sleep")
+        std.sys.arg(mut cmd, "30")
+        let spawned: Option<std.sys.IoChild> = try {
+            .Some(std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        match spawned {
+            .Some(child) => {
+                std.sys.Signals.Test.inject(std.sys.Signal.Int)
+                let steps: Vec<DevShutdownStep> = dev_child_supervise_drained(".", "docker", move watcher, move child, ["last log line"], 10u64, 10u64, .Some(["compose", "-p", "shop-abc12345", "-f", ".kardio/dev/compose.yaml", "down"]))?
+                assert steps == [.Drain, .StopChild, .RestoreTerminal, .PrintLastLines]
+                assert std.sys.Signals.Test.open_count() == 0u64
+                assert ToolScript.calls().len() == 1u64
+                assert ToolScript.calls()[0].args == ["compose", "-p", "shop-abc12345", "-f", ".kardio/dev/compose.yaml", "down"]
+            },
+            .None => {
+                watcher.close() ?? ()
+                assert false
+            },
+        }
+    }
+}
+
+test "dev children: drained supervisor returns no steps on early child exit" {
+    provide { std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Signals.Test, ToolRunner.Fake } {
+        let opened: Option<std.sys.SignalWatcher> = try {
+            Option.Some(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        let watcher: std.sys.SignalWatcher = match opened {
+            .Some(w) => w,
+            .None => {
+                assert false
+                return
+            },
+        }
+        let cmd: std.sys.Command = std.sys.command("/bin/false")
+        let spawned: Option<std.sys.IoChild> = try {
+            .Some(std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        match spawned {
+            .Some(child) => {
+                let steps: Vec<DevShutdownStep> = dev_child_supervise_drained(".", "docker", move watcher, move child, [], 10u64, 10u64, .Some(["compose", "-p", "shop-abc12345", "-f", ".kardio/dev/compose.yaml", "down"]))?
+                assert steps.is_empty()
+                assert std.sys.Signals.Test.open_count() == 0u64
+                // Natural exit: no compose down, no orphan.
+                assert ToolScript.calls().is_empty()
+            },
+            .None => {
+                watcher.close() ?? ()
+                assert false
+            },
+        }
+    }
+}

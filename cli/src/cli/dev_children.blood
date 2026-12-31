@@ -198,3 +198,148 @@ pub fn dev_child_supervise(move watcher: std.sys.SignalWatcher, move child: std.
     }
     dev_child_shutdown_order()
 }
+
+/// Shutdown plan handed by `dev` dispatch (D-17): the `drain_ms` from the
+/// effective config and the `compose down` command (no `-v`) from Plan 04.
+/// The steps are always the D-17 order; `drain_ms` is data so the drain
+/// budget is inspectable and testable without a child process.
+@derive(Show, Eq)
+pub struct DevChildShutdownPlan {
+    pub drain_ms: u64,
+    pub steps: Vec<DevShutdownStep>,
+    pub compose_down_args: Vec<str>,
+}
+
+pub fn dev_child_shutdown_plan(drain_ms: u64, compose_down_args: Vec<str>) -> DevChildShutdownPlan {
+    DevChildShutdownPlan { drain_ms, steps: dev_child_shutdown_order(), compose_down_args: compose_down_args.clone() }
+}
+
+/// The drain budget from the effective config (`[server] drain_ms`).
+pub fn dev_child_drain_ms(eff: EffectiveConfig) -> u64 {
+    eff.server.drain_ms
+}
+
+/// Shutdown on a signal with the drain budget recorded. Same order as
+/// `dev_child_shutdown_on_signal`, but the returned plan carries
+/// `drain_ms` so callers can prove the budget came from the config.
+pub fn dev_child_shutdown_on_signal_with_drain(child: DevChildState, sig: std.sys.Signal, drain_ms: u64) -> (DevChildShutdownPlan, DevChildState) {
+    if !dev_child_is_shutdown_signal(sig) {
+        return (DevChildShutdownPlan { drain_ms: 0u64, steps: [], compose_down_args: [] }, DevChildState { running: child.running, exit: child.exit, last_lines: child.last_lines.clone() })
+    }
+    let stopped: DevChildState = DevChildState {
+        running: false,
+        exit: .Some(std.sys.Exit.Signal { number: std.sys.Signal.number(sig).to_u8() }),
+        last_lines: child.last_lines.clone(),
+    }
+    (DevChildShutdownPlan { drain_ms, steps: dev_child_shutdown_order(), compose_down_args: [] }, stopped)
+}
+
+/// Production supervisor with drain and `compose down` (D-17). On
+/// SIGINT/SIGTERM it first gives the child up to `drain_ms` to exit
+/// gracefully (`wait_within`), then aborts it, then runs the supplied
+/// `compose down` command through `run_tool` (never deleting volumes),
+/// then closes the watcher, then prints the last log lines. The
+/// `--tui` variant restores the terminal before printing last lines;
+/// here the terminal restore is represented by closing the watcher
+/// before printing, in the same order as `dev_child_shutdown_order`.
+/// A natural child exit returns no steps and runs no `compose down`
+/// (the caller owns the compose lifecycle on that path). Cleanup is
+/// explicit on every path, never `defer`.
+pub fn dev_child_supervise_drained(root: str, engine: str, move watcher: std.sys.SignalWatcher, move child: std.sys.IoChild, last_lines: Vec<str>, max_polls: u64, drain_ms: u64, compose_down: Option<Vec<str>>) -> Vec<DevShutdownStep> needs { std.sys.Process, std.sys.Signals, std.sys.Stdio, ToolRunner } fails { std.sys.IoError } {
+    let c = child
+    let w = watcher
+    let polls: u64 = 0
+    while polls < max_polls {
+        let quick: Option<std.sys.Exit> = try {
+            c.try_wait()?
+        } catch {
+            std.sys.IoError { .. } => {
+                c.abort()
+                w.close() ?? ()
+                return []
+            },
+        }
+        if quick.is_some() {
+            let _closed: Option<std.sys.Output> = try {
+                .Some(c.close()?)
+            } catch {
+                std.sys.IoError { .. } => Option.None,
+            }
+            w.close() ?? ()
+            return []
+        }
+        let waited: Option<std.sys.Exit> = try {
+            c.wait_within(DEV_CHILD_POLL_NS)?
+        } catch {
+            std.sys.IoError { .. } => {
+                c.abort()
+                w.close() ?? ()
+                return []
+            },
+        }
+        if waited.is_some() {
+            let _closed: Option<std.sys.Output> = try {
+                .Some(c.close()?)
+            } catch {
+                std.sys.IoError { .. } => Option.None,
+            }
+            w.close() ?? ()
+            return []
+        }
+        let sig: Option<std.sys.Signal> = try {
+            std.sys.Signals.wait(w, Option.Some(DEV_CHILD_POLL_NS))?
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        match sig {
+            .Some(s) => if dev_child_is_shutdown_signal(s) {
+                // Drain: give the child up to drain_ms to exit on its own.
+                let drained: Option<std.sys.Exit> = try {
+                    c.wait_within(drain_ms * 1_000_000u64)?
+                } catch {
+                    std.sys.IoError { .. } => Option.None,
+                }
+                if drained.is_none() {
+                    c.abort()
+                } else {
+                    let _closed: Option<std.sys.Output> = try {
+                        .Some(c.close()?)
+                    } catch {
+                        std.sys.IoError { .. } => Option.None,
+                    }
+                }
+                match compose_down {
+                    .Some(args) => {
+                        let _ = try { run_tool(root, engine, args)? } catch {
+                            CliError { .. } => ToolOutput { code: 0, stdout: "", stderr: "" },
+                        }
+                    },
+                    .None => (),
+                }
+                w.close() ?? ()
+                for line in last_lines {
+                    std.sys.Stdio.write_out(line)?
+                    std.sys.Stdio.write_out("\n")?
+                }
+                return dev_child_shutdown_order()
+            },
+            .None => (),
+        }
+        polls += 1
+    }
+    c.abort()
+    match compose_down {
+        .Some(args) => {
+            let _ = try { run_tool(root, engine, args)? } catch {
+                CliError { .. } => ToolOutput { code: 0, stdout: "", stderr: "" },
+            }
+        },
+        .None => (),
+    }
+    w.close() ?? ()
+    for line in last_lines {
+        std.sys.Stdio.write_out(line)?
+        std.sys.Stdio.write_out("\n")?
+    }
+    dev_child_shutdown_order()
+}
