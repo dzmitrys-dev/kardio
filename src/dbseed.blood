@@ -1,0 +1,106 @@
+namespace kardio.cli
+
+// `kardio db seed`: idempotent, deterministic seeds over `sql.Db`.
+// The seed is an explicit input; no global random source is consulted.
+// Generated rows carry `seeded = 1`, so `--reset` removes only
+// seed-created rows and leaves hand-written rows (`seeded = 0`) alone.
+// Fixtures are validated before any side effect.
+
+pub const CODE_DB_SEED_INVALID: str = "kardio::db::seed_invalid"
+pub const CODE_DB_SEED_FAILED: str = "kardio::db::seed_failed"
+
+/// One generated seed row for the `seed_users` fixture table.
+@derive(Show, Eq)
+pub struct SeedUser {
+    pub email: str,
+    pub name: str,
+}
+
+/// One deterministic draw from a seed. `index` distinguishes draws from
+/// the same seed, so the same `(seed, index)` always yields the same
+/// value on every layer.
+pub fn seed_draw(seed: u64, index: u64) -> u64 {
+    let bytes = std.rand.stream_bytes(seed + index, 8)
+    let out: u64 = 0
+    for b in bytes {
+        out = out * 256 + b.to_u64()
+    }
+    out
+}
+
+/// The deterministic factory: three users derived from `seed`, in a
+/// fixed order, identical on every layer.
+pub fn seed_users(seed: u64) -> Vec<SeedUser> {
+    let out: Vec<SeedUser> = []
+    let i: u64 = 0
+    while i < 3u64 {
+        let n = seed_draw(seed, i) % 1000
+        out.push(SeedUser { email: "seeded${i}-${n}@example.com", name: "Seeded User ${i}-${n}" })
+        i += 1
+    }
+    out
+}
+
+/// Validate one fixture row before any side effect: the email must
+/// look like an email and the name must not be empty.
+pub fn validate_seed_user(user: SeedUser) -> () fails { CliError } {
+    if !user.email.contains("@") || user.email.len() < 5u64 {
+        fail db_error(.Findings, CODE_DB_SEED_INVALID.clone(), "seed fixture email must contain @ and be at least 5 bytes", "Fix the factory output before seeding.")
+    }
+    if user.name.is_empty() {
+        fail db_error(.Findings, CODE_DB_SEED_INVALID.clone(), "seed fixture name must not be empty", "Fix the factory output before seeding.")
+    }
+    ()
+}
+
+/// Escape a single-quoted SQL literal.
+priv fn seed_sql_literal(value: str) -> str {
+    let out = "'"
+    out.push(value.replace("'", "''"))
+    out.push("'")
+    out
+}
+
+priv fn seed_failed(what: str, err: sql.Error) -> CliError {
+    db_error(.Internal, CODE_DB_SEED_FAILED.clone(), "${what}: ${err}", "Fix the cause and run kardio db seed again.")
+}
+
+priv fn seed_ensure_table() -> () needs { sql.Db } fails { CliError } {
+    try { sql.exec_script("CREATE TABLE IF NOT EXISTS seed_users (email TEXT PRIMARY KEY, name TEXT NOT NULL, seeded INTEGER NOT NULL DEFAULT 1)")? } catch { e => fail seed_failed("cannot create the seed table", e) }
+    ()
+}
+
+priv fn seed_exists(email: str) -> bool needs { sql.Db } fails { CliError } {
+    let count: i64 = try { sql.scalar<i64>("SELECT COUNT(*) FROM seed_users WHERE email = ${seed_sql_literal(email)}", [])? } catch { e => fail seed_failed("cannot read the seed table", e) }
+    count > 0
+}
+
+priv fn seed_insert(user: SeedUser) -> () needs { sql.Db } fails { CliError } {
+    try { sql.exec("INSERT INTO seed_users (email, name, seeded) VALUES (${seed_sql_literal(user.email)}, ${seed_sql_literal(user.name)}, 1)", [])? } catch { e => fail seed_failed("cannot insert a seed row", e) }
+    ()
+}
+
+/// Run one seed. All fixtures are validated before the first side
+/// effect; existing rows are skipped, so a second run changes
+/// nothing. With `reset`, only `seeded = 1` rows are removed first.
+pub fn run_seed(seed: u64, reset: bool) -> DbSeedResult needs { sql.Db } fails { CliError } {
+    let users = seed_users(seed)
+    for user in users {
+        validate_seed_user(user)?
+    }
+    seed_ensure_table()?
+    if reset {
+        try { sql.exec_script("DELETE FROM seed_users WHERE seeded = 1")? } catch { e => fail seed_failed("cannot reset seed rows", e) }
+    }
+    let inserted: u64 = 0
+    let skipped: u64 = 0
+    for user in users {
+        if seed_exists(user.email)? {
+            skipped += 1
+        } else {
+            seed_insert(user)?
+            inserted += 1
+        }
+    }
+    DbSeedResult { schema_version: "1", command: "db.seed", seed, inserted, skipped, reset }
+}
