@@ -1,0 +1,290 @@
+namespace kardio.cli
+
+/// Pure orchestration core for `kardio dev` (Phase 3.1, Plans 03).
+/// No IO, no subprocess, no container client: derivation, compose text
+/// generation, and reset/prune scoping are pure functions so they are
+/// hermetic-testable without Docker. Plan 04 wires this core to the CLI
+/// and Plan 05 wires it to the watch loop.
+///
+/// Derivation follows the `parse_db_config` / `select_db_layer` pattern in
+/// `src/db.blood`: `sqlite` needs no service, `postgres` with a configured
+/// `url` needs no container and no auto-migration (D-14), and `postgres`
+/// without a `url` starts the single PostgreSQL service. The strict
+/// `parse_db_config_with` requires a `url` for `postgres`, so the dev core
+/// takes the driver hint separately: `dev_db_input_from_db_config` fills
+/// `url`/`path` from a parsed `DbConfig`, and a `postgres` driver with no
+/// `url` is exactly the container case (D-02, D-14).
+@derive(Show, Eq)
+pub struct DevDbInput {
+    pub driver: Option<str>,
+    pub url: Option<str>,
+    pub path: Option<str>,
+    pub image: Option<str>,
+}
+
+@derive(Copy, Show, Eq)
+pub enum DevServiceKind {
+    None,
+    Postgres,
+}
+
+@derive(Show, Eq)
+pub struct DevDerivation {
+    pub service: DevServiceKind,
+    pub auto_migrate: bool,
+    pub image: str,
+    pub major: u64,
+}
+
+pub fn dev_default_image() -> str {
+    "postgres:17"
+}
+
+pub fn dev_is_postgres(driver: Option<str>, url: Option<str>) -> bool {
+    let by_driver: bool = match driver {
+        .Some(d) => d == "postgres" || d == "postgresql",
+        .None => false,
+    }
+    let by_url: bool = match url {
+        .Some(u) => u.starts_with("postgres://") || u.starts_with("postgresql://"),
+        .None => false,
+    }
+    by_driver || by_url
+}
+
+pub fn dev_db_input_from_db_config(config: kardio.DbConfig, driver: Option<str>, image: Option<str>) -> DevDbInput {
+    DevDbInput { driver: driver.clone(), url: config.url.clone(), path: config.path.clone(), image: image.clone() }
+}
+
+pub fn dev_derive(input: DevDbInput) -> DevDerivation {
+    let image: str = match input.image.clone() {
+        .Some(i) => i.clone(),
+        .None => dev_default_image(),
+    }
+    if dev_is_postgres(input.driver, input.url) && input.url.is_none() {
+        DevDerivation { service: .Postgres, auto_migrate: true, image: image.clone(), major: dev_major_from_image(image) }
+    } else {
+        DevDerivation { service: .None, auto_migrate: false, image: image.clone(), major: dev_major_from_image(image) }
+    }
+}
+
+pub fn dev_major_from_image(image: str) -> u64 {
+    let colon: u64 = try {
+        image.find(":")?
+    } catch {
+        NotFound { .. } => 17u64,
+    }
+    let digits: str = ""
+    let i: u64 = colon + 1u64
+    while i < image.len() {
+        let b: u8 = image.byte(i)
+        if b < '0' || b > '9' {
+            break
+        }
+        digits.push(image[i..i + 1].clone())
+        i += 1
+    }
+    if digits.is_empty() {
+        return 17u64
+    }
+    let parsed: u64 = try {
+        std.num.parse_u64(digits)?
+    } catch {
+        std.Malformed { .. } => 17u64,
+        std.Overflow { .. } => 17u64,
+    }
+    parsed
+}
+
+pub fn dev_volume_for_major(major: u64, project: str) -> str {
+    let out = "kardio_pg"
+    out.push(std.text.show(major))
+    out.push("_")
+    out.push(project)
+    out
+}
+
+@derive(Show, Eq)
+pub struct DevComposeConfig {
+    pub project: str,
+    pub port: u16,
+    pub volume: str,
+    pub user: str,
+    pub db: str,
+    pub image: str,
+}
+
+pub fn dev_published_binding(config: DevComposeConfig) -> str {
+    let out = "127.0.0.1:"
+    out.push(std.text.show(config.port))
+    out.push(":5432")
+    out
+}
+
+pub fn dev_compose_text(config: DevComposeConfig) -> str {
+    let lines: Vec<str> = []
+    lines.push("services:")
+    lines.push("  db:")
+    let image_line = "    image: "
+    image_line.push(config.image)
+    lines.push(image_line)
+    lines.push("    environment:")
+    let user_line = "      POSTGRES_USER: \""
+    user_line.push(config.user)
+    user_line.push("\"")
+    lines.push(user_line)
+    let db_line = "      POSTGRES_DB: \""
+    db_line.push(config.db)
+    db_line.push("\"")
+    lines.push(db_line)
+    let pw_line = "      POSTGRES_PASSWORD: \""
+    pw_line.push("$")
+    pw_line.push("{KARDIO_DEV_PG_PASSWORD}")
+    pw_line.push("\"")
+    lines.push(pw_line)
+    lines.push("    ports:")
+    let port_line = "      - \""
+    port_line.push(dev_published_binding(config))
+    port_line.push("\"")
+    lines.push(port_line)
+    lines.push("    volumes:")
+    let volume_line = "      - \""
+    volume_line.push(config.volume)
+    volume_line.push(":/var/lib/postgresql/data\"")
+    lines.push(volume_line)
+    lines.push("    labels:")
+    let label_line = "      - \""
+    label_line.push(dev_label_for_project(config.project))
+    label_line.push("\"")
+    lines.push(label_line)
+    lines.push("    healthcheck:")
+    lines.push("      test: [\"CMD-SHELL\", \"pg_isready -h 127.0.0.1 -U $${POSTGRES_USER} -d $${POSTGRES_DB}\"]")
+    lines.push("      interval: 2s")
+    lines.push("      timeout: 3s")
+    lines.push("      retries: 10")
+    lines.push("      start_period: 30s")
+    lines.push("volumes:")
+    let top_volume = "  "
+    top_volume.push(config.volume)
+    top_volume.push(":")
+    lines.push(top_volume)
+    lines.push("    labels:")
+    let top_label = "      - \""
+    top_label.push(dev_label_for_project(config.project))
+    top_label.push("\"")
+    lines.push(top_label)
+    let text = std.text.join(lines, "\n")
+    text.push("\n")
+    text
+}
+
+pub fn dev_is_loopback_only(text: str) -> bool {
+    let seen: bool = false
+    for line in text.lines() {
+        if line.contains(":5432") {
+            if !line.contains("127.0.0.1:") {
+                return false
+            }
+            seen = true
+        }
+    }
+    seen
+}
+
+pub fn dev_compose_file_args(generated: str, user: Option<str>) -> Vec<str> {
+    let args: Vec<str> = ["-f", generated.clone()]
+    match user {
+        .Some(u) => {
+            args.push("-f")
+            args.push(u.clone())
+        },
+        .None => (),
+    }
+    args
+}
+
+pub fn dev_compose_up_args(project: str, generated: str, user: Option<str>) -> Vec<str> {
+    let args: Vec<str> = ["compose", "-p", project.clone()]
+    for a in dev_compose_file_args(generated, user) {
+        args.push(a.clone())
+    }
+    args.push("up")
+    args.push("-d")
+    args
+}
+
+pub fn dev_health_primary() -> str {
+    DEV_CHILD_HEALTH_PRIMARY
+}
+
+pub fn dev_label_for_project(project: str) -> str {
+    let out = "kardio.dev.project="
+    out.push(project)
+    out
+}
+
+pub fn dev_label_key() -> str {
+    "kardio.dev.project"
+}
+
+pub fn dev_extract_label_project(label: str) -> Option<str> {
+    let prefix = "kardio.dev.project="
+    if label.starts_with(prefix) {
+        .Some(label[prefix.len()..].clone())
+    } else {
+        .None
+    }
+}
+
+@derive(Show, Eq)
+pub struct DevVolume {
+    pub name: str,
+    pub labels: Vec<str>,
+}
+
+pub fn dev_volume_has_label(volume: DevVolume, project: str) -> bool {
+    volume.labels.contains(dev_label_for_project(project))
+}
+
+pub fn dev_reset_targets(project: str, volumes: Vec<DevVolume>) -> Vec<str> {
+    let out: Vec<str> = []
+    for v in volumes {
+        if dev_volume_has_label(v, project) {
+            out.push(v.name.clone())
+        }
+    }
+    out
+}
+
+pub fn dev_prune_targets(volumes: Vec<DevVolume>, live_projects: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for v in volumes {
+        for label in v.labels {
+            match dev_extract_label_project(label) {
+                .Some(project) => if !live_projects.contains(project) {
+                    out.push(v.name.clone())
+                    break
+                },
+                .None => (),
+            }
+        }
+    }
+    out
+}
+
+@derive(Copy, Show, Eq)
+pub enum DevAction {
+    Stop,
+    Restart,
+    Reset,
+    Prune,
+}
+
+pub fn dev_action_removes_volumes(action: DevAction) -> bool {
+    match action {
+        .Stop => false,
+        .Restart => false,
+        .Reset => true,
+        .Prune => true,
+    }
+}

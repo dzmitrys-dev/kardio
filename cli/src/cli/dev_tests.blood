@@ -1,0 +1,106 @@
+namespace kardio.cli
+
+test "dev derivation: sqlite and postgres with url need no container, postgres without url starts one" {
+    let sqlite: DevDbInput = DevDbInput { driver: .Some("sqlite"), url: .None, path: .Some("var/dev.db"), image: .None }
+    let sqlite_derived: DevDerivation = dev_derive(sqlite)
+    assert sqlite_derived.service == .None
+    assert !sqlite_derived.auto_migrate
+    let pg_url: DevDbInput = DevDbInput { driver: .Some("postgres"), url: .Some("postgres://localhost:5432/demo"), path: .None, image: .None }
+    let pg_url_derived: DevDerivation = dev_derive(pg_url)
+    assert pg_url_derived.service == .None
+    assert !pg_url_derived.auto_migrate
+    let pg_no_url: DevDbInput = DevDbInput { driver: .Some("postgres"), url: .None, path: .None, image: .None }
+    let pg_no_url_derived: DevDerivation = dev_derive(pg_no_url)
+    assert pg_no_url_derived.service == .Postgres
+    assert pg_no_url_derived.auto_migrate
+    assert pg_no_url_derived.image == "postgres:17"
+    assert pg_no_url_derived.major == 17u64
+    let memory: DevDbInput = DevDbInput { driver: .Some("memory"), url: .None, path: .None, image: .None }
+    assert dev_derive(memory).service == .None
+    assert !dev_derive(memory).auto_migrate
+}
+
+test "dev derivation: [dev.db] image override wins and major follows the image" {
+    let override_input: DevDbInput = DevDbInput { driver: .Some("postgres"), url: .None, path: .None, image: .Some("postgres:16") }
+    let derived: DevDerivation = dev_derive(override_input)
+    assert derived.image == "postgres:16"
+    assert derived.major == 16u64
+    assert dev_major_from_image("postgres:17") == 17u64
+    assert dev_major_from_image("postgres:16") == 16u64
+    assert dev_major_from_image("postgres") == 17u64
+    assert dev_volume_for_major(16u64, "shop") == "kardio_pg16_shop"
+    assert dev_volume_for_major(17u64, "shop") == "kardio_pg17_shop"
+}
+
+test "dev derivation: input built from parse_db_config seam" {
+    let sqlite_cfg: kardio.DbConfig = kardio.parse_db_config_text("[db]\ndriver = \"sqlite\"\nurl = \"sqlite://var/dev.db\"\n")?
+    let sqlite_input: DevDbInput = dev_db_input_from_db_config(sqlite_cfg, .Some("sqlite"), .None)
+    assert dev_derive(sqlite_input).service == .None
+    let pg_cfg: kardio.DbConfig = kardio.parse_db_config_text("[db]\ndriver = \"postgres\"\nurl = \"postgres://localhost:5432/demo\"\n")?
+    let pg_input: DevDbInput = dev_db_input_from_db_config(pg_cfg, .Some("postgres"), .None)
+    assert dev_derive(pg_input).service == .None
+    assert !dev_derive(pg_input).auto_migrate
+    let no_url_input: DevDbInput = dev_db_input_from_db_config(kardio.DbConfig {}, .Some("postgres"), .None)
+    assert dev_derive(no_url_input).service == .Postgres
+    assert dev_derive(no_url_input).auto_migrate
+}
+
+test "dev compose text pins postgres:17, loopback only, pg_isready healthcheck" {
+    let config: DevComposeConfig = DevComposeConfig {
+        project: "shop-abc12345",
+        port: 15432u16,
+        volume: dev_volume_for_major(17u64, "shop-abc12345"),
+        user: "kardio_dev",
+        db: "kardio_dev",
+        image: "postgres:17",
+    }
+    let text: str = dev_compose_text(config)
+    assert text.contains("image: postgres:17")
+    assert text.contains("pg_isready -h 127.0.0.1 -U $${POSTGRES_USER} -d $${POSTGRES_DB}")
+    assert text.contains("timeout: 3s")
+    assert text.contains("127.0.0.1:15432:5432")
+    assert text.contains("kardio_pg17_shop-abc12345:/var/lib/postgresql/data")
+    assert text.contains("kardio.dev.project=shop-abc12345")
+    assert text.contains("{KARDIO_DEV_PG_PASSWORD}")
+    assert !text.contains("0.0.0.0:")
+    assert dev_published_binding(config) == "127.0.0.1:15432:5432"
+    assert dev_is_loopback_only(text)
+    assert !dev_is_loopback_only("ports:\n  - \"0.0.0.0:15432:5432\"\n")
+    assert !dev_is_loopback_only("ports:\n  - \"15432:5432\"\n")
+    assert dev_health_primary() == DEV_CHILD_HEALTH_PRIMARY
+    assert dev_health_primary() == "tcp"
+}
+
+test "dev compose text uses the [dev.db] image override and its major" {
+    let config: DevComposeConfig = DevComposeConfig {
+        project: "shop-abc12345",
+        port: 15433u16,
+        volume: dev_volume_for_major(16u64, "shop-abc12345"),
+        user: "kardio_dev",
+        db: "kardio_dev",
+        image: "postgres:16",
+    }
+    let text: str = dev_compose_text(config)
+    assert text.contains("image: postgres:16")
+    assert text.contains("kardio_pg16_shop-abc12345:/var/lib/postgresql/data")
+    assert dev_is_loopback_only(text)
+}
+
+test "dev compose.dev.yaml is a second file, passed through untouched" {
+    let args: Vec<str> = dev_compose_file_args(".kardio/dev/compose.yaml", .Some("compose.dev.yaml"))
+    assert args == ["-f", ".kardio/dev/compose.yaml", "-f", "compose.dev.yaml"]
+    assert dev_compose_file_args(".kardio/dev/compose.yaml", .None) == ["-f", ".kardio/dev/compose.yaml"]
+    let up: Vec<str> = dev_compose_up_args("shop-abc12345", ".kardio/dev/compose.yaml", .Some("compose.dev.yaml"))
+    assert up == ["compose", "-p", "shop-abc12345", "-f", ".kardio/dev/compose.yaml", "-f", "compose.dev.yaml", "up", "-d"]
+    let joined: str = std.text.join(up, " ")
+    assert !joined.contains("SENTINEL_USER_CONTENT")
+    let config: DevComposeConfig = DevComposeConfig {
+        project: "shop-abc12345",
+        port: 15432u16,
+        volume: dev_volume_for_major(17u64, "shop-abc12345"),
+        user: "kardio_dev",
+        db: "kardio_dev",
+        image: "postgres:17",
+    }
+    assert !dev_compose_text(config).contains("SENTINEL_USER_CONTENT")
+}
