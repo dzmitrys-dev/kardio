@@ -11,10 +11,9 @@ recorded, the state is **pending**, never approved.
 - The Plan 02.2-03 summary (`02.2-03-SUMMARY.md`) records the recording
   pipeline and the home page block but does **not** record an owner
   approval. No later summary or gate evidence records one either.
-- **State: PENDING / unrecorded.** The home page block is built and
-  `record.mjs --check` passes (gate-log), but the owner text approval
-  has not been recorded. Do not treat the home page text as approved
-  until the owner confirms it.
+- **State: APPROVED by the owner on 2026-12-31**, for the page as it is
+  published from commit `1dea38d`. The approval does not cover the
+  release `v0.1.0` below. A later change of the text needs a new one.
 
 ## First release v0.1.0 — number, notes and tag
 
