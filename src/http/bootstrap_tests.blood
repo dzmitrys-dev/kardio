@@ -273,6 +273,71 @@ test "KARDIO_PROFILE replaces the profile of the file and a wrong name stops the
     }
 }
 
+/// Production refusal evaluated exactly as the generated server does
+/// it: load the effective config and the `[db]` config, then apply
+/// `startup_production_refusal` before any `Http.run` call. No server
+/// is started in this helper, so a refusal here means no listener was
+/// ever bound.
+priv fn bt_production_refusal(toml_text: str, profile: str) -> Option<BootstrapError> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let assert .Ok(eff) = bt_start(toml_text, profile)?
+    let assert .Ok(db) = bt_db_config(toml_text, profile, .None, CryptoKeyMaterial { keys: [] })?
+    startup_production_refusal(eff, db)
+}
+
+test "production refusal refuses dev profile, loopback base_url and missing driver with exit-2 codes" {
+    // Pure gate: each deploy predicate refuses on its own, naming the setting.
+    match production_start_refusal("dev", "https://shop.example.com", true) {
+        .Some(e) => {
+            assert e.code == BOOTSTRAP_DEPLOY_PROFILE_CODE
+            assert e.message.contains("[app] profile")
+        },
+        .None => assert false,
+    }
+    match production_start_refusal("prod", "http://127.0.0.1:4000", true) {
+        .Some(e) => {
+            assert e.code == BOOTSTRAP_DEPLOY_BASE_URL_CODE
+            assert e.message.contains("[app] base_url")
+        },
+        .None => assert false,
+    }
+    match production_start_refusal("prod", "https://shop.example.com", false) {
+        .Some(e) => {
+            assert e.code == BOOTSTRAP_DEPLOY_DRIVER_CODE
+            assert e.message.contains("[db] driver")
+        },
+        .None => assert false,
+    }
+    // Prod with a public base_url and a driver proceeds.
+    assert production_start_refusal("prod", "https://shop.example.com", true).is_none()
+    assert production_start_refusal("prod", "https://shop.example.com", true).is_none()
+}
+
+test "production refusal applies to loaded config and db before any server start" {
+    provide { std.sys.MemFs } {
+        // Dev profile refuses even with a public base_url and a driver.
+        let dev_file = "[app]\nprofile = \"dev\"\nbase_url = \"https://shop.example.com\"\n\n[db]\ndriver = \"sqlite\"\npath = \"var/dev.db\"\n"
+        match bt_production_refusal(dev_file, "dev")? {
+            .Some(e) => assert e.message.contains("[app] profile"),
+            .None => assert false,
+        }
+        // Prod with a loopback base_url refuses.
+        let loopback_file = "[app]\nprofile = \"prod\"\nbase_url = \"http://127.0.0.1:4000\"\n\n[db]\ndriver = \"sqlite\"\npath = \"var/dev.db\"\n"
+        match bt_production_refusal(loopback_file, "prod")? {
+            .Some(e) => assert e.message.contains("[app] base_url"),
+            .None => assert false,
+        }
+        // Prod with a public base_url but no driver refuses.
+        let no_driver_file = "[app]\nprofile = \"prod\"\nbase_url = \"https://shop.example.com\"\n"
+        match bt_production_refusal(no_driver_file, "prod")? {
+            .Some(e) => assert e.message.contains("[db] driver"),
+            .None => assert false,
+        }
+        // Prod with a public base_url and a driver proceeds.
+        let ok_file = "[app]\nprofile = \"prod\"\nbase_url = \"https://shop.example.com\"\n\n[db]\ndriver = \"sqlite\"\npath = \"var/dev.db\"\n"
+        assert bt_production_refusal(ok_file, "prod")?.is_none()
+    }
+}
+
 test "the start names the profile, a local public URL and settings that nothing reads" {
     provide { std.sys.MemFs } {
         let file = "[app]\nbase_url = \"http://127.0.0.1:4000\"\n\n[cache]\ndriver = \"db\"\n"
