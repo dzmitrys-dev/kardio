@@ -20,8 +20,9 @@
 
 > [!WARNING]
 > **Pre-alpha.** A Kardio app serves HTTP, SSE and WebSocket today and keeps its data in SQLite or PostgreSQL.
-> HTML pages, login and `kardio dev` are planned. Do not use Kardio in production; its API, output and file
-> layout will change.
+> `kardio dev` subcommands and the watch loop work in Phase 3.1; the live container start inside the
+> bare loop is being proven in the phase gate. HTML pages, login and `kardio build` are planned.
+> Do not use Kardio in production; its API, output and file layout will change.
 
 In a Kardio app each function lists the services it needs and the errors it can return. Blood checks
 those lists. Kardio adds a fixed app layout, code generators, a map of the app, and patches for many
@@ -98,7 +99,9 @@ The [quickstart](https://dzmitrys-dev.github.io/kardio/docs/quickstart/) install
 |---|---|
 | `kardio new` | Creates a fullstack app, or a JSON API with `--mode api`; on a terminal, bare `kardio new` asks for the missing name, mode and database; both modes include a JSON create example and `Http.Memory` smoke tests |
 | `kardio gen` | Writes an action, model, job, channel or resource; `--dry-run` shows the files first. `kardio gen model` also writes a migration, typed database operations and a test |
-| `kardio db` | `migrate`, `rollback`, `status`, `validate`, `diff` and `squash` for SQLite and PostgreSQL |
+| `kardio db` | `migrate`, `rollback`, `status`, `validate`, `diff` and `squash` for SQLite and PostgreSQL, plus `seed [--seed N] [--reset] [--json]` (deterministic, idempotent) |
+| `kardio dev` | `plan`, `status`, `logs` (with `--json`), `stop`, `reset`, `prune` for local PostgreSQL; bare `dev` runs the watch loop with the `blood check` gate. Production profiles and remote engines are refused (exit 2) |
+| `kardio console` / `run` / `eval` | Session and one-shot evaluation on the app's real layers and profiles, with `--read-only` and `--json` |
 | `kardio check` | Checks routes, layout, `needs`, `fails`, route/middleware/channel/security/limits rules, and production TLS settings, and offers patches |
 | `kardio check --deploy` | Production preflight for `KARDIO_PROFILE=prod`: public URL, settings without effect, secrets (`KARDIO_SECRET_KEY`), crypto layer, cookies/CSP/CSRF, CORS/Host/Origin/proxy CIDRs and limits |
 | `kardio map`, `kardio routes` | Print the routes, models, channels, streams and jobs, and how they are connected (built-in health markers and handler-owned contracts) |
@@ -129,14 +132,16 @@ On a terminal, bare `kardio new` asks for the missing app name, mode and databas
 and writes nothing. After the first passing human `kardio test`, stderr carries one star request
 per user; set `KARDIO_NO_HINTS=1` to turn it off.
 
-**Planned, in this order:** `kardio dev`, HTML pages, login, a job
+**Planned, in this order:** HTML pages, login, a job
 queue and `kardio build`, full realtime hub (PostgreSQL adapter, presence, browser client), admin panel.
+(`kardio dev` is experimental in Phase 3.1: subcommands and the watch loop work; the live
+container start inside the bare loop is being proven in the phase gate.)
 See the [roadmap](ROADMAP.md) and the [design](docs/SPEC.md).
 
 ## When to use something else
 
-- **You want a production server today.** Kardio's HTTP server is pre-alpha, and its build and dev
-  commands are still planned. Live PostgreSQL is covered by the conformance lane on main pushes. [Plasma](https://github.com/hlix-ai/plasma) and
+- **You want a production server today.** Kardio's HTTP server is pre-alpha, and its build command
+  is still planned. `kardio dev` is experimental (Phase 3.1). Live PostgreSQL is covered by the conformance lane on main pushes. [Plasma](https://github.com/hlix-ai/plasma) and
   [Heme](https://github.com/carlosxfelipe/heme) are web frameworks for Blood too. On 27 December 2026
   their READMEs describe a working HTTP server and OpenAPI. We have not tested them.
 - **You go to production soon.** Blood itself is pre-alpha. Use a framework in a stable language.

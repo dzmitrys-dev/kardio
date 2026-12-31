@@ -1,6 +1,6 @@
 // The single list of what works and what does not. Update it in the same commit as the code.
 export const summary =
-  'You can create, check and test an app, build it with blood build, serve HTTP, SSE and WebSocket, keep data in SQLite or PostgreSQL, name your own services in app/startup.blood, and upgrade with kardio upgrade. HTML pages, login, kardio dev and kardio build are planned.';
+  'You can create, check and test an app, build it with blood build, serve HTTP, SSE and WebSocket, keep data in SQLite or PostgreSQL, name your own services in app/startup.blood, and upgrade with kardio upgrade. `kardio dev` subcommands and the watch loop work in Phase 3.1 (the live container start inside the bare loop is being proven in the phase gate). HTML pages, login and kardio build are planned.';
 
 export const works = [
   '`blood build` turns an app into a server that answers over HTTP, SSE and WebSocket and finishes open requests on SIGTERM',
@@ -19,10 +19,12 @@ export const works = [
   '`KARDIO_PROFILE` chooses the profile at start, `[profiles.<name>.db]` its database, and events go to stdout: text in `dev`, one JSON object per line in `prod`',
   '`/health/ready` probes the database (`SELECT 1`) and answers 503 while it is away; a handler 500 logs a sanitized `kardio::http::handler_error` event and `dev` responses expose `error_type` and `location`',
   'JSON schemas use versioned URLs and open fields; `api/public.txt` and `api/cli.txt` baselines and the demo quickstart are checked in CI, including a live PostgreSQL lane on main pushes',
+  '`kardio db` `seed [--seed N] [--reset]` runs deterministic, idempotent seeds; `kardio console` / `run` / `eval` use the app\u0027s real layers and profiles',
+  '`kardio dev` `plan` / `status` / `logs` / `stop` / `reset` / `prune` derive a local PostgreSQL plan with guards, redacted `--json` and loopback-only bindings; bare `kardio dev` runs the watch loop with the `blood check` gate',
 ];
 
 export const planned = [
-  { name: 'Local development (Phase 3.1)', what: 'One command checks on save, rebuilds, and starts the databases an app needs. Refused in production.' },
+  { name: 'Local development (Phase 3.1, in progress)', what: 'Subcommands and the watch loop work; the live container start inside the bare loop is being proven in the phase gate. Refused in production.' },
   { name: 'Production foundations (Phase 3.2)', what: 'AWS-LC for passwords and cookies, pool settings, a direct address for migrations and the first load numbers.' },
   { name: 'Pages and forms (Phase 5)', what: 'HTML views written in Blood, generated list, show and form pages, components, assets, translations and SEO checks.' },
   { name: 'Interactivity (Phase 5.1)', what: 'Parts of a page update through the same routes with no app script. Web components, React islands and other JavaScript can be added.' },

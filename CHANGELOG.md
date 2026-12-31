@@ -88,6 +88,13 @@ What changed for people who use Kardio. Anything can change before 1.0.
   SQLite and PostgreSQL layers; `--reset` removes only seed-created rows.
 - `kardio console`, `kardio run` and `kardio eval` use the app's real layers and profiles through
   the effective-config seam, with `--read-only` and `--json` modes.
+- `kardio dev` subcommands derive a local PostgreSQL plan with guards and redacted `--json`.
+  Bare `dev` runs the watch loop with the `blood check` gate; production profiles and remote
+  engines are refused (exit 2).
+- `[log] level` filters log events on stdout (`debug` / `info` / `warn` / `error`); `KARDIO_LOG_LEVEL`
+  overrides it. The move of log events to stdout is documented in
+  [kardio-log-stdout](docs/upgrade/log-stdout.md#kardio-log-stdout) (the `**Breaking:**` entry above
+  for events on stdout links to the same change).
 - `kardio upgrade` plans or applies one version step against `.kardio/generated.json`, keeping
   your edits; `--apply` takes exactly one step and `--verify` runs check, lint and test without
   writing. `.kardio/generated.json` records `kardio_version`, and `SKILLS.md` carries a version line.
@@ -191,6 +198,8 @@ What changed for people who use Kardio. Anything can change before 1.0.
 
 ### Not yet
 
-- `kardio dev`, `kardio build`, relations in queries, sending the records of the outbox, login and
-  access rules, full production `kardio.Hub` adapters and the admin panel are still planned.
+- `kardio build`, relations in queries, sending the records of the outbox, login and access rules,
+  full production `kardio.Hub` adapters and the admin panel are still planned. `kardio dev` is
+  experimental (Phase 3.1): subcommands and the watch loop work; the live container start inside
+  the bare loop is being proven in the phase gate.
 - The HTTP server is pre-alpha, was not tested behind a real proxy, and `std.crypto` is unaudited.

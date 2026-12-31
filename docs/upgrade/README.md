@@ -19,6 +19,8 @@ a guide names each step it cannot apply automatically.
   with `dev` response detail.
 - [Middleware with a closure, profiles and logs of a deploy](middleware-and-deploy.md) — `next(req)`,
   `[profiles.<name>.db]`, `KARDIO_PROFILE`, a stricter `check --deploy`, and events on stdout.
+- [Log events on stdout and the `[log] level` setting (Phase 3.1)](log-stdout.md) —
+  log events on stdout, the `[log] level` filter and `KARDIO_LOG_LEVEL` override.
 
 ## Owner release procedure
 

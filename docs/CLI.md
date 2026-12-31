@@ -1,12 +1,18 @@
 # Kardio CLI contract
 
-Status: **implemented** for the Phase 1 and Phase 2 commands below. This file is the contract; the
-implementation follows it.
+Status: **implemented** for the Phase 1, Phase 2 and Phase 3.1 commands below. This file is the
+contract; the implementation follows it.
 
 - **Implemented (Phase 1 and Phase 2):** `new`, `gen` (action, model, job, channel, resource),
-  `check` (including `--deploy`), `map`, `routes`, `sync`, `test` (including `--changed`), `db`,
-  `upgrade`.
-- **Planned:** `dev`, `build` and the remaining entries under
+  `check` (including `--deploy`), `map`, `routes`, `sync`, `test` (including `--changed`), `db`
+  (`migrate`, `status`, `validate`, `diff`, `squash`, `rollback`, `seed`), `upgrade`,
+  `console`, `run` and `eval`.
+- **Implemented (Phase 3.1):** `dev` subcommands (`plan`, `status`, `logs`, `stop`, `reset`,
+  `prune`) with guards and `--json` for `plan`/`status`/`logs`, and the bare `dev` watch loop
+  with the `blood check` gate (rebuild/restart only when green). Starting the container and the
+  server child inside the bare loop is proven by the Phase 3.1 live gate; the `dev` sections
+  below describe exactly what runs today.
+- **Planned:** `build` and the remaining entries under
   [Later-phase commands and flags](#later-phase-commands-and-flags-phase-2) except the Phase 2
   `check --deploy` preflight. A planned command does not run yet.
 
@@ -16,7 +22,9 @@ Binary name: `kardio`.
 
 - `--json` is accepted by every command except bare `kardio dev` (the loop is interactive;
   `kardio check --json` can be called separately). `dev plan`, `dev status` and `dev logs`
-  accept `--json`. JSON goes to stdout; human logs go to stderr.
+  accept `--json`. JSON goes to stdout. Log events go to stdout (text in `dev`, one JSON object
+  per line in `prod`, filtered by `[log] level` / `KARDIO_LOG_LEVEL`); start messages and errors
+  go to stderr. See [`upgrade/log-stdout.md`](upgrade/log-stdout.md).
 - `--json` output is a single JSON object on stdout, no banner, no ANSI escapes, stable key names.
 - `--plain` and `--no-input` are accepted by every command; `--json` beats both.
 - Output-mode precedence: `--json`; then plain text when `--plain`, stdout is not a TTY, or `TERM=dumb`;
@@ -608,11 +616,16 @@ Interactive development loop:
 
 1. watch source files and run `blood check` on every save (fast feedback);
 2. only when the check is green, rebuild and restart the server;
-3. print the TLS boundary warning if the profile requests direct TLS in production.
+3. a `dev`/`test` profile that requests direct TLS warns and continues; a production profile is
+   refused with exit 2 (there is no direct-TLS warning in production, and no override flag).
 
-Bare `kardio dev` prints the derived plan, then runs the watch loop until Ctrl-C/SIGTERM: on every save it runs `blood check` and rebuilds/restarts only when the check is green (a red check keeps the last working app running and logs the failure), auto-migrations run only after health on a database Kardio started, and `--tui` without a terminal exits 2 before any screen opens (the `--tui` screen renders check, server, database, worker and log from the same event stream; worker shows as absent in 3.1). Databases named in
-`kardio.toml` without a URL start in Docker or Podman, with separate data and ports for every
-project and worktree. `kardio dev plan`, `status` and `logs` accept `--json` and emit one
+Bare `kardio dev` prints the derived plan, then runs the watch loop until Ctrl-C/SIGTERM: on every save it runs `blood check` and emits a restart event only when the check is green (a red check keeps the last working app running and logs the failure), auto-migrations are gated on health on a database Kardio started, and `--tui` without a terminal exits 2 before any screen opens (the `--tui` screen renders check, server, database, worker and log from the same event stream; worker shows as absent in 3.1). A PostgreSQL database named in
+`kardio.toml` without a URL is derived as a `postgres:17` compose service (loopback-only binding,
+`pg_isready` healthcheck, volume named with the major version); `stop`/`reset`/`prune` drive
+`docker compose`/`podman compose` through that file, with separate data and ports for every
+project and worktree. Starting the container and the server child inside the bare loop is
+proven by the Phase 3.1 live gate; until then the loop emits the restart event and the
+supervisor seam drains and stops the child on Ctrl-C. `kardio dev plan`, `status` and `logs` accept `--json` and emit one
 schema-versioned object (`schemas/dev.schema.json`, `schema_version` `"1"`) with no secret
 values; bare `kardio dev` and `stop`/`reset`/`prune` reject `--json` with exit 2. `--port N`
 is a temporary override and never overwrites the persisted port; `--profile` accepts only
