@@ -31,6 +31,7 @@ What changed for people who use Kardio. Anything can change before 1.0.
 - WebSocket channels: after one connection closed, the next one could open and then get no answer to its messages.
   The server kept the closed connection's socket number in its list, and the system gives that number to the next
   connection. Now one loop owns every WebSocket socket, and a number leaves the list before the socket closes.
+- The server stops at once when open WebSocket connections are closed. It waited for the whole `drain_ms` before.
 
 ### Added
 

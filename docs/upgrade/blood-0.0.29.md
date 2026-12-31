@@ -12,7 +12,8 @@ Needs Blood 0.0.29. Kardio 0.1.0 needs Blood 0.0.28. 2 breaks, none silent. Test
 
 1. Commit your work. Run your tests and keep the result.
 2. Install Blood 0.0.29 and the new version of Kardio.
-3. Change `package.blood` as the first entry says. Run `blood pkg update`, then `blood pkg fetch`.
+3. Change `package.blood` as the first entry says. Set `rev` of the dependency `kardio` to the one in `package.blood` of
+   a new app (`kardio new` in an empty folder). Run `blood pkg lock`, then `blood pkg fetch`.
 4. Run `kardio sync`, `kardio check`, `kardio test` and `blood lint`.
 5. To go back: restore `package.blood`, `package.lock` and `app/generated/`, and install Blood 0.0.28. No stored data
    changes.
@@ -50,6 +51,14 @@ from `adopt_upgrade`, which takes the socket itself.
 **After:** delete the third argument. In a test it was `-1i32`.
 
 **Verify:** `blood check` passes.
+
+## Changed without a break
+
+- `kardio.RealtimeRuntime.Live`, `kardio.RealtimeRuntime.Memory` and `kardio.RealtimeRuntime.None` have new insides. You
+  provide them as before.
+- `kardio.Eq_for_RtPollAction` and `kardio.Show_for_RtPollAction` are gone with their private type.
+- `kardio.Eq_for_RtPollTarget` and `kardio.Show_for_RtPollTarget` are gone with their private type.
+- `kardio.Eq_for_RtRegisteredFd` and `kardio.Show_for_RtRegisteredFd` are gone with their private type.
 
 ## Changes of Blood itself that you may see
 

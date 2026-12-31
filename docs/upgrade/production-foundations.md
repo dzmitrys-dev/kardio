@@ -124,6 +124,9 @@ any profile.
 **After:** the same formats verify, through `crypto.Crypto`; unsupported targets refuse
 loudly instead of falling back.
 
+Your tests need one more layer. In `tests/prelude.blood` add `crypto.Unaudited` after `kardio.Crypto.Memory`, or
+`blood check` stops with "layer `kardio.Crypto.Memory` needs `crypto.Crypto`".
+
 **Keep the old behavior:** not possible. The formats are unchanged, so stored data needs
 no migration.
 
