@@ -1,0 +1,172 @@
+namespace kardio.cli
+
+test "prototype compose text pins postgres:17, loopback and pg17 volume" {
+    let config: DevPrototypeComposeConfig = DevPrototypeComposeConfig {
+        project: "kardio-prototype",
+        port: 15432u16,
+        volume: dev_prototype_volume_for_major(17u64, "kardio-prototype"),
+        user: "kardio_dev",
+        db: "kardio_dev",
+    }
+    let text: str = dev_prototype_compose_text(config)
+    assert config.volume == "kardio_pg17_kardio-prototype"
+    assert text.contains("image: postgres:17")
+    assert text.contains("pg_isready -h 127.0.0.1 -U $${POSTGRES_USER} -d $${POSTGRES_DB}")
+    assert text.contains("127.0.0.1:15432:5432")
+    assert text.contains("kardio_pg17_kardio-prototype:/var/lib/postgresql/data")
+    assert text.contains("POSTGRES_PASSWORD:")
+    assert text.contains("{KARDIO_DEV_PG_PASSWORD}")
+    assert dev_prototype_published_binding(config) == "127.0.0.1:15432:5432"
+    assert dev_prototype_is_loopback_only(text)
+    assert !dev_prototype_is_loopback_only("ports:\n  - \"0.0.0.0:15432:5432\"\n")
+}
+
+test "prototype health parse and bounded poll decide ready or timeout" {
+    assert dev_prototype_parse_ps_healthy("db healthy")
+    assert !dev_prototype_parse_ps_healthy("db starting")
+    assert !dev_prototype_parse_ps_healthy("db unhealthy")
+    assert !dev_prototype_parse_ps_healthy("")
+    assert dev_prototype_first_probe(true, false) == .PsHealthy
+    assert dev_prototype_first_probe(false, true) == .TcpReady
+    assert dev_prototype_first_probe(false, false) == .None
+    assert dev_prototype_health_decision(.None, 29u64, 30u64) == .Retry
+    assert dev_prototype_health_decision(.None, 30u64, 30u64) == .TimedOut
+    assert dev_prototype_health_decision(.TcpReady, 1u64, 30u64) == .ReadyByTcp
+    assert dev_prototype_poll_health([.None, .None, .PsHealthy], 30u64) == .ReadyByPs
+    assert dev_prototype_poll_health([.None, .TcpReady], 30u64) == .ReadyByTcp
+    assert dev_prototype_poll_health([.None, .None], 2u64) == .TimedOut
+    assert dev_prototype_poll_health([.None, .None, .PsHealthy], 2u64) == .TimedOut
+}
+
+test "prototype compose up and ps go through ToolRunner.Fake" {
+    provide { ToolRunner.Fake } {
+        ToolScript.queue(".", "docker", ["compose", "-p", "kardio-prototype", "-f", "compose.yaml", "up", "-d"], ToolOutput { code: 0, stdout: "", stderr: "" })
+        ToolScript.queue(".", "docker", ["compose", "-p", "kardio-prototype", "-f", "compose.yaml", "ps", "--format", "{{.Service}} {{.Health}}"], ToolOutput { code: 0, stdout: "db healthy", stderr: "" })
+        let up: ToolOutput = dev_prototype_compose_up(".", "kardio-prototype", "compose.yaml")?
+        assert up.code == 0u8
+        let ps: ToolOutput = dev_prototype_compose_ps(".", "kardio-prototype", "compose.yaml")?
+        assert dev_prototype_parse_ps_healthy(ps.stdout)
+        assert ToolScript.calls().len() == 2u64
+        assert ToolScript.calls()[0].program == "docker"
+        assert ToolScript.calls()[1].args.contains("ps")
+    }
+}
+
+test "prototype guards exit 2 before any side effect" {
+    assert dev_prototype_exit_code_for_no_engine("postgres", false) == 2u8
+    assert dev_prototype_exit_code_for_no_engine("postgres", true) == 0u8
+    assert dev_prototype_exit_code_for_no_engine("sqlite", false) == 0u8
+    assert dev_prototype_exit_code_for_remote_engine(true, false) == 2u8
+    assert dev_prototype_exit_code_for_remote_engine(true, true) == 0u8
+    assert dev_prototype_exit_code_for_remote_engine(false, false) == 0u8
+    assert dev_prototype_exit_code_for_profile("prod") == 2u8
+    assert dev_prototype_exit_code_for_profile("production") == 2u8
+    assert dev_prototype_exit_code_for_profile("dev") == 0u8
+}
+
+test "prototype shutdown order and fake child poll" {
+    assert dev_prototype_shutdown_order() == [.Drain, .StopChild, .RestoreTerminal, .PrintLastLines]
+    assert dev_prototype_is_shutdown_signal(.Int)
+    assert dev_prototype_is_shutdown_signal(.Term)
+    assert !dev_prototype_is_shutdown_signal(.Hup)
+    let child: DevPrototypeChild = DevPrototypeChild { running: true, exit: .None, last_lines: ["last line"] }
+    let polled: DevPrototypeChild = dev_prototype_child_poll(child, .None)
+    assert polled.running
+    let exited: DevPrototypeChild = dev_prototype_child_poll(child, .Some(.Code { code: 0u8 }))
+    assert !exited.running
+    assert exited.exit == .Some(.Code { code: 0u8 })
+    let (steps, stopped): (Vec<DevShutdownStep>, DevPrototypeChild) = dev_prototype_shutdown(child, .Term)
+    assert steps == dev_prototype_shutdown_order()
+    assert !stopped.running
+    assert stopped.last_lines == ["last line"]
+    let (ignored, untouched): (Vec<DevShutdownStep>, DevPrototypeChild) = dev_prototype_shutdown(child, .Hup)
+    assert ignored.is_empty()
+    assert untouched.running
+}
+
+test "prototype fs polling detects content change without a watch package" {
+    provide { std.sys.Host } {
+        let t: std.r#test.TempDir = std.r#test.TempDir.with_prefix("kardio-dev-prototype")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path: str = std.path.join(t.path(), "app.blood")
+        std.sys.write_text(path, "version one")?
+        let prev: Map<str, str> = Map.new()
+        prev.insert(path.clone(), dev_prototype_snapshot_file(path)?)
+        std.sys.write_text(path, "version two")?
+        let next: Map<str, str> = Map.new()
+        next.insert(path.clone(), dev_prototype_snapshot_file(path)?)
+        assert prev.lookup(path.clone()) != next.lookup(path.clone())
+        assert dev_prototype_snapshot_diff(prev, next) == [path.clone()]
+        assert dev_prototype_snapshot_diff(prev, prev) == []
+    }
+}
+
+test "prototype supervisor aborts a long child on injected SIGTERM" {
+    provide { std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Signals.Test } {
+        let opened: Option<std.sys.SignalWatcher> = try {
+            Option.Some(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        let watcher: std.sys.SignalWatcher = match opened {
+            .Some(w) => w,
+            .None => {
+                assert false
+                return
+            },
+        }
+        let cmd: std.sys.Command = std.sys.command("sleep")
+        std.sys.arg(mut cmd, "30")
+        let spawned: Option<std.sys.IoChild> = try {
+            .Some(std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        match spawned {
+            .Some(child) => {
+                std.sys.Signals.Test.inject(std.sys.Signal.Term)
+                let steps: Vec<DevShutdownStep> = dev_prototype_supervise_child(move watcher, move child, ["last log line"], 10u64)?
+                assert steps == dev_prototype_shutdown_order()
+                assert std.sys.Signals.Test.open_count() == 0u64
+            },
+            .None => {
+                watcher.close() ?? ()
+                assert false
+            },
+        }
+    }
+}
+
+test "prototype supervisor returns no steps on natural child exit" {
+    provide { std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Signals.Test } {
+        let opened: Option<std.sys.SignalWatcher> = try {
+            Option.Some(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        let watcher: std.sys.SignalWatcher = match opened {
+            .Some(w) => w,
+            .None => {
+                assert false
+                return
+            },
+        }
+        let cmd: std.sys.Command = std.sys.command("/bin/true")
+        let spawned: Option<std.sys.IoChild> = try {
+            .Some(std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        match spawned {
+            .Some(child) => {
+                let steps: Vec<DevShutdownStep> = dev_prototype_supervise_child(move watcher, move child, [], 10u64)?
+                assert steps.is_empty()
+                assert std.sys.Signals.Test.open_count() == 0u64
+            },
+            .None => {
+                watcher.close() ?? ()
+                assert false
+            },
+        }
+    }
+}

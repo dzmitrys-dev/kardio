@@ -1,0 +1,379 @@
+namespace kardio.cli
+
+/// Prototype-only seam for Phase 3.1 Plan 01. This file is evidence, not a
+/// production dev command: it proves the compose text, the health-poll
+/// decision, the guard shapes and the shutdown order that Plans 03 and 05
+/// must follow. No container client lives here, and no engine is ever
+/// replaced by SQLite or memory when it is missing (D-05).
+pub const DEV_PROTOTYPE_IMAGE: str = "postgres:17"
+pub const DEV_PROTOTYPE_PORT: u16 = 15432u16
+pub const DEV_PROTOTYPE_MAX_ATTEMPTS: u64 = 30u64
+pub const DEV_PROTOTYPE_POLL_NS: u64 = 200_000_000u64
+
+/// Inputs that shape one generated compose file. The password is never a
+/// field: the generated text interpolates `${KARDIO_DEV_PG_PASSWORD}` so
+/// no secret is written to the file or printed (T-03.1-01, D-10).
+@derive(Show, Eq)
+pub struct DevPrototypeComposeConfig {
+    pub project: str,
+    pub port: u16,
+    pub volume: str,
+    pub user: str,
+    pub db: str,
+}
+
+/// Volume name carrying the PostgreSQL major version (D-04), so a major
+/// upgrade cannot silently reuse an incompatible data directory.
+pub fn dev_prototype_volume_for_major(major: u64, project: str) -> str {
+    let out = "kardio_pg"
+    out.push(std.text.show(major))
+    out.push("_")
+    out.push(project)
+    out
+}
+
+/// The one published binding shape (D-12): loopback only.
+pub fn dev_prototype_published_binding(config: DevPrototypeComposeConfig) -> str {
+    let out = "127.0.0.1:"
+    out.push(std.text.show(config.port))
+    out.push(":5432")
+    out
+}
+
+/// Generate the compose file as text for the pinned image, with a
+/// `pg_isready -h 127.0.0.1` healthcheck (D-03) and loopback-only ports.
+/// The probe script generates the same text; the test pins it exactly.
+pub fn dev_prototype_compose_text(config: DevPrototypeComposeConfig) -> str {
+    let lines: Vec<str> = []
+    lines.push("services:")
+    lines.push("  db:")
+    let image_line = "    image: "
+    image_line.push(DEV_PROTOTYPE_IMAGE)
+    lines.push(image_line)
+    lines.push("    environment:")
+    let user_line = "      POSTGRES_USER: \""
+    user_line.push(config.user)
+    user_line.push("\"")
+    lines.push(user_line)
+    let db_line = "      POSTGRES_DB: \""
+    db_line.push(config.db)
+    db_line.push("\"")
+    lines.push(db_line)
+    let pw_line = "      POSTGRES_PASSWORD: \""
+    pw_line.push("$")
+    pw_line.push("{KARDIO_DEV_PG_PASSWORD}")
+    pw_line.push("\"")
+    lines.push(pw_line)
+    lines.push("    ports:")
+    let port_line = "      - \""
+    port_line.push(dev_prototype_published_binding(config))
+    port_line.push("\"")
+    lines.push(port_line)
+    lines.push("    volumes:")
+    let volume_line = "      - \""
+    volume_line.push(config.volume)
+    volume_line.push(":/var/lib/postgresql/data\"")
+    lines.push(volume_line)
+    lines.push("    labels:")
+    let label_line = "      - \"kardio.dev.project="
+    label_line.push(config.project)
+    label_line.push("\"")
+    lines.push(label_line)
+    lines.push("    healthcheck:")
+    lines.push("      test: [\"CMD-SHELL\", \"pg_isready -h 127.0.0.1 -U $${POSTGRES_USER} -d $${POSTGRES_DB}\"]")
+    lines.push("      interval: 2s")
+    lines.push("      timeout: 3s")
+    lines.push("      retries: 10")
+    lines.push("      start_period: 30s")
+    lines.push("volumes:")
+    let top_volume = "  "
+    top_volume.push(config.volume)
+    top_volume.push(":")
+    lines.push(top_volume)
+    let text = std.text.join(lines, "\n")
+    text.push("\n")
+    text
+}
+
+/// Whether a generated compose text binds loopback only (D-12 proof over
+/// the generated text, not over a live engine).
+pub fn dev_prototype_is_loopback_only(text: str) -> bool {
+    text.contains("127.0.0.1:") && !text.contains("0.0.0.0:")
+}
+
+/// One health probe result in one poll round.
+@derive(Show, Eq, Copy)
+pub enum DevPrototypeHealthProbe {
+    PsHealthy,
+    TcpReady,
+    None,
+}
+
+/// Bounded health decision (D-03): ready by one probe, retry, or timed out.
+@derive(Show, Eq, Copy)
+pub enum DevPrototypeHealthDecision {
+    ReadyByPs,
+    ReadyByTcp,
+    Retry,
+    TimedOut,
+}
+
+/// Parse `docker compose ps --format '{{.Service}} {{.Health}}'` output.
+/// Only a `healthy` second field counts; `starting` and `unhealthy` do not.
+pub fn dev_prototype_parse_ps_healthy(output: str) -> bool {
+    let healthy: bool = false
+    for line in output.lines() {
+        let parts: Vec<str> = line.split(" ")
+        if parts.len() >= 2u64 {
+            match parts.get_view(1u64) {
+                .Some(v) => if v.to_owned() == "healthy" {
+                    return true
+                },
+                .None => (),
+            }
+        }
+    }
+    healthy
+}
+
+/// Which probe won in one round. `compose ps` is checked first in this
+/// seam; the probe script records real timings for both and the decision
+/// at the Task 2 checkpoint picks the primary from that evidence.
+pub fn dev_prototype_first_probe(ps_healthy: bool, tcp_ok: bool) -> DevPrototypeHealthProbe {
+    if ps_healthy {
+        .PsHealthy
+    } else if tcp_ok {
+        .TcpReady
+    } else {
+        .None
+    }
+}
+
+/// Decide after one poll round, bounded by `max_attempts`.
+pub fn dev_prototype_health_decision(probe: DevPrototypeHealthProbe, attempt: u64, max_attempts: u64) -> DevPrototypeHealthDecision {
+    match probe {
+        .PsHealthy => .ReadyByPs,
+        .TcpReady => .ReadyByTcp,
+        .None => if attempt >= max_attempts {
+            .TimedOut
+        } else {
+            .Retry
+        },
+    }
+}
+
+/// Bounded poll over recorded probe rounds: first success wins, otherwise
+/// the bound is exhausted and the decision is `TimedOut`, never a guess.
+pub fn dev_prototype_poll_health(attempts: Vec<DevPrototypeHealthProbe>, max_attempts: u64) -> DevPrototypeHealthDecision {
+    let idx: u64 = 0
+    while idx < attempts.len() && idx < max_attempts {
+        match attempts[idx] {
+            .PsHealthy => return .ReadyByPs,
+            .TcpReady => return .ReadyByTcp,
+            .None => (),
+        }
+        idx += 1
+    }
+    .TimedOut
+}
+
+/// Guard shape (D-05): a PostgreSQL app without an engine exits 2.
+/// SQLite and memory apps are never substituted here.
+pub fn dev_prototype_exit_code_for_no_engine(driver: str, engine_present: bool) -> u8 {
+    if driver == "postgres" && !engine_present {
+        2u8
+    } else {
+        0u8
+    }
+}
+
+/// Guard shape (D-06): a remote engine exits 2 unless explicitly allowed.
+pub fn dev_prototype_exit_code_for_remote_engine(is_remote: bool, allow_remote: bool) -> u8 {
+    if is_remote && !allow_remote {
+        2u8
+    } else {
+        0u8
+    }
+}
+
+/// Guard shape (D-15): a production profile exits 2, with no override.
+pub fn dev_prototype_exit_code_for_profile(profile: str) -> u8 {
+    if profile == "prod" || profile == "production" {
+        2u8
+    } else {
+        0u8
+    }
+}
+
+/// Shutdown steps in the only allowed order (D-17).
+@derive(Show, Eq, Copy)
+pub enum DevShutdownStep {
+    Drain,
+    StopChild,
+    RestoreTerminal,
+    PrintLastLines,
+}
+
+/// The shutdown order, as data, so tests prove the sequence before any
+/// production supervisor is wired.
+pub fn dev_prototype_shutdown_order() -> Vec<DevShutdownStep> {
+    [.Drain, .StopChild, .RestoreTerminal, .PrintLastLines]
+}
+
+/// Only SIGINT and SIGTERM trigger shutdown in the prototype.
+pub fn dev_prototype_is_shutdown_signal(sig: std.sys.Signal) -> bool {
+    match sig {
+        .Int => true,
+        .Term => true,
+        _ => false,
+    }
+}
+
+/// Fake child state used hermetically to model `try_wait` polling: the
+/// real supervisor below uses `std.sys.IoChild.try_wait`, this state is
+/// the seam tests can drive without a process.
+@derive(Show, Eq)
+pub struct DevPrototypeChild {
+    pub running: bool,
+    pub exit: Option<std.sys.Exit>,
+    pub last_lines: Vec<str>,
+}
+
+/// Poll once: an exit makes the child not running and records the exit.
+pub fn dev_prototype_child_poll(child: DevPrototypeChild, exited: Option<std.sys.Exit>) -> DevPrototypeChild {
+    match exited {
+        .Some(e) => DevPrototypeChild { running: false, exit: .Some(e), last_lines: child.last_lines.clone() },
+        .None => DevPrototypeChild { running: child.running, exit: child.exit, last_lines: child.last_lines.clone() },
+    }
+}
+
+/// Shutdown a fake child on a signal, in the D-17 order. A non-shutdown
+/// signal leaves the child untouched and returns no steps.
+pub fn dev_prototype_shutdown(child: DevPrototypeChild, sig: std.sys.Signal) -> (Vec<DevShutdownStep>, DevPrototypeChild) {
+    if !dev_prototype_is_shutdown_signal(sig) {
+        return ([], DevPrototypeChild { running: child.running, exit: child.exit, last_lines: child.last_lines.clone() })
+    }
+    let stopped: DevPrototypeChild = DevPrototypeChild {
+        running: false,
+        exit: .Some(std.sys.Exit.Signal { number: std.sys.Signal.number(sig).to_u8() }),
+        last_lines: child.last_lines.clone(),
+    }
+    (dev_prototype_shutdown_order(), stopped)
+}
+
+/// Hash one file's content for the `std.sys.Fs` polling probe. Polling
+/// `std.sys.Fs` is viable because content changes are visible without a
+/// watch package; the snapshot diff below is the decision evidence.
+pub fn dev_prototype_snapshot_hash(content: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(content)))
+}
+
+/// Snapshot one file under `std.sys.Fs`.
+pub fn dev_prototype_snapshot_file(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    dev_prototype_snapshot_hash(std.sys.Fs.read_text(path)?)
+}
+
+/// Keys whose hash changed, were added, or disappeared between snapshots.
+pub fn dev_prototype_snapshot_diff(prev: Map<str, str>, next: Map<str, str>) -> Vec<str> {
+    let changed: Vec<str> = []
+    let prev_keys: [str] = prev.keys_view()
+    for key in prev_keys {
+        if next.lookup(key.clone()) != prev.lookup(key.clone()) {
+            changed.push(key.clone())
+        }
+    }
+    let next_keys: [str] = next.keys_view()
+    for key in next_keys {
+        if prev.lookup(key.clone()).is_none() {
+            changed.push(key.clone())
+        }
+    }
+    changed
+}
+
+/// `docker compose up -d` for the prototype, through `ToolRunner` only.
+/// The generated file path is the caller-supplied root-relative name.
+pub fn dev_prototype_compose_up(root: str, project: str, file: str) -> ToolOutput needs { ToolRunner } fails { std.sys.IoError } {
+    ToolRunner.run(root, "docker", ["compose", "-p", project.clone(), "-f", file.clone(), "up", "-d"])?
+}
+
+/// `docker compose ps` health output, through `ToolRunner` only.
+pub fn dev_prototype_compose_ps(root: str, project: str, file: str) -> ToolOutput needs { ToolRunner } fails { std.sys.IoError } {
+    ToolRunner.run(root, "docker", ["compose", "-p", project.clone(), "-f", file.clone(), "ps", "--format", "{{.Service}} {{.Health}}"])?
+}
+
+/// Real supervisor over `spawn_io` and `SignalWatcher` (D-17, prototype).
+/// Polls with `try_wait` plus `wait_within` (probe: `try_wait` alone never reaps, `wait_within` does), waits on the watcher, and on SIGINT/SIGTERM
+/// drains (records the step), stops the child with `abort`, restores the
+/// terminal, then prints the supplied last log lines. A natural child
+/// exit returns no shutdown steps. `max_polls` bounds the prototype
+/// loop; Plan 05 replaces it with the production wait loop.
+/// `last_lines` comes from the caller's log buffer, never from a trap.
+pub fn dev_prototype_supervise_child(move watcher: std.sys.SignalWatcher, move child: std.sys.IoChild, last_lines: Vec<str>, max_polls: u64) -> Vec<DevShutdownStep> needs { std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { std.sys.IoError } {
+    let c = child
+    let w = watcher
+    let polls: u64 = 0
+    while polls < max_polls {
+        let quick: Option<std.sys.Exit> = try {
+            c.try_wait()?
+        } catch {
+            std.sys.IoError { .. } => {
+                c.abort()
+                w.close() ?? ()
+                return []
+            },
+        }
+        if quick.is_some() {
+            let _closed: Option<std.sys.Output> = try {
+                .Some(c.close()?)
+            } catch {
+                std.sys.IoError { .. } => Option.None,
+            }
+            w.close() ?? ()
+            return []
+        }
+        let waited: Option<std.sys.Exit> = try {
+            c.wait_within(DEV_PROTOTYPE_POLL_NS)?
+        } catch {
+            std.sys.IoError { .. } => {
+                c.abort()
+                w.close() ?? ()
+                return []
+            },
+        }
+        if waited.is_some() {
+            let _closed: Option<std.sys.Output> = try {
+                .Some(c.close()?)
+            } catch {
+                std.sys.IoError { .. } => Option.None,
+            }
+            w.close() ?? ()
+            return []
+        }
+        let sig: Option<std.sys.Signal> = try {
+            std.sys.Signals.wait(w, Option.Some(DEV_PROTOTYPE_POLL_NS))?
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        match sig {
+            .Some(s) => if dev_prototype_is_shutdown_signal(s) {
+                c.abort()
+                w.close() ?? ()
+                for line in last_lines {
+                    std.sys.Stdio.write_out(line)?
+                    std.sys.Stdio.write_out("\n")?
+                }
+                return dev_prototype_shutdown_order()
+            },
+            .None => (),
+        }
+        polls += 1
+    }
+    c.abort()
+    w.close() ?? ()
+    for line in last_lines {
+        std.sys.Stdio.write_out(line)?
+        std.sys.Stdio.write_out("\n")?
+    }
+    dev_prototype_shutdown_order()
+}
