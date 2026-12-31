@@ -1,0 +1,200 @@
+namespace kardio.cli
+
+// Production supervisor skeleton for Phase 3.1, promoted from the
+// `dev_prototype.blood` evidence seam (Plan 01, Task 3). No `dev`
+// command is wired yet; Plan 05 extends this file with the watch loop
+// and the real child lifecycle. The health and watch choices below are
+// the Task 2 checkpoint decisions, named here so Plans 03 and 05
+// cannot drift from them.
+//
+// Health decision (health-tcp, Task 2): TCP connect to the published
+// port is the primary readiness probe; `compose ps` health is the
+// fallback, used by `doctor`. The prototype seam checked `ps` first —
+// that order is superseded by this decision (probe evidence: TCP
+// succeeded at 559 ms, `ps` healthy at 5963 ms, and a bare TCP accept
+// does not prove `pg_isready` readiness, so `doctor` keeps `ps`).
+// Watch decision (watch-package, Task 2): file watching uses the
+// first-party `watch` package (`watch.Watch.open`, `attach`,
+// `next_batch`), added to `cli/package.blood` after the legitimacy
+// check recorded in 03.1-PROTOTYPE.md. `std.sys.Fs` content-hash
+// polling remains only as a fallback probe, never the primary loop.
+// URL source (url-env-only, Task 2): `DATABASE_URL` comes from the
+// environment only; no local-file source exists in 3.1.
+
+// Poll interval for the child supervisor loop (200 ms). A poll round
+// is `try_wait` plus one bounded `wait_within`, so a child that
+// already exited is reaped in the same round.
+pub const DEV_CHILD_POLL_NS: u64 = 200_000_000u64
+
+/// Health-poll primary (health-tcp): TCP connect to the published
+/// loopback port.
+pub const DEV_CHILD_HEALTH_PRIMARY: str = "tcp"
+
+/// Health-poll fallback (health-tcp): `compose ps` health, in doctor.
+pub const DEV_CHILD_HEALTH_FALLBACK: str = "compose-ps-in-doctor"
+
+/// Watch mechanism (watch-package): the `watch` package, not polling.
+pub const DEV_CHILD_WATCH_MECHANISM: str = "watch-package"
+
+/// Watch API the Plan 05 loop must drive: `watch.Watch.open` then
+/// `attach` per root, then `next_batch` with a wait budget.
+pub const DEV_CHILD_WATCH_API: str = "watch.Watch.open/attach/next_batch"
+
+/// Guard shape (D-05): a PostgreSQL app without an engine exits 2.
+/// SQLite and memory apps are never substituted here.
+pub fn dev_child_exit_code_for_no_engine(driver: str, engine_present: bool) -> u8 {
+    if driver == "postgres" && !engine_present {
+        2u8
+    } else {
+        0u8
+    }
+}
+
+/// Guard shape (D-06): a remote engine exits 2 unless explicitly allowed.
+pub fn dev_child_exit_code_for_remote_engine(is_remote: bool, allow_remote: bool) -> u8 {
+    if is_remote && !allow_remote {
+        2u8
+    } else {
+        0u8
+    }
+}
+
+/// Guard shape (D-15): a production profile exits 2, with no override.
+pub fn dev_child_exit_code_for_profile(profile: str) -> u8 {
+    if profile == "prod" || profile == "production" {
+        2u8
+    } else {
+        0u8
+    }
+}
+
+/// Only SIGINT and SIGTERM trigger shutdown (D-17).
+pub fn dev_child_is_shutdown_signal(sig: std.sys.Signal) -> bool {
+    match sig {
+        .Int => true,
+        .Term => true,
+        _ => false,
+    }
+}
+
+/// Shutdown steps in the only allowed order (D-17), as data. The
+/// sequence is: drain first, stop the child, restore the terminal,
+/// then print the last log lines.
+pub fn dev_child_shutdown_order() -> Vec<DevShutdownStep> {
+    [.Drain, .StopChild, .RestoreTerminal, .PrintLastLines]
+}
+
+/// Fake child state for the hermetic seam: the real supervisor below
+/// uses `std.sys.IoChild`, this state is what tests drive without a
+/// process. `poll_once` models one `try_wait`/`wait_within` round.
+@derive(Show, Eq)
+pub struct DevChildState {
+    pub running: bool,
+    pub exit: Option<std.sys.Exit>,
+    pub last_lines: Vec<str>,
+}
+
+/// One poll round: an exit makes the child not running and records the
+/// exit. A failed child (`Some(.Code { code: 1 })` or a signal exit)
+/// therefore stops the loop in the same round, never waiting forever.
+pub fn dev_child_poll_once(child: DevChildState, exited: Option<std.sys.Exit>) -> DevChildState {
+    match exited {
+        .Some(e) => DevChildState { running: false, exit: .Some(e), last_lines: child.last_lines.clone() },
+        .None => DevChildState { running: child.running, exit: child.exit, last_lines: child.last_lines.clone() },
+    }
+}
+
+/// Shutdown a fake child on a signal, in the D-17 order. A
+/// non-shutdown signal leaves the child untouched and returns no steps.
+pub fn dev_child_shutdown_on_signal(child: DevChildState, sig: std.sys.Signal) -> (Vec<DevShutdownStep>, DevChildState) {
+    if !dev_child_is_shutdown_signal(sig) {
+        return ([], DevChildState { running: child.running, exit: child.exit, last_lines: child.last_lines.clone() })
+    }
+    let stopped: DevChildState = DevChildState {
+        running: false,
+        exit: .Some(std.sys.Exit.Signal { number: std.sys.Signal.number(sig).to_u8() }),
+        last_lines: child.last_lines.clone(),
+    }
+    (dev_child_shutdown_order(), stopped)
+}
+
+/// Real supervisor over `spawn_io` and `SignalWatcher` (D-17). Each
+/// poll round runs `try_wait` first, then one bounded
+/// `wait_within(DEV_CHILD_POLL_NS)` — probe evidence showed
+/// `try_wait` alone never reaps a child in Blood 0.0.28, while
+/// `wait_within` does, so the loop never relies on `try_wait` alone.
+/// On SIGINT/SIGTERM the child is aborted explicitly, the watcher is
+/// closed explicitly, the last log lines are printed, and the D-17
+/// order is returned. A natural child exit returns no shutdown steps.
+/// Cleanup is explicit on every path (`abort`/`close`), never `defer`:
+/// a crash between the polls must not leave an orphaned child.
+/// `max_polls` bounds the skeleton loop; Plan 05 replaces it with the
+/// production wait loop, but the bound itself is part of the seam.
+pub fn dev_child_supervise(move watcher: std.sys.SignalWatcher, move child: std.sys.IoChild, last_lines: Vec<str>, max_polls: u64) -> Vec<DevShutdownStep> needs { std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { std.sys.IoError } {
+    let c = child
+    let w = watcher
+    let polls: u64 = 0
+    while polls < max_polls {
+        let quick: Option<std.sys.Exit> = try {
+            c.try_wait()?
+        } catch {
+            std.sys.IoError { .. } => {
+                c.abort()
+                w.close() ?? ()
+                return []
+            },
+        }
+        if quick.is_some() {
+            let _closed: Option<std.sys.Output> = try {
+                .Some(c.close()?)
+            } catch {
+                std.sys.IoError { .. } => Option.None,
+            }
+            w.close() ?? ()
+            return []
+        }
+        let waited: Option<std.sys.Exit> = try {
+            c.wait_within(DEV_CHILD_POLL_NS)?
+        } catch {
+            std.sys.IoError { .. } => {
+                c.abort()
+                w.close() ?? ()
+                return []
+            },
+        }
+        if waited.is_some() {
+            let _closed: Option<std.sys.Output> = try {
+                .Some(c.close()?)
+            } catch {
+                std.sys.IoError { .. } => Option.None,
+            }
+            w.close() ?? ()
+            return []
+        }
+        let sig: Option<std.sys.Signal> = try {
+            std.sys.Signals.wait(w, Option.Some(DEV_CHILD_POLL_NS))?
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        match sig {
+            .Some(s) => if dev_child_is_shutdown_signal(s) {
+                c.abort()
+                w.close() ?? ()
+                for line in last_lines {
+                    std.sys.Stdio.write_out(line)?
+                    std.sys.Stdio.write_out("\n")?
+                }
+                return dev_child_shutdown_order()
+            },
+            .None => (),
+        }
+        polls += 1
+    }
+    c.abort()
+    w.close() ?? ()
+    for line in last_lines {
+        std.sys.Stdio.write_out(line)?
+        std.sys.Stdio.write_out("\n")?
+    }
+    dev_child_shutdown_order()
+}

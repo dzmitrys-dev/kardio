@@ -170,3 +170,115 @@ test "prototype supervisor returns no steps on natural child exit" {
         }
     }
 }
+
+test "dev_children guards exit 2 before any side effect" {
+    assert dev_child_exit_code_for_no_engine("postgres", false) == 2u8
+    assert dev_child_exit_code_for_no_engine("postgres", true) == 0u8
+    assert dev_child_exit_code_for_no_engine("sqlite", false) == 0u8
+    assert dev_child_exit_code_for_remote_engine(true, false) == 2u8
+    assert dev_child_exit_code_for_remote_engine(true, true) == 0u8
+    assert dev_child_exit_code_for_remote_engine(false, false) == 0u8
+    assert dev_child_exit_code_for_profile("prod") == 2u8
+    assert dev_child_exit_code_for_profile("production") == 2u8
+    assert dev_child_exit_code_for_profile("dev") == 0u8
+    assert dev_child_is_shutdown_signal(.Int)
+    assert dev_child_is_shutdown_signal(.Term)
+    assert !dev_child_is_shutdown_signal(.Hup)
+}
+
+test "dev_children shutdown order and failed child poll" {
+    assert dev_child_shutdown_order() == [.Drain, .StopChild, .RestoreTerminal, .PrintLastLines]
+    assert dev_child_shutdown_order() == dev_prototype_shutdown_order()
+    let child: DevChildState = DevChildState { running: true, exit: .None, last_lines: ["last line"] }
+    let polled: DevChildState = dev_child_poll_once(child, .None)
+    assert polled.running
+    let failed: DevChildState = dev_child_poll_once(child, .Some(.Code { code: 1u8 }))
+    assert !failed.running
+    assert failed.exit == .Some(.Code { code: 1u8 })
+    assert failed.last_lines == ["last line"]
+    let (steps, stopped): (Vec<DevShutdownStep>, DevChildState) = dev_child_shutdown_on_signal(child, .Term)
+    assert steps == dev_child_shutdown_order()
+    assert !stopped.running
+    assert stopped.exit == .Some(.Signal { number: std.sys.Signal.number(.Term).to_u8() })
+    let (ignored, untouched): (Vec<DevShutdownStep>, DevChildState) = dev_child_shutdown_on_signal(child, .Hup)
+    assert ignored.is_empty()
+    assert untouched.running
+}
+
+test "dev_children names health-tcp and watch-package decisions" {
+    assert DEV_CHILD_HEALTH_PRIMARY == "tcp"
+    assert DEV_CHILD_HEALTH_FALLBACK == "compose-ps-in-doctor"
+    assert DEV_CHILD_WATCH_MECHANISM == "watch-package"
+    assert DEV_CHILD_WATCH_API == "watch.Watch.open/attach/next_batch"
+    assert DEV_CHILD_POLL_NS == 200_000_000u64
+}
+
+test "dev_children supervisor aborts a long child on injected SIGTERM" {
+    provide { std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Signals.Test } {
+        let opened: Option<std.sys.SignalWatcher> = try {
+            Option.Some(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        let watcher: std.sys.SignalWatcher = match opened {
+            .Some(w) => w,
+            .None => {
+                assert false
+                return
+            },
+        }
+        let cmd: std.sys.Command = std.sys.command("sleep")
+        std.sys.arg(mut cmd, "30")
+        let spawned: Option<std.sys.IoChild> = try {
+            .Some(std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        match spawned {
+            .Some(child) => {
+                std.sys.Signals.Test.inject(std.sys.Signal.Term)
+                let steps: Vec<DevShutdownStep> = dev_child_supervise(move watcher, move child, ["last log line"], 10u64)?
+                assert steps == dev_child_shutdown_order()
+                assert std.sys.Signals.Test.open_count() == 0u64
+            },
+            .None => {
+                watcher.close() ?? ()
+                assert false
+            },
+        }
+    }
+}
+
+test "dev_children supervisor returns promptly on a failed child" {
+    provide { std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Signals.Test } {
+        let opened: Option<std.sys.SignalWatcher> = try {
+            Option.Some(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        let watcher: std.sys.SignalWatcher = match opened {
+            .Some(w) => w,
+            .None => {
+                assert false
+                return
+            },
+        }
+        let cmd: std.sys.Command = std.sys.command("/bin/false")
+        let spawned: Option<std.sys.IoChild> = try {
+            .Some(std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        match spawned {
+            .Some(child) => {
+                let steps: Vec<DevShutdownStep> = dev_child_supervise(move watcher, move child, [], 10u64)?
+                assert steps.is_empty()
+                assert std.sys.Signals.Test.open_count() == 0u64
+            },
+            .None => {
+                watcher.close() ?? ()
+                assert false
+            },
+        }
+    }
+}
