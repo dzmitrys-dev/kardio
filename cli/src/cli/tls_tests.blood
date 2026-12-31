@@ -194,16 +194,60 @@ test "prod proxy loopback bind is clean" {
     }
 }
 
-test "dev and test profiles never warn" {
+priv fn tt_toml_profile(profile: str, tls: str) -> str {
+    let out = "[app]\nname = \"myapp\"\nmode = \"fullstack\"\nprofile = \""
+    out.push(profile)
+    out.push("\"\n\n[server]\ntls = \"proxy\"\nbind = \"127.0.0.1:4000\"\n\n[profiles.")
+    out.push(profile)
+    out.push("]\ntls = \"")
+    out.push(tls)
+    out.push("\"\n")
+    out
+}
+
+test "dev direct tls warns, dev proxy and test direct do not" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("kardio-tls")?
         defer std.r#test.TempDir.close_quiet(move t)
-        let root = tt_new_app(t.path(), "dev", "direct-dev", "0.0.0.0:4000")?
+        let root = std.path.join(t.path(), "myapp")
+        std.sys.Fs.make_dir_all(root)?
+        tt_write(root, "kardio.toml", tt_toml_profile("dev", "direct"))?
         let dev_cfg = load_config(root)?
+        // `check` never warns for dev; the dev loop surface does.
         assert tls_warnings(root, dev_cfg)?.is_empty()
-        tt_write(root, "kardio.toml", tt_toml("test", "direct-dev", "0.0.0.0:4000"))?
-        let test_cfg = load_config(root)?
-        assert tls_warnings(root, test_cfg)?.is_empty()
+        let dev_diags = tls_dev_warnings(root, dev_cfg, "dev")?
+        assert dev_diags.len() == 1
+        let diag = tt_find(dev_diags, CODE_TLS_DIRECT_IN_DEV)
+        assert diag.code == CODE_TLS_DIRECT_IN_DEV
+        assert diag.severity == .Warning
+        assert diag.message == "dev profile enables direct TLS without a proxy"
+        assert diag.hint == .Some("Set tls = \"proxy\" in [profiles.dev] and terminate TLS at a reverse proxy.")
+        let contract = tt_contract(diag)
+        assert contract.kind == .Tls
+        assert contract.expected == ["proxy"]
+        assert contract.found == ["direct"]
+        tt_write(root, "kardio.toml", tt_toml_profile("dev", "proxy"))?
+        assert tls_dev_warnings(root, load_config(root)?, "dev")?.is_empty()
+        tt_write(root, "kardio.toml", tt_toml_profile("test", "direct"))?
+        assert tls_dev_warnings(root, load_config(root)?, "test")?.is_empty()
+        assert tls_dev_warnings(root, load_config(root)?, "prod")?.is_empty()
+        // temp dir cleaned by the deferred close above
+    }
+}
+
+test "dev direct-dev spelling warns on the dev profile" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("kardio-tls")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = std.path.join(t.path(), "myapp")
+        std.sys.Fs.make_dir_all(root)?
+        tt_write(root, "kardio.toml", tt_toml_profile("dev", "direct-dev"))?
+        let diags = tls_dev_warnings(root, load_config(root)?, "dev")?
+        assert diags.len() == 1
+        assert tt_find(diags, CODE_TLS_DIRECT_IN_DEV).code == CODE_TLS_DIRECT_IN_DEV
+        assert is_direct_tls("direct")
+        assert is_direct_tls("direct-dev")
+        assert !is_direct_tls("proxy")
         // temp dir cleaned by the deferred close above
     }
 }

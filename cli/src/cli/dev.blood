@@ -416,6 +416,17 @@ priv fn dev_warn_docker_version(root: str) needs { std.sys.Stdio, ToolRunner } f
     }
 }
 
+/// Dev direct-TLS warnings for the startup surface; a config read
+/// failure is not a refusal, so it yields no warning instead of exiting.
+priv fn dev_direct_tls_warnings(root: str, config: ProjectConfig, profile: str) -> Vec<Diagnostic> needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        tls_dev_warnings(root, config, profile)?
+    } catch {
+        CliError { .. } => [],
+        _ => ?,
+    }
+}
+
 pub fn run_dev_command(pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, ToolRunner } fails { std.sys.IoError, std.Malformed, std.Overflow } {
     let ctx = try { dev_load_context(pc)? } catch {
         CliError { kind, code, message, hint } => {
@@ -529,7 +540,15 @@ pub fn run_dev_command(pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.St
         }
     }
     // Bare dev: guards have run; the watch loop is Plan 05. Show the
-    // derived plan so the loop's inputs are inspectable.
+    // derived plan so the loop's inputs are inspectable. A dev direct-TLS
+    // warning prints and continues; prod was refused above, exit 2.
+    for diag in dev_direct_tls_warnings(ctx.root, ctx.config, ctx.resolved_profile)? {
+        std.sys.Stdio.eprintln("warning [${diag.code}] ${diag.message}")
+        match diag.hint {
+            .Some(h) => std.sys.Stdio.eprintln("  hint: ${h}"),
+            .None => (),
+        }
+    }
     dev_warn_docker_version(ctx.root)?
     std.sys.Stdio.write_out(dev_plan_text(ctx, pc.dev_port)?)?
     0

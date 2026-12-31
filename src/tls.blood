@@ -157,6 +157,48 @@ pub fn tls_diagnostics_from(text: str, eff: EffectiveConfig, severity: Severity)
     diags
 }
 
+/// Whether a `server.tls` value names direct TLS (`direct` or the
+/// `direct-dev` spelling used in templates).
+pub fn is_direct_tls(tls: str) -> bool {
+    tls == "direct" || tls == "direct-dev"
+}
+
+/// Dev-profile direct-TLS warnings (D-15). Only the `dev` profile warns,
+/// and only on direct TLS; the dev loop prints this and continues. This is
+/// distinct from the production refusal in `kardio dev` dispatch: prod is
+/// refused with exit 2 regardless of `tls`, and `check --deploy` escalates
+/// prod warnings to errors. Test profiles never warn.
+pub fn tls_dev_warnings(root: str, config: ProjectConfig, profile: str) -> Vec<Diagnostic> needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+    if profile != "dev" {
+        return []
+    }
+    let path = std.path.join(root, "kardio.toml")
+    if !std.sys.Fs.exists(path)? {
+        return []
+    }
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.Malformed { .. } => fail eff_invalid("kardio.toml is not valid UTF-8"),
+        _ => ?,
+    }
+    let eff: EffectiveConfig = parse_effective_config(text, Option.Some(profile.clone()))?
+    if !is_direct_tls(eff.server.tls.clone()) {
+        return []
+    }
+    [
+        tl_diag(
+            CODE_TLS_DIRECT_IN_DEV.clone(),
+            .Warning,
+            "dev profile enables direct TLS without a proxy",
+            "Set tls = \"proxy\" in [profiles.dev] and terminate TLS at a reverse proxy.",
+            ["proxy"],
+            [eff.server.tls.clone()],
+            tl_patch_for(text, profile_key_paths("dev", "server", "tls"), "proxy"),
+        ),
+    ]
+}
+
 /// Production TLS boundary warnings (TLS-01, D-15). The active profile
 /// comes from `[app] profile` (or the explicit config passed in); only `prod`
 /// warns. Effective `[server]` values are resolved through the shared
@@ -164,7 +206,7 @@ pub fn tls_diagnostics_from(text: str, eff: EffectiveConfig, severity: Severity)
 /// overrides), never ad-hoc profile reads. Direct (non-proxy) TLS in prod
 /// warns with a `kardio.toml` patch; a non-loopback plaintext bind warns only
 /// when no proxy is declared (`tls != "proxy"`). Dev and test profiles never
-/// warn.
+/// warn here; the dev direct-TLS warning is `tls_dev_warnings`.
 pub fn tls_warnings(root: str, config: ProjectConfig) -> Vec<Diagnostic> needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
     if config.profile != "prod" {
         return []
