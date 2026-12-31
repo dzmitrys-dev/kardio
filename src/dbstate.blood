@@ -261,7 +261,90 @@ priv fn db_ensure_library_tables() -> () needs { sql.Db } fails { CliError } {
     db_script_in_tx("cannot create the table $table", "CREATE TABLE IF NOT EXISTS $table (id $id, dedupe_key TEXT NOT NULL UNIQUE, payload TEXT NOT NULL, delivered BIGINT NOT NULL DEFAULT 0)")?
 }
 
+/// Fixed namespace key for the PostgreSQL migration advisory lock.
+priv const MIGRATION_LOCK_KEY: i64 = 20260302
+
+/// The advisory-lock statement for `migrate`: acquire on `true`,
+/// release on `false`. The lock is session-scoped, so a crashed
+/// migrator releases it when its session disconnects.
+pub fn db_advisory_lock_sql(lock: bool) -> str {
+    if lock { "SELECT pg_advisory_lock(20260302)" } else { "SELECT pg_advisory_unlock(20260302)" }
+}
+
+/// The SQLite migration lock file, in the migrations directory so
+/// every migrator for the same project uses the same path.
+pub fn db_sqlite_migration_lock_path(root: str) -> str {
+    std.path.join(root, "migrations/.kardio-migrate.lock")
+}
+
+/// Hold the SQLite migration lock for `timeout_ms`. A stale lock
+/// from a killed process fails fast instead of blocking forever:
+/// the bounded `lock_path_within` gives up after the timeout.
+pub fn db_acquire_sqlite_migration_lock(root: str, timeout_ms: u64) -> std.sys.Fs.Lock needs { std.sys.Fs, std.sys.Clock } fails { CliError, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.join(root, "migrations"))?
+    let lock_path: str = db_sqlite_migration_lock_path(root)
+    try { std.sys.Fs.lock_path_within(lock_path, std.time.millis(timeout_ms.to_i64()), .Exclusive)? } catch {
+        std.sys.IoError { .. } => fail db_error(.Internal, CODE_DB_MIGRATION_FAILED, "cannot acquire the migration lock for $lock_path", "Wait for the other migrator to finish, then run `kardio db migrate` again."),
+    }
+}
+
+priv fn db_release_sqlite_lock(move lock: Option<std.sys.Fs.Lock>) -> () needs { std.sys.Fs } {
+    match move lock {
+        .Some(l) => std.sys.Fs.Lock.release(move l),
+        .None => {},
+    }
+}
+
+/// Open the dedicated single-connection pool that holds the
+/// PostgreSQL advisory lock for a `migrate` run. The work pool is
+/// opened separately by the caller.
+priv fn db_open_migration_lock_pool(settings: kardio.DbConfig, direct: Option<str>) -> sql.pg.Pool fails { CliError } {
+    match settings.url {
+        .None => match direct {
+            .Some(_) => fail db_error(.Findings, CODE_CONFIG_INVALID, "direct_url is unavailable: no URL to open the migration lock pool from", "Check direct_url in kardio.toml, or KARDIO_DB_DIRECT_URL. `kardio db` does not fall back to url."),
+            .None => fail db_error(.Config, CODE_CONFIG_INVALID, "driver = \"postgres\" needs a url", "Set [db] url, or KARDIO_PG_URL."),
+        },
+        .Some(url) => {
+            let parsed: pg.Config = try { pg.Config.from_url(url)? } catch {
+                _ => match direct {
+                    .Some(_) => fail db_error(.Findings, CODE_CONFIG_INVALID, "direct_url is unavailable: the PostgreSQL URL is not valid", "Check direct_url in kardio.toml, or KARDIO_DB_DIRECT_URL. `kardio db` does not fall back to url."),
+                    .None => fail db_error(.Config, CODE_CONFIG_INVALID, "the PostgreSQL URL is not valid", "Check [db] url in kardio.toml, or KARDIO_PG_URL."),
+                },
+            }
+            let cfg: sql.pg.PoolConfig = kardio.postgres_lock_pool_config(settings, parsed)
+            try { sql.pg.Pool.open(cfg)? } catch {
+                e => match direct {
+                    .Some(_) => fail db_error(.Findings, CODE_CONFIG_INVALID, "direct_url is unavailable: cannot open the migration lock pool", "Check direct_url in kardio.toml, or KARDIO_DB_DIRECT_URL. `kardio db` does not fall back to url."),
+                    .None => fail db_failed("cannot open the migration lock pool", e),
+                },
+            }
+        },
+    }
+}
+
+/// Best-effort advisory unlock: a failure to release is reported
+/// by the `false` return, not swallowed (the session close on
+/// pool shutdown releases the lock in any case).
+priv fn db_pg_unlock_best_effort() -> bool needs { sql.Db } {
+    let result: Result<(), sql.Error> = try { sql.Db.exec_script(db_advisory_lock_sql(false))?; .Ok(()) } catch { e => .Err(e) }
+    result.is_ok()
+}
+
+/// Run `migrate` holding the advisory lock on a dedicated session.
+/// The lock is acquired before the first `db_read_state` inside
+/// `db_migrate`, so the state re-check sees the previous migrator's
+/// work; the unlock runs in `defer` when the run completes.
+priv fn db_run_locked_postgres(root: str, action: DbAction, pool: sql.pg.Pool, lock_pool: sql.pg.Pool) -> DbReport needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls } fails { CliError, std.sys.IoError } {
+    provide { sql.pg.Pooled(lock_pool) } {
+        try { sql.Db.exec_script(db_advisory_lock_sql(true))? } catch { e => fail db_failed("cannot acquire the migration lock", e) }
+        defer { let _ = db_pg_unlock_best_effort() }
+        provide { sql.pg.Pooled(pool) } { db_run(root, "postgres", action)? }
+    }
+}
+
 /// Apply every pending migration in order, each in its own transaction.
+/// The caller holds the migration lock when this runs, so the first
+/// `db_read_state` below is the re-check after lock acquisition (D-07).
 pub fn db_migrate(files: Vec<MigrationFileInfo>) -> DbMigrateResult needs { sql.Db } fails { CliError } {
     let migrations: Vec<sql.Migration> = db_sql_migrations(files)?
     let before: DbState = db_read_state(files)?
@@ -475,6 +558,10 @@ pub fn db_run_configured(root: str, config: kardio.DbConfig, action: DbAction) -
                 let directory: str = try { std.path.parent(path)? } catch { std.NotFound { .. } => root.clone() }
                 std.sys.Fs.make_dir_all(directory)?
             }
+            // `migrate` holds the file lock for the whole run (D-07):
+            // acquired before `db_migrate` reads state, released in defer.
+            let migrate_lock: Option<std.sys.Fs.Lock> = if action is .Migrate { .Some(db_acquire_sqlite_migration_lock(root, 5_000)?) } else { .None }
+            defer db_release_sqlite_lock(move migrate_lock)
             let done: Result<DbReport, CliError> = try { provide { sql.sqlite.Open(path, busy_ms: config.busy_timeout_ms) } { db_try_run(root, "sqlite", action) } } catch { e => .Err(db_failed("cannot open the SQLite file $path", e)) }
             db_report_or_fail(done)?
         },
@@ -504,7 +591,16 @@ pub fn db_run_configured(root: str, config: kardio.DbConfig, action: DbAction) -
                 },
                 .Some(pool) => {
                     defer sql.pg.Pool.close(move pool)
-                    provide { sql.pg.Pooled(pool) } { db_run(root, "postgres", action)? }
+                    if action is .Migrate {
+                        // Advisory lock on a dedicated session (D-07):
+                        // held for the whole run, state re-checked
+                        // inside `db_migrate` after acquiring it.
+                        let lock_pool: sql.pg.Pool = db_open_migration_lock_pool(settings, direct)?
+                        defer sql.pg.Pool.close(move lock_pool)
+                        db_run_locked_postgres(root, action, pool, lock_pool)?
+                    } else {
+                        provide { sql.pg.Pooled(pool) } { db_run(root, "postgres", action)? }
+                    }
                 },
             }
         },

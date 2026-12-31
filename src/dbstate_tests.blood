@@ -234,3 +234,57 @@ test "a direct_url open failure names direct_url and exits 1 for all seven actio
         }
     }
 }
+
+test "migration lock helpers name one fixed advisory key and one lock path" {
+    assert db_advisory_lock_sql(true) == "SELECT pg_advisory_lock(20260302)"
+    assert db_advisory_lock_sql(false) == "SELECT pg_advisory_unlock(20260302)"
+    assert db_sqlite_migration_lock_path("app") == std.path.join("app", "migrations/.kardio-migrate.lock")
+}
+
+test "postgres lock pool is a single connection with the statement cache off" {
+    let parsed: pg.Config = pg.Config.from_url("postgres://user@localhost:5432/demo")?
+    let cfg: sql.pg.PoolConfig = kardio.postgres_lock_pool_config(kardio.DbConfig { pool_size: 10, acquire_wait_ms: 42 }, parsed)
+    assert cfg.max_size == 1
+    assert cfg.acquire_timeout_ms == 42
+    assert cfg.stmt_cache is .Off
+}
+
+priv fn dbs_second_lock_blocked(root: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    try { let lock: std.sys.Fs.Lock = db_acquire_sqlite_migration_lock(root, 0)?; std.sys.Fs.Lock.release(move lock); "ok" } catch { CliError { message, .. } => message.clone(), std.sys.IoError { .. } => "io error" }
+}
+
+test "sqlite migration lock is exclusive, bounded, and released" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("kardio-db")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = dbs_project(dir.path())?
+        let first: std.sys.Fs.Lock = db_acquire_sqlite_migration_lock(root, 5_000)?
+        let blocked: str = dbs_second_lock_blocked(root)
+        assert blocked.contains("migration lock")
+        std.sys.Fs.Lock.release(move first)
+        let second: std.sys.Fs.Lock = db_acquire_sqlite_migration_lock(root, 5_000)?
+        std.sys.Fs.Lock.release(move second)
+    }
+}
+
+test "migrate through db_run_configured re-checks after the lock and releases it" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Disabled } {
+        let dir = std.r#test.TempDir.with_prefix("kardio-db")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = dbs_project(dir.path())?
+        let config: kardio.DbConfig = kardio.DbConfig { path: .Some("var/app.db") }
+        dbs_put(root, "0001_one", "CREATE TABLE one (id INTEGER PRIMARY KEY);\n", "DROP TABLE one;\n")?
+        assert db_run_configured(root, config, .Migrate)? == .Migrated(DbMigrateResult { applied_now: ["0001"], pending: [] })
+        // The lock is released after the run, and the re-check applies
+        // nothing a second time.
+        assert db_run_configured(root, config, .Migrate)? == .Migrated(DbMigrateResult { applied_now: [], pending: [] })
+        let held: std.sys.Fs.Lock = db_acquire_sqlite_migration_lock(root, 5_000)?
+        let failure: CliError = try { let _ = db_run_configured(root, config, .Migrate)?; CliError { kind: .Internal, code: "ok", message: "", hint: "" } } catch {
+            CliError { kind, code, message, hint } => CliError { kind, code, message, hint },
+            _ => CliError { kind: .Internal, code: "unexpected", message: "", hint: "" },
+        }
+        assert failure.message.contains("migration lock")
+        std.sys.Fs.Lock.release(move held)
+        assert db_run_configured(root, config, .Migrate)? == .Migrated(DbMigrateResult { applied_now: [], pending: [] })
+    }
+}
