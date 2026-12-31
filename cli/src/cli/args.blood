@@ -13,6 +13,9 @@ pub enum Command {
     Db,
     Dev,
     Upgrade,
+    Console,
+    Run,
+    Eval,
     Help,
 }
 
@@ -50,6 +53,12 @@ pub struct ParsedCommand {
     pub allow_dirty: bool,
     pub from_version: Option<str>,
     pub to_version: Option<str>,
+    pub profile: Option<str>,
+    pub script: Option<str>,
+    pub expression: Option<str>,
+    pub read_only: bool,
+    pub seed: Option<u64>,
+    pub seed_reset: bool,
 }
 
 /// Stable command name used in envelopes, hints, and help.
@@ -65,6 +74,9 @@ pub fn command_name(cmd: Command) -> str {
         .Db => "db",
         .Dev => "dev",
         .Upgrade => "upgrade",
+        .Console => "console",
+        .Run => "run",
+        .Eval => "eval",
         .Help => "help",
     }
 }
@@ -81,6 +93,9 @@ priv fn command_from_name(name: str) -> Option<Command> {
         "db" => .Some(.Db),
         "dev" => .Some(.Dev),
         "upgrade" => .Some(.Upgrade),
+        "console" => .Some(.Console),
+        "run" => .Some(.Run),
+        "eval" => .Some(.Eval),
         "help" => .Some(.Help),
         _ => .None,
     }
@@ -119,6 +134,12 @@ priv fn blank_parsed(command: Command, json: bool, help: bool, help_topic: Optio
         allow_dirty: false,
         from_version: .None,
         to_version: .None,
+        profile: .None,
+        script: .None,
+        expression: .None,
+        read_only: false,
+        seed: .None,
+        seed_reset: false,
     }
 }
 
@@ -298,6 +319,12 @@ pub fn parse_args(args: Vec<str>) -> ParsedCommand fails { CliError } {
     let allow_dirty = false
     let from_version: Option<str> = .None
     let to_version: Option<str> = .None
+    let profile: Option<str> = .None
+    let script: Option<str> = .None
+    let expression: Option<str> = .None
+    let read_only = false
+    let seed: Option<u64> = .None
+    let seed_reset = false
     while idx < args.len() {
         let tok = args.get_cloned(idx) ?? ""
         idx += 1
@@ -490,12 +517,12 @@ pub fn parse_args(args: Vec<str>) -> ParsedCommand fails { CliError } {
                     dev_port = .Some(port)
                 },
                 "--profile" => {
-                    if cmd != .Dev {
+                    if cmd != .Dev && cmd != .Console && cmd != .Run && cmd != .Eval {
                         fail unknown_flag_error(tok, usage_hint(cmd))
                     }
-                    let pair = take_value(args, idx, "--profile", "pass --profile dev or --profile test", has_eq, eq_val)?
+                    let pair = take_value(args, idx, "--profile", "pass --profile dev, test or prod", has_eq, eq_val)?
                     idx = pair.1
-                    if pair.0 != "dev" && pair.0 != "test" {
+                    if cmd == .Dev && pair.0 != "dev" && pair.0 != "test" {
                         let m = "invalid value \""
                         m.push(pair.0)
                         m.push("\" for --profile")
@@ -506,7 +533,57 @@ pub fn parse_args(args: Vec<str>) -> ParsedCommand fails { CliError } {
                             hint: "use --profile dev or --profile test; production profiles are refused",
                         }
                     }
-                    dev_profile = .Some(pair.0.clone())
+                    if cmd != .Dev && pair.0 != "dev" && pair.0 != "test" && pair.0 != "prod" {
+                        let m = "invalid value \""
+                        m.push(pair.0)
+                        m.push("\" for --profile")
+                        fail CliError {
+                            kind: .Usage,
+                            code: CODE_USAGE_INVALID_VALUE.clone(),
+                            message: m,
+                            hint: "use --profile dev, test or prod",
+                        }
+                    }
+                    if cmd == .Dev {
+                        dev_profile = .Some(pair.0.clone())
+                    } else {
+                        profile = .Some(pair.0.clone())
+                    }
+                },
+                "--read-only" => {
+                    if has_eq || (cmd != .Console && cmd != .Run && cmd != .Eval) {
+                        fail unknown_flag_error(tok, usage_hint(cmd))
+                    }
+                    read_only = true
+                },
+                "--reset" => {
+                    if has_eq || cmd != .Db {
+                        fail unknown_flag_error(tok, usage_hint(cmd))
+                    }
+                    seed_reset = true
+                },
+                "--seed" => {
+                    if cmd != .Db {
+                        fail unknown_flag_error(tok, usage_hint(cmd))
+                    }
+                    let pair = take_value(args, idx, "--seed", "pass --seed N, for example --seed 42", has_eq, eq_val)?
+                    idx = pair.1
+                    seed = .Some(try {
+                        std.num.parse_u64(pair.0)?
+                    } catch {
+                        std.Malformed { .. } => fail CliError {
+                            kind: .Usage,
+                            code: CODE_USAGE_INVALID_VALUE.clone(),
+                            message: quoted_message("invalid value for --seed", pair.0),
+                            hint: "pass --seed N where N is a non-negative integer",
+                        },
+                        std.Overflow { .. } => fail CliError {
+                            kind: .Usage,
+                            code: CODE_USAGE_INVALID_VALUE.clone(),
+                            message: quoted_message("invalid value for --seed", pair.0),
+                            hint: "pass --seed N where N is a non-negative integer",
+                        },
+                    })
                 },
                 "--allow-remote-engine" => {
                     if has_eq || cmd != .Dev {
@@ -566,6 +643,21 @@ pub fn parse_args(args: Vec<str>) -> ParsedCommand fails { CliError } {
                 .Dev => {
                     if dev_action.is_none() {
                         dev_action = .Some(tok)
+                    } else {
+                        fail extra_argument_error(cmd, tok)
+                    }
+                },
+                .Console => fail extra_argument_error(cmd, tok),
+                .Run => {
+                    if script.is_none() {
+                        script = .Some(tok)
+                    } else {
+                        fail extra_argument_error(cmd, tok)
+                    }
+                },
+                .Eval => {
+                    if expression.is_none() {
+                        expression = .Some(tok)
                     } else {
                         fail extra_argument_error(cmd, tok)
                     }
@@ -635,19 +727,19 @@ pub fn parse_args(args: Vec<str>) -> ParsedCommand fails { CliError } {
                         kind: .Usage,
                         code: CODE_USAGE_MISSING_ARGUMENT.clone(),
                         message: "command \"db\" requires a subcommand",
-                        hint: "pass one of migrate, rollback, status, validate, diff, squash",
+                        hint: "pass one of migrate, rollback, status, validate, diff, squash, seed",
                     }
                 }
                 let a = match db_action {
                     .Some(s) => s.clone(),
                     .None => "",
                 }
-                if a != "migrate" && a != "rollback" && a != "status" && a != "validate" && a != "diff" && a != "squash" {
+                if a != "migrate" && a != "rollback" && a != "status" && a != "validate" && a != "diff" && a != "squash" && a != "seed" {
                     fail CliError {
                         kind: .Usage,
                         code: CODE_USAGE_INVALID_VALUE.clone(),
                         message: quoted_message("invalid db subcommand", a),
-                        hint: "use one of migrate, rollback, status, validate, diff, squash",
+                        hint: "use one of migrate, rollback, status, validate, diff, squash, seed",
                     }
                 }
                 if db_to.is_some() && a != "rollback" {
@@ -656,6 +748,35 @@ pub fn parse_args(args: Vec<str>) -> ParsedCommand fails { CliError } {
                         code: CODE_USAGE_INVALID_VALUE.clone(),
                         message: "--to is only valid for db rollback",
                         hint: "use kardio db rollback --to VERSION",
+                    }
+                }
+                if (seed.is_some() || seed_reset) && a != "seed" {
+                    fail CliError {
+                        kind: .Usage,
+                        code: CODE_USAGE_INVALID_VALUE.clone(),
+                        message: "--seed and --reset are only valid for db seed",
+                        hint: "use kardio db seed [--seed N] [--reset]",
+                    }
+                }
+            },
+            .Console => {},
+            .Run => {
+                if script.is_none() {
+                    fail CliError {
+                        kind: .Usage,
+                        code: CODE_USAGE_MISSING_ARGUMENT.clone(),
+                        message: "command \"run\" requires a script",
+                        hint: "pass a script, for example kardio run \"1 + 2\"",
+                    }
+                }
+            },
+            .Eval => {
+                if expression.is_none() {
+                    fail CliError {
+                        kind: .Usage,
+                        code: CODE_USAGE_MISSING_ARGUMENT.clone(),
+                        message: "command \"eval\" requires an expression",
+                        hint: "pass an expression, for example kardio eval \"1 + 2\"",
                     }
                 }
             },
@@ -743,6 +864,12 @@ pub fn parse_args(args: Vec<str>) -> ParsedCommand fails { CliError } {
         allow_dirty,
         from_version,
         to_version,
+        profile,
+        script,
+        expression,
+        read_only,
+        seed,
+        seed_reset,
     }
 }
 
@@ -786,6 +913,9 @@ priv fn global_commands() -> Vec<HelpEntry> {
         HelpEntry { label: "db <subcommand>", desc: "Apply, roll back, inspect and validate ordered SQL migrations" },
         HelpEntry { label: "dev [subcommand]", desc: "Start the local development loop, or plan, status, logs, stop, reset, prune" },
         HelpEntry { label: "upgrade [--apply|--verify]", desc: "Plan or apply one Kardio version step" },
+        HelpEntry { label: "console [--profile dev|test|prod] [--read-only]", desc: "Open a console on the app's real layers and profile" },
+        HelpEntry { label: "run <script> [--profile dev|test|prod] [--read-only]", desc: "Run a script on the app's real layers and profile" },
+        HelpEntry { label: "eval <expression> [--profile dev|test|prod] [--read-only]", desc: "Evaluate one expression on the app's real layers and profile" },
     ]
 }
 
@@ -811,6 +941,9 @@ priv fn global_options() -> Vec<HelpEntry> {
         HelpEntry { label: "--port N", desc: "Temporary port override for dev, dev plan and dev status" },
         HelpEntry { label: "--profile dev|test", desc: "Select the dev profile (dev only)" },
         HelpEntry { label: "--allow-remote-engine", desc: "Allow a remote Docker or Podman engine (dev only)" },
+        HelpEntry { label: "--read-only", desc: "Refuse writes (console, run, eval only)" },
+        HelpEntry { label: "--seed N", desc: "Deterministic seed value (db seed only)" },
+        HelpEntry { label: "--reset", desc: "Clear only seed-created rows before re-seeding (db seed only)" },
         HelpEntry { label: "--help", desc: "Show help for a command" },
     ]
 }
@@ -850,9 +983,12 @@ priv fn command_examples(cmd: Command) -> Vec<str> {
         .Routes => ["kardio routes --json"],
         .Sync => ["kardio sync --check"],
         .Test => ["kardio test --changed --json"],
-        .Db => ["kardio db migrate --json", "kardio db rollback --to 0001 --json", "kardio db status --json"],
+        .Db => ["kardio db migrate --json", "kardio db rollback --to 0001 --json", "kardio db status --json", "kardio db seed --reset --json"],
         .Dev => ["kardio dev", "kardio dev plan --json", "kardio dev status --json", "kardio dev logs --json", "kardio dev stop"],
         .Upgrade => ["kardio upgrade --json", "kardio upgrade --apply --json", "kardio upgrade --verify --json"],
+        .Console => ["kardio console --profile test --read-only --json"],
+        .Run => ["kardio run \"1 + 2\" --profile test --read-only --json"],
+        .Eval => ["kardio eval \"1 + 2\" --profile test --read-only --json"],
         .Help => [],
     }
 }
@@ -869,6 +1005,9 @@ priv fn command_description(cmd: Command) -> str {
         .Db => "Apply, roll back, inspect and validate ordered SQL migrations.",
         .Dev => "Start the local development loop, or plan, status, logs, stop, reset, prune.",
         .Upgrade => "Plan or apply one Kardio version step.",
+        .Console => "Open a console on the app's real layers and profile.",
+        .Run => "Run a script on the app's real layers and profile.",
+        .Eval => "Evaluate one expression on the app's real layers and profile.",
         .Help => "Show help for a command.",
     }
 }
@@ -885,6 +1024,9 @@ priv fn command_signature(cmd: Command) -> str {
         .Db => " <subcommand> [--to VERSION]",
         .Dev => " [subcommand] [--tui] [--port N] [--profile dev|test] [--allow-remote-engine]",
         .Upgrade => " [--apply] [--verify] [--allow-dirty] [--from VERSION] [--to VERSION]",
+        .Console => " [--profile dev|test|prod] [--read-only]",
+        .Run => " <script> [--profile dev|test|prod] [--read-only]",
+        .Eval => " <expression> [--profile dev|test|prod] [--read-only]",
         .Help => "",
     }
 }
@@ -898,8 +1040,11 @@ priv fn allowed_option_labels(cmd: Command) -> Vec<str> {
         .Routes => ["--json", "--plain", "--no-input", "--help"],
         .Sync => ["--json", "--plain", "--no-input", "--check", "--help"],
         .Test => ["--json", "--plain", "--no-input", "--changed", "--help"],
-        .Db => ["--json", "--plain", "--no-input", "--db sqlite|postgres", "--force", "--to VERSION", "--help"],
+        .Db => ["--json", "--plain", "--no-input", "--db sqlite|postgres", "--force", "--to VERSION", "--seed N", "--reset", "--help"],
         .Dev => ["--json", "--plain", "--no-input", "--tui", "--port N", "--profile dev|test", "--allow-remote-engine", "--help"],
+        .Console => ["--json", "--plain", "--no-input", "--profile dev|test|prod", "--read-only", "--help"],
+        .Run => ["--json", "--plain", "--no-input", "--profile dev|test|prod", "--read-only", "--help"],
+        .Eval => ["--json", "--plain", "--no-input", "--profile dev|test|prod", "--read-only", "--help"],
         .Upgrade => ["--json", "--plain", "--no-input", "--apply", "--verify", "--allow-dirty", "--from VERSION", "--to VERSION", "--help"],
         .Help => ["--json", "--plain", "--no-input", "--help"],
     }
@@ -986,6 +1131,7 @@ priv fn db_subcommands() -> Vec<HelpEntry> {
         HelpEntry { label: "validate", desc: "Compare applied migrations with their files" },
         HelpEntry { label: "diff", desc: "Compare the models with the migration files" },
         HelpEntry { label: "squash", desc: "Replace all migrations with one baseline" },
+        HelpEntry { label: "seed", desc: "Run deterministic, idempotent seeds (--seed N, --reset)" },
     ]
 }
 

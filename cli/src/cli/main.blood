@@ -409,6 +409,7 @@ priv fn db_action(pc: ParsedCommand) -> Option<DbAction> {
         "validate" => .Some(.Validate),
         "diff" => .Some(.Diff),
         "squash" => .Some(.Squash { force: pc.force }),
+        "seed" => .Some(.Seed { seed: pc.seed ?? 42, reset: pc.seed_reset }),
         _ => .None,
     }
 }
@@ -439,7 +440,7 @@ priv fn run_db_command(pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.St
             let err = CliError {
                 kind: .Usage,
                 code: CODE_USAGE_INVALID_VALUE.clone(),
-                message: "db requires a subcommand: migrate, rollback, status, validate, diff, or squash",
+                message: "db requires a subcommand: migrate, rollback, status, validate, diff, squash, or seed",
                 hint: "run kardio db --help for usage",
             }
             return emit_failure_json(pc.json, "db", err, facts)?
@@ -468,6 +469,43 @@ priv fn run_db_command(pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.St
     db_report_exit_code(report)
 }
 
+priv fn console_error_to_cli(err: kardio.ConsoleError) -> CliError {
+    let kind = if err.code == kardio.CONSOLE_CONFIG_CODE { ErrorKind.Config } else { ErrorKind.Findings }
+    CliError { kind, code: err.code.clone(), message: err.message.clone(), hint: "run kardio console, run or eval with a valid profile and expression" }
+}
+
+priv fn run_console_command(pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let root = try { find_project_root("")? } catch {
+        CliError { kind, code, message, hint } => {
+            let err = CliError { kind, code, message, hint }
+            return emit_failure_json(pc.json, command_name(pc.command), err, facts)?
+        },
+        _ => ?,
+    }
+    let result: Result<kardio.ConsoleResult, kardio.ConsoleError> = match pc.command {
+        .Console => kardio.console_session(root, pc.profile.clone(), pc.read_only, pc.json),
+        .Eval => kardio.eval_command(root, pc.profile.clone(), pc.expression ?? "", pc.read_only, pc.json),
+        .Run => kardio.run_command(root, pc.profile.clone(), pc.script ?? "", pc.read_only, pc.json),
+        _ => Result.Err(kardio.ConsoleError { code: kardio.CONSOLE_EVAL_CODE, message: "not a console command" }),
+    }
+    match result {
+        .Ok(value) => {
+            if pc.json {
+                emit_json(value)?
+                0
+            } else {
+                let out = "profile: ${value.profile}\ndriver: ${value.driver}\ncommand: ${value.command}\nvalue: ${value.value}\n"
+                std.sys.Stdio.write_out(out)?
+                0
+            }
+        },
+        .Err(err) => {
+            let cli_err = console_error_to_cli(err)
+            emit_failure_json(pc.json, command_name(pc.command), cli_err, facts)?
+        },
+    }
+}
+
 priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, ToolRunner, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls, std.sys.Signals } fails { std.sys.IoError, std.Malformed, std.Overflow } {
     let parsed = try parse_args(args)
     match parsed {
@@ -487,6 +525,9 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.s
                     .Test => run_test_command(pc, facts)?,
                     .Db => run_db_command(pc, facts)?,
                     .Dev => run_dev_command(pc, facts)?,
+                    .Console => run_console_command(pc, facts)?,
+                    .Run => run_console_command(pc, facts)?,
+                    .Eval => run_console_command(pc, facts)?,
                     .Upgrade => run_upgrade_command(pc, facts)?,
                     _ => {
                         let message = "command \""

@@ -1,0 +1,268 @@
+namespace kardio
+
+// `kardio console`, `run` and `eval`: the app's real layers and
+// profiles, loaded through the same effective-config seam as a
+// normal start (`load_startup_config` + `startup_db_config`).
+// No ambient globals: every input is an explicit root/profile.
+// Read-only mode never writes: the expression language has no
+// side effects by construction, and write attempts are refused.
+
+pub const CONSOLE_READ_ONLY_CODE: str = "kardio::console::read_only_write"
+pub const CONSOLE_EVAL_CODE: str = "kardio::console::eval_failed"
+pub const CONSOLE_CONFIG_CODE: str = "kardio::console::config_failed"
+
+@derive(Show, Eq)
+pub struct ConsoleError {
+    pub code: str,
+    pub message: str,
+}
+
+@derive(Show, Eq, std.Json)
+pub struct ConsoleResult {
+    pub profile: str,
+    pub driver: str,
+    pub read_only: bool,
+    pub json: bool,
+    pub command: str,
+    pub value: str,
+}
+
+priv fn console_error(code: str, message: str) -> ConsoleError {
+    ConsoleError { code: code.clone(), message: message.clone() }
+}
+
+priv fn console_driver(config: DbConfig) -> str {
+    match select_db_layer(config) {
+        .Memory => "memory",
+        .Sqlite => "sqlite",
+        .Postgres => "postgres",
+    }
+}
+
+/// Whether the text tries to write (SQL write verbs or `write`).
+pub fn contains_write_attempt(text: str) -> bool {
+    let upper = std.text.ascii_upper_str(text)
+    for word in ["INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "CREATE", "TRUNCATE", "WRITE"] {
+        if upper.contains(word) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn skip_spaces(s: str, pos: u64) -> u64 {
+    let mut_pos = pos
+    while mut_pos < s.len() && (s.byte(mut_pos) == 32u8 || s.byte(mut_pos) == 9u8) {
+        mut_pos += 1
+    }
+    mut_pos
+}
+
+priv fn parse_number(s: str, pos: u64) -> (i64, u64) fails { ConsoleError } {
+    let mut_pos = pos
+    let value: i64 = 0
+    let mut_value: i64 = 0
+    let _ = value
+    while mut_pos < s.len() && s.byte(mut_pos) >= 48u8 && s.byte(mut_pos) <= 57u8 {
+        mut_value = mut_value * 10 + (s.byte(mut_pos) - 48u8).to_i64()
+        mut_pos += 1
+    }
+    if mut_pos == pos {
+        fail console_error(CONSOLE_EVAL_CODE, "expected a number at position ${pos}")
+    }
+    (mut_value, mut_pos)
+}
+
+priv fn parse_factor(s: str, pos: u64) -> (i64, u64) fails { ConsoleError } {
+    let start = skip_spaces(s, pos)
+    if start >= s.len() {
+        fail console_error(CONSOLE_EVAL_CODE, "unexpected end of expression")
+    }
+    let byte = s.byte(start)
+    if byte == 45u8 {
+        let (value, end) = parse_factor(s, start + 1)?
+        (-value, end)
+    } else if byte == 40u8 {
+        let (value, end) = parse_expr(s, start + 1)?
+        let after = skip_spaces(s, end)
+        if after >= s.len() || s.byte(after) != 41u8 {
+            fail console_error(CONSOLE_EVAL_CODE, "expected ')' in expression")
+        }
+        (value, after + 1)
+    } else {
+        parse_number(s, start)?
+    }
+}
+
+priv fn parse_term(s: str, pos: u64) -> (i64, u64) fails { ConsoleError } {
+    let (mut_value, mut_end) = parse_factor(s, pos)?
+    loop {
+        let after = skip_spaces(s, mut_end)
+        if after >= s.len() || (s.byte(after) != 42u8 && s.byte(after) != 47u8 && s.byte(after) != 37u8) {
+            break (mut_value, mut_end)
+        }
+        let op = s.byte(after)
+        let (rhs, end) = parse_factor(s, after + 1)?
+        if op == 47u8 && rhs == 0i64 {
+            fail console_error(CONSOLE_EVAL_CODE, "division by zero")
+        }
+        if op == 37u8 && rhs == 0i64 {
+            fail console_error(CONSOLE_EVAL_CODE, "remainder by zero")
+        }
+        mut_value = match op {
+            42u8 => mut_value * rhs,
+            47u8 => mut_value / rhs,
+            _ => mut_value % rhs,
+        }
+        mut_end = end
+    }
+}
+
+priv fn parse_expr(s: str, pos: u64) -> (i64, u64) fails { ConsoleError } {
+    let (mut_value, mut_end) = parse_term(s, pos)?
+    loop {
+        let after = skip_spaces(s, mut_end)
+        if after >= s.len() || (s.byte(after) != 43u8 && s.byte(after) != 45u8) {
+            break (mut_value, mut_end)
+        }
+        let op = s.byte(after)
+        let (rhs, end) = parse_term(s, after + 1)?
+        mut_value = if op == 43u8 { mut_value + rhs } else { mut_value - rhs }
+        mut_end = end
+    }
+}
+
+/// Evaluate one expression: a quoted string, or integer arithmetic
+/// with `+ - * / %` and parentheses. Pure: no side effects exist.
+pub fn eval_expression(expr: str, read_only: bool) -> Result<str, ConsoleError> {
+    if read_only && contains_write_attempt(expr) {
+        return Result.Err(console_error(CONSOLE_READ_ONLY_CODE, "read-only mode refuses writes"))
+    }
+    let trimmed = expr.trim()
+    if trimmed.starts_with("\"") && trimmed.ends_with("\"") && trimmed.len() >= 2u64 {
+        return Result.Ok(trimmed[1..trimmed.len() - 1].clone())
+    }
+    let result: Result<str, ConsoleError> = try {
+        let (value, end) = parse_expr(trimmed, 0)?
+        if skip_spaces(trimmed, end) != trimmed.len() {
+            fail console_error(CONSOLE_EVAL_CODE, "unexpected trailing input in expression")
+        }
+        Result.Ok("$value")
+    } catch {
+        ConsoleError { code, message } => Result.Err(ConsoleError { code, message }),
+    }
+    result
+}
+
+/// Evaluate each non-empty line of a script; the last value wins.
+pub fn run_script(script: str, read_only: bool) -> Result<str, ConsoleError> {
+    let last: str = ""
+    for line in script.lines() {
+        if line.trim().is_empty() {
+            continue
+        }
+        last = eval_expression(line, read_only)?
+    }
+    if last.is_empty() {
+        return Result.Err(console_error(CONSOLE_EVAL_CODE, "script is empty"))
+    }
+    Result.Ok(last)
+}
+
+/// Resolve the effective config and the `[db]` config from `text`
+/// through the Plan 02 seam, with an injected environment map
+/// (env over file over default). The same seam `load_startup_config`
+/// uses; production callers pass `env_lookup_from_env()`.
+pub fn console_config_from_text(text: str, profile_override: Option<str>, env_lookup: Map<str, str>) -> (kardio.cli.EffectiveConfig, DbConfig) fails { ConsoleError } {
+    let eff: kardio.cli.EffectiveConfig = try {
+        kardio.cli.parse_effective_config_with_env(text, profile_override, env_lookup)?
+    } catch {
+        kardio.cli.CliError { code, message, .. } => fail console_error(CONSOLE_CONFIG_CODE, "$code: $message"),
+    }
+    let pg_url: Option<str> = match env_lookup.lookup("DATABASE_URL") {
+        .Some(v) => if v.trim().is_empty() { .None } else { .Some(v.trim().clone()) },
+        .None => match env_lookup.lookup("KARDIO_DB_URL") {
+            .Some(v) => if v.trim().is_empty() { .None } else { .Some(v.trim().clone()) },
+            .None => match env_lookup.lookup("KARDIO_PG_URL") {
+                .Some(v) => if v.trim().is_empty() { .None } else { .Some(v.trim().clone()) },
+                .None => .None,
+            },
+        },
+    }
+    let db: DbConfig = try {
+        kardio.cli.parse_db_config_with_url(text, eff.profile, pg_url)?
+    } catch {
+        kardio.cli.CliError { code, message, .. } => fail console_error(CONSOLE_CONFIG_CODE, "$code: $message"),
+    }
+    (eff, db)
+}
+
+/// Load the real effective config and `[db]` config for `root`
+/// through `load_startup_config` and `startup_db_config`, exactly
+/// as a normal start does.
+pub fn resolve_console_config(root: str, profile_override: Option<str>) -> Result<(kardio.cli.EffectiveConfig, DbConfig), ConsoleError> needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
+    let eff: kardio.cli.EffectiveConfig = match load_startup_config(root) {
+        .Ok(value) => value,
+        .Err(err) => return Result.Err(console_error(CONSOLE_CONFIG_CODE, "${err.code}: ${err.message}")),
+    }
+    let material: Result<BootstrapCrypto, BootstrapError> = bootstrap_crypto_material(eff.profile, eff.security.crypto, eff.security.secret_refs.clone())
+    let resolved: Result<DbConfig, BootstrapError> = match material {
+        .Ok(value) => startup_db_config(root, eff.profile, value.material),
+        .Err(err) => Result.Err(err),
+    }
+    match resolved {
+        .Ok(db) => Result.Ok((eff, db)),
+        .Err(err) => Result.Err(console_error(CONSOLE_CONFIG_CODE, "${err.code}: ${err.message}")),
+    }
+}
+
+/// A console session descriptor: profile and driver from the real
+/// config, no ambient state.
+pub fn console_session(root: str, profile_override: Option<str>, read_only: bool, json: bool) -> Result<ConsoleResult, ConsoleError> needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
+    match resolve_console_config(root, profile_override) {
+        .Ok((eff, db)) => Result.Ok(ConsoleResult {
+            profile: eff.profile.clone(),
+            driver: console_driver(db),
+            read_only,
+            json,
+            command: "console",
+            value: "ready",
+        }),
+        .Err(err) => Result.Err(err),
+    }
+}
+
+/// `kardio eval`: resolve through the seam, then evaluate one
+/// expression. Read-only mode refuses writes.
+pub fn eval_command(root: str, profile_override: Option<str>, expression: str, read_only: bool, json: bool) -> Result<ConsoleResult, ConsoleError> needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
+    let (eff, db) = match resolve_console_config(root, profile_override) {
+        .Ok(pair) => pair,
+        .Err(err) => return Result.Err(err),
+    }
+    let value = eval_expression(expression, read_only)?
+    Result.Ok(ConsoleResult {
+        profile: eff.profile.clone(),
+        driver: console_driver(db),
+        read_only,
+        json,
+        command: "eval",
+        value,
+    })
+}
+
+/// `kardio run`: resolve through the seam, then evaluate a script.
+pub fn run_command(root: str, profile_override: Option<str>, script: str, read_only: bool, json: bool) -> Result<ConsoleResult, ConsoleError> needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
+    let (eff, db) = match resolve_console_config(root, profile_override) {
+        .Ok(pair) => pair,
+        .Err(err) => return Result.Err(err),
+    }
+    let value = run_script(script, read_only)?
+    Result.Ok(ConsoleResult {
+        profile: eff.profile.clone(),
+        driver: console_driver(db),
+        read_only,
+        json,
+        command: "run",
+        value,
+    })
+}
