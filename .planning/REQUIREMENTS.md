@@ -49,7 +49,7 @@ The ideology in `PROJECT.md`, as testable requirements. Research: `docs/research
 - [x] **REL-04**: JSON output may gain fields within a `schema_version`: consumers are told to ignore unknown fields, each schema version has its own URL, and saved output of old releases stays valid
 - [x] **REL-05**: `kardio check` warns about an unknown key or section in `kardio.toml` and names the nearest known one (today it says nothing, so a renamed key fails silently)
 - [x] **REL-06**: A deprecation warning names the old and new form, the version, the earliest removal version and date, and a patch or guide; deprecated is a warning with exit 0, removed is an error with exit 1
-- [x] **REL-07**: CI fails when a public name, command output or exit code changes since the last release without an entry in `docs/upgrade/`, and when an app of the last release cannot be upgraded with the documented steps
+- [ ] **REL-07**: CI fails when a public name, command output or exit code changes since the last release without an entry in `docs/upgrade/`, and when an app of the last release cannot be upgraded with the documented steps
 - [x] **REL-08**: A version tag makes a draft GitHub Release from the changelog after all checks; the owner publishes it
 - [ ] **REL-09**: An upgrade and a rollback work with waiting jobs and live sessions: a release reads the previous format before a later one stops writing it
 - [ ] **REL-10**: Version 1.0 is released only when every condition in `STABILITY.md` is met, each with a link to its proof
@@ -583,7 +583,7 @@ Which phases cover which requirements. Updated during roadmap creation.
 | REL-04 | Phase 2.2 | Complete |
 | REL-05 | Phase 2.2 | Complete |
 | REL-06 | Phase 2.2 | Complete |
-| REL-07 | Phase 2.2 | Complete |
+| REL-07 | Phase 4 | Partly done |
 | REL-08 | Phase 2.2 | Complete |
 | REL-09 | Phase 7 | Pending |
 | REL-10 | Phase 12 | Pending |
