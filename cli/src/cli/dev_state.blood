@@ -1,0 +1,160 @@
+namespace kardio.cli
+
+/// Worktree identity and persisted dev state (Phase 3.1, Plan 03).
+/// Identity is the app name plus a stable SHA-256 hash of the full
+/// absolute worktree path (D-08), so compose project names, volumes,
+/// ports and passwords differ per worktree. Ports are chosen once,
+/// first free, and persisted in `.kardio/dev/` (git-ignored); the dev
+/// PostgreSQL password is generated once per project from a CSPRNG and
+/// stored only there (D-09, D-10). `--port` overrides are in memory
+/// only. The password never appears in derivation output structs.
+@derive(Show, Eq)
+pub struct DevIdentity {
+    pub app_name: str,
+    pub hash: str,
+    pub project: str,
+}
+
+pub fn dev_project_hash(worktree_path: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(worktree_path)))
+}
+
+pub fn dev_project_identity(app_name: str, worktree_path: str) -> DevIdentity {
+    let hash: str = dev_project_hash(worktree_path)
+    let project: str = app_name.clone()
+    project.push("-")
+    project.push(hash[0..8].clone())
+    DevIdentity { app_name: app_name.clone(), hash: hash.clone(), project }
+}
+
+pub fn dev_project_name(app_name: str, worktree_path: str) -> str {
+    dev_project_identity(app_name, worktree_path).project
+}
+
+pub fn dev_first_free_port(start: u16, taken: Vec<u16>) -> Option<u16> {
+    let i: u64 = start.to_u64()
+    while i <= 65535u64 {
+        let candidate: u16 = i.to_u16()
+        if !taken.contains(candidate) {
+            return .Some(candidate)
+        }
+        i += 1
+    }
+    .None
+}
+
+@derive(Show, Eq)
+pub struct DevState {
+    pub project: str,
+    pub port: u16,
+    pub password: str,
+}
+
+@derive(Show, Eq)
+pub struct DevStateRedacted {
+    pub project: str,
+    pub port: u16,
+}
+
+pub fn dev_redacted(state: DevState) -> DevStateRedacted {
+    DevStateRedacted { project: state.project.clone(), port: state.port }
+}
+
+pub fn dev_state_dir(root: str) -> str {
+    std.path.join(root, ".kardio/dev")
+}
+
+pub fn dev_state_path(root: str) -> str {
+    std.path.join(dev_state_dir(root), "state")
+}
+
+pub fn dev_state_text(state: DevState) -> str {
+    let out = "project="
+    out.push(state.project)
+    out.push("\nport=")
+    out.push(std.text.show(state.port))
+    out.push("\npassword=")
+    out.push(state.password)
+    out.push("\n")
+    out
+}
+
+pub fn dev_state_parse(text: str) -> DevState fails { std.Malformed, std.Overflow } {
+    let mut_project: Option<str> = .None
+    let mut_port: Option<u16> = .None
+    let mut_password: Option<str> = .None
+    for line in text.lines() {
+        if line.starts_with("project=") {
+            mut_project = .Some(line["project=".len()..].clone())
+        } else if line.starts_with("port=") {
+            mut_port = .Some(std.num.parse_u16(line["port=".len()..].clone())?)
+        } else if line.starts_with("password=") {
+            mut_password = .Some(line["password=".len()..].clone())
+        }
+    }
+    match (mut_project, mut_port, mut_password) {
+        (.Some(project), .Some(port), .Some(password)) => DevState { project: project.clone(), port, password: password.clone() },
+        _ => fail std.Malformed { at: 0u64 },
+    }
+}
+
+pub fn dev_state_load(root: str) -> Option<DevState> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    if !std.sys.Fs.exists(dev_state_path(root))? {
+        return .None
+    }
+    let parsed: DevState = dev_state_parse(std.sys.Fs.read_text(dev_state_path(root))?)?
+    .Some(parsed)
+}
+
+pub fn dev_state_save(root: str, state: DevState) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dev_state_dir(root))?
+    write_atomic_text(dev_state_path(root), dev_state_text(state))?
+}
+
+pub fn dev_state_load_or_create(root: str, identity: DevIdentity, port_start: u16, taken: Vec<u16>, fresh_password: str) -> DevState needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    match dev_state_load(root)? {
+        .Some(stored) => stored,
+        .None => {
+            let port: u16 = match dev_first_free_port(port_start, taken) {
+                .Some(p) => p,
+                .None => port_start,
+            }
+            let created: DevState = DevState { project: identity.project.clone(), port, password: fresh_password.clone() }
+            dev_state_save(root, created)?
+            created
+        },
+    }
+}
+
+pub fn dev_effective_port(state: DevState, override_port: Option<u16>) -> u16 {
+    match override_port {
+        .Some(p) => p,
+        .None => state.port,
+    }
+}
+
+pub fn dev_ensure_gitignore(root: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let path: str = std.path.join(root, ".gitignore")
+    if !std.sys.Fs.exists(path)? {
+        write_atomic_text(path, ".kardio/dev/\n")?
+        return ()
+    }
+    let current: str = std.sys.Fs.read_text(path)?
+    if current.contains(".kardio/dev/") {
+        return ()
+    }
+    let out = current
+    if !out.ends_with("\n") {
+        out.push("\n")
+    }
+    out.push(".kardio/dev/\n")
+    write_atomic_text(path, out)?
+}
+
+pub fn dev_password_from_bytes(bytes: Vec<u8>) -> str {
+    std.enc.hex_str(bytes.view_of())
+}
+
+pub fn dev_generate_password() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    dev_password_from_bytes(std.sys.Random.bytes(32u64)?)
+}

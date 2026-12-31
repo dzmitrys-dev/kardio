@@ -104,3 +104,130 @@ test "dev compose.dev.yaml is a second file, passed through untouched" {
     }
     assert !dev_compose_text(config).contains("SENTINEL_USER_CONTENT")
 }
+
+test "dev identity: two worktrees of one app differ in name, hash, volume and port" {
+    let one: DevIdentity = dev_project_identity("shop", "/work/one")
+    let two: DevIdentity = dev_project_identity("shop", "/work/two")
+    assert one.hash != two.hash
+    assert one.hash.len() == 64u64
+    assert one.project != two.project
+    assert one.project.starts_with("shop-")
+    assert dev_volume_for_major(17u64, one.project) != dev_volume_for_major(17u64, two.project)
+    assert dev_first_free_port(15432u16, []) == .Some(15432u16)
+    assert dev_first_free_port(15432u16, [15432u16]) == .Some(15433u16)
+    assert dev_first_free_port(15432u16, [15432u16, 15433u16]) == .Some(15434u16)
+    assert dev_first_free_port(65535u16, [65535u16]) == .None
+    assert dev_password_from_bytes([1u8, 2u8, 3u8]) != dev_password_from_bytes([9u8, 8u8, 7u8])
+    assert dev_password_from_bytes([0u8, 1u8, 15u8, 16u8]) == "00010f10"
+}
+
+test "dev state: two worktrees persist different ports and passwords" {
+    provide { std.sys.Host } {
+        let t: std.r#test.TempDir = std.r#test.TempDir.with_prefix("kardio-dev-state")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root_one: str = std.path.join(t.path(), "one")
+        let root_two: str = std.path.join(t.path(), "two")
+        std.sys.Fs.make_dir_all(root_one)?
+        std.sys.Fs.make_dir_all(root_two)?
+        let id_one: DevIdentity = dev_project_identity("shop", root_one)
+        let id_two: DevIdentity = dev_project_identity("shop", root_two)
+        let state_one: DevState = dev_state_load_or_create(root_one, id_one, 15432u16, [], dev_password_from_bytes([1u8, 2u8, 3u8]))?
+        let state_two: DevState = dev_state_load_or_create(root_two, id_two, 15432u16, [state_one.port], dev_password_from_bytes([9u8, 8u8, 7u8]))?
+        assert state_one.project != state_two.project
+        assert state_one.port != state_two.port
+        assert state_one.password != state_two.password
+        assert state_one.port == 15432u16
+        assert state_two.port == 15433u16
+        assert std.sys.Fs.exists(std.path.join(root_one, ".kardio/dev/state"))?
+        assert std.sys.Fs.exists(std.path.join(root_two, ".kardio/dev/state"))?
+        match dev_state_load(root_one)? {
+            .Some(loaded_one) => {
+                assert loaded_one.port == state_one.port
+                assert loaded_one.password == state_one.password
+            },
+            .None => assert false,
+        }
+        match dev_state_load(root_two)? {
+            .Some(loaded_two) => assert loaded_two.port == state_two.port,
+            .None => assert false,
+        }
+    }
+}
+
+test "dev state: second start reuses persisted port and password, --port override is temporary" {
+    provide { std.sys.Host } {
+        let t: std.r#test.TempDir = std.r#test.TempDir.with_prefix("kardio-dev-state")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root: str = std.path.join(t.path(), "proj")
+        std.sys.Fs.make_dir_all(root)?
+        let id: DevIdentity = dev_project_identity("shop", root)
+        let first: DevState = dev_state_load_or_create(root, id, 15432u16, [], dev_password_from_bytes([1u8, 2u8, 3u8]))?
+        let second: DevState = dev_state_load_or_create(root, id, 20000u16, [], dev_password_from_bytes([9u8, 8u8, 7u8]))?
+        assert second.port == first.port
+        assert second.password == first.password
+        assert dev_effective_port(first, .Some(9999u16)) == 9999u16
+        assert dev_effective_port(first, .None) == first.port
+        match dev_state_load(root)? {
+            .Some(loaded) => {
+                assert loaded.port == first.port
+                assert loaded.password == first.password
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "dev state: folder under .kardio/dev/ and .gitignore covers it" {
+    provide { std.sys.Host } {
+        let t: std.r#test.TempDir = std.r#test.TempDir.with_prefix("kardio-dev-state")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root: str = std.path.join(t.path(), "proj")
+        std.sys.Fs.make_dir_all(root)?
+        let id: DevIdentity = dev_project_identity("shop", root)
+        let state: DevState = dev_state_load_or_create(root, id, 15432u16, [], dev_password_from_bytes([1u8, 2u8, 3u8]))?
+        assert dev_state_dir(root) == std.path.join(root, ".kardio/dev")
+        assert dev_state_path(root) == std.path.join(root, ".kardio/dev/state")
+        assert std.sys.Fs.exists(dev_state_path(root))?
+        dev_ensure_gitignore(root)?
+        let gitignore: str = std.sys.Fs.read_text(std.path.join(root, ".gitignore"))?
+        assert gitignore.contains(".kardio/dev/")
+        dev_ensure_gitignore(root)?
+        let again: str = std.sys.Fs.read_text(std.path.join(root, ".gitignore"))?
+        assert again.split(".kardio/dev/").len() == 2u64
+        assert state.password.len() == 6u64
+    }
+}
+
+test "dev password never appears in derivation or redacted output" {
+    provide { std.sys.Host } {
+        let t: std.r#test.TempDir = std.r#test.TempDir.with_prefix("kardio-dev-state")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root: str = std.path.join(t.path(), "proj")
+        std.sys.Fs.make_dir_all(root)?
+        let id: DevIdentity = dev_project_identity("shop", root)
+        let state: DevState = dev_state_load_or_create(root, id, 15432u16, [], dev_password_from_bytes([1u8, 2u8, 3u8, 4u8, 5u8]))?
+        assert state.password == "0102030405"
+        let derivation: DevDerivation = dev_derive(DevDbInput { driver: .Some("postgres"), url: .None, path: .None, image: .None })
+        assert !std.text.show(derivation).contains(state.password)
+        assert !std.text.show(dev_redacted(state)).contains(state.password)
+        let config: DevComposeConfig = DevComposeConfig {
+            project: id.project.clone(),
+            port: state.port,
+            volume: dev_volume_for_major(17u64, id.project.clone()),
+            user: "kardio_dev",
+            db: "kardio_dev",
+            image: derivation.image.clone(),
+        }
+        assert !dev_compose_text(config).contains(state.password)
+    }
+    provide { std.sys.Random.Fixed } {
+        let generated: str = dev_generate_password()?
+        assert generated.len() == 64u64
+        let i: u64 = 0
+        while i < generated.len() {
+            let b: u8 = generated.byte(i)
+            assert (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+            i += 1
+        }
+    }
+}
