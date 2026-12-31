@@ -1,7 +1,7 @@
 # Kardio specification
 
 Status: **WIP (pre-alpha)**. This document describes the intended architecture and target surface.
-The compilable v0 seed in `src/` implements the first slice with plain Blood 0.0.28 constructs; see
+The compilable v0 seed in `src/` implements the first slice with plain Blood 0.0.29 constructs; see
 [`IMPLEMENTATION-NOTES.md`](IMPLEMENTATION-NOTES.md) for the gap list.
 
 ## 1. What Kardio is
@@ -165,7 +165,7 @@ without async/await syntax, colored functions or thread-management boilerplate i
   contract (`pub layer Layers: kardio.Startup` with `contract_version()`/`configure()` in
   `app/startup.blood`). In generated mode `app/startup.blood` holds the user-owned
   `pub bundle Services` of shareable app service layers (starting with a zero-op `Placeholder`
-  layer so the bundle is never empty on Blood 0.0.28); `app.startup.Services` is injected into the
+  layer so the bundle is never empty on Blood 0.0.29); `app.startup.Services` is injected into the
   generated server and test `provide { ... }` lists, so the app author names layers once. It is
   never manifest-tracked. `[server]` also configures `workers` (`auto` = logical cores by
   default; raise it for blocking database drivers), `max_conns`, `max_in_flight`, and `drain_ms`.
@@ -216,7 +216,7 @@ without async/await syntax, colored functions or thread-management boilerplate i
   `shareable service` with thread-safe state (`std.sync.Shared`/`Mutex`/`Atomic`/`Channel`, pools).
   `kardio.Db`, `kardio.Queue`, and `kardio.Hub` — including their `Memory`/`Inline` test layers — are
   shareable by contract, and `kardio check` rejects worker-reachable effects that are not. In Blood
-  0.0.28 `std.sys.Clock/Fs/Net/Random` are shareable, while `std.sys.Env` and `sql.Db` are not:
+  0.0.29 `std.sys.Clock/Fs/Net/Random` are shareable, while `std.sys.Env` and `sql.Db` are not:
   Kardio reads environment configuration at startup into layer state and owns shareable pool wrappers
   for SQL drivers instead of exposing `sql.Db` in handler `needs`.
 - **Graceful lifecycle.** `http.BoundServer`/`ServerHandle` and signal handling stop accepting on
@@ -822,10 +822,10 @@ Detailed command contract: [`CLI.md`](CLI.md).
 | `kardio dev` | Save loop: check always, rebuild on green. |
 | `kardio build --release [--target wasm32] [--allow-direct-tls]` | Single release binary (embeds migrations/assets/admin), pure-handler `.wasm`, explicit direct-TLS override. |
 
-## 8. Compatibility with Blood 0.0.28
+## 8. Compatibility with Blood 0.0.29
 
-Kardio targets Blood 0.0.28; see [`IMPLEMENTATION-NOTES.md`](IMPLEMENTATION-NOTES.md) for observed
-toolchain behavior, JSON shapes and current gaps. Already available in Blood 0.0.28 and used by the
+Kardio targets Blood 0.0.29; see [`IMPLEMENTATION-NOTES.md`](IMPLEMENTATION-NOTES.md) for observed
+toolchain behavior, JSON shapes and current gaps. Already available in Blood 0.0.29 and used by the
 seed:
 
 - `where` refinements on types;
@@ -852,7 +852,7 @@ Not yet in Blood, therefore provided by codegen or deferred (see `IMPLEMENTATION
 ## 9. Open questions
 
 - Whether `kardio.Table` should be a package-defined derive or stay a `kardio gen` codegen step.
-  Blood 0.0.28 supports package derives through `@deriver`, and a trial `Table` derive with field
+  Blood 0.0.29 supports package derives through `@deriver`, and a trial `Table` derive with field
   attributes compiled and passed its test on 2026-12-26. Relations and row decoding are untested.
   Phase 3 stayed with codegen. Blood's own `@derive(sql.Table)` refuses fields with a refinement
   such as `email: Email` (checked on 0.0.24, 2026-12-27), so `kardio.Table` cannot simply pass a

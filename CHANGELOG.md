@@ -3,10 +3,14 @@
 What changed for people who use Kardio. Anything can change before 1.0.
 [STABILITY.md](STABILITY.md) says what you can rely on, and from when.
 
-## 0.1.0 - 2026-12-31
+## Unreleased
 
 ### Breaking
 
+- **Breaking:** Kardio needs Blood 0.0.29. In `package.blood`, `crypto.awslc` needs `caps: [.Random]`.
+  [kardio-blood-0-0-29](docs/upgrade/blood-0.0.29.md#kardio-blood-0-0-29)
+- **Breaking:** `kardio.RealtimeRuntime.adopt_buffered` has no `fd` parameter any more.
+  [kardio-realtime-adopt](docs/upgrade/blood-0.0.29.md#kardio-realtime-adopt)
 - **Breaking:** the generated server now refuses to start with exit `2` (no server started) when the
   effective profile is `dev`, the `base_url` is loopback, or no `[db]` driver is configured. This is
   silent: a start that only warned now stops. [kardio-prod-refusal](docs/upgrade/production-foundations.md#kardio-prod-refusal)
@@ -21,6 +25,45 @@ What changed for people who use Kardio. Anything can change before 1.0.
   with an AWS-LC-named error instead of falling back silently. Stored hashes and sealed values
   still verify. Blood's cryptography bindings are unaudited.
   [kardio-crypto-backend](docs/upgrade/production-foundations.md#kardio-crypto-backend)
+
+### Fixed
+
+- WebSocket channels: after one connection closed, the next one could open and then get no answer to its messages.
+  The server kept the closed connection's socket number in its list, and the system gives that number to the next
+  connection. Now one loop owns every WebSocket socket, and a number leaves the list before the socket closes.
+
+### Added
+
+- `kardio db seed [--seed N] [--reset] [--json]` runs deterministic, idempotent seeds on the memory,
+  SQLite and PostgreSQL layers; `--reset` removes only seed-created rows.
+- `kardio console`, `kardio run` and `kardio eval` use the app's real layers and profiles through
+  the effective-config seam, with `--read-only` and `--json` modes.
+- `kardio dev` subcommands derive a local PostgreSQL plan with guards and redacted `--json`.
+  Bare `dev` runs the watch loop with the `blood check` gate; production profiles and remote
+  engines are refused (exit 2).
+- `[log] level` filters log events on stdout (`debug` / `info` / `warn` / `error`); `KARDIO_LOG_LEVEL`
+  overrides it. The move of log events to stdout is documented in
+  [kardio-log-stdout](docs/upgrade/log-stdout.md#kardio-log-stdout) (the events themselves moved to stdout in 0.1.0).
+- `[db] pool_size` and `acquire_wait_ms` tune the connection pool for both drivers
+  (`KARDIO_DB_POOL_SIZE`, `KARDIO_DB_ACQUIRE_WAIT_MS`); pool exhaustion answers `503` with
+  `Retry-After`. `direct_url` (`KARDIO_DB_DIRECT_URL`) is used by `kardio db` only for all seven
+  actions, and two concurrent `migrate` runs apply each migration once.
+- `[server.limits] spool_root` (default `var/spool`) is a setting; spool files carry the process PID
+  and files left after SIGKILL are removed at the next start.
+- `kardio.Crypto` runs on Blood's `crypto.Crypto` (AWS-LC in production, `crypto.Unaudited` in
+  tests); pre-change password hashes, sessions, cookies and sealed values still verify.
+
+### Not yet
+
+- `kardio build`, relations in queries, sending the records of the outbox, login and access rules,
+  full production `kardio.Hub` adapters and the admin panel are still planned. `kardio dev` is
+  experimental (Phase 3.1): subcommands and the watch loop work; the live container start inside
+  the bare loop is being proven in the phase gate.
+
+## 0.1.0 - 2026-12-31
+
+### Breaking
+
 - **Breaking:** middleware gets `next` as a closure: `next: kardio.Request -> kardio.HttpOutcome`, called as `next(req)`.
   `kardio.Next` is gone. Middleware and the handler behind it can now use services, such as the database.
   [kardio-middleware-next](docs/upgrade/middleware-and-deploy.md#kardio-middleware-next)
@@ -98,25 +141,6 @@ What changed for people who use Kardio. Anything can change before 1.0.
 - Your own services run on the server: name their layers once in `pub bundle Services` in
   `app/startup.blood` and the generated server and tests use them. `kardio check` names a missing
   layer at the handler file:line, and rejects non-shareable or framework layers in the bundle.
-- `kardio db seed [--seed N] [--reset] [--json]` runs deterministic, idempotent seeds on the memory,
-  SQLite and PostgreSQL layers; `--reset` removes only seed-created rows.
-- `kardio console`, `kardio run` and `kardio eval` use the app's real layers and profiles through
-  the effective-config seam, with `--read-only` and `--json` modes.
-- `kardio dev` subcommands derive a local PostgreSQL plan with guards and redacted `--json`.
-  Bare `dev` runs the watch loop with the `blood check` gate; production profiles and remote
-  engines are refused (exit 2).
-- `[log] level` filters log events on stdout (`debug` / `info` / `warn` / `error`); `KARDIO_LOG_LEVEL`
-  overrides it. The move of log events to stdout is documented in
-  [kardio-log-stdout](docs/upgrade/log-stdout.md#kardio-log-stdout) (the `**Breaking:**` entry above
-  for events on stdout links to the same change).
-- `[db] pool_size` and `acquire_wait_ms` tune the connection pool for both drivers
-  (`KARDIO_DB_POOL_SIZE`, `KARDIO_DB_ACQUIRE_WAIT_MS`); pool exhaustion answers `503` with
-  `Retry-After`. `direct_url` (`KARDIO_DB_DIRECT_URL`) is used by `kardio db` only for all seven
-  actions, and two concurrent `migrate` runs apply each migration once.
-- `[server.limits] spool_root` (default `var/spool`) is a setting; spool files carry the process PID
-  and files left after SIGKILL are removed at the next start.
-- `kardio.Crypto` runs on Blood's `crypto.Crypto` (AWS-LC in production, `crypto.Unaudited` in
-  tests); pre-change password hashes, sessions, cookies and sealed values still verify.
 - `kardio upgrade` plans or applies one version step against `.kardio/generated.json`, keeping
   your edits; `--apply` takes exactly one step and `--verify` runs check, lint and test without
   writing. `.kardio/generated.json` records `kardio_version`, and `SKILLS.md` carries a version line.
@@ -220,8 +244,6 @@ What changed for people who use Kardio. Anything can change before 1.0.
 
 ### Not yet
 
-- `kardio build`, relations in queries, sending the records of the outbox, login and access rules,
-  full production `kardio.Hub` adapters and the admin panel are still planned. `kardio dev` is
-  experimental (Phase 3.1): subcommands and the watch loop work; the live container start inside
-  the bare loop is being proven in the phase gate.
+- `kardio dev`, `kardio build`, `kardio db seed`, relations in queries, sending the records of the outbox, login and
+  access rules, full production `kardio.Hub` adapters and the admin panel are still planned.
 - The HTTP server is pre-alpha, was not tested behind a real proxy, and `std.crypto` is unaudited.

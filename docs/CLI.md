@@ -67,7 +67,7 @@ Defaults to `--mode fullstack`. Creates in `<app>/`:
   `docs/IMPLEMENTATION-NOTES.md`; the `kardio` dependency comes from GitHub at
   one exact commit until the first release, so run `blood pkg fetch` once in the new app; without it
   `check` and `test` fail with `kardio::env::packages_missing`, exit `2`);
-- `package.lock` (matching locked Kardio and Blood 0.0.28 dependencies);
+- `package.lock` (matching locked Kardio and Blood 0.0.29 dependencies);
 - `.gitignore` (`.blood/`, `var/`, build artifacts, `.kardio/test-state.json`);
 - `SKILLS.md` tailored to the selected mode;
 - app tree (`app/routes.blood`, `app/actions/`, `app/models/`, `app/jobs/`), including a JSON

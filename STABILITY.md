@@ -3,7 +3,7 @@
 What can change in Kardio, how you hear about it, and how much time you get.
 
 **Now: level 0.** There is no release yet. Kardio and Blood are both before 1.0, and Blood gives
-[no compatibility promise before its own 1.0](https://github.com/anomalyco/blood/blob/v0.0.28/README.md).
+[no compatibility promise before its own 1.0](https://github.com/anomalyco/blood/blob/v0.0.29/README.md).
 
 ## Levels
 

@@ -160,7 +160,7 @@ test "handshake rejects wrong method version key origin host and tls" {
         Result.Err(kind) => assert kind is UpgradeRejectKind.HostRejected,
         Result.Ok(_) => assert false,
     }
-    // Direct-dev TLS detached upgrades are unsupported in pkg/http 0.0.28.
+    // Direct-dev TLS detached upgrades are unsupported in pkg/http 0.0.29.
     let tls_settings: SecuritySettings = rtp_settings()
     tls_settings.tls = "direct-dev"
     match rtp_check(rtp_valid_request_raw(), tls_settings, false) {
@@ -553,7 +553,7 @@ priv fn rtp_open_conn(slot: u32, request_id: u64, move buffered: Vec<u8>) -> (u6
     let meta: http.RequestMeta = rtp_meta(slot, request_id)
     let raw: u64 = meta.conn_id.raw()
     let staged: bool = RealtimeRuntime.stage_upgrade(0u64, meta, rtp_plan())
-    let adopted: bool = RealtimeRuntime.adopt_buffered(0u64, meta, -1i32, move buffered)
+    let adopted: bool = RealtimeRuntime.adopt_buffered(0u64, meta, move buffered)
     (raw, staged && adopted)
 }
 
@@ -1097,7 +1097,7 @@ test "connection limit rejects excess staged upgrades" {
         assert RealtimeRuntime.active_count() == 1u64
         let meta2: http.RequestMeta = rtp_meta(72u32, 2u64)
         assert !RealtimeRuntime.stage_upgrade(0u64, meta2, rtp_plan())
-        assert !RealtimeRuntime.adopt_buffered(0u64, meta2, -1i32, [])
+        assert !RealtimeRuntime.adopt_buffered(0u64, meta2, [])
         assert RealtimeRuntime.stage_upgrade(0u64, rtp_meta(71u32, 1u64), rtp_plan()) == false
     }
 }
@@ -1180,7 +1180,7 @@ test "drain sends typed drain frame rejects upgrades and force closes at deadlin
         // New upgrades rejected while draining; no 101/staging.
         let meta2: http.RequestMeta = rtp_meta(92u32, 2u64)
         assert !RealtimeRuntime.stage_upgrade(0u64, meta2, rtp_plan())
-        assert !RealtimeRuntime.adopt_buffered(0u64, meta2, -1i32, [])
+        assert !RealtimeRuntime.adopt_buffered(0u64, meta2, [])
         // Force close at deadline: cancels scopes, sends 1012, cleans up and
         // flushes disconnect cleanup without retaining a worker.
         let forced: u64 = RealtimeRuntime.force_close()
@@ -1346,71 +1346,52 @@ test "flush genuine io error closes connection" {
     assert adv.offset == 2u64 && adv.stop
 }
 
-// --- Poller reconcile / fd reuse (WR-12, plan 02-22 Task 2) ----------------
+// --- Sockets of the poll loop ----------------------------------------------
 
-test "poll reconcile deregisters closed fd exactly once" {
-    let registered: Vec<RtRegisteredFd> = []
-    registered.push(RtRegisteredFd { fd: 7i32, want_write: false })
-    let no_targets: Vec<RtPollTarget> = []
-    let actions: Vec<RtPollAction> = rt_poll_reconcile(registered, no_targets)
-    assert actions.len() == 1u64
-    match actions[0] {
-        RtPollAction.Deregister(fd) => assert fd == 7i32,
-        _ => assert false,
-    }
+test "a socket registers once follows write interest and closes with its connection" {
+    assert rt_socket_step(Option.Some(true), Option.None) == RtSocketStep.Register(true)
+    assert rt_socket_step(Option.Some(false), Option.None) == RtSocketStep.Register(false)
+    assert rt_socket_step(Option.Some(true), Option.Some(false)) == RtSocketStep.Modify(true)
+    assert rt_socket_step(Option.Some(false), Option.Some(true)) == RtSocketStep.Modify(false)
+    assert rt_socket_step(Option.Some(true), Option.Some(true)) == RtSocketStep.Keep
+    assert rt_socket_step(Option.Some(false), Option.Some(false)) == RtSocketStep.Keep
+    assert rt_socket_step(Option.None, Option.None) == RtSocketStep.Close
+    assert rt_socket_step(Option.None, Option.Some(false)) == RtSocketStep.Close
 }
 
-test "poll reconcile modifies interest when want_write changes both ways" {
-    let registered: Vec<RtRegisteredFd> = []
-    registered.push(RtRegisteredFd { fd: 7i32, want_write: false })
-    let targets: Vec<RtPollTarget> = []
-    targets.push(RtPollTarget { fd: 7i32, shard_id: 0u64, conn_raw: 11u64, want_write: true })
-    let grown: Vec<RtPollAction> = rt_poll_reconcile(registered, targets)
-    assert grown.len() == 1u64
-    match grown[0] {
-        RtPollAction.Modify(t) => assert t.fd == 7i32 && t.want_write,
-        _ => assert false,
-    }
-    // Interest can shrink again, not only grow.
-    let registered_now: Vec<RtRegisteredFd> = []
-    registered_now.push(RtRegisteredFd { fd: 7i32, want_write: true })
-    let targets_now: Vec<RtPollTarget> = []
-    targets_now.push(RtPollTarget { fd: 7i32, shard_id: 0u64, conn_raw: 11u64, want_write: false })
-    let shrunk: Vec<RtPollAction> = rt_poll_reconcile(registered_now, targets_now)
-    assert shrunk.len() == 1u64
-    match shrunk[0] {
-        RtPollAction.Modify(t) => assert t.fd == 7i32 && !t.want_write,
-        _ => assert false,
-    }
-    // Unchanged interest needs no action.
-    let settled: Vec<RtRegisteredFd> = []
-    settled.push(RtRegisteredFd { fd: 7i32, want_write: false })
-    let steady: Vec<RtPollTarget> = []
-    steady.push(RtPollTarget { fd: 7i32, shard_id: 0u64, conn_raw: 11u64, want_write: false })
-    assert rt_poll_reconcile(settled, steady).len() == 0u64
+/// Passes a pair of sockets through the poller: opens a connection, sends one
+/// byte from the client, and returns the descriptor number and whether the
+/// poller reported the byte.
+priv fn rt_probe_socket(mut poller: std.sys.Poller, mut owned: Vec<RtSocket>, conn_id: u64) -> (i32, bool) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let (server, client) = std.sim.SimNet.pair()?
+    defer std.sys.Net.close_quiet(move client)
+    let raw: i32 = server.borrow().raw_fd()
+    let key: ConnectionKey = ConnectionKey { shard_id: 0u64, conn_id }
+    owned.push_linear(RtSocket { key, fd: server, watched: Option.None })
+    let live: Map<ConnectionKey, bool> = Map.new<ConnectionKey, bool>()
+    let _ = live.insert(key, false)
+    rt_sync_sockets(mut poller, mut owned, live)
+    std.sys.Net.send(client, [1u8])?
+    let events: Vec<std.sys.PollEvent> = []
+    let _ = std.sys.Poll.wait(mut poller, mut events, Option.Some(1_000_000u64))?
+    (raw, events.len() == 1u64 && events[0].readable && events[0].token.raw == raw.to_u64())
 }
 
-test "poll reconcile fd reuse registers fresh after deregister" {
-    // Iteration 1: connection A on fd 7 closed; its registration must go.
-    let registered_a: Vec<RtRegisteredFd> = []
-    registered_a.push(RtRegisteredFd { fd: 7i32, want_write: true })
-    let no_targets: Vec<RtPollTarget> = []
-    let first: Vec<RtPollAction> = rt_poll_reconcile(registered_a, no_targets)
-    assert first.len() == 1u64
-    match first[0] {
-        RtPollAction.Deregister(fd) => assert fd == 7i32,
-        _ => assert false,
-    }
-    // Iteration 2: fd 7 reused by connection B — fresh Register for B only,
-    // no stale Modify/no-op carrying A's state.
-    let registered_empty: Vec<RtRegisteredFd> = []
-    let targets_b: Vec<RtPollTarget> = []
-    targets_b.push(RtPollTarget { fd: 7i32, shard_id: 1u64, conn_raw: 99u64, want_write: true })
-    let second: Vec<RtPollAction> = rt_poll_reconcile(registered_empty, targets_b)
-    assert second.len() == 1u64
-    match second[0] {
-        RtPollAction.Register(t) => assert t.fd == 7i32 && t.shard_id == 1u64 && t.conn_raw == 99u64 && t.want_write,
-        _ => assert false,
+// Regression: a closed connection stayed in the loop's list under its number,
+// so the next connection with that number was never watched and got no replies.
+test "a new connection with the descriptor number of a closed one is watched" {
+    provide { std.sim.SimNetStore, std.sim.SimClockStore, std.sim.SimTapeStore, std.sim.SimNet, std.sim.SimPoll } {
+        let poller: std.sys.Poller = std.sys.Poll.open()?
+        let owned: Vec<RtSocket> = Vec.new_linear<RtSocket>()
+        defer rt_close_sockets(move owned)
+        let (first, first_seen) = rt_probe_socket(mut poller, mut owned, 1u64)?
+        rt_sync_sockets(mut poller, mut owned, Map.new<ConnectionKey, bool>())
+        assert owned.len() == 0u64
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+        let (second, second_seen) = rt_probe_socket(mut poller, mut owned, 2u64)?
+        assert first == second
+        assert first_seen && second_seen
+        std.sys.Poll.close(mut poller)?
     }
 }
 

@@ -152,7 +152,7 @@ priv fn realtime_header_count(req: Request, name: str) -> u64 {
 /// `Connection: Upgrade` token without `close`), `Sec-WebSocket-Version: 13`,
 /// canonical 24-char base64 16-byte `Sec-WebSocket-Key` verified through
 /// `http.websocket_accept_key`, Host and Origin allowlists from `Security`, and
-/// the TLS proxy boundary (`direct-dev` detached TLS is unsupported in 0.0.28).
+/// the TLS proxy boundary (`direct-dev` detached TLS is unsupported in 0.0.29).
 /// Pure: reads only the request and security settings.
 pub fn realtime_check_handshake(
     req: Request,
@@ -234,7 +234,7 @@ pub fn realtime_check_handshake(
         },
         .None => return Result.Err(UpgradeRejectKind.MissingKey),
     }
-    // TLS detached upgrades are unsupported in pkg/http 0.0.28 (DetachedConn
+    // TLS detached upgrades are unsupported in pkg/http 0.0.29 (DetachedConn
     // carries no TLS keys): production terminates TLS at the reverse proxy.
     if settings.tls.eq_ignore_ascii_case("direct-dev") {
         return Result.Err(UpgradeRejectKind.TlsUnsupported)
@@ -1259,7 +1259,6 @@ priv struct RealtimeConn {
     scope_key: RequestKey,
     source: std.tasks.CancelSource,
     active_job_source: Option<std.tasks.CancelSource>,
-    fd: i32,
     decoder: RealtimeFrameDecoder,
     scope: RealtimeScopeModel,
     connect_done: bool,
@@ -1303,7 +1302,6 @@ priv struct RealtimeState {
     jobs_completed: u64,
     jobs_skipped: u64,
     jobs_running: u64,
-    fds_to_close: Vec<i32>,
 }
 
 priv struct RealtimeInner {
@@ -1324,7 +1322,6 @@ priv fn new_realtime_inner(config: RealtimeConfig) -> std.sync.Shared<RealtimeIn
         jobs_completed: 0u64,
         jobs_skipped: 0u64,
         jobs_running: 0u64,
-        fds_to_close: [],
     }
     std.sync.Shared.new<RealtimeInner>(RealtimeInner { state: std.sync.Mutex.new(st) })
 }
@@ -1345,7 +1342,6 @@ priv fn rt_inner_release(move inner: std.sync.Shared<RealtimeInner>) needs { Req
             jobs_completed: _,
             jobs_skipped: _,
             jobs_running: _,
-            fds_to_close: _,
         } = move st
         for job in move jobs {
             let RealtimeJob { shard_id: _, conn_raw: _, job_kind: _, source } = move job
@@ -1369,7 +1365,6 @@ priv fn rt_inner_release(move inner: std.sync.Shared<RealtimeInner>) needs { Req
                 scope_key,
                 source,
                 active_job_source,
-                fd,
                 decoder: _,
                 scope: _,
                 connect_done: _,
@@ -1389,9 +1384,6 @@ priv fn rt_inner_release(move inner: std.sync.Shared<RealtimeInner>) needs { Req
             RequestScopes.cancel(scope_key)
             let _ = RequestScopes.remove(scope_key)
             Hub.clear_connection(ConnectionKey { shard_id, conn_id: conn_raw })
-            if fd >= 0i32 {
-                let _ = fd
-            }
             rt_close_opt_source(move active_job_source)
             source.close()
         }
@@ -1452,9 +1444,9 @@ priv fn rt_outbound_after_send(bytes: Vec<u8>, sent: u64) -> Vec<u8> {
     out
 }
 
-/// Whether `err` is transient socket backpressure: Blood 0.0.28 maps
+/// Whether `err` is transient socket backpressure: Blood 0.0.29 maps
 /// EAGAIN/EWOULDBLOCK (and Winsock WSAEWOULDBLOCK) to
-/// `std.sys.IoKind.WouldBlock` (`std.sys.IoKind` docs in the 0.0.28 sig).
+/// `std.sys.IoKind.WouldBlock` (`std.sys.IoKind` docs in the 0.0.29 sig).
 priv fn rt_io_error_is_would_block(err: std.sys.IoError) -> bool {
     match err.kind {
         .WouldBlock => true,
@@ -1462,7 +1454,7 @@ priv fn rt_io_error_is_would_block(err: std.sys.IoError) -> bool {
     }
 }
 
-/// Classifies a send `IoError`: WouldBlock (and EINTR, per the 0.0.28
+/// Classifies a send `IoError`: WouldBlock (and EINTR, per the 0.0.29
 /// kqueue_server example) retry when writable; anything else is fatal.
 priv fn rt_send_attempt_of(err: std.sys.IoError) -> RtSendAttempt {
     if rt_io_error_is_would_block(err) {
@@ -1556,7 +1548,6 @@ priv fn rt_finalize_cleanup(
         scope_key,
         source,
         active_job_source,
-        fd,
         decoder: _,
         scope,
         connect_done: _,
@@ -1575,10 +1566,6 @@ priv fn rt_finalize_cleanup(
     } = move conn_opt
     let _ = RequestScopes.remove(scope_key)
     let _ = Hub.clear_connection(ConnectionKey { shard_id: c_shard, conn_id: c_raw })
-    if fd >= 0i32 {
-        let moved_fd: i32 = fd
-        st.fds_to_close.push(moved_fd)
-    }
     rt_close_opt_source(move active_job_source)
     source.close()
     let unsent_bytes: Vec<u8> = rt_outbound_after_send(outbound, outbound_offset)
@@ -2537,7 +2524,6 @@ priv fn rt_adopt_with_inner(
     inner: std.sync.Shared<RealtimeInner>,
     shard_id: u64,
     meta: http.RequestMeta,
-    fd: i32,
     move buffered: Vec<u8>,
 ) -> bool needs { RequestScopes } {
     std.sync.Shared.with<RealtimeInner, bool>(inner, |inn: RealtimeInner| -> bool {
@@ -2546,41 +2532,22 @@ priv fn rt_adopt_with_inner(
             let pending_opt: Option<RealtimePending> = rt_pop_pending(mut st, shard_id, conn_raw, meta.request_id)
             let pending: RealtimePending = match pending_opt {
                 .Some(p) => move p,
-                .None => {
-                    if fd >= 0i32 {
-                        st.fds_to_close.push(fd)
-                    }
-                    return false
-                },
+                .None => return false,
             }
             if st.closed || st.draining {
-                if fd >= 0i32 {
-                    st.fds_to_close.push(fd)
-                }
                 return false
             }
             if st.config.max_connections != 0u32 && st.conns.len() >= st.config.max_connections.to_u64() {
-                if fd >= 0i32 {
-                    st.fds_to_close.push(fd)
-                }
                 return false
             }
             if st.config.max_jobs != 0u32 && st.jobs.len() >= st.config.max_jobs.to_u64() {
-                if fd >= 0i32 {
-                    st.fds_to_close.push(fd)
-                }
                 return false
             }
             let scope_key: RequestKey = RequestKey.for_connection(shard_id, conn_raw)
             let source_opt: Option<std.tasks.CancelSource> = RequestScopes.register(scope_key)
             let source: std.tasks.CancelSource = match source_opt {
                 .Some(s) => s,
-                .None => {
-                    if fd >= 0i32 {
-                        st.fds_to_close.push(fd)
-                    }
-                    return false
-                },
+                .None => return false,
             }
             let connection_id: str = rt_connection_id_text(shard_id, conn_raw)
             let request_id_text: str = rt_u64_text(meta.request_id)
@@ -2597,7 +2564,6 @@ priv fn rt_adopt_with_inner(
                 scope_key,
                 source,
                 active_job_source: Option.None,
-                fd,
                 decoder,
                 scope,
                 connect_done: false,
@@ -2637,14 +2603,9 @@ priv fn rt_adopt_upgrade_inner(
     if !rt_adopt_ready(inner, shard_id, meta) {
         return Option.Some(move detached)
     }
-    let (cid, fd_raw, raw_buf) = http.DetachedConn.into_raw(move detached)
-    let _ = cid
-    let buffered: Vec<u8> = std.bytes.Bytes.into_vec(move raw_buf)
-    let adopted: bool = rt_adopt_with_inner(inner, shard_id, meta, fd_raw, move buffered)
-    if adopted {
-        return Option.None
-    }
-    // Race/rejection after consuming: fd is queued for closing in Live.
+    // This layer has no sockets, so the descriptor number means nothing here.
+    let (_, _, raw_buf) = http.DetachedConn.into_raw(move detached)
+    let _ = rt_adopt_with_inner(inner, shard_id, meta, std.bytes.Bytes.into_vec(move raw_buf))
     Option.None
 }
 
@@ -2808,14 +2769,6 @@ priv fn rt_advance_outbound_inner(inner: std.sync.Shared<RealtimeInner>, shard_i
     })
 }
 
-priv fn rt_take_fds_inner(inner: std.sync.Shared<RealtimeInner>) -> Vec<i32> {
-    std.sync.Shared.with<RealtimeInner, Vec<i32>>(inner, |inn: RealtimeInner| -> Vec<i32> {
-        std.sync.Mutex.with<RealtimeState, Vec<i32>>(inn.state, |mut st: RealtimeState| -> Vec<i32> {
-            std.mem.replace<Vec<i32>>(mut st.fds_to_close, [])
-        })
-    })
-}
-
 // ---------------------------------------------------------------------------
 // `RealtimeRuntime` service and deterministic in-memory layer.
 // ---------------------------------------------------------------------------
@@ -2832,7 +2785,7 @@ pub shareable service RealtimeRuntime default RealtimeRuntime.None {
     fn stage_upgrade(shard_id: u64, meta: http.RequestMeta, plan: RealtimeUpgradePlan) -> bool
     fn discard_pending(shard_id: u64, meta: http.RequestMeta) -> bool
     fn adopt_upgrade(shard_id: u64, meta: http.RequestMeta, move detached: http.DetachedConn) -> Option<http.DetachedConn>
-    fn adopt_buffered(shard_id: u64, meta: http.RequestMeta, fd: i32, move buffered: Vec<u8>) -> bool
+    fn adopt_buffered(shard_id: u64, meta: http.RequestMeta, move buffered: Vec<u8>) -> bool
     fn feed_inbound(shard_id: u64, conn_raw: u64, bytes: [u8], now_ms: u64) -> RealtimeStepReport
     fn take_outbound(shard_id: u64, conn_raw: u64) -> Vec<u8>
     fn drain_hub(shard_id: u64, conn_raw: u64, now_ms: u64) -> RealtimeStepReport
@@ -2887,7 +2840,7 @@ pub layer RealtimeRuntime.None: RealtimeRuntime {
     fn adopt_upgrade(_shard_id: u64, _meta: http.RequestMeta, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
         Option.Some(move detached)
     }
-    fn adopt_buffered(_shard_id: u64, _meta: http.RequestMeta, _fd: i32, move buffered: Vec<u8>) -> bool {
+    fn adopt_buffered(_shard_id: u64, _meta: http.RequestMeta, move buffered: Vec<u8>) -> bool {
         let _ = buffered
         false
     }
@@ -3074,70 +3027,37 @@ priv fn rt_hub_subscribed_inner(inner: std.sync.Shared<RealtimeInner>, shard_id:
 
 // ---- Live Poll-driven multiplexer (outside the request worker pool) ------
 
-@derive(Copy, Show, Eq)
-priv struct RtPollTarget {
-    fd: i32,
-    shard_id: u64,
-    conn_raw: u64,
-    want_write: bool,
+/// One WebSocket connection's socket. Only the poll loop holds these, so
+/// nothing else can close a descriptor while the loop reads it or while the
+/// poller still knows its number.
+priv linear struct RtSocket {
+    key: ConnectionKey,
+    fd: std.os.Fd,
+    /// `.None` until the poller watches the socket, then whether it also
+    /// watches for writing.
+    watched: Option<bool>,
 }
 
-/// One fd currently registered with the poller and the write interest it was
-/// registered with (registration identity is fd + interest only, WR-12).
+/// What the poll loop does with one socket before it waits.
 @derive(Copy, Show, Eq)
-priv struct RtRegisteredFd {
-    fd: i32,
-    want_write: bool,
+priv enum RtSocketStep {
+    Close,
+    Register(bool),
+    Modify(bool),
+    Keep,
 }
 
-/// One poller bookkeeping change computed by `rt_poll_reconcile`.
-@derive(Copy, Show, Eq)
-priv enum RtPollAction {
-    Register(RtPollTarget),
-    Modify(RtPollTarget),
-    Deregister(i32),
-}
-
-/// Pure poller bookkeeping diff (WR-12): closed fds deregister exactly once,
-/// changed write-interest modifies (grow or shrink), new fds register.
-/// Registration identity is fd + interest only; fd reuse after a deregister
-/// therefore yields a fresh Register with the new connection's interest.
-priv fn rt_poll_reconcile(registered: Vec<RtRegisteredFd>, targets: Vec<RtPollTarget>) -> Vec<RtPollAction> {
-    let actions: Vec<RtPollAction> = []
-    for i in 0..registered.len() {
-        let r: RtRegisteredFd = registered[i]
-        let wanted: bool = false
-        for j in 0..targets.len() {
-            if targets[j].fd == r.fd {
-                wanted = true
-            }
-        }
-        if !wanted {
-            actions.push(RtPollAction.Deregister(r.fd))
-        }
+/// `live` is whether the connection wants to write, or `.None` when the
+/// connection is gone.
+priv fn rt_socket_step(live: Option<bool>, watched: Option<bool>) -> RtSocketStep {
+    match (live, watched) {
+        (.None, _) => RtSocketStep.Close,
+        (.Some(want), .None) => RtSocketStep.Register(want),
+        (.Some(want), .Some(has)) => if want == has { RtSocketStep.Keep } else { RtSocketStep.Modify(want) },
     }
-    for i in 0..targets.len() {
-        let t: RtPollTarget = targets[i]
-        let found: bool = false
-        let differs: bool = false
-        for j in 0..registered.len() {
-            if registered[j].fd == t.fd {
-                found = true
-                if registered[j].want_write != t.want_write {
-                    differs = true
-                }
-            }
-        }
-        if !found {
-            actions.push(RtPollAction.Register(t))
-        } else if differs {
-            actions.push(RtPollAction.Modify(t))
-        }
-    }
-    actions
 }
 
-/// Poll interest for a target: always readable, writable only when wanted.
+/// Poll interest for a socket: always readable, writable only when wanted.
 priv fn rt_poll_interest(want_write: bool) -> std.sys.Interest {
     if want_write {
         std.sys.Interest.of(.Readable).with(.Writable)
@@ -3146,21 +3066,60 @@ priv fn rt_poll_interest(want_write: bool) -> std.sys.Interest {
     }
 }
 
-priv fn rt_poll_snapshot(inner: std.sync.Shared<RealtimeInner>) -> Vec<RtPollTarget> {
-    std.sync.Shared.with<RealtimeInner, Vec<RtPollTarget>>(inner, |inn: RealtimeInner| -> Vec<RtPollTarget> {
-        std.sync.Mutex.with<RealtimeState, Vec<RtPollTarget>>(inn.state, |mut st: RealtimeState| -> Vec<RtPollTarget> {
-            let out: Vec<RtPollTarget> = []
+priv fn rt_close_socket(move socket: RtSocket) needs { std.sys.Net } {
+    let RtSocket { key: _, fd, watched: _ } = move socket
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn rt_close_sockets(move sockets: Vec<RtSocket>) needs { std.sys.Net } {
+    for socket in move sockets {
+        rt_close_socket(move socket)
+    }
+}
+
+priv fn rt_close_inbox(move inbox: std.sync.Channel<RtSocket>) needs { std.sys.Net } {
+    rt_close_sockets(std.sync.Channel.into_vec<RtSocket>(move inbox))
+}
+
+/// Takes over an upgraded connection. A refused one is closed here; an
+/// accepted one goes to the poll loop through `inbox`, after its state exists.
+priv fn rt_adopt_socket(
+    inner: std.sync.Shared<RealtimeInner>,
+    inbox: std.sync.Channel<RtSocket>,
+    shard_id: u64,
+    meta: http.RequestMeta,
+    move detached: http.DetachedConn,
+) -> Option<http.DetachedConn> needs { RequestScopes, std.sys.Net } {
+    if !rt_adopt_ready(inner, shard_id, meta) {
+        return Option.Some(move detached)
+    }
+    match http.DetachedConn.into_fd(move detached) {
+        // A custom transport has no socket that the poller can watch.
+        .Err(d) => Option.Some(move d),
+        .Ok((fd, buffered)) => {
+            if rt_adopt_with_inner(inner, shard_id, meta, std.bytes.Bytes.into_vec(move buffered)) {
+                let key: ConnectionKey = ConnectionKey { shard_id, conn_id: meta.conn_id.raw() }
+                match inbox.send(RtSocket { key, fd, watched: Option.None }) {
+                    .Ok(_) => (),
+                    .Err(.Full { item } | .Closed { item }) => rt_close_socket(move item),
+                }
+            } else {
+                std.sys.Net.close_quiet(move fd)
+            }
+            Option.None
+        },
+    }
+}
+
+/// Every open connection, and whether it has bytes to write.
+priv fn rt_live_conns(inner: std.sync.Shared<RealtimeInner>) -> Map<ConnectionKey, bool> {
+    std.sync.Shared.with<RealtimeInner, Map<ConnectionKey, bool>>(inner, |inn: RealtimeInner| -> Map<ConnectionKey, bool> {
+        std.sync.Mutex.with<RealtimeState, Map<ConnectionKey, bool>>(inn.state, |mut st: RealtimeState| -> Map<ConnectionKey, bool> {
+            let out: Map<ConnectionKey, bool> = Map.new<ConnectionKey, bool>()
             for i in 0..st.conns.len() {
-                let c_fd: i32 = st.conns[i].fd
-                let closed: bool = st.conns[i].scope.phase is RealtimePhase.Closed
-                if c_fd >= 0i32 && !closed {
-                    let unsent: u64 = if st.conns[i].outbound_offset >= st.conns[i].outbound.len() { 0u64 } else { st.conns[i].outbound.len() - st.conns[i].outbound_offset }
-                    out.push(RtPollTarget {
-                        fd: c_fd,
-                        shard_id: st.conns[i].shard_id,
-                        conn_raw: st.conns[i].conn_raw,
-                        want_write: unsent > 0u64,
-                    })
+                if !(st.conns[i].scope.phase is RealtimePhase.Closed) {
+                    let key: ConnectionKey = ConnectionKey { shard_id: st.conns[i].shard_id, conn_id: st.conns[i].conn_raw }
+                    let _ = out.insert(key, st.conns[i].outbound_offset < st.conns[i].outbound.len())
                 }
             }
             out
@@ -3168,56 +3127,40 @@ priv fn rt_poll_snapshot(inner: std.sync.Shared<RealtimeInner>) -> Vec<RtPollTar
     })
 }
 
-priv fn rt_close_fd_raw(fd: i32) needs { std.sys.Net } {
-    let f: std.os.Fd = std.os.from_raw(fd)
-    std.sys.Net.close_quiet(move f)
-}
-
-priv fn rt_close_pending_fds(inner: std.sync.Shared<RealtimeInner>) needs { std.sys.Net } {
-    let fds: Vec<i32> = rt_take_fds_inner(inner)
-    for fd in move fds {
-        rt_close_fd_raw(fd)
-    }
-}
-
-priv fn rt_io_read(inner: std.sync.Shared<RealtimeInner>, t: RtPollTarget, now_ms: u64) needs { std.sys.Net, RequestScopes } {
-    let f: std.os.Fd = std.os.from_raw(t.fd)
-    defer { let _ = std.os.into_raw(move f) }
+priv fn rt_io_read(inner: std.sync.Shared<RealtimeInner>, fd: std.os.Fd, key: ConnectionKey, now_ms: u64) needs { std.sys.Net, RequestScopes } {
     let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16_384u64)
     let got: Option<u64> = try {
-        Option.Some(std.sys.Net.recv_upto(f, mut buf, 16_384u64)?)
+        Option.Some(std.sys.Net.recv_upto(fd, mut buf, 16_384u64)?)
     } catch {
         std.sys.IoError { .. } => Option.None,
     }
     match got {
         .Some(n) => {
             if n == 0u64 {
-                let _ = rt_begin_close_inner(inner, t.shard_id, t.conn_raw, RealtimeCloseReason.PeerClosed, Option.None, "peer closed", false, now_ms)
+                let _ = rt_begin_close_inner(inner, key.shard_id, key.conn_id, RealtimeCloseReason.PeerClosed, Option.None, "peer closed", false, now_ms)
             } else {
-                let _ = rt_feed_inbound_inner(inner, t.shard_id, t.conn_raw, buf.view_of(), now_ms)
+                let _ = rt_feed_inbound_inner(inner, key.shard_id, key.conn_id, buf.view_of(), now_ms)
             }
         },
         .None => (),
     }
 }
 
-priv fn rt_io_flush(inner: std.sync.Shared<RealtimeInner>, t: RtPollTarget, now_ms: u64) needs { std.sys.Net, RequestScopes } {
+priv fn rt_io_flush(inner: std.sync.Shared<RealtimeInner>, fd: std.os.Fd, key: ConnectionKey, now_ms: u64) needs { std.sys.Net, RequestScopes } {
     // Peek (do not take) the unsent suffix, then loop send_from from the
     // running offset, advancing by each RETURNED byte count (CR-01). The
     // queue is only trimmed once, by the accepted total, after the loop.
-    let out: Vec<u8> = rt_peek_outbound_inner(inner, t.shard_id, t.conn_raw)
+    let out: Vec<u8> = rt_peek_outbound_inner(inner, key.shard_id, key.conn_id)
     if out.len() == 0u64 {
         return
     }
-    let f: std.os.Fd = std.os.from_raw(t.fd)
-    defer { let _ = std.os.into_raw(move f) }
     let tx: std.bytes.Bytes = std.bytes.Bytes.from_vec(move out)
     let total: u64 = tx.len()
     let offset: u64 = 0u64
     let failed: bool = false
     while offset < total {
         let attempt: RtSendAttempt = try {
-            RtSendAttempt.Sent(std.sys.Net.send_from(f, tx, offset)?)
+            RtSendAttempt.Sent(std.sys.Net.send_from(fd, tx, offset)?)
         } catch {
             e => rt_send_attempt_of(e),
         }
@@ -3231,14 +3174,57 @@ priv fn rt_io_flush(inner: std.sync.Shared<RealtimeInner>, t: RtPollTarget, now_
         }
     }
     if offset > 0u64 {
-        rt_advance_outbound_inner(inner, t.shard_id, t.conn_raw, offset)
+        rt_advance_outbound_inner(inner, key.shard_id, key.conn_id, offset)
     }
     if failed {
-        let _ = rt_begin_close_inner(inner, t.shard_id, t.conn_raw, RealtimeCloseReason.IoError, Option.None, "io error", false, now_ms)
+        let _ = rt_begin_close_inner(inner, key.shard_id, key.conn_id, RealtimeCloseReason.IoError, Option.None, "io error", false, now_ms)
     }
 }
 
-priv fn rt_live_poll_loop(inner: std.sync.Shared<RealtimeInner>) needs { RequestScopes, Hub, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+/// Makes the poller watch exactly the sockets of open connections. A socket
+/// leaves the poller before it closes: the kernel gives its number to the next
+/// connection, which must be registered as a new one. A failed `register` or
+/// `modify` leaves `watched` as it was, so the next pass tries again (WR-06).
+priv fn rt_sync_sockets(mut poller: std.sys.Poller, mut owned: Vec<RtSocket>, live: Map<ConnectionKey, bool>) needs { std.sys.Net, std.sys.Poll } {
+    let kept: Vec<RtSocket> = Vec.new_linear<RtSocket>()
+    let current: Vec<RtSocket> = std.mem.replace<Vec<RtSocket>>(mut owned, Vec.new_linear<RtSocket>())
+    for socket in move current {
+        let raw: i32 = socket.fd.borrow().raw_fd()
+        let step: RtSocketStep = rt_socket_step(live.lookup(socket.key), socket.watched)
+        let done: bool = try {
+            match step {
+                .Close => if socket.watched.is_some() { std.sys.Poll.deregister(mut poller, raw)? },
+                .Register(want) => std.sys.Poll.register(mut poller, raw, std.sys.Token { raw: raw.to_u64() }, rt_poll_interest(want))?,
+                .Modify(want) => std.sys.Poll.modify(mut poller, raw, std.sys.Token { raw: raw.to_u64() }, rt_poll_interest(want))?,
+                .Keep => (),
+            }
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        match step {
+            .Close => rt_close_socket(move socket),
+            .Register(want) | .Modify(want) => {
+                let RtSocket { key, fd, watched } = move socket
+                kept.push_linear(RtSocket { key, fd, watched: if done { Option.Some(want) } else { watched } })
+            },
+            .Keep => kept.push_linear(move socket),
+        }
+    }
+    let empty: Vec<RtSocket> = std.mem.replace<Vec<RtSocket>>(mut owned, move kept)
+    rt_close_sockets(move empty)
+}
+
+priv fn rt_flush_sockets(inner: std.sync.Shared<RealtimeInner>, owned: Vec<RtSocket>, now_ms: u64) needs { std.sys.Net, RequestScopes } {
+    let live: Map<ConnectionKey, bool> = rt_live_conns(inner)
+    for i in 0..owned.len() {
+        if live.lookup(owned[i].key) == Option.Some(true) {
+            rt_io_flush(inner, owned[i].fd, owned[i].key, now_ms)
+        }
+    }
+}
+
+priv fn rt_live_poll_loop(inner: std.sync.Shared<RealtimeInner>, inbox: std.sync.Channel<RtSocket>) needs { RequestScopes, Hub, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let opened: Option<std.sys.Poller> = try {
         Option.Some(std.sys.Poll.open()?)
     } catch {
@@ -3257,81 +3243,19 @@ priv fn rt_live_poll_loop(inner: std.sync.Shared<RealtimeInner>) needs { Request
         }
         let _ = closed_ok
     }
-    let registered: Vec<RtRegisteredFd> = []
+    let owned: Vec<RtSocket> = Vec.new_linear<RtSocket>()
     while !rt_read_flag(inner, 1u8) {
-        let now_ns: u64 = std.sys.Clock.now()
-        let now_ms: u64 = now_ns / 1_000_000u64
-        rt_close_pending_fds(inner)
-        let targets: Vec<RtPollTarget> = rt_poll_snapshot(inner)
-        // Reconcile registrations against the current snapshot (WR-12):
-        // deregister closed fds, modify on write-interest change, register
-        // new fds. Blood 0.0.28 std.sys.Poll provides register/modify/
-        // deregister (std.sig: `fn std.sys.Poll.modify/deregister`), so no
-        // deregister+register fallback is needed. Failed calls leave the
-        // bookkeeping unchanged so the next iteration retries the action.
-        let actions: Vec<RtPollAction> = rt_poll_reconcile(registered, targets)
-        for act in actions {
-            match act {
-                RtPollAction.Register(t) => {
-                    let reg_ok: bool = try {
-                        std.sys.Poll.register(mut poller, t.fd, std.sys.Token { raw: t.fd.to_u64() }, rt_poll_interest(t.want_write))?
-                        true
-                    } catch {
-                        std.sys.IoError { .. } => false,
-                    }
-                    if reg_ok {
-                        registered.push(RtRegisteredFd { fd: t.fd, want_write: t.want_write })
-                    }
-                },
-                RtPollAction.Modify(t) => {
-                    let mod_ok: bool = try {
-                        std.sys.Poll.modify(mut poller, t.fd, std.sys.Token { raw: t.fd.to_u64() }, rt_poll_interest(t.want_write))?
-                        true
-                    } catch {
-                        std.sys.IoError { .. } => false,
-                    }
-                    if mod_ok {
-                        for j in 0..registered.len() {
-                            if registered[j].fd == t.fd {
-                                registered[j].want_write = t.want_write
-                            }
-                        }
-                    }
-                    // Modify failure: leave `registered` unchanged so the next
-                    // iteration retries Modify (WR-06). Dropping the entry
-                    // would wedge the fd on the Register path (EPOLL_CTL_ADD
-                    // on an already-registered fd fails on Poll.Live).
-                },
-                RtPollAction.Deregister(fd) => {
-                    let del_ok: bool = try {
-                        std.sys.Poll.deregister(mut poller, fd)?
-                        true
-                    } catch {
-                        std.sys.IoError { .. } => false,
-                    }
-                    if del_ok {
-                        let keep: Vec<RtRegisteredFd> = []
-                        for j in 0..registered.len() {
-                            let r: RtRegisteredFd = registered[j]
-                            if r.fd != fd {
-                                keep.push(r)
-                            }
-                        }
-                        registered = keep
-                    }
-                },
-            }
+        let now_ms: u64 = std.sys.Clock.now() / 1_000_000u64
+        // The inbox first: a socket in it has a connection until that closes.
+        let _ = inbox.drain(mut owned)
+        rt_sync_sockets(mut poller, mut owned, rt_live_conns(inner))
+        let slots: Map<u64, u64> = Map.new<u64, u64>()
+        for i in 0..owned.len() {
+            let _ = slots.insert(owned[i].fd.borrow().raw_fd().to_u64(), i)
+            let _ = rt_heartbeat_inner(inner, owned[i].key.shard_id, owned[i].key.conn_id, now_ms)
+            let _ = rt_drain_hub_inner(inner, owned[i].key.shard_id, owned[i].key.conn_id, now_ms)
         }
-        for i in 0..targets.len() {
-            let t: RtPollTarget = targets[i]
-            let _ = rt_heartbeat_inner(inner, t.shard_id, t.conn_raw, now_ms)
-            let _ = rt_drain_hub_inner(inner, t.shard_id, t.conn_raw, now_ms)
-        }
-        for t in rt_poll_snapshot(inner) {
-            if t.want_write {
-                rt_io_flush(inner, t, now_ms)
-            }
-        }
+        rt_flush_sockets(inner, owned, now_ms)
         let events: Vec<std.sys.PollEvent> = []
         let _ = try {
             std.sys.Poll.wait(mut poller, mut events, Option.Some(10_000_000u64))?
@@ -3339,19 +3263,16 @@ priv fn rt_live_poll_loop(inner: std.sync.Shared<RealtimeInner>) needs { Request
             std.sys.IoError { .. } => 0u64,
         }
         for ev in events {
-            for i in 0..targets.len() {
-                let t: RtPollTarget = targets[i]
-                if t.fd.to_u64() == ev.token.raw && (ev.readable || ev.hangup || ev.error) {
-                    rt_io_read(inner, t, now_ms)
+            if ev.readable || ev.hangup || ev.error {
+                match slots.lookup(ev.token.raw) {
+                    .Some(i) => rt_io_read(inner, owned[i].fd, owned[i].key, now_ms),
+                    .None => (),
                 }
             }
         }
-        for t in rt_poll_snapshot(inner) {
-            if t.want_write {
-                rt_io_flush(inner, t, now_ms)
-            }
-        }
+        rt_flush_sockets(inner, owned, now_ms)
     }
+    rt_close_sockets(move owned)
 }
 
 /// Deterministic in-memory realtime runtime layer (no sockets, ports or OS
@@ -3403,8 +3324,8 @@ pub layer RealtimeRuntime.Memory(config: RealtimeConfig): RealtimeRuntime needs 
         rt_adopt_upgrade_inner(inner, shard_id, meta, move detached)
     }
 
-    fn adopt_buffered(shard_id: u64, meta: http.RequestMeta, fd: i32, move buffered: Vec<u8>) -> bool {
-        rt_adopt_with_inner(inner, shard_id, meta, fd, move buffered)
+    fn adopt_buffered(shard_id: u64, meta: http.RequestMeta, move buffered: Vec<u8>) -> bool {
+        rt_adopt_with_inner(inner, shard_id, meta, move buffered)
     }
 
     fn feed_inbound(shard_id: u64, conn_raw: u64, bytes: [u8], now_ms: u64) -> RealtimeStepReport {
@@ -3412,8 +3333,6 @@ pub layer RealtimeRuntime.Memory(config: RealtimeConfig): RealtimeRuntime needs 
     }
 
     fn take_outbound(shard_id: u64, conn_raw: u64) -> Vec<u8> {
-        let fds: Vec<i32> = rt_take_fds_inner(inner)
-        let _ = fds
         rt_take_outbound_inner(inner, shard_id, conn_raw)
     }
 
@@ -3427,8 +3346,6 @@ pub layer RealtimeRuntime.Memory(config: RealtimeConfig): RealtimeRuntime needs 
 
     fn run_job_once() -> bool {
         let ran: bool = rt_run_job_once(inner)
-        let fds: Vec<i32> = rt_take_fds_inner(inner)
-        let _ = fds
         ran
     }
 
@@ -3443,15 +3360,11 @@ pub layer RealtimeRuntime.Memory(config: RealtimeConfig): RealtimeRuntime needs 
                 }
                 let _ = slept
             }
-            let fds: Vec<i32> = rt_take_fds_inner(inner)
-            let _ = fds
         }
     }
 
     fn flush_jobs() -> u64 {
         let left: u64 = rt_flush_jobs(inner)
-        let fds: Vec<i32> = rt_take_fds_inner(inner)
-        let _ = fds
         left
     }
 
@@ -3477,8 +3390,6 @@ pub layer RealtimeRuntime.Memory(config: RealtimeConfig): RealtimeRuntime needs 
 
     fn close_connection(shard_id: u64, conn_raw: u64, reason: RealtimeCloseReason, now_ms: u64) -> bool {
         let changed: bool = rt_begin_close_inner(inner, shard_id, conn_raw, reason, Option.None, realtime_close_reason_text(reason), false, now_ms)
-        let fds: Vec<i32> = rt_take_fds_inner(inner)
-        let _ = fds
         changed
     }
 
@@ -3488,8 +3399,6 @@ pub layer RealtimeRuntime.Memory(config: RealtimeConfig): RealtimeRuntime needs 
 
     fn force_close() -> u64 {
         let count: u64 = rt_force_close_inner(inner)
-        let fds: Vec<i32> = rt_take_fds_inner(inner)
-        let _ = fds
         count
     }
 
@@ -3516,6 +3425,8 @@ pub layer RealtimeRuntime.Memory(config: RealtimeConfig): RealtimeRuntime needs 
 pub layer RealtimeRuntime.Live(config: RealtimeConfig): RealtimeRuntime needs { Routes, RequestScopes, Hub, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let inner: std.sync.Shared<RealtimeInner> = new_realtime_inner(config)
     defer rt_inner_release(move inner)
+    let inbox: std.sync.Channel<RtSocket> = std.sync.Channel.unbounded<RtSocket>()
+    defer rt_close_inbox(move inbox)
 
     fn config() -> RealtimeConfig {
         rt_read_config(inner)
@@ -3554,15 +3465,11 @@ pub layer RealtimeRuntime.Live(config: RealtimeConfig): RealtimeRuntime needs { 
     }
 
     fn adopt_upgrade(shard_id: u64, meta: http.RequestMeta, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
-        let out: Option<http.DetachedConn> = rt_adopt_upgrade_inner(inner, shard_id, meta, move detached)
-        rt_close_pending_fds(inner)
-        out
+        rt_adopt_socket(inner, inbox, shard_id, meta, move detached)
     }
 
-    fn adopt_buffered(shard_id: u64, meta: http.RequestMeta, fd: i32, move buffered: Vec<u8>) -> bool {
-        let ok: bool = rt_adopt_with_inner(inner, shard_id, meta, fd, move buffered)
-        rt_close_pending_fds(inner)
-        ok
+    fn adopt_buffered(shard_id: u64, meta: http.RequestMeta, move buffered: Vec<u8>) -> bool {
+        rt_adopt_with_inner(inner, shard_id, meta, move buffered)
     }
 
     fn feed_inbound(shard_id: u64, conn_raw: u64, bytes: [u8], now_ms: u64) -> RealtimeStepReport {
@@ -3570,16 +3477,7 @@ pub layer RealtimeRuntime.Live(config: RealtimeConfig): RealtimeRuntime needs { 
     }
 
     fn take_outbound(shard_id: u64, conn_raw: u64) -> Vec<u8> {
-        rt_close_pending_fds(inner)
-        let out: Vec<u8> = rt_take_outbound_inner(inner, shard_id, conn_raw)
-        for t in rt_poll_snapshot(inner) {
-            if t.shard_id == shard_id && t.conn_raw == conn_raw && t.want_write {
-                let now_ms: u64 = std.sys.Clock.now() / 1_000_000u64
-                rt_io_flush(inner, t, now_ms)
-                break
-            }
-        }
-        out
+        rt_take_outbound_inner(inner, shard_id, conn_raw)
     }
 
     fn drain_hub(shard_id: u64, conn_raw: u64, now_ms: u64) -> RealtimeStepReport {
@@ -3591,9 +3489,7 @@ pub layer RealtimeRuntime.Live(config: RealtimeConfig): RealtimeRuntime needs { 
     }
 
     fn run_job_once() -> bool {
-        let ran: bool = rt_run_job_once(inner)
-        rt_close_pending_fds(inner)
-        ran
+        rt_run_job_once(inner)
     }
 
     fn worker_loop() {
@@ -3607,14 +3503,11 @@ pub layer RealtimeRuntime.Live(config: RealtimeConfig): RealtimeRuntime needs { 
                 }
                 let _ = slept
             }
-            rt_close_pending_fds(inner)
         }
     }
 
     fn flush_jobs() -> u64 {
-        let left: u64 = rt_flush_jobs(inner)
-        rt_close_pending_fds(inner)
-        left
+        rt_flush_jobs(inner)
     }
 
     fn pending_jobs() -> u64 {
@@ -3638,9 +3531,7 @@ pub layer RealtimeRuntime.Live(config: RealtimeConfig): RealtimeRuntime needs { 
     }
 
     fn close_connection(shard_id: u64, conn_raw: u64, reason: RealtimeCloseReason, now_ms: u64) -> bool {
-        let changed: bool = rt_begin_close_inner(inner, shard_id, conn_raw, reason, Option.None, realtime_close_reason_text(reason), false, now_ms)
-        rt_close_pending_fds(inner)
-        changed
+        rt_begin_close_inner(inner, shard_id, conn_raw, reason, Option.None, realtime_close_reason_text(reason), false, now_ms)
     }
 
     fn begin_drain() -> u64 {
@@ -3648,14 +3539,11 @@ pub layer RealtimeRuntime.Live(config: RealtimeConfig): RealtimeRuntime needs { 
     }
 
     fn force_close() -> u64 {
-        let count: u64 = rt_force_close_inner(inner)
-        rt_close_pending_fds(inner)
-        count
+        rt_force_close_inner(inner)
     }
 
     fn close() {
         rt_set_closed_inner(inner)
-        rt_close_pending_fds(inner)
     }
 
     fn close_info(shard_id: u64, conn_raw: u64) -> Option<RealtimeCloseInfo> {
@@ -3671,8 +3559,7 @@ pub layer RealtimeRuntime.Live(config: RealtimeConfig): RealtimeRuntime needs { 
     }
 
     fn run_loop() {
-        rt_live_poll_loop(inner)
-        rt_close_pending_fds(inner)
+        rt_live_poll_loop(inner, inbox)
     }
 }
 
