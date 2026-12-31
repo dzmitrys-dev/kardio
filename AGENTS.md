@@ -60,6 +60,25 @@ A user-visible change is done when every text about it is true again, in the sam
   codegen for `kardio.Table` is an open decision (`docs/SPEC.md` §9): do not switch without approval.
 - JSON schemas in `schemas/` are stable contracts; bump `schema_version` for breaking changes.
 
+## No silent debt
+
+Debt is allowed only as disclosed debt, and only with an owner and a phase that closes it. A
+shortcut, stub, TODO, workaround, skipped or disabled test, deferred check, or an incomplete
+requirement that is not written down in the same push is a defect, not debt.
+
+- Record debt in the same push that creates it: the phase's `<NN>-VERIFICATION.md` under
+  `## Disclosed debt`, a `Partly done` row in `.planning/REQUIREMENTS.md`, and a `Carry-over`
+  line in the closing phase's `**Requirements**` section of `.planning/ROADMAP.md` stating what
+  remains. Chat, memory and "known issues" notes do not count.
+- Debt without an owner approval and a phase assignment blocks the verdict: the phase is
+  `BLOCK`, not `PASS_WITH_DISCLOSED_DEBT`.
+- Debt is closed by evidence, not by a note: a `Partly done` requirement becomes `Complete`
+  only with `file:line` proof and a passing test in the phase gate.
+- At every phase close, re-audit all open `Partly done` items. Debt older than one phase must
+  be fixed, or re-approved by the owner in the same push with a new closing phase.
+- A skipped test is an unchecked one. Disabling a check, a lane or a gate to make a push green
+  is debt and must be recorded as such, with its exit code and reason.
+
 ## Sceptical phase verification
 
 Every phase criterion is a hypothesis: try to break it on one realistic `site/demo/shop` path before closing the phase. Record the command, exit code and `file:line` proof in `<NN>-VERIFICATION.md` under `## Phase Gate`.
@@ -71,7 +90,7 @@ Every phase criterion is a hypothesis: try to break it on one realistic `site/de
 - Review `src/` and generated `app/` with hard contract checks, a diff ratchet and negative fixtures: one handler per file, routes only in `app/routes.blood`, `where` refinements, explicit `needs`/`fails`, no repeated facts or hand-edited `app/generated/`.
 - Express SOLID through those seams: one fact owner, config to override to eject ladder, conformance-substitutable layers, narrow services, static inversion by `needs`/`provide`; no inheritance or DI container.
 - Check the agent surface: stable `--json`, exit codes 0/1/2/3, `kardio explain`/`map`/`routes`, zero `blood lint` findings, no drift in `SKILLS.md` or frozen schemas.
-- Verdict is `PASS`, `PASS_WITH_DISCLOSED_DEBT` or `BLOCK`; debt needs owner approval and an issue/ADR link. Mark unimplemented items `planned (Phase N)`.
+- Verdict is `PASS`, `PASS_WITH_DISCLOSED_DEBT` or `BLOCK`; debt needs owner approval and an issue/ADR link, and follows the `No silent debt` rules above. Mark unimplemented items `planned (Phase N)`.
 
 ## Verify
 
