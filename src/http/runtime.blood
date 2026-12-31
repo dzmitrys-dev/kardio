@@ -1503,6 +1503,7 @@ priv fn runtime_start_server(shard_id: u64, settings: ServerSettings, target: Bi
         std.sys.Poll,
         std.sys.Clock,
         std.sys.Fs,
+        std.sys.Process,
     } {
     let bind_port: u16 = match target {
         BindTarget.Tcp { addr: _, port } => {
@@ -1552,7 +1553,7 @@ priv fn runtime_start_server(shard_id: u64, settings: ServerSettings, target: Bi
     StartupCoord.report_bound()
 
     let ran: bool = provide {
-        HttpExchange.ShardSpoolingAssetsSse(shard_id, settings.limits, BODY_SPOOL_ROOT_DEFAULT, assets),
+        HttpExchange.ShardSpoolingAssetsSse(shard_id, settings.limits, settings.limits.spool_root.clone(), assets),
         BrokerWorkerLane(shard_id),
         http.Ticker.None,
         HubSseHub(shard_id),
@@ -1745,6 +1746,7 @@ priv fn run_server_task(index: u64, worker_count: u64, settings: ServerSettings,
         std.sys.Poll,
         std.sys.Clock,
         std.sys.Fs,
+        std.sys.Process,
     } {
     if index < worker_count {
         WorkerBroker.worker_loop()
@@ -1781,11 +1783,15 @@ pub fn Http.run(settings: ServerSettings) -> u8
         std.sys.Clock,
         std.sys.Signals,
         std.sys.Fs,
+        std.sys.Process,
     } {
     let invalid: u8 = startup_exit_code(settings)
     if invalid != 0u8 {
         return invalid
     }
+    // D-18: before serving, drop spool files left by dead pids only;
+    // live pids and unparseable names are never touched.
+    let _removed: u64 = cleanup_dead_spool_files(settings.limits.spool_root.clone())
     let target: BindTarget = match parse_bind(settings.bind) {
         .Some(t) => t,
         .None => return 2u8,
@@ -1820,7 +1826,7 @@ pub fn Http.run(settings: ServerSettings) -> u8
         RealtimeRuntime.Live(realtime_config_from_limits(settings.limits)),
         RuntimeDrainHooks,
         RuntimeDrain.Live,
-        HttpWorkerHandler.SpoolingSse(settings.limits, BODY_SPOOL_ROOT_DEFAULT),
+        HttpWorkerHandler.SpoolingSse(settings.limits, settings.limits.spool_root.clone()),
         WorkerBroker.Live(broker_config(settings)),
         RequestScopes.Memory,
         ListenerSet.Memory,

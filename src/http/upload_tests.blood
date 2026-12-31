@@ -348,14 +348,14 @@ test "body store plans enforce caps spool max and cleanup" {
 
         // Spool spills to a deterministic file under the configured root;
         // exact max_bytes accepted, one over rejected.
-        let spool_name: str = spool_file_name(1u64, 2u64, 3u64)
+        let spool_name: str = spool_file_name(999u64, 1u64, 2u64, 3u64)
         let spooled: BodyStore = match ut_spool_store(BodyPlan.Spool { max_bytes: 4u64 }, std.bytes.of_str("abcd"), 4u64, "spool", spool_name) {
             .Ok(v) => v,
             .Err(_) => { assert false; BodyStore.Memory { bytes: [] } }
         }
         assert BodyStore.is_spooled(spooled)
         assert BodyStore.len(spooled) == 4u64
-        let path: str = spool_path_for("spool", 1u64, 2u64, 3u64)
+        let path: str = spool_path_for("spool", 999u64, 1u64, 2u64, 3u64)
         assert path.len() > 0u64
         assert ut_exists(path)
         let read_back: Vec<u8> = match ut_read_store(spooled) {
@@ -370,7 +370,7 @@ test "body store plans enforce caps spool max and cleanup" {
             },
             _ => assert false,
         }
-        let over_spool: bool = match ut_spool_store(BodyPlan.Spool { max_bytes: 4u64 }, std.bytes.of_str("abcde"), 10u64, "spool", spool_file_name(1u64, 2u64, 4u64)) {
+        let over_spool: bool = match ut_spool_store(BodyPlan.Spool { max_bytes: 4u64 }, std.bytes.of_str("abcde"), 10u64, "spool", spool_file_name(999u64, 1u64, 2u64, 4u64)) {
             .Ok(_) => false,
             .Err(err) => upload_error_status(err) == 413u16 && upload_error_code(err) == "upload_part_too_large" || upload_error_code(err) == "payload_too_large",
         }
@@ -379,17 +379,17 @@ test "body store plans enforce caps spool max and cleanup" {
         assert !ut_exists(path)
         // cleanup is idempotent and path naming is collision-free/safe.
         BodyStore.cleanup(BodyStore.Memory { bytes: [] })
-        assert spool_path_for("spool", 1u64, 2u64, 3u64) != spool_path_for("spool", 1u64, 2u64, 4u64)
-        assert spool_path_for("spool", 1u64, 2u64, 3u64) != spool_path_for("spool", 2u64, 2u64, 3u64)
-        assert !spool_file_name(1u64, 2u64, 3u64).contains("/")
+        assert spool_path_for("spool", 999u64, 1u64, 2u64, 3u64) != spool_path_for("spool", 999u64, 1u64, 2u64, 4u64)
+        assert spool_path_for("spool", 999u64, 1u64, 2u64, 3u64) != spool_path_for("spool", 999u64, 2u64, 2u64, 3u64)
+        assert !spool_file_name(999u64, 1u64, 2u64, 3u64).contains("/")
         // cleanup_spool_for_request removes a deterministic request file.
-        let req_name: str = spool_file_name(9u64, 8u64, 7u64)
-        let req_path: str = spool_path_for("spool", 9u64, 8u64, 7u64)
+        let req_name: str = spool_file_name(999u64, 9u64, 8u64, 7u64)
+        let req_path: str = spool_path_for("spool", 999u64, 9u64, 8u64, 7u64)
         let _ = ut_spool_store(BodyPlan.Spool { max_bytes: 10u64 }, std.bytes.of_str("hi"), 10u64, "spool", req_name)?
         assert ut_exists(req_path)
-        cleanup_spool_for_request("spool", 9u64, 8u64, 7u64)
+        cleanup_spool_for_request("spool", 999u64, 9u64, 8u64, 7u64)
         assert !ut_exists(req_path)
-        cleanup_spool_for_request("spool", 9u64, 8u64, 7u64)
+        cleanup_spool_for_request("spool", 999u64, 9u64, 8u64, 7u64)
         // reading a missing spool file fails typed.
         let gone: bool = match ut_read_store(BodyStore.Spooled { path: req_path, len: 2u64 }) {
             .Ok(_) => false,
@@ -752,6 +752,7 @@ test "spooling Http.Memory cleans temp files on success error abort and oversize
         Telemetry.None,
         std.sys.Clock.Fixed,
         std.sys.MemFs,
+        std.sys.Process.Test,
     } {
         let boundary: str = "spoolBoundary"
         let ct: str = "multipart/form-data; boundary=spoolBoundary"
@@ -796,6 +797,7 @@ test "exchange close hook cleans deterministic spool file for request" {
         Telemetry.None,
         std.sys.Clock.Fixed,
         std.sys.MemFs,
+        std.sys.Process.Test,
     } {
         let meta: http.RequestMeta = http.RequestMeta {
             request_id: 9u64,
@@ -803,8 +805,11 @@ test "exchange close hook cleans deterministic spool file for request" {
             route_id: 3u32,
         }
         let conn_raw: u64 = meta.conn_id.raw()
-        let spool_name: str = spool_file_name(4u64, conn_raw, 9u64)
-        let path: str = spool_path_for("spool", 4u64, conn_raw, 9u64)
+        // The layer's on_close cleanup derives the pid from Process,
+        // so the pre-created file must use this process's pid.
+        let pid: u64 = spool_pid()
+        let spool_name: str = spool_file_name(pid, 4u64, conn_raw, 9u64)
+        let path: str = spool_path_for("spool", pid, 4u64, conn_raw, 9u64)
         let _ = ut_spool_store(BodyPlan.Spool { max_bytes: 1024u64 }, std.bytes.of_str("partial"), 1024u64, "spool", spool_name)?
         assert ut_exists(path)
         let key: RequestKey = RequestKey.for_request(4u64, meta.conn_id, meta)
@@ -837,6 +842,7 @@ test "cross-shard identical ids worker spool distinct paths" {
         Telemetry.None,
         std.sys.Clock.Fixed,
         std.sys.MemFs,
+        std.sys.Process.Test,
     } {
         // Two worker requests on different shards carry identical
         // reactor-local conn/request ids (the cross-shard normal case).
@@ -882,19 +888,19 @@ test "worker spool cleanup isolation identical ids remove only own file" {
         let inner: SpoolTokenState = std.sync.Mutex.into_inner(move tokens)
         assert inner.last == tok2
         let conn_raw: u64 = 4294967303u64
-        let path1: str = spool_path_for("spool", tok1, conn_raw, 9u64)
-        let path2: str = spool_path_for("spool", tok2, conn_raw, 9u64)
+        let path1: str = spool_path_for("spool", 999u64, tok1, conn_raw, 9u64)
+        let path2: str = spool_path_for("spool", 999u64, tok2, conn_raw, 9u64)
         assert path1 != path2
-        let store1: BodyStore = ut_spool_store(BodyPlan.Spool { max_bytes: 1024u64 }, std.bytes.of_str("first-body"), 1024u64, "spool", spool_file_name(tok1, conn_raw, 9u64))?
-        let store2: BodyStore = ut_spool_store(BodyPlan.Spool { max_bytes: 1024u64 }, std.bytes.of_str("second-body!"), 1024u64, "spool", spool_file_name(tok2, conn_raw, 9u64))?
+        let store1: BodyStore = ut_spool_store(BodyPlan.Spool { max_bytes: 1024u64 }, std.bytes.of_str("first-body"), 1024u64, "spool", spool_file_name(999u64, tok1, conn_raw, 9u64))?
+        let store2: BodyStore = ut_spool_store(BodyPlan.Spool { max_bytes: 1024u64 }, std.bytes.of_str("second-body!"), 1024u64, "spool", spool_file_name(999u64, tok2, conn_raw, 9u64))?
         assert ut_exists(path1)
         assert ut_exists(path2)
-        cleanup_spool_for_request("spool", tok1, conn_raw, 9u64)
+        cleanup_spool_for_request("spool", 999u64, tok1, conn_raw, 9u64)
         assert !ut_exists(path1)
         assert ut_exists(path2)
         let kept: Vec<u8> = ut_read_store(store2)?
         assert std.bytes.to_str(kept)? == "second-body!"
-        cleanup_spool_for_request("spool", tok2, conn_raw, 9u64)
+        cleanup_spool_for_request("spool", 999u64, tok2, conn_raw, 9u64)
         assert !ut_exists(path2)
         BodyStore.cleanup(store1)
     }
@@ -907,20 +913,20 @@ test "configured exchange spool token cleanup removes only own file" {
         let tokens: std.sync.Mutex<SpoolTokenState> = new_spool_token_state()
         let tok_own: u64 = next_spool_token(tokens)
         let tok_other: u64 = next_spool_token(tokens)
-        let own_path: str = spool_path_for("spool", tok_own, 55u64, 9u64)
-        let other_path: str = spool_path_for("spool", tok_other, 55u64, 10u64)
+        let own_path: str = spool_path_for("spool", 999u64, tok_own, 55u64, 9u64)
+        let other_path: str = spool_path_for("spool", 999u64, tok_other, 55u64, 10u64)
         assert own_path != other_path
-        let own_store: BodyStore = match ut_spool_store(BodyPlan.Spool { max_bytes: 64u64 }, std.bytes.of_str("own"), 64u64, "spool", spool_file_name(tok_own, 55u64, 9u64)) {
+        let own_store: BodyStore = match ut_spool_store(BodyPlan.Spool { max_bytes: 64u64 }, std.bytes.of_str("own"), 64u64, "spool", spool_file_name(999u64, tok_own, 55u64, 9u64)) {
             .Ok(v) => v,
             .Err(_) => { assert false; BodyStore.Memory { bytes: [] } }
         }
-        let other_store: BodyStore = match ut_spool_store(BodyPlan.Spool { max_bytes: 64u64 }, std.bytes.of_str("other"), 64u64, "spool", spool_file_name(tok_other, 55u64, 10u64)) {
+        let other_store: BodyStore = match ut_spool_store(BodyPlan.Spool { max_bytes: 64u64 }, std.bytes.of_str("other"), 64u64, "spool", spool_file_name(999u64, tok_other, 55u64, 10u64)) {
             .Ok(v) => v,
             .Err(_) => { assert false; BodyStore.Memory { bytes: [] } }
         }
         assert ut_exists(own_path)
         assert ut_exists(other_path)
-        cleanup_spool_for_request("spool", tok_own, 55u64, 9u64)
+        cleanup_spool_for_request("spool", 999u64, tok_own, 55u64, 9u64)
         assert !ut_exists(own_path)
         assert ut_exists(other_path)
         let kept: Vec<u8> = match ut_read_store(other_store) {
@@ -928,7 +934,7 @@ test "configured exchange spool token cleanup removes only own file" {
             .Err(_) => { assert false; [] }
         }
         assert kept == std.bytes.of_str("other")
-        cleanup_spool_for_request("spool", tok_other, 55u64, 10u64)
+        cleanup_spool_for_request("spool", 999u64, tok_other, 55u64, 10u64)
         assert !ut_exists(other_path)
         BodyStore.cleanup(own_store)
         let inner: SpoolTokenState = std.sync.Mutex.into_inner(move tokens)
@@ -944,9 +950,59 @@ test "spool token counter seeded from crypto distinct and monotonic" {
         assert first != 0u64
         assert second != first
         assert second > first
-        assert spool_file_name(first, 7u64, 9u64) != spool_file_name(second, 7u64, 9u64)
+        assert spool_file_name(first, 7u64, 8u64, 9u64) != spool_file_name(second, 7u64, 8u64, 9u64)
         let inner: SpoolTokenState = std.sync.Mutex.into_inner(move tokens)
         assert inner.last == second
+    }
+}
+
+test "spool pid parsing only accepts cleanly named spool files" {
+    // Valid names parse their pid.
+    match spool_pid_from_name("kardio-123-4-5-6.part") {
+        .Some(v) => assert v == 123u64,
+        .None => assert false,
+    }
+    assert spool_pid_from_name(spool_file_name(42u64, 1u64, 2u64, 3u64)) == .Some(42u64)
+    // Distinct pids produce distinct file names.
+    assert spool_file_name(1u64, 2u64, 3u64, 4u64) != spool_file_name(2u64, 2u64, 3u64, 4u64)
+    // Wrong prefix, wrong segment count, non-numeric and non-spool names
+    // never parse, so the startup scan never guesses at a file.
+    assert spool_pid_from_name("other-123-4-5-6.part").is_none()
+    assert spool_pid_from_name("kardio-1-2-3.part").is_none()
+    assert spool_pid_from_name("kardio-1-2-3-4-5.part").is_none()
+    assert spool_pid_from_name("kardio-abc-4-5-6.part").is_none()
+    assert spool_pid_from_name("kardio-123-4-5-6.txt").is_none()
+    assert spool_pid_from_name("kardio-123-4-5-6").is_none()
+    assert spool_pid_from_name("notes.txt").is_none()
+    // EPERM counts as alive; every other errno (including ESRCH) is dead.
+    assert !spool_pid_dead_from_errno("EPERM")
+    assert spool_pid_dead_from_errno("ESRCH")
+    assert spool_pid_dead_from_errno("")
+    assert spool_pid_dead_from_errno("EIO")
+}
+
+test "dead-pid startup scan removes only cleanly parsed dead-pid files" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        // Process.Test answers ESRCH for every pid, so every parsed pid
+        // here is dead; the scan must still spare unparseable names.
+        std.sys.Fs.make_dir_all("spool")?
+        let dead_name: str = spool_file_name(999u64, 1u64, 2u64, 3u64)
+        let dead_path: str = spool_path_for("spool", 999u64, 1u64, 2u64, 3u64)
+        let _ = ut_spool_store(BodyPlan.Spool { max_bytes: 10u64 }, std.bytes.of_str("stale"), 10u64, "spool", dead_name)?
+        assert ut_exists(dead_path)
+        std.sys.Fs.write("spool/kardio-abc-1-2-3.part", std.bytes.of_str("keep"))?
+        std.sys.Fs.write("spool/kardio-1-2-3.part", std.bytes.of_str("keep"))?
+        std.sys.Fs.write("spool/notes.txt", std.bytes.of_str("keep"))?
+        let removed: u64 = cleanup_dead_spool_files("spool")
+        assert removed == 1u64
+        assert !ut_exists(dead_path)
+        assert ut_exists("spool/kardio-abc-1-2-3.part")
+        assert ut_exists("spool/kardio-1-2-3.part")
+        assert ut_exists("spool/notes.txt")
+        // Idempotent: a second scan removes nothing.
+        assert cleanup_dead_spool_files("spool") == 0u64
+        // A missing spool root is a no-op, not an error.
+        assert cleanup_dead_spool_files("spool-missing") == 0u64
     }
 }
 
@@ -1050,6 +1106,7 @@ test "every worker handler gives the request the configured problem profile" {
         Telemetry.None,
         std.sys.Clock.Fixed,
         std.sys.MemFs,
+        std.sys.Process.Test,
     } {
         let limits: ServerLimits = default_server_limits()
         provide { HttpWorkerHandler } { assert ut_worker_profile() == "ProblemProfile.Dev" }

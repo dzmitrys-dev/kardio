@@ -382,7 +382,7 @@ priv fn exchange_dispatch_with_session_spooling(
     spool_root: str,
     conn_id: u64,
     request_id: u64,
-) -> HttpOutcome needs { Routes, Health, SessionStore, Security, std.sys.Fs } {
+) -> HttpOutcome needs { Routes, Health, SessionStore, Security, std.sys.Fs, std.sys.Process } {
     if is_builtin_health_route_id(route_id) {
         return exchange_route_dispatch(route_id, kreq, kbody)
     }
@@ -392,7 +392,7 @@ priv fn exchange_dispatch_with_session_spooling(
         .Ok(p) => p,
         .Err(err) => return HttpOutcome.Reply(upload_problem(err)),
     }
-    let spool_name: str = spool_file_name(shard_id, conn_id, request_id)
+    let spool_name: str = spool_file_name(spool_pid(), shard_id, conn_id, request_id)
     let store: BodyStore = try {
         create_body_store_spooling(plan, kreq.body_view(), route_limits.max_body, spool_root, spool_name)?
     } catch {
@@ -570,7 +570,7 @@ priv fn exchange_handle_inline_spooling(
     shard_id: u64,
     spool_root: str,
     assets: AssetServer,
-) -> http.Outcome needs { Routes, Security, Health, SessionStore, std.sys.Fs } {
+) -> http.Outcome needs { Routes, Security, Health, SessionStore, std.sys.Fs, std.sys.Process } {
     if meta.match_status == 405u16 {
         let allow: str = req.allow.clone()
         let kreq_early: Request = request_from_http(req)
@@ -778,7 +778,7 @@ priv fn exchange_handle_inline_spooling_sse(
     shard_id: u64,
     spool_root: str,
     assets: AssetServer,
-) -> http.Outcome needs { Routes, Security, Health, SessionStore, SseRuntime, RealtimeRuntime, std.sys.Fs } {
+) -> http.Outcome needs { Routes, Security, Health, SessionStore, SseRuntime, RealtimeRuntime, std.sys.Fs, std.sys.Process } {
     if meta.match_status == 405u16 {
         let allow: str = req.allow.clone()
         let kreq_early: Request = request_from_http(req)
@@ -886,7 +886,7 @@ pub layer HttpExchange.ConfiguredSse(limits: ServerLimits, shard_id: u64): http.
 /// shard-qualified staging point, and activate in that shard's `on_send`.
 /// If stream routes ever become Worker-plan, this handler must gain the
 /// owning shard (broker lane) before it may stage.
-pub layer HttpWorkerHandler.SpoolingSse(limits: ServerLimits, spool_root: str): http.WorkerHandler needs { Routes, Security, Telemetry, Crypto, Health, SessionStore, SseRuntime, std.sys.Clock, std.sys.Fs } {
+pub layer HttpWorkerHandler.SpoolingSse(limits: ServerLimits, spool_root: str): http.WorkerHandler needs { Routes, Security, Telemetry, Crypto, Health, SessionStore, SseRuntime, std.sys.Clock, std.sys.Fs, std.sys.Process } {
     let spool_tokens: std.sync.Mutex<SpoolTokenState> = new_spool_token_state()
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
@@ -921,7 +921,7 @@ pub layer HttpWorkerHandler.SpoolingSse(limits: ServerLimits, spool_root: str): 
 /// SSE-aware per-shard runtime exchange: spooling, request scopes, manifest
 /// assets, Hub-backed SSE activation in `on_send`, unsubscribe/cleanup in
 /// `on_close` and stream-close telemetry.
-pub layer HttpExchange.ShardSpoolingAssetsSse(shard_id: u64, limits: ServerLimits, spool_root: str, assets: AssetServer): http.Exchange needs { Routes, RequestScopes, Security, Telemetry, Crypto, Health, SessionStore, SseRuntime, RealtimeRuntime, std.sys.Clock, std.sys.Fs } {
+pub layer HttpExchange.ShardSpoolingAssetsSse(shard_id: u64, limits: ServerLimits, spool_root: str, assets: AssetServer): http.Exchange needs { Routes, RequestScopes, Security, Telemetry, Crypto, Health, SessionStore, SseRuntime, RealtimeRuntime, std.sys.Clock, std.sys.Fs, std.sys.Process } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         exchange_register_routes_full(mut b, limits, assets)?
     }
@@ -954,7 +954,7 @@ pub layer HttpExchange.ShardSpoolingAssetsSse(shard_id: u64, limits: ServerLimit
         let _ = RealtimeRuntime.discard_pending(shard_id, meta)
         let key: RequestKey = RequestKey.for_request(shard_id, meta.conn_id, meta)
         let _ = RequestScopes.cancel(key)
-        cleanup_spool_for_request(spool_root, shard_id, meta.conn_id.raw(), meta.request_id)
+        cleanup_spool_for_request(spool_root, spool_pid(), shard_id, meta.conn_id.raw(), meta.request_id)
         exchange_on_close(meta, reason, shard_id)
     }
 }
@@ -1071,7 +1071,7 @@ pub layer HttpWorkerHandler: http.WorkerHandler needs { Routes, Security, Teleme
 
 /// Spooling worker handler used by the production runtime: same dispatch as
 /// `HttpWorkerHandler` with deterministic temp-file cleanup on every exit.
-pub layer HttpWorkerHandler.Spooling(limits: ServerLimits, spool_root: str): http.WorkerHandler needs { Routes, Security, Telemetry, Crypto, Health, SessionStore, std.sys.Clock, std.sys.Fs } {
+pub layer HttpWorkerHandler.Spooling(limits: ServerLimits, spool_root: str): http.WorkerHandler needs { Routes, Security, Telemetry, Crypto, Health, SessionStore, std.sys.Clock, std.sys.Fs, std.sys.Process } {
     let spool_tokens: std.sync.Mutex<SpoolTokenState> = new_spool_token_state()
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
@@ -1105,7 +1105,7 @@ pub layer HttpWorkerHandler.Spooling(limits: ServerLimits, spool_root: str): htt
 /// Spooling per-shard exchange layer for the production runtime. Declares
 /// `std.sys.Fs` for temp-file spill/cleanup and cleans deterministic spool
 /// files on close/disconnect.
-pub layer HttpExchange.ShardSpooling(shard_id: u64, limits: ServerLimits, spool_root: str): http.Exchange needs { Routes, RequestScopes, Security, Telemetry, Crypto, Health, SessionStore, std.sys.Clock, std.sys.Fs } {
+pub layer HttpExchange.ShardSpooling(shard_id: u64, limits: ServerLimits, spool_root: str): http.Exchange needs { Routes, RequestScopes, Security, Telemetry, Crypto, Health, SessionStore, std.sys.Clock, std.sys.Fs, std.sys.Process } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let _ = shard_id
         exchange_register_routes_with(mut b, limits)?
@@ -1128,7 +1128,7 @@ pub layer HttpExchange.ShardSpooling(shard_id: u64, limits: ServerLimits, spool_
     fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
         let key: RequestKey = RequestKey.for_request(shard_id, meta.conn_id, meta)
         let _ = RequestScopes.cancel(key)
-        cleanup_spool_for_request(spool_root, shard_id, meta.conn_id.raw(), meta.request_id)
+        cleanup_spool_for_request(spool_root, spool_pid(), shard_id, meta.conn_id.raw(), meta.request_id)
         exchange_on_close(meta, reason, shard_id)
     }
 }
@@ -1161,7 +1161,7 @@ pub layer HttpExchange.Configured(limits: ServerLimits): http.Exchange needs { R
 /// Spooling non-shard exchange used by `Http.Memory.Spooling` tests. No
 /// shard identity exists here, so spool files use a process-unique token in
 /// the shard slot (WR-04), remembered per request for `on_close` cleanup.
-pub layer HttpExchange.ConfiguredSpooling(limits: ServerLimits, spool_root: str): http.Exchange needs { Routes, Security, Telemetry, Crypto, Health, SessionStore, std.sys.Clock, std.sys.Fs } {
+pub layer HttpExchange.ConfiguredSpooling(limits: ServerLimits, spool_root: str): http.Exchange needs { Routes, Security, Telemetry, Crypto, Health, SessionStore, std.sys.Clock, std.sys.Fs, std.sys.Process } {
     let spool_tokens: std.sync.Mutex<SpoolTokenState> = new_spool_token_state()
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -1191,7 +1191,7 @@ pub layer HttpExchange.ConfiguredSpooling(limits: ServerLimits, spool_root: str)
 /// tests (no shard scope / request-scope registry). Like
 /// `ConfiguredSpooling`, spool files use a process-unique token in the
 /// shard slot (WR-04); spooling dispatch cleans its own temp file.
-pub layer HttpExchange.ConfiguredSpoolingAssets(limits: ServerLimits, spool_root: str, assets: AssetServer): http.Exchange needs { Routes, Security, Telemetry, Crypto, Health, SessionStore, std.sys.Clock, std.sys.Fs } {
+pub layer HttpExchange.ConfiguredSpoolingAssets(limits: ServerLimits, spool_root: str, assets: AssetServer): http.Exchange needs { Routes, Security, Telemetry, Crypto, Health, SessionStore, std.sys.Clock, std.sys.Fs, std.sys.Process } {
     let spool_tokens: std.sync.Mutex<SpoolTokenState> = new_spool_token_state()
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -1219,7 +1219,7 @@ pub layer HttpExchange.ConfiguredSpoolingAssets(limits: ServerLimits, spool_root
 
 /// Runtime per-shard exchange with spooling, request scopes and manifest
 /// static asset routes (loaded once at startup by `Http.run`).
-pub layer HttpExchange.ShardSpoolingAssets(shard_id: u64, limits: ServerLimits, spool_root: str, assets: AssetServer): http.Exchange needs { Routes, RequestScopes, Security, Telemetry, Crypto, Health, SessionStore, std.sys.Clock, std.sys.Fs } {
+pub layer HttpExchange.ShardSpoolingAssets(shard_id: u64, limits: ServerLimits, spool_root: str, assets: AssetServer): http.Exchange needs { Routes, RequestScopes, Security, Telemetry, Crypto, Health, SessionStore, std.sys.Clock, std.sys.Fs, std.sys.Process } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         exchange_register_routes_full(mut b, limits, assets)?
     }
@@ -1241,7 +1241,7 @@ pub layer HttpExchange.ShardSpoolingAssets(shard_id: u64, limits: ServerLimits, 
     fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
         let key: RequestKey = RequestKey.for_request(shard_id, meta.conn_id, meta)
         let _ = RequestScopes.cancel(key)
-        cleanup_spool_for_request(spool_root, shard_id, meta.conn_id.raw(), meta.request_id)
+        cleanup_spool_for_request(spool_root, spool_pid(), shard_id, meta.conn_id.raw(), meta.request_id)
         exchange_on_close(meta, reason, shard_id)
     }
 }

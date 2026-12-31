@@ -945,9 +945,19 @@ priv fn spool_name_valid(name: str) -> bool {
     name != "." && name != ".." && !name.starts_with("..")
 }
 
-/// Deterministic safe temp-file basename for a request (shard/conn/request id).
-pub fn spool_file_name(shard_id: u64, conn_id: u64, request_id: u64) -> str {
+/// This process's pid, read once at startup by the spooling layers
+/// (D-17): the pid in a spool file name guarantees two processes in
+/// one spool root never write the same file.
+pub fn spool_pid() -> u64 needs { std.sys.Process } {
+    std.sys.Process.pid().to_u64()
+}
+
+/// Deterministic safe temp-file basename for a request (pid/shard/
+/// conn/request id), `kardio-<pid>-<shard>-<conn>-<request>.part`.
+pub fn spool_file_name(pid: u64, shard_id: u64, conn_id: u64, request_id: u64) -> str {
     let out: str = "kardio-"
+    std.text.push_u64(mut out, pid)
+    out.push("-")
     std.text.push_u64(mut out, shard_id)
     out.push("-")
     std.text.push_u64(mut out, conn_id)
@@ -958,9 +968,11 @@ pub fn spool_file_name(shard_id: u64, conn_id: u64, request_id: u64) -> str {
 }
 
 /// Path of the deterministic spool file for one request under `spool_root`.
-pub fn spool_path_for(spool_root: str, shard_id: u64, conn_id: u64, request_id: u64) -> str {
+/// An empty root falls back to the default value only; callers pass the
+/// effective `[server.limits] spool_root` setting (D-16).
+pub fn spool_path_for(spool_root: str, pid: u64, shard_id: u64, conn_id: u64, request_id: u64) -> str {
     let root: str = if spool_root.len() == 0u64 { BODY_SPOOL_ROOT_DEFAULT.clone() } else { spool_root.trim().clone() }
-    let name: str = spool_file_name(shard_id, conn_id, request_id)
+    let name: str = spool_file_name(pid, shard_id, conn_id, request_id)
     if !spool_name_valid(name) {
         return ""
     }
@@ -969,9 +981,117 @@ pub fn spool_path_for(spool_root: str, shard_id: u64, conn_id: u64, request_id: 
 
 /// Removes the deterministic spool file for a request if present; used by
 /// exchange close/disconnect hooks (idempotent with `BodyStore.cleanup`).
-pub fn cleanup_spool_for_request(spool_root: str, shard_id: u64, conn_id: u64, request_id: u64) needs { std.sys.Fs } {
-    let path: str = spool_path_for(spool_root, shard_id, conn_id, request_id)
+pub fn cleanup_spool_for_request(spool_root: str, pid: u64, shard_id: u64, conn_id: u64, request_id: u64) needs { std.sys.Fs } {
+    let path: str = spool_path_for(spool_root, pid, shard_id, conn_id, request_id)
     remove_spool_file(path)
+}
+
+/// Parses the pid out of a spool file name (`kardio-<pid>-<shard>-<conn>-<request>.part`).
+/// Only a cleanly parsed name (exactly five dash-separated segments,
+/// the first `kardio`, the last four numeric) yields a pid; anything
+/// else is `.None`, so the startup scan never guesses at a file.
+pub fn spool_pid_from_name(name: str) -> Option<u64> {
+    if !name.starts_with("kardio-") || !name.ends_with(".part") {
+        return .None
+    }
+    // Strip the `.part` suffix first so the last segment is numeric.
+    let stem: str = "${name[0..name.len() - 5u64]}"
+    let parts: Vec<str> = stem.split("-")
+    if parts.len() != 5u64 || (parts.get_cloned(0u64) ?? "") != "kardio" {
+        return .None
+    }
+    let pid: u64 = match spool_parse_u64(parts.get_cloned(1u64) ?? "") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if spool_parse_u64(parts.get_cloned(2u64) ?? "").is_none() {
+        return .None
+    }
+    if spool_parse_u64(parts.get_cloned(3u64) ?? "").is_none() {
+        return .None
+    }
+    if spool_parse_u64(parts.get_cloned(4u64) ?? "").is_none() {
+        return .None
+    }
+    .Some(pid)
+}
+
+/// Parses a decimal u64 with no sign, whitespace or overflow; empty
+/// and non-digit inputs are `.None`.
+priv fn spool_parse_u64(text: str) -> Option<u64> {
+    if text.is_empty() {
+        return .None
+    }
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+    }
+    let parsed: (u64, bool) = try {
+        (std.num.parse_u64(text)?, true)
+    } catch {
+        std.Malformed { .. } => (0u64, false),
+        std.Overflow { .. } => (0u64, false),
+    }
+    if parsed.1 { .Some(parsed.0) } else { .None }
+}
+
+/// Pure liveness decision from a `kill(pid, 0)` errno name: `EPERM`
+/// (the process exists but may not be signalled) counts as alive;
+/// every other error (including `ESRCH`) counts as dead.
+pub fn spool_pid_dead_from_errno(name: str) -> bool {
+    name != "EPERM"
+}
+
+/// Whether `pid` is alive: `kill(pid, 0)` succeeds, or fails with
+/// `EPERM` (alive but unsignallable). Other errors mean the pid is
+/// gone (D-18). A pid of `0` or above `INT_MAX` would signal a
+/// process group, so it is treated as dead without probing.
+pub fn spool_pid_alive(pid: u64) -> bool needs { std.sys.Process } {
+    if pid == 0u64 || pid > 2_147_483_647u64 {
+        return false
+    }
+    let result: Result<(), std.os.Errno> = try {
+        std.sys.Process.kill(pid, 0i32)?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    match result {
+        .Ok(()) => true,
+        .Err(err) => !spool_pid_dead_from_errno(std.os.Errno.name(err)),
+    }
+}
+
+/// Startup dead-pid scan (D-18): lists `spool_root` and removes only
+/// files whose name parses cleanly as a spool file and whose pid is
+/// no longer alive. Live pids, unparseable names and non-spool files
+/// are never touched; missing files are swallowed as in
+/// `remove_spool_file`, so the scan is idempotent. Returns the number
+/// of files removed.
+pub fn cleanup_dead_spool_files(spool_root: str) -> u64 needs { std.sys.Fs, std.sys.Process } {
+    if spool_root.trim().is_empty() {
+        return 0u64
+    }
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(spool_root)?
+    } catch {
+        std.sys.IoError { .. } => return 0u64,
+    }
+    let removed: u64 = 0u64
+    for entry in entries {
+        match spool_pid_from_name(entry.name) {
+            .Some(pid) => {
+                if !spool_pid_alive(pid) {
+                    remove_spool_file(std.path.join(spool_root, entry.name))
+                    removed += 1u64
+                }
+            },
+            .None => (),
+        }
+    }
+    removed
 }
 
 priv fn spool_plan_limit(plan: BodyPlan) -> Result<u64, UploadError> {
