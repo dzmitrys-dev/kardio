@@ -138,6 +138,28 @@ itself; a silent fallback would hide a missing backend.
 `std.crypto` for the covered primitives would keep two backends. 3. One `needs` row and
 one generated provide. 4. Proved with the stored fixtures in `src/http/crypto_tests.blood`.
 
+## Public API changes in this phase
+
+**Changed:** `kardio.Crypto.Live` now declares `needs { crypto.Crypto }`; provide-blocks add `crypto.awslc` in the generated `main` and `crypto.Unaudited` in tests.
+**Changed:** `kardio.Crypto.Memory` now declares `needs { crypto.Crypto }`.
+**Changed:** `kardio.Crypto.Memory.Seeded` now declares `needs { crypto.Crypto }`.
+**Changed:** `kardio.raw_aes_gcm_open` now declares `needs { crypto.Crypto }`.
+**Changed:** `kardio.raw_aes_gcm_seal` now declares `needs { crypto.Crypto }`.
+**Changed:** `kardio.spool_file_name` gains a `pid` parameter, so spool file names carry the process PID.
+**Changed:** `kardio.spool_path_for` gains a `pid` parameter, so spool file names carry the process PID.
+**Changed:** `kardio.cleanup_spool_for_request` gains a `pid` parameter, so spool file names carry the process PID.
+**Changed:** `kardio.Http.run` now declares `needs { std.sys.Process }` for PID-named spool files.
+**Changed:** `kardio.Http.Memory.Spooling` now declares `needs { std.sys.Process }` for PID-named spool files.
+**Changed:** `kardio.Http.Memory.Assets` now declares `needs { std.sys.Process }` for PID-named spool files.
+**Changed:** `kardio.HttpExchange.ConfiguredSpooling` now declares `needs { std.sys.Process }` for PID-named spool files.
+**Changed:** `kardio.HttpExchange.ConfiguredSpoolingAssets` now declares `needs { std.sys.Process }` for PID-named spool files.
+**Changed:** `kardio.HttpExchange.ShardSpooling` now declares `needs { std.sys.Process }` for PID-named spool files.
+**Changed:** `kardio.HttpExchange.ShardSpoolingAssets` now declares `needs { std.sys.Process }` for PID-named spool files.
+**Changed:** `kardio.HttpExchange.ShardSpoolingAssetsSse` now declares `needs { std.sys.Process }` for PID-named spool files.
+**Changed:** `kardio.DbConfig` gains `pool_size` (default `10`), `acquire_wait_ms` (default `5000`) and `direct_url`.
+**Changed:** `kardio.DbError` gains the `pool_timeout` kind for pool exhaustion.
+**Changed:** `kardio.ServerLimits` gains `spool_root` (default `var/spool`).
+
 ## Changed without a break
 
 - `[db] direct_url` (env `KARDIO_DB_DIRECT_URL`) is used by `kardio db` only, for all seven
