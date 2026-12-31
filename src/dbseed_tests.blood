@@ -135,6 +135,35 @@ test "seed runs through db_run_configured on a SQLite file" {
     }
 }
 
+test "db seed wiring: --reset on memory clears seed rows, other actions stay unseedable" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Disabled } {
+        let dir = std.r#test.TempDir.with_prefix("kardio-seed")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let config = kardio.DbConfig { path: .None, url: .None }
+        match db_run_configured(dir.path(), config, .Seed { seed: 42, reset: false })? {
+            .Seeded(r) => assert r.inserted == 3,
+            _ => assert false,
+        }
+        // --reset re-seeds on the memory layer (the only memory-seedable path).
+        match db_run_configured(dir.path(), config, .Seed { seed: 42, reset: true })? {
+            .Seeded(r) => {
+                assert r.reset
+                assert r.inserted == 3
+            },
+            _ => assert false,
+        }
+        // A non-seed action on a memory config is refused.
+        let refused = try {
+            let _ = db_run_configured(dir.path(), config, .Status)?
+            "ok"
+        } catch {
+            CliError { code, .. } => code.clone(),
+            _ => ?,
+        }
+        assert refused == CODE_CONFIG_INVALID
+    }
+}
+
 test "seed on PostgreSQL (KARDIO_TEST_PG_URL)" {
     provide { std.sys.Host, crypto.Unaudited, tls.Disabled } {
         match std.sys.Env.var("KARDIO_TEST_PG_URL") {
