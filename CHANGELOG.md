@@ -84,6 +84,10 @@ What changed for people who use Kardio. Anything can change before 1.0.
 - Your own services run on the server: name their layers once in `pub bundle Services` in
   `app/startup.blood` and the generated server and tests use them. `kardio check` names a missing
   layer at the handler file:line, and rejects non-shareable or framework layers in the bundle.
+- `kardio db seed [--seed N] [--reset] [--json]` runs deterministic, idempotent seeds on the memory,
+  SQLite and PostgreSQL layers; `--reset` removes only seed-created rows.
+- `kardio console`, `kardio run` and `kardio eval` use the app's real layers and profiles through
+  the effective-config seam, with `--read-only` and `--json` modes.
 - `kardio upgrade` plans or applies one version step against `.kardio/generated.json`, keeping
   your edits; `--apply` takes exactly one step and `--verify` runs check, lint and test without
   writing. `.kardio/generated.json` records `kardio_version`, and `SKILLS.md` carries a version line.
@@ -187,6 +191,6 @@ What changed for people who use Kardio. Anything can change before 1.0.
 
 ### Not yet
 
-- `kardio dev`, `kardio build`, `kardio db seed`, relations in queries, sending the records of the outbox, login and
+- `kardio dev`, `kardio build`, relations in queries, sending the records of the outbox, login and
   access rules, full production `kardio.Hub` adapters and the admin panel are still planned.
 - The HTTP server is pre-alpha, was not tested behind a real proxy, and `std.crypto` is unaudited.

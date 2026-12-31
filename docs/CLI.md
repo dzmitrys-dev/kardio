@@ -662,7 +662,11 @@ declared routes/channels/streams and OpenAPI.
 
 ### `kardio db seed`
 
-`seed [--reset]` — repeatable seeds, factories and fixtures with a fixed random seed (Phase 7).
+Implemented in Phase 3.1: `kardio db seed [--seed N] [--reset] [--json]` runs deterministic,
+idempotent seeds over the configured database layer (memory, SQLite or PostgreSQL) through the
+same layer selection as `migrate`. The seed value is explicit (default `42`); generated rows
+carry a `seeded` marker, so `--reset` removes only seed-created rows before re-running.
+Seeds stay manual: they never run in the `kardio dev` auto-migration path.
 
 ### `kardio worker` / `kardio schedule` / `kardio jobs`
 
@@ -678,8 +682,11 @@ and deploy preflight; exits non-zero on production blockers with stable JSON dia
 
 ### `kardio console` / `kardio run` / `kardio eval`
 
-Execute against the app's real layers/profiles with deterministic test mode, read-only and JSON
-modes; no ambient global state.
+Implemented in Phase 3.1: `kardio console [--profile dev|test|prod] [--read-only] [--json]`,
+`kardio run <script> [...]` and `kardio eval <expression> [...]` resolve configuration through
+the same effective-config seam as a normal start, use the app's real layers for the selected
+profile, enforce read-only mode (writes are refused) and emit a single JSON object with
+`--json`. No ambient global state.
 
 ### `kardio query --read-only --json` / `kardio mcp`
 

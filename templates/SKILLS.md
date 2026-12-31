@@ -45,7 +45,7 @@ Planned, not implemented yet. Do not call these:
 - `kardio gen auth` — turns on login served by the library; `--eject <screen>` moves one screen into the app.
 - `kardio worker` / `kardio schedule` / `kardio jobs` — durable job runtime and ops.
 - `kardio doctor --profile prod --json` — config/connectivity/migration/deploy preflight.
-- `kardio console` / `kardio query --read-only --json` / `kardio mcp` — app REPL and read-only agent surfaces.
+- `kardio query --read-only --json` / `kardio mcp` — read-only agent surfaces.
 - `kardio openapi` / `kardio gen client ts` — compile-time OpenAPI 3.1 and typed TypeScript client.
 - `kardio ci` — local pipeline (`check`, `test --changed`, lint, drift, security audit, seed-smoke).
 - `kardio build --release` — single binary embedding migrations/assets/admin.
@@ -56,8 +56,7 @@ security headers/Host/Origin/CORS, HTTP limits, `problem+json` and content negot
 `kardio.Crypto` with deterministic `Crypto.Memory`, health/telemetry services, minimal `kardio.Hub`,
 SSE and WebSocket channel modules, and upload/static primitives. The generated
 `app/generated/server.blood` entry starts `kardio.Http.run`. Still planned: the Auth, Mail, Storage,
-Cache, RateLimit, full production Hub, jobs and admin batteries mentioned below, plus
-`kardio build` and `kardio db seed`. `std.crypto` remains unaudited; TLS stays at the proxy,
+Cache, RateLimit, full production Hub, jobs and admin batteries mentioned below, plus `kardio build`; implemented now: `kardio db seed [--seed N] [--reset]` and `kardio console` / `run` / `eval` on real layers and profiles. `std.crypto` remains unaudited; TLS stays at the proxy,
 and direct-dev TLS WebSockets are unsupported in Blood 0.0.28.
 
 ## Layout
