@@ -1,0 +1,124 @@
+namespace kardio.cli
+
+priv fn ct_map(pairs: Vec<(str, str)>) -> Map<str, str> {
+    let m: Map<str, str> = Map.new()
+    for (k, v) in pairs {
+        m.insert(k.clone(), v.clone())
+    }
+    m
+}
+
+priv fn ct_parse(text: str, env: Map<str, str>) -> Result<EffectiveConfig, CliError> {
+    try {
+        .Ok(parse_effective_config_with_env(text, .None, env)?)
+    } catch {
+        err => .Err(err)
+    }
+}
+
+priv fn ct_source(sources: Vec<SettingSource>, path: str) -> Option<SettingSource> {
+    for s in sources {
+        if s.path == path {
+            return .Some(s.clone())
+        }
+    }
+    .None
+}
+
+test "KARDIO_SERVER_BIND overrides bind and reports env source, file reports line" {
+    let file = "[app]\nprofile = \"dev\"\n\n[server]\nbind = \"127.0.0.1:4000\"\n"
+    let assert .Ok(from_file) = ct_parse(file, ct_map([]))
+    assert from_file.server.bind == "127.0.0.1:4000"
+    let file_sources = setting_sources(file, "dev", ct_map([]))
+    let assert .Some(bind_source) = ct_source(file_sources, "server.bind")
+    assert bind_source.source == "file:kardio.toml:5"
+    let assert .Ok(from_env) = ct_parse(file, ct_map([("KARDIO_SERVER_BIND", "0.0.0.0:9000")]))
+    assert from_env.server.bind == "0.0.0.0:9000"
+    let env_sources = setting_sources(file, "dev", ct_map([("KARDIO_SERVER_BIND", "0.0.0.0:9000")]))
+    let assert .Some(env_source) = ct_source(env_sources, "server.bind")
+    assert env_source.source == "env:KARDIO_SERVER_BIND"
+}
+
+test "PORT replaces only the port, KARDIO_PROFILE selects the profile, limits env beats file beats default" {
+    let file = "[app]\nprofile = \"dev\"\n\n[server]\nbind = \"127.0.0.1:4000\"\n\n[server.limits]\nmax_body = 100\n\n[profiles.prod]\nbind = \"127.0.0.1:9\"\n"
+    let assert .Ok(port) = ct_parse(file, ct_map([("PORT", "8080")]))
+    assert port.server.bind == "127.0.0.1:8080"
+    let assert .Ok(prod) = ct_parse(file, ct_map([("KARDIO_PROFILE", "prod")]))
+    assert prod.profile == "prod"
+    assert prod.server.bind == "127.0.0.1:9"
+    let assert .Ok(limits_env) = ct_parse(file, ct_map([("KARDIO_SERVER_LIMITS_MAX_BODY", "200")]))
+    assert limits_env.limits.max_body == 200u64
+    let assert .Ok(limits_file) = ct_parse(file, ct_map([]))
+    assert limits_file.limits.max_body == 100u64
+    let assert .Ok(limits_default) = ct_parse("[app]\nprofile = \"dev\"\n", ct_map([]))
+    assert limits_default.limits == kardio.ServerLimits {}
+}
+
+test "secret-bearing setting reports only the variable name, never the value" {
+    let file = "[app]\nprofile = \"dev\"\n\n[server]\nhealth_details_token = \"file-secret-value\"\n"
+    let assert .Ok(from_env) = ct_parse(file, ct_map([("KARDIO_SERVER_HEALTH_DETAILS_TOKEN", "env-secret-value")]))
+    assert from_env.server.health_details_token == .Some("env-secret-value")
+    let sources = setting_sources(file, "dev", ct_map([("KARDIO_SERVER_HEALTH_DETAILS_TOKEN", "env-secret-value")]))
+    for s in sources {
+        assert !s.source.contains("env-secret-value")
+        assert !s.source.contains("file-secret-value")
+    }
+    let assert .Some(env_source) = ct_source(sources, "server.health_details_token")
+    assert env_source.source == "env:KARDIO_SERVER_HEALTH_DETAILS_TOKEN"
+    let file_sources = setting_sources(file, "dev", ct_map([]))
+    let assert .Some(file_source) = ct_source(file_sources, "server.health_details_token")
+    assert file_source.source == "file:kardio.toml:5"
+}
+
+test "invalid env integer and invalid log level fail with the config code" {
+    let assert .Err(bad_int) = ct_parse("[app]\nprofile = \"dev\"\n", ct_map([("KARDIO_SERVER_MAX_CONNS", "abc")]))
+    assert bad_int.code == CODE_CONFIG_INVALID.clone()
+    let assert .Err(bad_level) = ct_parse("[log]\nlevel = \"verbose\"\n", ct_map([]))
+    assert bad_level.code == CODE_CONFIG_INVALID.clone()
+}
+
+test "every known key has a KARDIO_<PATH> mapping, and resolver keys honour env over file over default" {
+    for section in ck_base_sections() {
+        for key in ck_section_keys(section) {
+            let var = env_var_for_key(section, key)
+            assert var.starts_with("KARDIO_")
+            assert !var.contains(".")
+            assert !var.contains("-")
+            assert var == std.text.ascii_upper_str(var)
+        }
+    }
+    assert env_var_for_key("app", "profile") == "KARDIO_PROFILE"
+    assert env_var_for_key("log", "level") == "KARDIO_LOG_LEVEL"
+    assert env_var_for_key("dev.db", "image") == "KARDIO_DEV_DB_IMAGE"
+    assert env_var_for_key("server.limits", "max_body") == "KARDIO_SERVER_LIMITS_MAX_BODY"
+    // Resolver-read keys: env beats file, file beats default.
+    let assert .Ok(name_env) = ct_parse("[app]\nname = \"file-app\"\n", ct_map([("KARDIO_APP_NAME", "env-app")]))
+    assert name_env.app_name == "env-app"
+    let assert .Ok(name_file) = ct_parse("[app]\nname = \"file-app\"\n", ct_map([]))
+    assert name_file.app_name == "file-app"
+    let assert .Ok(mode_env) = ct_parse("[channels]\nmode = \"basic\"\n", ct_map([("KARDIO_CHANNELS_MODE", "realtime")]))
+    assert mode_env.channels.mode == "realtime"
+    let assert .Ok(cookie_env) = ct_parse("[security]\ncookie_secure = true\n", ct_map([("KARDIO_SECURITY_COOKIE_SECURE", "false")]))
+    assert !cookie_env.security.cookie_secure
+    let assert .Ok(log_env) = ct_parse("[log]\nlevel = \"info\"\n", ct_map([("KARDIO_LOG_LEVEL", "debug")]))
+    assert log_env.log_level == "debug"
+    let assert .Ok(image_env) = ct_parse("[dev.db]\nimage = \"postgres:15\"\n", ct_map([("KARDIO_DEV_DB_IMAGE", "postgres:16")]))
+    assert image_env.dev_db_image == .Some("postgres:16")
+    let assert .Ok(image_file) = ct_parse("[dev.db]\nimage = \"postgres:15\"\n", ct_map([]))
+    assert image_file.dev_db_image == .Some("postgres:15")
+}
+
+test "db URL precedence is DATABASE_URL over KARDIO_DB_URL over KARDIO_PG_URL" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("DATABASE_URL", "postgres://db/from-database-url"), ("KARDIO_DB_URL", "postgres://db/from-kardio-db-url"), ("KARDIO_PG_URL", "postgres://db/from-pg-url")])?) } {
+        let cfg = db_config_with_env("[db]\ndriver = \"postgres\"\nurl = \"postgres://db/from-file\"\n", "dev")?
+        assert cfg.url == .Some("postgres://db/from-database-url")
+    }
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("KARDIO_DB_URL", "postgres://db/from-kardio-db-url"), ("KARDIO_PG_URL", "postgres://db/from-pg-url")])?) } {
+        let cfg = db_config_with_env("[db]\ndriver = \"postgres\"\nurl = \"postgres://db/from-file\"\n", "dev")?
+        assert cfg.url == .Some("postgres://db/from-kardio-db-url")
+    }
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("KARDIO_PG_URL", "postgres://db/from-pg-url")])?) } {
+        let cfg = db_config_with_env("[db]\ndriver = \"postgres\"\nurl = \"postgres://db/from-file\"\n", "dev")?
+        assert cfg.url == .Some("postgres://db/from-pg-url")
+    }
+}
