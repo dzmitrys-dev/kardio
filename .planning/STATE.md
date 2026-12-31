@@ -4,11 +4,11 @@ milestone: v0.4.1
 current_phase: "03.1"
 current_phase_name: Local Development
 status: executing
-stopped_at: Phases 2.1 and 2.2 closed 2026-12-31 (PASS_WITH_DISCLOSED_DEBT, owner-approved)
-last_updated: "2026-12-31T08:30:00.000Z"
+stopped_at: v0.1.0 released and pushed 2026-12-31 (tag v0.1.0 on 2003406); Phase 3.1 next
+last_updated: "2026-12-31T10:00:00.000Z"
 last_activity: 2026-12-31
-last_activity_desc: "Phases 2.1 and 2.2 closed: full verify list green on HEAD 1dea38d (blood test 814/814 incl. live PostgreSQL lane); blockers (workspace_tests, home-page text, PG lane) fixed/verified, demo stamp and first v0.1.0 cut remain disclosed debt (owner-approved)"
-state_head: 1dea38d
+last_activity_desc: "Debt resolved: demo kardio_version stamped via save_manifest on empty stamp (2003406, blood test 815/815 incl. live PostgreSQL lane); CHANGELOG promoted to 0.1.0 and tag v0.1.0 pushed. STATE updated; stale worktrees (phase-02.1-cli-output, /tmp kardio-clean*) removed. Phase 3.1 Local Development is next; plans TBD."
+state_head: 2003406
 progress:
   total_phases: 19
   completed_phases: 5
@@ -27,10 +27,9 @@ See: .planning/PROJECT.md (updated 2026-12-27)
 
 ## Current Position
 
-Phases 2.1 and 2.2 closed 2026-12-31 (PASS_WITH_DISCLOSED_DEBT, owner-approved).
-Phase: 3.1 — Local Development — next
-Status: Phases 1, 2, 2.1, 2.2, 3 complete; 814 tests passed (incl. live PostgreSQL lane), check ok, lint 0, full verify list green on HEAD 1dea38d
-Last activity: 2026-12-31 — Phases 2.1/2.2 closed: verify list (15 items) green; PG lane 814/814; smoke-new-app with empty HOME green; disclosed debt: demo `kardio_version` stamp empty, first `v0.1.0` cut deferred (owner decision)
+Phases 2.1 and 2.2 closed 2026-12-31; first release v0.1.0 cut and pushed the same day (tag on 2003406).
+Phase: 3.1 — Local Development — next, plans TBD (discuss-phase first)
+Status: Phases 1, 2, 2.1, 2.2, 3 complete; 815 tests passed (incl. live PostgreSQL lane), check ok, lint 0, full verify list green on HEAD 2003406; demo `kardio_version` stamped; stale worktrees removed
 
 Progress: [███░░░░░░░] 26%
 
