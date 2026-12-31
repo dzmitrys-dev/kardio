@@ -19,7 +19,7 @@ The ideology in `PROJECT.md`, as testable requirements. Research: `docs/research
 - [x] **DX-02**: One `kardio.Db` call locks a row, applies a function and saves the result in one transaction
 - [ ] **DX-03**: `kardio explain <symbol>` shows the convention that applies, its source and how to override it; a default can be changed by config, by replacing one function or layer, or by ejecting one unit, without taking over the rest
 - [ ] **DX-04**: Reference tasks measure hand-written lines, files touched and repeated facts per feature; CI fails on an unapproved increase
-- [ ] **DX-05**: An app names the layers of its own services once, in a file the user owns; the generated server and the tests use them, and `kardio check` names a missing layer and where to add it
+- [x] **DX-05**: An app names the layers of its own services once, in a file the user owns; the generated server and the tests use them, and `kardio check` names a missing layer and where to add it
 - [ ] **DX-06**: A development error page shows the error, the source, the request, the SQL and a suggested fix, without secrets and never in production
 - [x] **TOOL-01**: Kardio, its templates and docs target Blood 0.0.24 before Phase 3 starts (D-35)
 
@@ -43,21 +43,21 @@ The ideology in `PROJECT.md`, as testable requirements. Research: `docs/research
 
 ### Releases and Upgrades
 
-- [ ] **REL-01**: Every generated app records the Kardio version that made it, in `.kardio/generated.json` and `SKILLS.md`, and the CLI can produce the old template text, so a later upgrade can merge user edits
-- [ ] **REL-02**: `kardio upgrade` prints a plan and writes nothing; `--apply` does one version step on a clean git tree; `--verify` checks the result; `--json` has a schema. User edits are merged, never overwritten
-- [ ] **REL-03**: `[app] defaults = "x.y"` in `kardio.toml` fixes behavior defaults; a new version changes a default only after the user raises it, except for security
-- [ ] **REL-04**: JSON output may gain fields within a `schema_version`: consumers are told to ignore unknown fields, each schema version has its own URL, and saved output of old releases stays valid
-- [ ] **REL-05**: `kardio check` warns about an unknown key or section in `kardio.toml` and names the nearest known one (today it says nothing, so a renamed key fails silently)
-- [ ] **REL-06**: A deprecation warning names the old and new form, the version, the earliest removal version and date, and a patch or guide; deprecated is a warning with exit 0, removed is an error with exit 1
-- [ ] **REL-07**: CI fails when a public name, command output or exit code changes since the last release without an entry in `docs/upgrade/`, and when an app of the last release cannot be upgraded with the documented steps
-- [ ] **REL-08**: A version tag makes a draft GitHub Release from the changelog after all checks; the owner publishes it
+- [x] **REL-01**: Every generated app records the Kardio version that made it, in `.kardio/generated.json` and `SKILLS.md`, and the CLI can produce the old template text, so a later upgrade can merge user edits
+- [x] **REL-02**: `kardio upgrade` prints a plan and writes nothing; `--apply` does one version step on a clean git tree; `--verify` checks the result; `--json` has a schema. User edits are merged, never overwritten
+- [x] **REL-03**: `[app] defaults = "x.y"` in `kardio.toml` fixes behavior defaults; a new version changes a default only after the user raises it, except for security
+- [x] **REL-04**: JSON output may gain fields within a `schema_version`: consumers are told to ignore unknown fields, each schema version has its own URL, and saved output of old releases stays valid
+- [x] **REL-05**: `kardio check` warns about an unknown key or section in `kardio.toml` and names the nearest known one (today it says nothing, so a renamed key fails silently)
+- [x] **REL-06**: A deprecation warning names the old and new form, the version, the earliest removal version and date, and a patch or guide; deprecated is a warning with exit 0, removed is an error with exit 1
+- [x] **REL-07**: CI fails when a public name, command output or exit code changes since the last release without an entry in `docs/upgrade/`, and when an app of the last release cannot be upgraded with the documented steps
+- [x] **REL-08**: A version tag makes a draft GitHub Release from the changelog after all checks; the owner publishes it
 - [ ] **REL-09**: An upgrade and a rollback work with waiting jobs and live sessions: a release reads the previous format before a later one stops writing it
 - [ ] **REL-10**: Version 1.0 is released only when every condition in `STABILITY.md` is met, each with a link to its proof
 
 ### Docs & Contract Reconciliation (from Phase 2)
 
 - [x] **DOCS-01**: Before later generators multiply contract drift, reconcile `docs/SPEC.md`, `docs/CLI.md`, `README.md`, `ROADMAP.md`, `.planning/*`, and `templates/*` (D-33; after TOOL-01 and before runtime API work): include the admin contract in SPEC/CLI/README/templates and root ROADMAP; define `kardio.Mail`/`kardio.MailError`; fix SPEC §4.3 `fails`; define `kardio sync` browser-client scope/paths (`app/assets/kardio-client.js`, Phase 9); add `[app] base_url`, `[admin]`, capability keys, consistent profile keys, and production `channels.adapter = "postgres"`; name the TLS override flag (`--allow-direct-tls`) and unify WASM flag naming (`--target wasm32`); make `kardio check` scope-aware; link the research report from affected docs; keep `templates/SKILLS.md` library-served auth + `--eject <screen>` wording
-- [ ] **DOCS-02**: The demo of the site is a normal app that starts, and the home page shows a recorded request and response from it; CI follows the quickstart as printed, with an empty home folder
+- [x] **DOCS-02**: The demo of the site is a normal app that starts, and the home page shows a recorded request and response from it; CI follows the quickstart as printed, with an empty home folder
 - [ ] **DOCS-03**: A tutorial from an empty folder to a deployed app with backup and restore, run by CI
 
 ### App Modes
@@ -389,7 +389,7 @@ Which phases cover which requirements. Updated during roadmap creation.
 | CLI-10 | Phase 3.1 | Pending |
 | CLI-11 | Phase 12 | Pending |
 | DOCS-01 | Phase 2 | Complete |
-| DOCS-02 | Phase 2.2 | Pending |
+| DOCS-02 | Phase 2.2 | Complete |
 | MODE-01 | Phase 1 | Complete |
 | MODE-02 | Phase 1 | Complete |
 | MODE-03 | Phase 1 | Complete |
@@ -523,7 +523,7 @@ Which phases cover which requirements. Updated during roadmap creation.
 | DX-02 | Phase 3 | Complete |
 | DX-03 | Phase 5 | Pending |
 | DX-04 | Phase 12 | Pending |
-| DX-05 | Phase 2.2 | Pending |
+| DX-05 | Phase 2.2 | Complete |
 | TOOL-01 | Phase 2 | Complete |
 | DB-06 | Phase 3 | Complete |
 | HTTP-14 | Phase 5.2 | Pending |
@@ -577,14 +577,14 @@ Which phases cover which requirements. Updated during roadmap creation.
 | ADMIN-09 | Phase 10 | Pending |
 | API-04 | Phase 12 | Pending |
 | API-05 | Phase 12 | Pending |
-| REL-01 | Phase 2.2 | Pending |
-| REL-02 | Phase 2.2 | Pending |
-| REL-03 | Phase 2.2 | Pending |
-| REL-04 | Phase 2.2 | Pending |
-| REL-05 | Phase 2.2 | Pending |
-| REL-06 | Phase 2.2 | Pending |
-| REL-07 | Phase 2.2 | Pending |
-| REL-08 | Phase 2.2 | Pending |
+| REL-01 | Phase 2.2 | Complete |
+| REL-02 | Phase 2.2 | Complete |
+| REL-03 | Phase 2.2 | Complete |
+| REL-04 | Phase 2.2 | Complete |
+| REL-05 | Phase 2.2 | Complete |
+| REL-06 | Phase 2.2 | Complete |
+| REL-07 | Phase 2.2 | Complete |
+| REL-08 | Phase 2.2 | Complete |
 | REL-09 | Phase 7 | Pending |
 | REL-10 | Phase 12 | Pending |
 | CRYPTO-03 | Phase 3.2 | Pending |

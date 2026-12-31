@@ -1,17 +1,17 @@
 ---
 gsd_state_version: "1.0"
 milestone: v0.4.1
-current_phase: "02.2"
-current_phase_name: Releases and Upgrades
+current_phase: "03.1"
+current_phase_name: Local Development
 status: executing
-stopped_at: Completed 02.2-17-PLAN.md (Phase Gate, verdict PASS_WITH_DISCLOSED_DEBT)
-last_updated: "2026-12-30T22:57:00.000Z"
-last_activity: 2026-12-30
-last_activity_desc: "Plan 02.2-17 complete — Phase Gate: 15 criteria proven, corpus 12/12 Caught, verdict PASS_WITH_DISCLOSED_DEBT (owner approvals + live PG pending, 2 workspace-fixture tests)"
-state_head: d4b9da5
+stopped_at: Phases 2.1 and 2.2 closed 2026-12-31 (PASS_WITH_DISCLOSED_DEBT, owner-approved)
+last_updated: "2026-12-31T08:30:00.000Z"
+last_activity: 2026-12-31
+last_activity_desc: "Phases 2.1 and 2.2 closed: full verify list green on HEAD 1dea38d (blood test 814/814 incl. live PostgreSQL lane); blockers (workspace_tests, home-page text, PG lane) fixed/verified, demo stamp and first v0.1.0 cut remain disclosed debt (owner-approved)"
+state_head: 1dea38d
 progress:
   total_phases: 19
-  completed_phases: 3
+  completed_phases: 5
   total_plans: 84
   completed_plans: 84
 ---
@@ -23,17 +23,16 @@ progress:
 See: .planning/PROJECT.md (updated 2026-12-27)
 
 **Core value:** A developer or coding agent can scaffold, check, test, and ship a full-stack Blood web app through one canonical layout and a stable machine-readable CLI, with every effect and failure declared in the function signature.
-**Current focus:** Phase 2.1 — CLI Output and Questions
+**Current focus:** Phase 3.1 — Local Development
 
 ## Current Position
 
-Phase: 2.1 — CLI Output and Questions — EXECUTING (Plans 01-08 complete; ready for /gsd-verify-work)
-Plan: 8 of 8 — Plans 01-08 complete
-Status: Executing — Phase 2.1 code/docs/evidence complete; 757 tests passed, check ok, lint 0, recordings/site/presentation/budget/smoke green
-Last activity: 2026-12-29 — Plan 02.1-08 complete: recordings, docs, Phase Gate evidence
+Phases 2.1 and 2.2 closed 2026-12-31 (PASS_WITH_DISCLOSED_DEBT, owner-approved).
+Phase: 3.1 — Local Development — next
+Status: Phases 1, 2, 2.1, 2.2, 3 complete; 814 tests passed (incl. live PostgreSQL lane), check ok, lint 0, full verify list green on HEAD 1dea38d
+Last activity: 2026-12-31 — Phases 2.1/2.2 closed: verify list (15 items) green; PG lane 814/814; smoke-new-app with empty HOME green; disclosed debt: demo `kardio_version` stamp empty, first `v0.1.0` cut deferred (owner decision)
 
-Progress: [██░░░░░░░░] 18%
-Also planned: Phase 3 (Models, Migrations, and Database) — 6 plans
+Progress: [███░░░░░░░] 26%
 
 ## Performance Metrics
 
