@@ -5,6 +5,41 @@ namespace app.generated
 /// Startup contract version embedded in the generated entry.
 pub const STARTUP_CONTRACT_VERSION: str = kardio.STARTUP_CONTRACT_VERSION
 
+/// D-04 AWS-LC archive target guard: only the eight archive triples are
+/// supported. Any other target fails closed with an AWS-LC-named error.
+pub fn aws_lc_supported_target(triple: str) -> bool {
+    if triple == "x86_64-unknown-linux-gnu" {
+        return true
+    }
+    if triple == "aarch64-unknown-linux-gnu" {
+        return true
+    }
+    if triple == "x86_64-apple-darwin" {
+        return true
+    }
+    if triple == "aarch64-apple-darwin" {
+        return true
+    }
+    if triple == "x86_64-pc-windows-msvc" {
+        return true
+    }
+    if triple == "aarch64-apple-ios" {
+        return true
+    }
+    if triple == "aarch64-apple-ios-sim" {
+        return true
+    }
+    if triple == "aarch64-linux-android" {
+        return true
+    }
+    false
+}
+
+/// D-04 AWS-LC archive target error: names AWS-LC and refuses any fallback.
+pub fn aws_lc_target_error(triple: str) -> str {
+    "kardio: AWS-LC archive unavailable for target ${triple}: refusing to build without AWS-LC (no std.crypto or Unaudited fallback)"
+}
+
 priv fn startup_main() -> u8
     needs {
         std.sys.Host,
@@ -108,12 +143,23 @@ priv fn startup_main() -> u8
         },
     }
     // A database that cannot be opened stops the start with exit code 2.
+    // Production refusal (D-15): refuse before Http.run on a production
+    // start (effective profile `prod`) with a loopback base_url or no
+    // driver configured; dev/test starts proceed.
+    match kardio.startup_production_refusal(eff, db_config) {
+        .Some(refusal) => {
+            std.sys.Stdio.eprintln(refusal.message)
+            return 2u8
+        },
+        .None => {},
+    }
+    let log_level: kardio.TelemetryLevel = kardio.parse_log_level(eff.log_level) ?? kardio.TelemetryLevel.Info
     let telemetry_sink: kardio.TelemetrySink = kardio.telemetry_sink_for_profile(security_settings.profile)
     let stopped: (u8, str) = match telemetry_sink {
         kardio.TelemetrySink.Pretty => provide {
             kardio.Crypto.Live(crypto_boot.material),
             kardio.Security.Custom(security_settings),
-            kardio.Telemetry.Pretty,
+            kardio.Telemetry.PrettyAt(log_level),
             kardio.SessionStore.Memory,
             kardio.Hub.Memory,
             kardio.Queue.Inline,
@@ -151,7 +197,7 @@ priv fn startup_main() -> u8
         kardio.TelemetrySink.JsonLines => provide {
             kardio.Crypto.Live(crypto_boot.material),
             kardio.Security.Custom(security_settings),
-            kardio.Telemetry.Json,
+            kardio.Telemetry.JsonAt(log_level),
             kardio.SessionStore.Memory,
             kardio.Hub.Memory,
             kardio.Queue.Inline,
@@ -185,6 +231,10 @@ pub fn main() -> u8 {
         tls.awslc.Live,
         kardio.Startup.Default,
     } {
+        if std.os.target() == .Wasm {
+            std.sys.Stdio.eprintln(aws_lc_target_error("wasm32-unknown-unknown"))
+            return 2u8
+        }
         startup_main()
     }
 }
