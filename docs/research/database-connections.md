@@ -33,6 +33,8 @@ budget = max_connections - reserved connections - 10 for admin and migrations
 
 With PostgreSQL's defaults (100 connections, 3 reserved) and a pool of 10 this allows 8 processes, or 4 when deploys overlap.
 The margin of 10 is ours. **[I]** Few connections are enough: 1,000 queries per second of 5 ms each keep 5 busy. The
+formula is documentation only (D-10): no `kardio check` gate blocks on it. The opt-in `scripts/pooler-lane.sh`
+and `scripts/concurrent-migrate-lane.sh` lanes prove the timeout and locking behaviour instead.
 [PostgreSQL wiki](https://wiki.postgresql.org/wiki/Number_Of_Database_Connections) and
 [HikariCP](https://github.com/brettwooldridge/HikariCP/wiki/About-Pool-Sizing) give about `cores x 2 + disks`. **[V]**
 
@@ -78,7 +80,13 @@ restart of PostgreSQL.
 
 ## A PgBouncer file to test
 
-Not tested yet. Use 1.26.2 or newer, which [fixes ten CVEs](https://www.pgbouncer.org/changelog.html). **[V]**
+Tested in `scripts/pooler-lane.sh` (opt-in Docker lane). Use 1.26.2 or newer, which [fixes ten CVEs](https://www.pgbouncer.org/changelog.html). **[V]**
+No Docker Hub tag for 1.26.2 exists at writing time; the lane uses `pgbouncer/pgbouncer:latest`
+(verified 1.25.2) and warns when below 1.26.2. The lane also found that 1.25.2 accepts
+`track_extra_parameters` without disconnecting but does not apply `statement_timeout` /
+`lock_timeout` from the client's `options` startup parameters, so the lane enforces the
+limits as role defaults and asserts the options connection is rejected when tracking is
+dropped.
 
 ```ini
 [databases]
