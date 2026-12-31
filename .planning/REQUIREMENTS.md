@@ -20,7 +20,7 @@ The ideology in `PROJECT.md`, as testable requirements. Research: `docs/research
 - [ ] **DX-03**: `kardio explain <symbol>` shows the convention that applies, its source and how to override it; a default can be changed by config, by replacing one function or layer, or by ejecting one unit, without taking over the rest
 - [ ] **DX-04**: Reference tasks measure hand-written lines, files touched and repeated facts per feature; CI fails on an unapproved increase
 - [x] **DX-05**: An app names the layers of its own services once, in a file the user owns; the generated server and the tests use them, and `kardio check` names a missing layer and where to add it
-- [ ] **DX-06**: A development error page shows the error, the source, the request, the SQL and a suggested fix, without secrets and never in production
+- [ ] **DX-06**: A development error page shows the error, the source, the request, the SQL and a suggested fix, without secrets and never in production Partial 2026-12-31: HTML error page and dev-only `hint`/`error_type`/`location` in `src/http/negotiation.blood` and `src/http/request.blood:32`; SQL and suggested fix still missing, and the page is not dev-only.
 - [x] **TOOL-01**: Kardio, its templates and docs target Blood 0.0.24 before Phase 3 starts (D-35)
 
 ### CLI & Agent Contract
@@ -111,11 +111,11 @@ The ideology in `PROJECT.md`, as testable requirements. Research: `docs/research
 ### Cryptography, Secrets & Security
 
 - [x] **CRYPTO-01**: `kardio.Crypto` is a narrow `shareable service` adapter over Blood's cryptography primitives (`std.crypto`: Argon2id, CSPRNG, HMAC/HKDF, AES-GCM/ChaCha20-Poly1305, constant-time compare, key derivation/rotation); Blood cryptography is the trusted backend (no custom algorithms); secrets load once at startup; deterministic test layer via `provide`
-- [ ] **CRYPTO-02**: Passwords and tokens use Blood cryptography: Argon2id hashing with rehash-on-login, CSPRNG tokens ≥128 bits, hashed/expiring reset/verify/API tokens, key rotation, timing-safe comparisons; passphrases allow Unicode/long input with no composition rules or forced rotation and an optional breached-password hook
+- [ ] **CRYPTO-02**: Passwords and tokens use Blood cryptography: Argon2id hashing with rehash-on-login, CSPRNG tokens ≥128 bits, hashed/expiring reset/verify/API tokens, key rotation, timing-safe comparisons; passphrases allow Unicode/long input with no composition rules or forced rotation and an optional breached-password hook Partial 2026-12-31: `kardio.Crypto` Argon2id hash/verify/needs_rehash and CSPRNG salts in `src/http/crypto.blood` (lines 10, 62-70, 354, 395) with tests; hashed/expiring token flow needs `kardio.Auth` (Phase 6).
 - [ ] **CRYPTO-03**: `kardio.Crypto` runs on Blood's `crypto.Crypto`, with AWS-LC in a real app; values made earlier still verify, and a target without AWS-LC is refused
-- [ ] **SEC-02**: `kardio check --deploy` / `kardio doctor --profile prod` fail closed on insecure production defaults (placeholder/missing secrets, insecure cookie/TLS/proxy settings, missing CSP/rate limits on auth, weak crypto settings) with stable codes and patch hints
+- [ ] **SEC-02**: `kardio check --deploy` / `kardio doctor --profile prod` fail closed on insecure production defaults (placeholder/missing secrets, insecure cookie/TLS/proxy settings, missing CSP/rate limits on auth, weak crypto settings) with stable codes and patch hints Partial 2026-12-31: `kardio check --deploy` runs `deploy_checks` (`cli/src/cli/diagnostics.blood:1426-1427`); `kardio doctor` and auth rate limits still missing.
 - [ ] **SEC-03**: Secrets/config are read at startup into layer state (never via `std.sys.Env` in handlers), support key rotation with previous keys, redact secrets in logs/errors, and provide an explicit encrypted-field wrapper with opt-in deterministic mode and documented rotation
-- [ ] **SEC-04**: Security defaults shared across HTTP/views/Hub/Admin: security headers with nonce CSP, CORS/trusted proxy/Host/Origin allowlists, CSRF/Origin checks, secure cookie/session settings, and CSP-safe UI defaults; deviations require explicit config and are reported by `kardio check --deploy`
+- [ ] **SEC-04**: Security defaults shared across HTTP/views/Hub/Admin: security headers with nonce CSP, CORS/trusted proxy/Host/Origin allowlists, CSRF/Origin checks, secure cookie/session settings, and CSP-safe UI defaults; deviations require explicit config and are reported by `kardio check --deploy` Partial 2026-12-31: HTTP side done — nonce CSP, CORS, Host/Origin, CSRF, secure cookies in `src/http/security.blood` and `src/http/session.blood`; Hub/Admin sharing and CSP-safe UI defaults still missing.
 - [ ] **CONF-01**: `[settings]` in `kardio.toml` becomes a typed value at build time and is validated at start; the error names the key
 - [ ] **CONF-02**: Every framework setting can be set with an environment variable whose name is derived from its key; `PORT` and `DATABASE_URL` work too. Order: variable, file, default
 - [ ] **CONF-03**: The profile can be set from outside, and the start names the profile and the source of each changed setting, without secret values. Done 2026-12-31: `KARDIO_PROFILE` and the profile at start; the sources come with CONF-02
@@ -183,7 +183,7 @@ The ideology in `PROJECT.md`, as testable requirements. Research: `docs/research
 ### Fullstack Views and SEO
 
 - [ ] **WEB-01**: Fullstack HTML routes return server-rendered HTML from typed Blood view functions in `app/views/` over `pkg/html` safe builders (no separate template DSL); `kardio.Html` responses and layout composition are type-checked, and view errors are reported by `kardio check` with file/line diagnostics
-- [ ] **WEB-02**: Fullstack static assets in `app/assets/` are content-fingerprinted, served with cache headers (ETag/Last-Modified/immutable), and embedded in `kardio build --release`; API-mode apps ship no view/asset pipeline
+- [ ] **WEB-02**: Fullstack static assets in `app/assets/` are content-fingerprinted, served with cache headers (ETag/Last-Modified/immutable), and embedded in `kardio build --release`; API-mode apps ship no view/asset pipeline Partial 2026-12-31: content-fingerprinted assets with ETag/immutable cache headers in `src/http/assets.blood` (lines 6, 200, 700-762); `kardio build --release` embedding still missing (no build command).
 - [ ] **WEB-03**: Fullstack form/session primitives include CSRF tokens, signed session cookies with flash messages, and validation-error re-rendering; they are explicit effects and never ambient globals
 - [ ] **SEO-01**: HTML routes declare typed page metadata (title, description, canonical URL, Open Graph/Twitter, JSON-LD, `lang`, robots directives); response helpers emit deterministic `<head>` tags and `kardio check --json` reports missing/invalid metadata with file/field diagnostics
 - [ ] **SEO-02**: Fullstack apps generate `sitemap.xml` and `robots.txt` from declared indexable routes; 301/308 redirects and 404/410 responses are first-class; `kardio check` validates canonical/sitemap consistency and duplicate metadata
@@ -418,10 +418,10 @@ Which phases cover which requirements. Updated during roadmap creation.
 | HUB-04 | Phase 9 | Pending |
 | HUB-05 | Phase 9 | Pending |
 | CRYPTO-01 | Phase 2 | Complete |
-| CRYPTO-02 | Phase 6 | Pending |
-| SEC-02 | Phase 5.2 | Pending |
+| CRYPTO-02 | Phase 6 | Partly done |
+| SEC-02 | Phase 5.2 | Partly done |
 | SEC-03 | Phase 5.2 | Pending |
-| SEC-04 | Phase 5 | Pending |
+| SEC-04 | Phase 5 | Partly done |
 | AUTH-01 | Phase 6 | Pending |
 | AUTH-02 | Phase 6 | Pending |
 | AUTH-03 | Phase 6 | Pending |
@@ -454,7 +454,7 @@ Which phases cover which requirements. Updated during roadmap creation.
 | HEALTH-01 | Phase 2 | Complete |
 | HEALTH-02 | Phase 7 | Pending |
 | WEB-01 | Phase 5 | Pending |
-| WEB-02 | Phase 5 | Pending |
+| WEB-02 | Phase 5 | Partly done |
 | WEB-03 | Phase 5 | Pending |
 | SEO-01 | Phase 5 | Pending |
 | SEO-02 | Phase 5 | Pending |
@@ -591,7 +591,7 @@ Which phases cover which requirements. Updated during roadmap creation.
 | DB-07 | Phase 3.2 | Pending |
 | DB-08 | Phase 3.2 | Pending |
 | LOAD-01 | Phase 3.2 | Pending |
-| DX-06 | Phase 5 | Pending |
+| DX-06 | Phase 5 | Partly done |
 | TEST-02 | Phase 5.1 | Pending |
 | AUTH-09 | Phase 6 | Pending |
 | DB-09 | Phase 7 | Pending |
