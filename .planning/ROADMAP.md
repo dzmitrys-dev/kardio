@@ -371,7 +371,16 @@ Plans:
   14. A key under `[profiles.*]` that nothing reads is an error with its line, proved with `[profiles.prod.db]`.
   15. Log events go to stdout at the configured level; the change from stderr has an entry in `docs/upgrade/`.
 **Prototype first**: start, health wait and port discovery through Docker and Podman; clean shutdown of child processes from Blood.
-**Plans**: TBD
+**Plans:** 7 plans
+
+Plans:
+- [ ] 03.1-01-PLAN.md — Prototype: compose health/port and clean shutdown (checkpoint:decision)
+- [ ] 03.1-02-PLAN.md — Env overlay, start provenance, unknown profile key, log level
+- [ ] 03.1-03-PLAN.md — Pure dev core: derivation, worktree identity, compose generation
+- [ ] 03.1-04-PLAN.md — dev CLI dispatch, plan/status/logs JSON, stop/reset/prune
+- [ ] 03.1-05-PLAN.md — Watch loop, server child lifecycle, line log and --tui
+- [ ] 03.1-06-PLAN.md — db seed and console/run/eval on real layers
+- [ ] 03.1-07-PLAN.md — Docs in step, live Docker lane, phase gate
 **UI hint**: no
 
 ### Phase 3.2: Production Foundations (INSERTED)
