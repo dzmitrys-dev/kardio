@@ -410,3 +410,187 @@ test "bare dev rejects --json while plan, status and logs accept it" {
     assert dev_ok_of(["--json", "dev", "plan"]).json
     assert exit_code(dev_err_of(["dev", "--json"]).kind) == 2
 }
+
+priv fn dev_schema_type_ok(kind: std.json.Kind, wanted: str) -> bool {
+    match wanted {
+        "object" => kind is .Object,
+        "array" => kind is .Array,
+        "string" => kind is .Str,
+        "boolean" => kind is .Bool,
+        "integer" => kind is .Number,
+        _ => false,
+    }
+}
+
+priv fn dev_schema_validate_value(value: std.json.Cursor, subschema: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let kind: std.json.Kind = std.json.Cursor.kind(value)?
+    match std.json.Cursor.get_field(subschema, "type")? {
+        .Some(type_field) => if !dev_schema_type_ok(kind, std.json.Cursor.as_str(type_field)?) { return false },
+        .None => (),
+    }
+    if kind is .Object {
+        match std.json.Cursor.get_field(subschema, "required")? {
+            .Some(required) => {
+                let it: std.json.Cursor = required
+                loop {
+                    match std.json.Cursor.next_elem(mut it)? {
+                        .Some(el) => {
+                            let key: str = std.json.Cursor.as_str(el)?
+                            let _ = std.json.Cursor.field(value, key)?
+                        },
+                        .None => break,
+                    }
+                }
+            },
+            .None => (),
+        }
+        let additional: bool = std.json.Cursor.bool_or(subschema, "additionalProperties", true)?
+        match std.json.Cursor.get_field(subschema, "properties")? {
+            .Some(properties) => {
+                let iter: std.json.Cursor = value
+                loop {
+                    match std.json.Cursor.next_field(mut iter)? {
+                        .Some(field) => {
+                            let key: str = std.json.Field.key_str(field)?
+                            match std.json.Cursor.get_field(properties, key)? {
+                                .Some(property_schema) => {
+                                    match std.json.Cursor.get_field(property_schema, "const")? {
+                                        .Some(expected) => {
+                                            let expected_kind: std.json.Kind = std.json.Cursor.kind(expected)?
+                                            if expected_kind != std.json.Cursor.kind(field.value)? { return false }
+                                            if expected_kind is .Str && std.json.Cursor.as_str(field.value)? != std.json.Cursor.as_str(expected)? { return false }
+                                        },
+                                        .None => (),
+                                    }
+                                    match std.json.Cursor.get_field(property_schema, "type")? {
+                                        .Some(type_field) => if !dev_schema_type_ok(std.json.Cursor.kind(field.value)?, std.json.Cursor.as_str(type_field)?) { return false },
+                                        .None => (),
+                                    }
+                                    match std.json.Cursor.get_field(property_schema, "minLength")? {
+                                        .Some(min_field) => {
+                                            let min_len: u64 = std.json.Cursor.as_u64(min_field)?
+                                            if std.json.Cursor.kind(field.value)? is .Str && std.json.Cursor.as_str(field.value)?.len() < min_len { return false }
+                                        },
+                                        .None => (),
+                                    }
+                                    match std.json.Cursor.get_field(property_schema, "minimum")? {
+                                        .Some(min_field) => {
+                                            let min_num: u64 = std.json.Cursor.as_u64(min_field)?
+                                            if std.json.Cursor.kind(field.value)? is .Number && std.json.Cursor.as_u64(field.value)? < min_num { return false }
+                                        },
+                                        .None => (),
+                                    }
+                                },
+                                .None => if !additional { return false },
+                            }
+                        },
+                        .None => break,
+                    }
+                }
+            },
+            .None => if !additional { return false },
+        }
+    }
+    true
+}
+
+priv fn dev_schema_matches(json_text: str, schema_path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let schema_text: str = std.sys.Fs.read_text(schema_path)?
+    let value: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(json_text))
+    let schema: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(schema_text))
+    let command_field = std.json.Cursor.field(value, "command")?
+    let command: str = std.json.Cursor.as_str(command_field)?
+    match std.json.Cursor.get_field(schema, "anyOf")? {
+        .Some(any_of) => {
+            let it: std.json.Cursor = any_of
+            loop {
+                match std.json.Cursor.next_elem(mut it)? {
+                    .Some(sub) => {
+                        match std.json.Cursor.get_field(sub, "properties")? {
+                            .Some(properties) => {
+                                match std.json.Cursor.get_field(properties, "command")? {
+                                    .Some(command_schema) => {
+                                        match std.json.Cursor.get_field(command_schema, "const")? {
+                                            .Some(expected) => {
+                                                if std.json.Cursor.as_str(expected)? == command {
+                                                    return dev_schema_validate_value(value, sub)?
+                                                }
+                                            },
+                                            .None => (),
+                                        }
+                                    },
+                                    .None => (),
+                                }
+                            },
+                            .None => (),
+                        }
+                    },
+                    .None => break,
+                }
+            }
+            false
+        },
+        .None => dev_schema_validate_value(value, schema)?,
+    }
+}
+
+test "dev plan, status and logs --json decode against schemas/dev.schema.json" {
+    provide { std.sys.Host } {
+        let derivation = dev_derive(DevDbInput { driver: .Some("postgres"), url: .None, path: .None, image: .None })
+        let plan = dev_plan_result("shop-abc12345", "dev", 15432u16, derivation)
+        let encoded_plan = std.json.encode(plan)
+        assert encoded_plan.contains("\"schema_version\":\"1\"")
+        assert encoded_plan.contains("\"command\":\"dev.plan\"")
+        assert dev_schema_matches(encoded_plan, "schemas/dev.schema.json")?
+        let status = dev_status_result("shop-abc12345", "dev", 15432u16, derivation, "persisted")
+        let encoded_status = std.json.encode(status)
+        assert encoded_status.contains("\"command\":\"dev.status\"")
+        assert dev_schema_matches(encoded_status, "schemas/dev.schema.json")?
+        let logs = dev_logs_result("shop-abc12345", [])
+        let encoded_logs = std.json.encode(logs)
+        assert encoded_logs.contains("\"command\":\"dev.logs\"")
+        assert dev_schema_matches(encoded_logs, "schemas/dev.schema.json")?
+        let sqlite = dev_derive(DevDbInput { driver: .Some("sqlite"), url: .None, path: .Some("var/dev.db"), image: .None })
+        assert dev_schema_matches(std.json.encode(dev_plan_result("shop-abc12345", "dev", 15432u16, sqlite)), "schemas/dev.schema.json")?
+    }
+}
+
+test "dev plan, status and logs output contain no credential value" {
+    provide { std.sys.Host } {
+        let sentinel = "SENTINEL_PG_PASSWORD_12345"
+        let state = DevState { project: "shop-abc12345", port: 15432u16, password: sentinel.clone() }
+        let redacted = dev_redacted(state)
+        assert !std.text.show(redacted).contains(sentinel)
+        let derivation = dev_derive(DevDbInput { driver: .Some("postgres"), url: .None, path: .None, image: .None })
+        let plan_encoded = std.json.encode(dev_plan_result(redacted.project.clone(), "dev", redacted.port, derivation))
+        assert !plan_encoded.contains(sentinel)
+        assert !plan_encoded.contains("postgres://")
+        assert !plan_encoded.contains("password")
+        let status_encoded = std.json.encode(dev_status_result(redacted.project.clone(), "dev", redacted.port, derivation, "persisted"))
+        assert !status_encoded.contains(sentinel)
+        assert !status_encoded.contains("postgres://")
+        let logs_encoded = std.json.encode(dev_logs_result(redacted.project.clone(), []))
+        assert !logs_encoded.contains(sentinel)
+        assert !logs_encoded.contains("postgres://")
+    }
+}
+
+test "dev status reports derived project, persisted ports and service state without secret fields" {
+    provide { std.sys.Host } {
+        let t: std.r#test.TempDir = std.r#test.TempDir.with_prefix("kardio-dev-json")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root: str = std.path.join(t.path(), "proj")
+        std.sys.Fs.make_dir_all(root)?
+        let id: DevIdentity = dev_project_identity("shop", root)
+        let state: DevState = dev_state_load_or_create(root, id, 15432u16, [], "SENTINEL_SECRET_999")?
+        let derivation = dev_derive(DevDbInput { driver: .Some("postgres"), url: .None, path: .None, image: .None })
+        let result = dev_status_result(state.project.clone(), "dev", state.port, derivation, "persisted")
+        assert result.project == state.project
+        assert result.port == state.port
+        assert result.service == "postgres"
+        assert result.state == "persisted"
+        assert result.command == "dev.status"
+        assert result.schema_version == "1"
+        assert !std.json.encode(result).contains("SENTINEL_SECRET_999")
+    }
+}
