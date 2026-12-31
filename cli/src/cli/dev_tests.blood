@@ -594,3 +594,83 @@ test "dev status reports derived project, persisted ports and service state with
         assert !std.json.encode(result).contains("SENTINEL_SECRET_999")
     }
 }
+
+test "dev Docker version below 28.0.0 warns, 28.0.0 and above do not" {
+    assert dev_version_below_28("27.9.0")
+    assert dev_version_below_28("27.99.0")
+    assert dev_version_below_28("27.0.0")
+    assert !dev_version_below_28("28.0.0")
+    assert !dev_version_below_28("28.1.0")
+    assert !dev_version_below_28("29.0.0")
+    assert dev_parse_version("27.99.0") == (27u64, 99u64, 0u64)
+    assert dev_parse_version("28.1.0") == (28u64, 1u64, 0u64)
+    assert dev_parse_version("garbage") == (0u64, 0u64, 0u64)
+    assert dev_docker_version_warning(.Some("27.9.0")).is_some()
+    match dev_docker_version_warning(.Some("27.9.0")) {
+        .Some(message) => {
+            assert message.contains("below 28.0.0")
+            assert message.contains("127.0.0.1")
+        },
+        .None => assert false,
+    }
+    assert dev_docker_version_warning(.Some("27.99.0")).is_some()
+    assert dev_docker_version_warning(.Some("28.0.0")).is_none()
+    assert dev_docker_version_warning(.Some("28.1.0")).is_none()
+    assert dev_docker_version_warning(.None).is_none()
+    assert dev_extract_version("Docker version 27.9.0, build abc123") == .Some("27.9.0")
+    assert dev_extract_version("Docker version 28.1.0, build abc123") == .Some("28.1.0")
+    assert dev_extract_version("no version here") == .None
+    // The warning is non-blocking: published bindings stay loopback-only.
+    let config: DevComposeConfig = DevComposeConfig {
+        project: "shop-abc12345",
+        port: 15432u16,
+        volume: dev_volume_for_major(17u64, "shop-abc12345"),
+        user: "kardio_dev",
+        db: "kardio_dev",
+        image: "postgres:17",
+    }
+    assert dev_is_loopback_only(dev_compose_text(config))
+    assert !dev_compose_text(config).contains("0.0.0.0:")
+}
+
+test "dev Docker version probe goes through ToolRunner.Fake" {
+    provide { ToolRunner.Fake } {
+        ToolScript.queue(".", "docker", ["--version"], ToolOutput { code: 0, stdout: "Docker version 27.9.0, build abc123\n", stderr: "" })
+        assert dev_probe_engine_version(".")? == .Some("27.9.0")
+    }
+    provide { ToolRunner.Fake } {
+        ToolScript.queue_missing("docker")
+        assert dev_probe_engine_version(".")? == .None
+        assert dev_docker_version_warning(.None).is_none()
+    }
+}
+
+test "dev stop, reset and prune compose and volume argument assembly" {
+    assert dev_compose_down_args("shop-abc12345", ".kardio/dev/compose.yaml", .Some("compose.dev.yaml")) == ["compose", "-p", "shop-abc12345", "-f", ".kardio/dev/compose.yaml", "-f", "compose.dev.yaml", "down"]
+    assert dev_compose_down_args("shop-abc12345", ".kardio/dev/compose.yaml", .None) == ["compose", "-p", "shop-abc12345", "-f", ".kardio/dev/compose.yaml", "down"]
+    assert !dev_compose_down_args("shop-abc12345", ".kardio/dev/compose.yaml", .None).contains("-v")
+    assert !dev_compose_down_args("shop-abc12345", ".kardio/dev/compose.yaml", .None).contains("--volumes")
+    assert dev_volume_ls_args() == ["volume", "ls", "--format", "{{.Name}}|{{.Labels}}"]
+    assert dev_volume_rm_args("kardio_pg17_shop-abc12345") == ["volume", "rm", "kardio_pg17_shop-abc12345"]
+    let volumes = dev_parse_volume_ls("kardio_pg17_shop-abc12345|kardio.dev.project=shop-abc12345\nother_volume|unrelated=1\n")
+    assert volumes.len() == 2u64
+    assert volumes[0].name == "kardio_pg17_shop-abc12345"
+    assert volumes[0].labels.contains("kardio.dev.project=shop-abc12345")
+    assert dev_reset_targets("shop-abc12345", volumes) == ["kardio_pg17_shop-abc12345"]
+    assert dev_prune_targets(volumes, ["shop-abc12345"]) == []
+    assert dev_prune_targets(volumes, []).len() == 1u64
+}
+
+test "dev reset and prune remove volumes through ToolRunner.Fake" {
+    provide { ToolRunner.Fake } {
+        ToolScript.queue(".", "docker", dev_volume_ls_args(), ToolOutput { code: 0, stdout: "kardio_pg17_shop-abc12345|kardio.dev.project=shop-abc12345\nkardio_pg17_shop-bbbb2222|kardio.dev.project=shop-bbbb2222\n", stderr: "" })
+        ToolScript.queue(".", "docker", dev_volume_rm_args("kardio_pg17_shop-abc12345"), ToolOutput { code: 0, stdout: "", stderr: "" })
+        let volumes = dev_parse_volume_ls("kardio_pg17_shop-abc12345|kardio.dev.project=shop-abc12345\nkardio_pg17_shop-bbbb2222|kardio.dev.project=shop-bbbb2222\n")
+        let targets = dev_reset_targets("shop-abc12345", volumes)
+        assert dev_remove_volumes(".", "docker", targets)? == 0u8
+        let calls = ToolScript.calls()
+        assert calls.len() == 1u64
+        assert calls[0].program == "docker"
+        assert calls[0].args == dev_volume_rm_args("kardio_pg17_shop-abc12345")
+    }
+}

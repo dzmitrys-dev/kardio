@@ -14,8 +14,9 @@ Binary name: `kardio`.
 
 ## Global rules
 
-- `--json` is accepted by every command except `kardio dev` (dev is interactive; `kardio check --json`
-  can be called separately). JSON goes to stdout; human logs go to stderr.
+- `--json` is accepted by every command except bare `kardio dev` (the loop is interactive;
+  `kardio check --json` can be called separately). `dev plan`, `dev status` and `dev logs`
+  accept `--json`. JSON goes to stdout; human logs go to stderr.
 - `--json` output is a single JSON object on stdout, no banner, no ANSI escapes, stable key names.
 - `--plain` and `--no-input` are accepted by every command; `--json` beats both.
 - Output-mode precedence: `--json`; then plain text when `--plain`, stdout is not a TTY, or `TERM=dumb`;
@@ -601,7 +602,7 @@ applies; numeric `0` is explicit). `builtin: true` / route kind / channel lifecy
 metadata are CLI-shape fields only: `map --json` stays strict against `schemas/map.schema.json`,
 and `map --json` channels remain schema-strict without `middleware`.
 
-### `kardio dev [--port N] [--profile dev]`
+### `kardio dev [--port N] [--profile dev] [--tui] [--allow-remote-engine]`
 
 Interactive development loop:
 
@@ -609,11 +610,22 @@ Interactive development loop:
 2. only when the check is green, rebuild and restart the server;
 3. print the TLS boundary warning if the profile requests direct TLS in production.
 
-Planned with it in Phase 3.1: databases and brokers named in `kardio.toml` without a URL start in
-Docker or Podman, with separate data and ports for every project and worktree. The subcommands
-`kardio dev plan`, `status` and `logs` will accept `--json`; `stop` and `reset` manage the
-containers. `kardio dev` will refuse a production profile (exit 2). See
-[`research/local-development.md`](research/local-development.md).
+The watch loop arrives in Plan 05; the subcommands below work now. Databases named in
+`kardio.toml` without a URL start in Docker or Podman, with separate data and ports for every
+project and worktree. `kardio dev plan`, `status` and `logs` accept `--json` and emit one
+schema-versioned object (`schemas/dev.schema.json`, `schema_version` `"1"`) with no secret
+values; bare `kardio dev` and `stop`/`reset`/`prune` reject `--json` with exit 2. `--port N`
+is a temporary override and never overwrites the persisted port; `--profile` accepts only
+`dev` and `test`. A production profile is refused with exit 2 and no override flag, and a
+remote container engine is refused by default (exit 2) unless `--allow-remote-engine` is
+given, checked after resolving the engine context. Without Docker or Podman, a PostgreSQL
+app exits 2 listing each way out: install Docker or Podman, set `DATABASE_URL` (or
+`KARDIO_DB_URL`) in the environment, or use a SQLite app; PostgreSQL is never swapped for
+SQLite or memory. `kardio dev stop` runs `compose down` without deleting volumes, `reset`
+removes only this project's labelled volumes, and `prune` removes leftovers of deleted
+worktrees. A Docker version below 28.0.0 produces a loopback-exposure warning on `kardio dev`
+startup output and on `dev status` human output (not `--json`), without blocking the
+`127.0.0.1`-only bindings. See [`research/local-development.md`](research/local-development.md).
 
 ### `kardio build --release [--target wasm32] [--allow-direct-tls] [--out PATH]`
 

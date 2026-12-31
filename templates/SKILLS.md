@@ -32,6 +32,12 @@ Available now:
 - `kardio db migrate`, `kardio db status --json` — apply migrations; list applied, pending and drift. Also
   `rollback [--to VERSION]`, `validate`, `diff`, `squash`. `seed` is planned. After you change a model, add the
   migration that `kardio check` proposes; never edit an applied one.
+- `kardio dev plan`, `kardio dev status --json`, `kardio dev logs --json` — derived dev plan, persisted
+  project/port and service state, recent log lines; no secret values. `kardio dev stop` stops without
+  deleting volumes; `reset` removes only this project's labelled volumes; `prune` removes leftovers of
+  deleted worktrees. A production profile and a remote engine are refused with exit 2 (the latter only
+  with `--allow-remote-engine`); `--profile` accepts only `dev`/`test`. The bare `kardio dev` watch loop
+  is not implemented yet.
 
 Planned, not implemented yet. Do not call these:
 
@@ -49,7 +55,7 @@ security headers/Host/Origin/CORS, HTTP limits, `problem+json` and content negot
 `kardio.Crypto` with deterministic `Crypto.Memory`, health/telemetry services, minimal `kardio.Hub`,
 SSE and WebSocket channel modules, and upload/static primitives. The generated
 `app/generated/server.blood` entry starts `kardio.Http.run`. Still planned: the Auth, Mail, Storage,
-Cache, RateLimit, full production Hub, jobs and admin batteries mentioned below, plus `kardio dev`,
+Cache, RateLimit, full production Hub, jobs and admin batteries mentioned below, plus
 `kardio build` and `kardio db seed`. `std.crypto` remains unaudited; TLS stays at the proxy,
 and direct-dev TLS WebSockets are unsupported in Blood 0.0.28.
 

@@ -142,6 +142,143 @@ pub fn dev_probe_engine(root: str) -> bool needs { ToolRunner } fails { std.sys.
     dev_probe_one(root, "podman")?
 }
 
+/// The engine binary to drive: `docker` first, then `podman`.
+pub fn dev_engine_name(root: str) -> Option<str> needs { ToolRunner } fails { std.sys.IoError } {
+    if dev_probe_one(root, "docker")? {
+        .Some("docker")
+    } else if dev_probe_one(root, "podman")? {
+        .Some("podman")
+    } else {
+        .None
+    }
+}
+
+/// Parse a dotted version into `(major, minor, patch)`; missing or
+/// non-numeric components become 0. Parsed as a dotted version, never
+/// as a string compare, so `27.99.0` sorts below `28.0.0`.
+priv fn dev_version_part(parts: Vec<str>, i: u64) -> u64 {
+    match parts.get_cloned(i) {
+        .Some(p) => try { std.num.parse_u64(p.trim())? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 },
+        .None => 0u64,
+    }
+}
+
+pub fn dev_parse_version(text: str) -> (u64, u64, u64) {
+    let parts: Vec<str> = text.split(".")
+    (dev_version_part(parts, 0u64), dev_version_part(parts, 1u64), dev_version_part(parts, 2u64))
+}
+
+/// Whether a dotted version is strictly below `28.0.0`.
+pub fn dev_version_below_28(text: str) -> bool {
+    let (major, minor, patch) = dev_parse_version(text)
+    major < 28u64 || (major == 28u64 && minor < 0u64) || (major == 28u64 && minor == 0u64 && patch < 0u64)
+}
+
+/// Extract the first `X.Y.Z` dotted version from `docker --version`
+/// output such as `Docker version 27.9.0, build abc123`.
+pub fn dev_extract_version(text: str) -> Option<str> {
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) >= '0' && text.byte(i) <= '9' {
+            let start = i
+            let j: u64 = i
+            let dots: u64 = 0
+            while j < text.len() {
+                let b: u8 = text.byte(j)
+                if b >= '0' && b <= '9' {
+                    j += 1
+                } else if b == '.' {
+                    dots += 1
+                    j += 1
+                } else {
+                    break
+                }
+            }
+            if dots >= 2u64 {
+                return .Some(text[start..j].clone())
+            }
+            i = j
+        } else {
+            i += 1
+        }
+    }
+    .None
+}
+
+/// Probe the Docker version (Docker only; Podman is not a Docker
+/// version) and return the extracted dotted version, if any.
+pub fn dev_probe_engine_version(root: str) -> Option<str> needs { ToolRunner } fails { std.sys.IoError } {
+    try {
+        let out = ToolRunner.run(root, "docker", ["--version"])?
+        dev_extract_version(out.stdout)
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None,
+        _ => ?,
+    }
+}
+
+/// The loopback-exposure warning for Docker below 28.0.0 (D-12), or
+/// `None` at or above 28.0.0 and for unparseable versions. Non-blocking:
+/// published bindings stay `127.0.0.1`-only either way.
+pub fn dev_docker_version_warning(version: Option<str>) -> Option<str> {
+    match version {
+        .Some(v) => if dev_version_below_28(v) {
+            .Some("warning: Docker version ${v} is below 28.0.0; published ports bind 127.0.0.1 only, but Docker below 28.0.0 may expose loopback-bound ports. Upgrade Docker to 28.0.0 or later.")
+        } else {
+            .None
+        },
+        .None => .None,
+    }
+}
+
+/// `docker/podman volume ls` arguments in `name|labels` form.
+pub fn dev_volume_ls_args() -> Vec<str> {
+    ["volume", "ls", "--format", "{{.Name}}|{{.Labels}}"]
+}
+
+/// Parse `volume ls --format '{{.Name}}|{{.Labels}}'` output into
+/// `DevVolume` values; label values may contain `=`.
+pub fn dev_parse_volume_ls(text: str) -> Vec<DevVolume> {
+    let out: Vec<DevVolume> = []
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let pipe: u64 = try {
+            trimmed.find("|")?
+        } catch {
+            NotFound { .. } => trimmed.len(),
+        }
+        let name = trimmed[..pipe].clone()
+        let labels_text = if pipe < trimmed.len() { trimmed[pipe + 1..].clone() } else { "" }
+        let labels: Vec<str> = []
+        for label in labels_text.split(",") {
+            if !label.trim().is_empty() {
+                labels.push(label.trim().clone())
+            }
+        }
+        out.push(DevVolume { name: name.clone(), labels })
+    }
+    out
+}
+
+pub fn dev_volume_rm_args(name: str) -> Vec<str> {
+    ["volume", "rm", name.clone()]
+}
+
+/// Remove `names` through the engine, returning the first non-zero
+/// exit code, or 0 when every removal succeeded.
+pub fn dev_remove_volumes(root: str, engine: str, names: Vec<str>) -> u8 needs { ToolRunner } fails { CliError } {
+    for name in names {
+        let out = run_tool(root, engine, dev_volume_rm_args(name))?
+        if out.code != 0 {
+            return out.code
+        }
+    }
+    0
+}
+
 priv struct DevContext {
     root: str,
     config: ProjectConfig,
@@ -266,6 +403,19 @@ priv fn dev_emit_failure(pc: ParsedCommand, facts: Facts, err: CliError) -> u8 n
     emit_failure_json(pc.json, "dev", err, facts)?
 }
 
+/// Emit the Docker-below-28.0.0 loopback warning to stderr, if any.
+/// Only `kardio dev` startup and human `dev status` call this; `--json`
+/// never does, and the warning never blocks.
+priv fn dev_warn_docker_version(root: str) needs { std.sys.Stdio, ToolRunner } fails { std.sys.IoError } {
+    match dev_probe_engine_version(root)? {
+        .Some(version) => match dev_docker_version_warning(.Some(version)) {
+            .Some(message) => std.sys.Stdio.eprintln(message),
+            .None => (),
+        },
+        .None => (),
+    }
+}
+
 pub fn run_dev_command(pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, ToolRunner } fails { std.sys.IoError, std.Malformed, std.Overflow } {
     let ctx = try { dev_load_context(pc)? } catch {
         CliError { kind, code, message, hint } => {
@@ -292,6 +442,9 @@ pub fn run_dev_command(pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.St
                 emit_json(dev_status_result(ctx.identity.project.clone(), ctx.resolved_profile.clone(), port, ctx.derivation, state))?
             }
             return 0
+        }
+        if action == "status" {
+            dev_warn_docker_version(ctx.root)?
         }
         let text = if action == "plan" {
             dev_plan_text(ctx, pc.dev_port)?
@@ -328,7 +481,16 @@ pub fn run_dev_command(pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.St
         }
     }
     if action == "stop" {
-        let out = try { run_tool(ctx.root, "docker", dev_compose_down_args(ctx.identity.project.clone(), dev_generated_path(ctx.root), dev_user_compose_exists(ctx.root)?))? } catch {
+        let engine = match dev_engine_name(ctx.root)? {
+            .Some(e) => e,
+            .None => return dev_emit_failure(pc, facts, CliError {
+                kind: .Env,
+                code: CODE_DEV_NO_ENGINE.clone(),
+                message: "no Docker or Podman engine is available",
+                hint: "install Docker or Podman, then re-run the command",
+            })?,
+        }
+        let out = try { run_tool(ctx.root, engine, dev_compose_down_args(ctx.identity.project.clone(), dev_generated_path(ctx.root), dev_user_compose_exists(ctx.root)?))? } catch {
             CliError { kind, code, message, hint } => {
                 return dev_emit_failure(pc, facts, CliError { kind, code, message, hint })?
             },
@@ -337,15 +499,38 @@ pub fn run_dev_command(pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.St
         return out.code
     }
     if action == "reset" || action == "prune" {
-        return dev_emit_failure(pc, facts, CliError {
-            kind: .Env,
-            code: CODE_DEV_NOT_IMPLEMENTED.clone(),
-            message: "dev reset and dev prune land in Task 3 of this plan",
-            hint: "use kardio dev stop to stop without deleting volumes",
-        })?
+        let engine = match dev_engine_name(ctx.root)? {
+            .Some(e) => e,
+            .None => return dev_emit_failure(pc, facts, CliError {
+                kind: .Env,
+                code: CODE_DEV_NO_ENGINE.clone(),
+                message: "no Docker or Podman engine is available",
+                hint: "install Docker or Podman, then re-run the command",
+            })?,
+        }
+        let listed = try { run_tool(ctx.root, engine, dev_volume_ls_args())? } catch {
+            CliError { kind, code, message, hint } => {
+                return dev_emit_failure(pc, facts, CliError { kind, code, message, hint })?
+            },
+        }
+        if listed.code != 0 {
+            return listed.code
+        }
+        let volumes = dev_parse_volume_ls(listed.stdout)
+        let targets = if action == "reset" {
+            dev_reset_targets(ctx.identity.project.clone(), volumes)
+        } else {
+            dev_prune_targets(volumes, [ctx.identity.project.clone()])
+        }
+        return try { dev_remove_volumes(ctx.root, engine, targets)? } catch {
+            CliError { kind, code, message, hint } => {
+                dev_emit_failure(pc, facts, CliError { kind, code, message, hint })?
+            },
+        }
     }
     // Bare dev: guards have run; the watch loop is Plan 05. Show the
     // derived plan so the loop's inputs are inspectable.
+    dev_warn_docker_version(ctx.root)?
     std.sys.Stdio.write_out(dev_plan_text(ctx, pc.dev_port)?)?
     0
 }
