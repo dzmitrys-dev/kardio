@@ -28,8 +28,9 @@ See: .planning/PROJECT.md (updated 2026-12-27)
 ## Current Position
 
 Phases 2.1 and 2.2 closed 2026-12-31; first release v0.1.0 cut and pushed the same day (tag on 2003406).
-Phase: 3.1 — Local Development — next, plans TBD (discuss-phase first)
-Status: Phases 1, 2, 2.1, 2.2, 3 complete; 815 tests passed (incl. live PostgreSQL lane), check ok, lint 0, full verify list green on HEAD 2003406; demo `kardio_version` stamped; stale worktrees removed
+Phase: 3.2 — Production Foundations — complete (6/6 plans)
+Current Plan: 6 with Total Plans in Phase: 6
+Status: Phase 3.2 complete; 03.2-06 gate PASS_WITH_DISCLOSED_DEBT (criteria 1-7, 10, 11 proved; 8, 9 disclosed debt closing phase 7.1); full blood test 908 passed / 2 pre-existing failures, check ok, lint 0 on HEAD 54fc5e7
 
 Progress: [███░░░░░░░] 26%
 

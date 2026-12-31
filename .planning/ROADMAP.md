@@ -401,13 +401,13 @@ Plans:
   9. It is known whether `blood profile` works on a free GitHub runner. If it does, CI fails on an unapproved rise in instructions or allocations of request parsing and routing.
   10. `kardio check --deploy` fails for a new app whose `profile` is `dev` or whose `base_url` is loopback, and a production start refuses the same.
   11. Two processes that spool request bodies in one directory never touch each other's files, and files left after SIGKILL are gone after the next start.
-**Plans**: 5/6 plans executed
+**Plans**: 6/6 plans executed
 - [x] 03.2-01-PLAN.md
 - [x] 03.2-02-PLAN.md
 - [x] 03.2-03-PLAN.md
 - [x] 03.2-04-PLAN.md
 - [x] 03.2-05-PLAN.md
-- [ ] 03.2-06-PLAN.md
+- [x] 03.2-06-PLAN.md
 **UI hint**: no
 
 ### Phase 4: Optional ActiveRecord-Style Query Layer
@@ -664,7 +664,7 @@ Phases 8 and 11 keep their numbers but come last: neither a complete framework n
 | 2.2. Releases and Upgrades | 16/17 | In Progress | - |
 | 3. Models, Migrations, and Database | 22/22 | Complete    | 2026-12-29 |
 | 3.1. Local Development | 0/0 | Not started | - |
-| 3.2. Production Foundations | 5/6 | In Progress | - |
+| 3.2. Production Foundations | 6/6 | In Progress | - |
 | 4. Optional ActiveRecord-Style Query Layer | 0/0 | Not started | - |
 | 5. Views, Forms, Components, and SEO | 0/0 | Not started | - |
 | 5.1. Interactivity and Drop-in JavaScript | 0/0 | Not started | - |
