@@ -130,6 +130,35 @@ pub fn telemetry_level_name(level: TelemetryLevel) -> str {
     }
 }
 
+/// Parse a `[log] level` string (`debug`, `info`, `warn`, `error`), case
+/// insensitive; `.None` for anything else. The effective config already
+/// resolves `KARDIO_LOG_LEVEL` over `[log] level`, so generated servers pass
+/// `eff.log_level` through this helper.
+pub fn parse_log_level(value: str) -> Option<TelemetryLevel> {
+    match std.text.ascii_lower_str(value.trim()) {
+        "debug" => .Some(TelemetryLevel.Debug),
+        "info" => .Some(TelemetryLevel.Info),
+        "warn" => .Some(TelemetryLevel.Warn),
+        "error" => .Some(TelemetryLevel.Error),
+        _ => .None,
+    }
+}
+
+/// Severity rank: `debug` < `info` < `warn` < `error`.
+pub fn telemetry_level_rank(level: TelemetryLevel) -> u64 {
+    match level {
+        TelemetryLevel.Debug => 0u64,
+        TelemetryLevel.Info => 1u64,
+        TelemetryLevel.Warn => 2u64,
+        TelemetryLevel.Error => 3u64,
+    }
+}
+
+/// Whether an event at `level` passes a minimum of `min`.
+pub fn telemetry_level_at_least(level: TelemetryLevel, min: TelemetryLevel) -> bool {
+    telemetry_level_rank(level) >= telemetry_level_rank(min)
+}
+
 /// Status name for pretty span output.
 pub fn span_status_name(status: SpanStatus) -> str {
     match status {
@@ -1420,6 +1449,122 @@ pub layer Telemetry.Pretty: Telemetry needs { std.sys.Stdio } {
     let lost: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
 
     fn emit(move event: TelemetryEvent) {
+        let clean: TelemetryEvent = redact_event(move event)
+        telemetry_write_line(telemetry_format_pretty_event(clean), lost)
+    }
+
+    fn record_span(move span: SpanRecord) {
+        let clean: SpanRecord = redact_span(move span)
+        telemetry_write_line(telemetry_format_pretty_span(clean), lost)
+    }
+
+    fn add_counter(move name: str, delta: u64, move labels: Vec<TelemetryField>) {
+        let clean: CounterEvent = redact_counter(move name, delta, labels)
+        telemetry_write_line(telemetry_format_pretty_counter(clean), lost)
+    }
+
+    fn events() -> Vec<TelemetryEvent> {
+        []
+    }
+
+    fn spans() -> Vec<SpanRecord> {
+        []
+    }
+
+    fn counters() -> Vec<CounterEvent> {
+        []
+    }
+
+    fn snapshot() -> TelemetrySnapshot {
+        TelemetrySnapshot { events: [], spans: [], counters: [], dropped: 0u64 }
+    }
+
+    fn clear() {
+        telemetry_context_clear(contexts)
+    }
+
+    fn put_context(key: RequestTraceKey, move value: RequestTraceContext) {
+        telemetry_context_put(contexts, key, move value)
+    }
+
+    fn take_context(key: RequestTraceKey) -> Option<RequestTraceContext> {
+        telemetry_context_take(contexts, key)
+    }
+
+    fn peek_context(key: RequestTraceKey) -> Option<RequestTraceContext> {
+        telemetry_context_peek(contexts, key)
+    }
+}
+
+/// JSON-lines sink filtered at `min` (the resolved `[log] level`; spans and
+/// counters have no level and are always written). Same stdout behaviour as
+/// `Telemetry.Json`.
+pub layer Telemetry.JsonAt(min: TelemetryLevel): Telemetry needs { std.sys.Stdio } {
+    let contexts: std.sync.Mutex<TelemetryContextState> = new_telemetry_context_state()
+    let lost: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+
+    fn emit(move event: TelemetryEvent) {
+        if !telemetry_level_at_least(event.level, min) {
+            return
+        }
+        let clean: TelemetryEvent = redact_event(move event)
+        telemetry_write_line(telemetry_json_line(clean), lost)
+    }
+
+    fn record_span(move span: SpanRecord) {
+        let clean: SpanRecord = redact_span(move span)
+        telemetry_write_line(std.json.encode(clean), lost)
+    }
+
+    fn add_counter(move name: str, delta: u64, move labels: Vec<TelemetryField>) {
+        let clean: CounterEvent = redact_counter(move name, delta, labels)
+        telemetry_write_line(std.json.encode(clean), lost)
+    }
+
+    fn events() -> Vec<TelemetryEvent> {
+        []
+    }
+
+    fn spans() -> Vec<SpanRecord> {
+        []
+    }
+
+    fn counters() -> Vec<CounterEvent> {
+        []
+    }
+
+    fn snapshot() -> TelemetrySnapshot {
+        TelemetrySnapshot { events: [], spans: [], counters: [], dropped: 0u64 }
+    }
+
+    fn clear() {
+        telemetry_context_clear(contexts)
+    }
+
+    fn put_context(key: RequestTraceKey, move value: RequestTraceContext) {
+        telemetry_context_put(contexts, key, move value)
+    }
+
+    fn take_context(key: RequestTraceKey) -> Option<RequestTraceContext> {
+        telemetry_context_take(contexts, key)
+    }
+
+    fn peek_context(key: RequestTraceKey) -> Option<RequestTraceContext> {
+        telemetry_context_peek(contexts, key)
+    }
+}
+
+/// Pretty human sink filtered at `min` (the resolved `[log] level`; spans and
+/// counters have no level and are always written). Same stdout behaviour as
+/// `Telemetry.Pretty`.
+pub layer Telemetry.PrettyAt(min: TelemetryLevel): Telemetry needs { std.sys.Stdio } {
+    let contexts: std.sync.Mutex<TelemetryContextState> = new_telemetry_context_state()
+    let lost: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+
+    fn emit(move event: TelemetryEvent) {
+        if !telemetry_level_at_least(event.level, min) {
+            return
+        }
         let clean: TelemetryEvent = redact_event(move event)
         telemetry_write_line(telemetry_format_pretty_event(clean), lost)
     }
