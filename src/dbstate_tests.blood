@@ -188,3 +188,49 @@ test "status compares the models with the tables of the database" {
         assert none == CODE_CONFIG_INVALID
     }
 }
+
+test "db_config_with_env takes KARDIO_DB_DIRECT_URL over the file direct_url" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("KARDIO_DB_DIRECT_URL", "postgres://db/from-env")])?) } {
+        let cfg = db_config_with_env("[db]\ndriver = \"postgres\"\nurl = \"postgres://db/from-file\"\ndirect_url = \"postgres://db/file-direct\"\n", "dev")?
+        assert cfg.url == .Some("postgres://db/from-file")
+        assert cfg.direct_url == .Some("postgres://db/from-env")
+    }
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([])?) } {
+        let cfg = db_config_with_env("[db]\ndriver = \"postgres\"\nurl = \"postgres://db/from-file\"\ndirect_url = \"postgres://db/file-direct\"\n", "dev")?
+        assert cfg.direct_url == .Some("postgres://db/file-direct")
+    }
+}
+
+test "direct_url is selected for all seven db actions and runtime selection ignores it" {
+    let actions: Vec<DbAction> = [.Migrate, .Rollback { to: .None }, .Status, .Validate, .Diff, .Squash { force: false }, .Seed { seed: 42, reset: false }]
+    let config: kardio.DbConfig = kardio.DbConfig { url: .Some("postgres://db/pooled"), direct_url: .Some("postgres://db/direct") }
+    for action in actions {
+        assert db_uses_direct_url(action)
+        assert db_direct_url_for(action, config) == .Some("postgres://db/direct")
+    }
+    assert db_direct_url_for(.Migrate, kardio.DbConfig { url: .Some("postgres://db/pooled") }) is .None
+    // Runtime selection reads url only: a config with only direct_url
+    // still selects Memory, and postgres_open_pool reads config.url.
+    assert kardio.select_db_layer(kardio.DbConfig { direct_url: .Some("postgres://db/direct") }) is .Memory
+    assert kardio.select_db_layer(config) is .Postgres
+}
+
+test "a direct_url open failure names direct_url and exits 1 for all seven actions, never falling back to url" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Disabled } {
+        let dir = std.r#test.TempDir.with_prefix("kardio-db")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = dbs_project(dir.path())?
+        // The pooled url is syntactically valid; only the direct_url is
+        // not. A fallback to url would open (lazily) and not fail here.
+        let config: kardio.DbConfig = kardio.DbConfig { url: .Some("postgres://db/pooled"), direct_url: .Some("not-a-postgres-url") }
+        let actions: Vec<DbAction> = [.Migrate, .Rollback { to: .None }, .Status, .Validate, .Diff, .Squash { force: false }, .Seed { seed: 42, reset: false }]
+        for action in actions {
+            let failure: CliError = try { let _ = db_run_configured(root, config, action)?; CliError { kind: .Internal, code: "ok", message: "", hint: "" } } catch {
+                CliError { kind, code, message, hint } => CliError { kind, code, message, hint },
+                _ => ?,
+            }
+            assert failure.message.contains("direct_url")
+            assert exit_code(failure.kind) == 1
+        }
+    }
+}

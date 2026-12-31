@@ -390,7 +390,40 @@ pub fn db_config_with_env(text: str, profile: str) -> kardio.DbConfig needs { st
         .Some(value) => .Some(value),
         .None => .None,
     }
-    parse_db_config_with_url(text, profile, url)?
+    let cfg: kardio.DbConfig = parse_db_config_with_url(text, profile, url)?
+    // `KARDIO_DB_DIRECT_URL` wins over the file's `direct_url` (D-06/D-19);
+    // it is the `kardio db` direct connection only, never the runtime url.
+    match env_first(["KARDIO_DB_DIRECT_URL"]) {
+        .Some(value) => cfg.direct_url = .Some(value),
+        .None => {},
+    }
+    cfg
+}
+
+/// The seven `kardio db` actions that use `direct_url` when it is set
+/// (D-06): `migrate`, `rollback`, `status`, `validate`, `diff`,
+/// `squash` and `seed`. Every `DbAction` is one of them; the match
+/// makes the list explicit so a new action cannot slip past it.
+pub fn db_uses_direct_url(action: DbAction) -> bool {
+    match action {
+        .Migrate => true,
+        .Rollback { .. } => true,
+        .Status => true,
+        .Validate => true,
+        .Diff => true,
+        .Squash { .. } => true,
+        .Seed { .. } => true,
+    }
+}
+
+/// The direct URL for `action`, or `.None` when `direct_url` is unset.
+/// Runtime layers never call this: they keep using `config.url`.
+pub fn db_direct_url_for(action: DbAction, config: kardio.DbConfig) -> Option<str> {
+    if !db_uses_direct_url(action) { return .None }
+    match config.direct_url {
+        .Some(value) => .Some(value.clone()),
+        .None => .None,
+    }
 }
 
 priv fn env_first(names: Vec<str>) -> Option<str> needs { std.sys.Env } {
@@ -450,11 +483,25 @@ pub fn db_run_configured(root: str, config: kardio.DbConfig, action: DbAction) -
             // run, so only the wait for locks stays limited.
             let settings: kardio.DbConfig = config.clone()
             settings.statement_ms = 0
+            // `kardio db` uses `direct_url` when it is set (D-06): open the
+            // pool from it instead of `url`, and never fall back to `url`
+            // when that open fails. Runtime layers keep using `url`.
+            let direct: Option<str> = db_direct_url_for(action, config)
+            match direct {
+                .Some(value) => settings.url = .Some(value.clone()),
+                .None => {},
+            }
             let opened: Option<sql.pg.Pool> = try { kardio.postgres_open_pool(settings)? } catch {
-                kardio.DbError { message, .. } => fail db_error(.Config, CODE_CONFIG_INVALID, message, "Check [db] url in kardio.toml, or KARDIO_PG_URL."),
+                kardio.DbError { message, .. } => match direct {
+                    .Some(_) => fail db_error(.Findings, CODE_CONFIG_INVALID, "direct_url is unavailable: $message", "Check direct_url in kardio.toml, or KARDIO_DB_DIRECT_URL. `kardio db` does not fall back to url."),
+                    .None => fail db_error(.Config, CODE_CONFIG_INVALID, message, "Check [db] url in kardio.toml, or KARDIO_PG_URL."),
+                },
             }
             match move opened {
-                .None => fail db_error(.Config, CODE_CONFIG_INVALID, "driver = \"postgres\" needs a url", "Set [db] url, or KARDIO_PG_URL."),
+                .None => match direct {
+                    .Some(_) => fail db_error(.Findings, CODE_CONFIG_INVALID, "direct_url is unavailable: no pool could be opened from direct_url", "Check direct_url in kardio.toml, or KARDIO_DB_DIRECT_URL. `kardio db` does not fall back to url."),
+                    .None => fail db_error(.Config, CODE_CONFIG_INVALID, "driver = \"postgres\" needs a url", "Set [db] url, or KARDIO_PG_URL."),
+                },
                 .Some(pool) => {
                     defer sql.pg.Pool.close(move pool)
                     provide { sql.pg.Pooled(pool) } { db_run(root, "postgres", action)? }
