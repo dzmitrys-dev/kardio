@@ -8,8 +8,6 @@ namespace kardio
 // service cannot be reached from request workers. So Kardio keeps the
 // connections itself.
 
-priv const SQLITE_MAX_IDLE: u64 = 8
-
 priv linear struct SqliteTx {
     id: u64,
     conn: bsqlite.Database,
@@ -19,6 +17,9 @@ priv linear struct SqliteConns {
     next_tx: u64,
     idle: Vec<bsqlite.Database>,
     active: Vec<SqliteTx>,
+    /// Pool cap and acquire wait from `DbConfig` (D-05/D-09).
+    pool_size: u64,
+    acquire_wait_ms: u64,
 }
 
 priv fn sqlite_error(e: bsqlite.Error) -> sql.Error {
@@ -139,7 +140,7 @@ priv fn sqlite_conns(config: DbConfig) -> std.sync.Mutex<SqliteConns> needs { st
         },
         .None => {},
     }
-    std.sync.Mutex.new(SqliteConns { next_tx: 1, idle: move idle, active: Vec.new_linear<SqliteTx>() })
+    std.sync.Mutex.new(SqliteConns { next_tx: 1, idle: move idle, active: Vec.new_linear<SqliteTx>(), pool_size: config.pool_size, acquire_wait_ms: config.acquire_wait_ms })
 }
 
 priv fn sqlite_close_all(move list: Vec<bsqlite.Database>) -> () needs { std.sys.Fs } {
@@ -156,13 +157,58 @@ priv fn sqlite_close_conns(move conns: std.sync.Mutex<SqliteConns>) -> () needs 
     }
 }
 
+/// Whether a new connection may open: the idle list is empty
+/// (checked by the caller) and the live count (idle + active)
+/// is below `pool_size`.
+priv fn sqlite_can_open(conns: std.sync.Mutex<SqliteConns>) -> bool {
+    conns.with { c => c.active.len_linear() + c.idle.len_linear() < c.pool_size }
+}
+
+/// Poll the clock for a free connection for up to
+/// `acquire_wait_ms` (the `sqlite_wait` shape), then fail
+/// `.Timeout` — the pool signal, never an unbounded wait.
+/// `acquire_wait_ms == 0` fails at once. Returns a checked-out
+/// connection when one frees, or opens a new one if the live
+/// count drops below `pool_size`.
+priv fn sqlite_wait_for_pool(conns: std.sync.Mutex<SqliteConns>, path: str, busy_ms: u64) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let started_ns: u64 = std.sys.Clock.now()
+    let wait_ms: u64 = conns.with { c => c.acquire_wait_ms }
+    let tries: u64 = 0
+    loop {
+        let ready: Option<bsqlite.Database> = conns.with { mut c =>
+            if c.idle.is_empty_linear() { .None } else { (try c.idle.pop_linear()).ok() }
+        }
+        match move ready {
+            .Some(db) => {
+                db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+                return move db
+            },
+            .None => {},
+        }
+        if sqlite_can_open(conns) {
+            let db = sqlite_open(path, busy_ms)?
+            db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+            return move db
+        }
+        if (std.sys.Clock.now().saturating_sub(started_ns) / 1_000_000u64) >= wait_ms { fail .Timeout }
+        std.sys.Clock.sleep(std.time.millis(std.num.min(tries, 20u64).to_i64()))
+        tries += 1
+    }
+}
+
 priv fn sqlite_checkout(conns: std.sync.Mutex<SqliteConns>, path: str, busy_ms: u64) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     let ready: Option<bsqlite.Database> = conns.with { mut c =>
         if c.idle.is_empty_linear() { .None } else { (try c.idle.pop_linear()).ok() }
     }
     let db = match move ready {
         .Some(db) => move db,
-        .None => sqlite_open(path, busy_ms)?,
+        .None => {
+            if sqlite_can_open(conns) {
+                sqlite_open(path, busy_ms)?
+            } else {
+                sqlite_wait_for_pool(conns, path, busy_ms)?
+            }
+        },
     }
     db.set_clock_wall_ns(std.sys.Clock.wall().ns)
     move db
@@ -174,7 +220,7 @@ priv fn sqlite_checkin(conns: std.sync.Mutex<SqliteConns>, move db: bsqlite.Data
         return ()
     }
     let extra: Option<bsqlite.Database> = conns.with { mut c =>
-        if c.idle.len_linear() < SQLITE_MAX_IDLE {
+        if c.idle.len_linear() < c.pool_size {
             c.idle.push_linear(move db)
             .None
         } else {
@@ -246,7 +292,10 @@ priv fn sqlite_run(conns: std.sync.Mutex<SqliteConns>, path: str, busy_ms: u64, 
     }
     match ran {
         .Ok(out) => store_op_result(op, out)?,
-        .Err(err) => fail store_sql_error(table, err),
+        // `.Timeout` here comes only from `sqlite_checkout` (a
+        // statement never raises it): pool exhaustion, not a
+        // statement timeout.
+        .Err(err) => if err is .Timeout { fail store_pool_error(table, err) } else { fail store_sql_error(table, err) },
     }
 }
 
@@ -294,7 +343,7 @@ priv fn sqlite_begin(conns: std.sync.Mutex<SqliteConns>, path: str, busy_ms: u64
             inner
         },
         .None => {
-            let db = try { sqlite_checkout_begun(conns, path, busy_ms)? } catch { e => fail store_sql_error("begin", e) }
+            let db = try { sqlite_checkout_begun(conns, path, busy_ms)? } catch { e => if e is .Timeout { fail store_pool_error("begin", e) } else { fail store_sql_error("begin", e) } }
             let id: u64 = conns.with { mut c =>
                 let id: u64 = c.next_tx
                 c.next_tx += 1

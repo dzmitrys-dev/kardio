@@ -441,6 +441,27 @@ test "pool acquire timeouts map to pool_timeout, distinct from statement and loc
     assert store_sql_error("statement", .Busy).kind == "lock_timeout"
 }
 
+test "sqlite pool of one waits acquire_wait_ms and fails pool_timeout, then the freed connection is reused" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("kardio-db-pool")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.r#test.TempDir.join(dir, "pool.db")?
+        provide { std.sys.Clock.Test, std.sys.SystemFs, Db.Sqlite(DbConfig { path: .Some(path.clone()), pool_size: 1, acquire_wait_ms: 10, busy_timeout_ms: 5_000 }) } {
+            // The transaction holds the only connection; a non-tx
+            // operation must wait acquire_wait_ms and fail, not
+            // open a second connection or block indefinitely.
+            let held: str = Db.transaction({ _tx =>
+                try { let _ = Db.user_count()?; "ok" } catch {
+                    DbError { kind, .. } => kind.clone(),
+                }
+            })?
+            assert held == "pool_timeout"
+            // After commit the freed connection is reused.
+            Db.probe(1_000u64)?
+        }
+    }
+}
+
 test "the profile replaces the place of the database as a group and each timeout on its own" {
     let file = "[db]\ndriver = \"sqlite\"\npath = \"var/dev.db\"\nlock_timeout_ms = 7\nidle_timeout_ms = 8\n\n[profiles.test.db]\nurl = \"memory://\"\n\n[profiles.prod.db]\nurl = \"postgres://db/prod\"\nlock_timeout_ms = 9\n"
     let dev = parse_db_config_with(file, "dev", .None)?
