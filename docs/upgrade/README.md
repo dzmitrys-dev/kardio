@@ -21,6 +21,9 @@ a guide names each step it cannot apply automatically.
   `[profiles.<name>.db]`, `KARDIO_PROFILE`, a stricter `check --deploy`, and events on stdout.
 - [Log events on stdout and the `[log] level` setting (Phase 3.1)](log-stdout.md) —
   log events on stdout, the `[log] level` filter and `KARDIO_LOG_LEVEL` override.
+- [Production foundations (Phase 3.2)](production-foundations.md) — production-start
+  refusal with exit 2, PID spool naming, the `pool_size` default, and the `crypto.Crypto`
+  (AWS-LC) backend move.
 
 ## Owner release procedure
 

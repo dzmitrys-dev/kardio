@@ -89,7 +89,8 @@ plain Blood service/layer and can be swapped with `provide { ... }` or an ordina
 - `kardio.Db` — default SQL layer over `pkg/sql` (`bsqlite`/`pg`); tests use `kardio.Db.Memory`.
 - `kardio.Queue` — default background queue; tests use `kardio.Queue.Inline`.
 - `kardio.Hub` — default realtime pub/sub hub; tests use `kardio.Hub.Memory`.
-- `kardio.Crypto` — narrow adapter over Blood `std.crypto`; deterministic test layer.
+- `kardio.Crypto` — narrow adapter over Blood's `crypto.Crypto` (AWS-LC in the generated `main`,
+  `crypto.Unaudited` in tests; `std.crypto` only for the documented retentions); deterministic test layer.
 - `kardio.Auth`, `kardio.SessionStore`, `kardio.Authz` — account lifecycle, sessions/CSRF, default-deny
   policies/scoping; tests use `Auth.Memory`, `SessionStore.Memory`.
 - `kardio.Mail`, `kardio.Storage`, `kardio.Cache`, `kardio.RateLimit` — mail/notifications, uploads,
@@ -118,10 +119,12 @@ several DSLs for the same job:
 
 ### 2.4 Cryptography and safe TLS boundary
 
-Kardio trusts Blood's cryptography as its crypto backend: `kardio.Crypto` wraps `std.crypto`
-primitives (Argon2id, AES-GCM/ChaCha20-Poly1305, HMAC/HKDF, SHA-2/3, `ct_eq`, CSPRNG/Wipe) and never
-implements custom cryptographic algorithms. Blood marks `std.crypto` as unaudited, and Kardio inherits
-that limit. TLS is the job of the web server in front of Kardio, not of Kardio itself:
+Kardio trusts Blood's cryptography as its crypto backend: `kardio.Crypto` delegates Argon2id, HMAC
+and AES-GCM to Blood's `crypto.Crypto` (AWS-LC in the generated `main`; `crypto.Unaudited` in tests,
+with no C code linked by the library) and never implements custom cryptographic algorithms. HKDF is
+rebuilt from HMAC alone; SHA-256/512 hex, ChaCha20-Poly1305 and `ct_eq` stay on `std.crypto`, as
+documented in `docs/IMPLEMENTATION-NOTES.md`. Blood marks its cryptography bindings as unaudited, and
+Kardio inherits that limit. TLS is the job of the web server in front of Kardio, not of Kardio itself:
 
 - listens on local HTTP (`127.0.0.1`) or a Unix socket by default, intended to run behind Caddy,
   nginx, HAProxy or Cloudflare;
@@ -493,6 +496,14 @@ typed API, `kardio.Events`, over the app database, RabbitMQ or Kafka.
 
 `kardio check` rejects mixing mapper and active-record styles in one app. Migrations remain shared in
 both styles: `kardio db` and `sql.migrate`/`sql.Migration` operate from `kardio.Table` metadata.
+
+`[db] pool_size` (default `10`) and `acquire_wait_ms` (default `5000`) tune the connection pool for
+both drivers, with `KARDIO_DB_POOL_SIZE` / `KARDIO_DB_ACQUIRE_WAIT_MS` winning over the file; `0` for
+either is rejected in `prod`. Pool exhaustion fails typed (`pool_timeout`, `503` with `Retry-After`).
+`[db] direct_url` (env `KARDIO_DB_DIRECT_URL`) is used by `kardio db` only, for all seven actions;
+runtime layers keep `url`, and an unavailable `direct_url` exits `1` naming it, without fallback.
+Concurrent `migrate` runs hold an advisory lock (PostgreSQL) or file lock (SQLite) for the whole run
+and re-check applied state after acquiring it.
 `kardio.Db.Memory` implements a documented deterministic subset of both styles for tests; tests
 needing full SQL semantics may use `sql.sqlite.Memory`, and a shared conformance suite runs the
 documented subset across SQLite, PostgreSQL, and memory.
@@ -560,11 +571,13 @@ packages.
 
 ### 4.9 Auth, authorization, and security
 
-Kardio trusts Blood's cryptography: `kardio.Crypto` is a narrow shareable adapter over `std.crypto`
-(Argon2id, AES-GCM/ChaCha20-Poly1305, HMAC/HKDF, SHA-2/3, `ct_eq`, CSPRNG/Wipe), never implements
-custom algorithms, loads secrets/config once at startup into layer state (no `std.sys.Env` in
-handlers), supports key rotation with previous keys, log redaction, and an explicit encrypted-field
-wrapper with opt-in deterministic mode and documented rotation. Passwords use Argon2id with
+Kardio trusts Blood's cryptography: `kardio.Crypto` is a narrow shareable adapter over Blood's
+`crypto.Crypto` (Argon2id, HMAC, AES-GCM delegated; HKDF rebuilt from HMAC; ChaCha20-Poly1305,
+SHA-256/512 hex and `ct_eq` retained on `std.crypto`, as documented in
+`docs/IMPLEMENTATION-NOTES.md`), never implements custom algorithms, loads secrets/config once at
+startup into layer state (no `std.sys.Env` in handlers), supports key rotation with previous keys,
+log redaction, and an explicit encrypted-field wrapper with opt-in deterministic mode and documented
+rotation. Passwords use Argon2id with
 rehash-on-login; one-time/API tokens are hashed with expiry; comparisons are timing-safe; passphrases
 allow Unicode/long input, avoid composition rules and forced rotation, and support an optional
 breached-password check.
@@ -697,6 +710,8 @@ from `kardio.Debug`/ops APIs; `kardio.toml` `[admin]` and `app/admin/` configure
 - **Hardening limits.** `[server.limits]` supplies safe framework defaults (header/request-line
   caps, body caps and body-plan thresholds, timeouts, compression ratio, HTTP/2/WebSocket/SSE
   queue and frame caps) overridable per `[profiles.<profile>]` and per route/group `limits` blocks.
+  `spool_root` (default `var/spool`, env `KARDIO_SERVER_LIMITS_SPOOL_ROOT`) sets the spool folder;
+  spool files carry the process PID, and startup removes files whose PID is dead.
   For every numeric cap `0` means explicitly disabled/unbounded (translated at the mapping
   layer, never a hidden default; zero timeouts are rejected by name and spool always needs a
   positive cap); templates use positive safe defaults and `kardio check --deploy` rejects prod
@@ -821,8 +836,9 @@ seed:
 - `pkg/sql` with `@derive(sql.Table)`/`sql.Row`/`sql.Patch`, typed query builder, transactions,
   pools, `sql.migrate`/`sql.Migration`, and recorder;
 - `pkg/html` safe HTML builders and `pkg/pg` `LISTEN/NOTIFY` support;
-- `std.crypto` primitives trusted as Kardio's crypto backend: Argon2id (`argon2id`,
-  `Argon2Params`), AES-GCM and ChaCha20-Poly1305 AEAD, HMAC/HKDF, SHA-2/3, `ct_eq`, CSPRNG/Wipe;
+- `crypto.Crypto` primitives trusted as Kardio's crypto backend (AWS-LC in production,
+  `crypto.Unaudited` in tests): Argon2id, AES-GCM, HMAC; HKDF rebuilt from HMAC; ChaCha20-Poly1305,
+  SHA-2/3 hex and `ct_eq` retained on `std.crypto`;
   `pkg/jwt`; `pkg/http` reactor/Exchange/WorkerLane/SseHub/WebSocket/BoundServer helpers;
 - `blood check --json` and `blood map --json` (compiler-native payloads).
 

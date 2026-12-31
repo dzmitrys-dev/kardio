@@ -7,6 +7,20 @@ What changed for people who use Kardio. Anything can change before 1.0.
 
 ### Breaking
 
+- **Breaking:** the generated server now refuses to start with exit `2` (no server started) when the
+  effective profile is `dev`, the `base_url` is loopback, or no `[db]` driver is configured. This is
+  silent: a start that only warned now stops. [kardio-prod-refusal](docs/upgrade/production-foundations.md#kardio-prod-refusal)
+- **Breaking:** spool files are now named `kardio-<pid>-<shard>-<conn>-<request>.part`, and
+  `[server.limits] spool_root` is the setting. This is silent: scripts that list or clean the old
+  pattern miss the new files. [kardio-spool-naming](docs/upgrade/production-foundations.md#kardio-spool-naming)
+- **Breaking:** the SQLite idle cap of `8` is replaced by `[db] pool_size` (default `10` for both
+  drivers). This is silent: an app that relied on the cap of `8` now keeps up to `10` connections.
+  [kardio-pool-size-default](docs/upgrade/production-foundations.md#kardio-pool-size-default)
+- **Breaking:** `kardio.Crypto` now delegates Argon2id, HMAC and AES-GCM to Blood's
+  `crypto.Crypto` (AWS-LC in the generated `main`). Builds for musl, Windows on ARM or WASM stop
+  with an AWS-LC-named error instead of falling back silently. Stored hashes and sealed values
+  still verify. Blood's cryptography bindings are unaudited.
+  [kardio-crypto-backend](docs/upgrade/production-foundations.md#kardio-crypto-backend)
 - **Breaking:** middleware gets `next` as a closure: `next: kardio.Request -> kardio.HttpOutcome`, called as `next(req)`.
   `kardio.Next` is gone. Middleware and the handler behind it can now use services, such as the database.
   [kardio-middleware-next](docs/upgrade/middleware-and-deploy.md#kardio-middleware-next)
@@ -95,6 +109,14 @@ What changed for people who use Kardio. Anything can change before 1.0.
   overrides it. The move of log events to stdout is documented in
   [kardio-log-stdout](docs/upgrade/log-stdout.md#kardio-log-stdout) (the `**Breaking:**` entry above
   for events on stdout links to the same change).
+- `[db] pool_size` and `acquire_wait_ms` tune the connection pool for both drivers
+  (`KARDIO_DB_POOL_SIZE`, `KARDIO_DB_ACQUIRE_WAIT_MS`); pool exhaustion answers `503` with
+  `Retry-After`. `direct_url` (`KARDIO_DB_DIRECT_URL`) is used by `kardio db` only for all seven
+  actions, and two concurrent `migrate` runs apply each migration once.
+- `[server.limits] spool_root` (default `var/spool`) is a setting; spool files carry the process PID
+  and files left after SIGKILL are removed at the next start.
+- `kardio.Crypto` runs on Blood's `crypto.Crypto` (AWS-LC in production, `crypto.Unaudited` in
+  tests); pre-change password hashes, sessions, cookies and sealed values still verify.
 - `kardio upgrade` plans or applies one version step against `.kardio/generated.json`, keeping
   your edits; `--apply` takes exactly one step and `--verify` runs check, lint and test without
   writing. `.kardio/generated.json` records `kardio_version`, and `SKILLS.md` carries a version line.

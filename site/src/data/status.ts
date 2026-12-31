@@ -21,11 +21,12 @@ export const works = [
   'JSON schemas use versioned URLs and open fields; `api/public.txt` and `api/cli.txt` baselines and the demo quickstart are checked in CI, including a live PostgreSQL lane on main pushes',
   '`kardio db` `seed [--seed N] [--reset]` runs deterministic, idempotent seeds; `kardio console` / `run` / `eval` use the app\u0027s real layers and profiles',
   '`kardio dev` `plan` / `status` / `logs` / `stop` / `reset` / `prune` derive a local PostgreSQL plan with guards, redacted `--json` and loopback-only bindings; bare `kardio dev` runs the watch loop with the `blood check` gate',
+  '`kardio.Crypto` delegates Argon2id, HMAC and AES-GCM to `crypto.Crypto` (AWS-LC in the generated `main`); `[db] pool_size`/`acquire_wait_ms`/`direct_url` and `[server.limits] spool_root` are settings, and a production start refuses `dev`/loopback/missing-driver with exit 2',
 ];
 
 export const planned = [
   { name: 'Local development (Phase 3.1, in progress)', what: 'Subcommands and the watch loop work; the live container start inside the bare loop is being proven in the phase gate. Refused in production.' },
-  { name: 'Production foundations (Phase 3.2)', what: 'AWS-LC for passwords and cookies, pool settings, a direct address for migrations and the first load numbers.' },
+  { name: 'Production foundations (Phase 3.2, load baseline pending)', what: 'AWS-LC for passwords and cookies, pool settings, a direct address for migrations, production-start refusal and PID spool isolation work. The first load baseline is not yet run and the `blood profile` gate is not working on a free runner.' },
   { name: 'Pages and forms (Phase 5)', what: 'HTML views written in Blood, generated list, show and form pages, components, assets, translations and SEO checks.' },
   { name: 'Interactivity (Phase 5.1)', what: 'Parts of a page update through the same routes with no app script. Web components, React islands and other JavaScript can be added.' },
   { name: 'Mail, files and cache (Phase 5.2)', what: 'Mail (kardio.Mail), file storage, cache, rate limits, typed settings and a client for outside APIs.' },

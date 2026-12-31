@@ -99,7 +99,7 @@ The [quickstart](https://dzmitrys-dev.github.io/kardio/docs/quickstart/) install
 |---|---|
 | `kardio new` | Creates a fullstack app, or a JSON API with `--mode api`; on a terminal, bare `kardio new` asks for the missing name, mode and database; both modes include a JSON create example and `Http.Memory` smoke tests |
 | `kardio gen` | Writes an action, model, job, channel or resource; `--dry-run` shows the files first. `kardio gen model` also writes a migration, typed database operations and a test |
-| `kardio db` | `migrate`, `rollback`, `status`, `validate`, `diff` and `squash` for SQLite and PostgreSQL, plus `seed [--seed N] [--reset] [--json]` (deterministic, idempotent) |
+| `kardio db` | `migrate`, `rollback`, `status`, `validate`, `diff` and `squash` for SQLite and PostgreSQL, plus `seed [--seed N] [--reset] [--json]` (deterministic, idempotent); `[db] pool_size`/`acquire_wait_ms` tune the pool, and `direct_url` is used by `kardio db` only |
 | `kardio dev` | `plan`, `status`, `logs` (with `--json`), `stop`, `reset`, `prune` for local PostgreSQL; bare `dev` runs the watch loop with the `blood check` gate. Production profiles and remote engines are refused (exit 2) |
 | `kardio console` / `run` / `eval` | Session and one-shot evaluation on the app's real layers and profiles, with `--read-only` and `--json` |
 | `kardio check` | Checks routes, layout, `needs`, `fails`, route/middleware/channel/security/limits rules, and production TLS settings, and offers patches |
@@ -118,8 +118,10 @@ security headers/Host/Origin/CORS, HTTP limits, `problem+json`, `kardio.Crypto`,
 minimal in-process `kardio.Hub`, SSE and WebSocket channel modules, and upload/static primitives.
 `/health/ready` probes the database, and `api/public.txt` / `api/cli.txt` pin the public API
 and CLI surface.
-`std.crypto` is unaudited, and TLS stays at the proxy. We have not tested Kardio behind a real proxy or
-measured its speed yet, and the start page of a new app is served as `text/html`.
+Blood's cryptography bindings are unaudited (including the `crypto.Crypto` / AWS-LC backend), and TLS
+stays at the proxy. We have not tested Kardio behind a real proxy or measured its speed yet, and the
+start page of a new app is served as `text/html`. The generated server refuses a `dev` profile, a
+loopback `base_url` or a missing database driver with exit `2` before starting.
 
 With `--json` each command prints one object that follows a schema in [`schemas/`](schemas). All flags
 and exit codes are in [`docs/CLI.md`](docs/CLI.md).

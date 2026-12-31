@@ -188,6 +188,36 @@ without AWS-LC (no std.crypto or Unaudited fallback)` via
 `scripts/check-aws-lc-target.sh` (D-04, no fallback in any profile). Blood
 0.0.28 `crypto` / `crypto.awslc` bindings remain unaudited.
 
+### Database pool, `direct_url` and the pooler lane (Phase 3.2, DB-07/DB-08)
+
+`[db] pool_size` (default `10`) and `acquire_wait_ms` (default `5000`) are parsed into `DbConfig`
+with `KARDIO_DB_POOL_SIZE` / `KARDIO_DB_ACQUIRE_WAIT_MS` winning over the file; `0` for either is
+rejected in `prod`. PostgreSQL wires them into `sql.pg.PoolConfig` (`max_size` / `acquire_timeout_ms`)
+with `stmt_cache = .Off`; SQLite caps its idle list and bounds the acquire wait. Pool exhaustion is
+a typed `DbError` kind `pool_timeout`, answered `503` with `Retry-After: 1`. `direct_url`
+(`KARDIO_DB_DIRECT_URL`) is used by `kardio db` for all seven actions (`migrate`, `rollback`,
+`status`, `validate`, `diff`, `squash`, `seed`); an unavailable `direct_url` exits `1` naming it,
+with no fallback to `url`; runtime layers keep `url`. Concurrent `migrate` runs hold a PostgreSQL
+advisory lock (`pg_advisory_lock(20260302)`, dedicated single-connection pool) or a SQLite file lock
+(`migrations/.kardio-migrate.lock`, 5_000 ms) for the whole run and re-check applied state after
+acquiring it. Behind a transaction pooler (opt-in `scripts/pooler-lane.sh`), the three time limits
+(`statement_timeout`, `lock_timeout`, `idle_in_transaction_session_timeout`) are passed as startup
+parameters and the pooler must list them in `track_extra_parameters`; PgBouncer 1.25.2 accepts the
+tracking but does not apply the timeouts from `options`, so the lane enforces them as PostgreSQL role
+defaults and asserts the negative (without `track_extra_parameters` the options connection is
+rejected). The peak-connection formula (`processes × pool_size × 2`) is documentation only in
+`docs/research/database-connections.md`; `kardio check` does not block on it.
+
+### Production-start refusal and spool root (Phase 3.2, CONF-05/CONF-06)
+
+The generated `main` calls `kardio.startup_production_refusal` before `Http.run` and returns exit `2`
+with no server started when the effective profile is `dev`, the `base_url` is loopback, or no `[db]`
+driver (`url` or `path`) is set, naming the offending setting; `kardio check --deploy` is unchanged
+(exit `1` on error diagnostics). `[server.limits] spool_root` (default `var/spool`, env
+`KARDIO_SERVER_LIMITS_SPOOL_ROOT`) replaces the hardcoded root: spool files are named
+`kardio-<pid>-<shard>-<conn>-<request>.part`, and `Http.run` scans the root at startup removing only
+cleanly parsed files whose PID is dead (`kill(pid, 0)`; `EPERM` counts as alive).
+
 ## Gaps versus the target surface
 
 | Target | Gap in Blood 0.0.28 | Current approach |
@@ -674,7 +704,7 @@ environment error envelope with exit `2`.
   - Route limits: `merge_route_limits(server, RouteLimits)` validates `body_plan` names (`buffer`/`spool`/`pipe`/`worker`); `select_body_plan` uses inclusive thresholds `<= body_buffer_bytes` -> `buffer`, `buffer < n <= body_spool_bytes` -> `spool` with explicit positive `max_bytes`, larger `<= max_body` -> `worker`, streaming/chunked -> `pipe`, and rejects `spool` without positive `max_bytes` and bodies over `max_body`; `route_policy_for` maps the merged result to `http.RoutePolicy`/`http.BodyPlan` for Reply registration.
 
 - **Phase 2 uploads and bounded body transport (Plan 02-13, HTTP-10/HTTP-13).** `src/http/upload.blood`:
-  - `BodyPlan { Buffer, Spool { max_bytes }, Pipe, Worker }`; `Spool` requires a positive `max_bytes` (`validate_body_plan` false and creation fails typed for unbounded spool). `BodyStore` is `Memory { bytes }` or `Spooled { path, len }`; `create_body_store_memory` enforces `max_body` (0 = unbounded) and spool max; `create_body_store_spooling` writes Spool plans to deterministic safe temp names `kardio-<shard>-<conn>-<request>.part` under the configured spool root (`BODY_SPOOL_ROOT_DEFAULT = "var/spool"`; `..` roots rejected), and `BodyStore.cleanup`/`cleanup_spool_for_request` remove files idempotently. `BodyStore.read_bytes` reads either form and fails typed when a spool file is missing or truncated.
+  - `BodyPlan { Buffer, Spool { max_bytes }, Pipe, Worker }`; `Spool` requires a positive `max_bytes` (`validate_body_plan` false and creation fails typed for unbounded spool). `BodyStore` is `Memory { bytes }` or `Spooled { path, len }`; `create_body_store_memory` enforces `max_body` (0 = unbounded) and spool max; `create_body_store_spooling` writes Spool plans to deterministic safe temp names `kardio-<pid>-<shard>-<conn>-<request>.part` under the effective `[server.limits] spool_root` setting (default `var/spool`; `..` roots rejected), and `BodyStore.cleanup`/`cleanup_spool_for_request` remove files idempotently. `BodyStore.read_bytes` reads either form and fails typed when a spool file is missing or truncated.
   - pkg/http 0.0.28 gap respected: `http.CompletedBody.Spooled` is not produced by `pkg/http` and there is no multipart parser. Kardio builds `BodyStore`/spool above the buffered completed body, selecting the plan from resolved server+route limits (`select_body_plan`) and spilling only when a spooling exchange layer is in use.
   - `src/http/exchange.blood` wires body-plan selection and caps before handlers: `exchange_route_limits` merges the matched `RouteSpec.limits` with the layer's `ServerLimits`; bodies over `max_body` (or a spool cap) return a 413 problem response without invoking handlers; oversize/aborted paths write no temp file. The default in-memory exchange (`HttpExchange`, `HttpExchange.Shard`, `HttpExchange.ShardConfigured`, `HttpExchange.Configured`) uses in-memory `BodyStore` (no `std.sys.Fs` requirement); the `HttpExchange.ShardSpooling`/`ConfiguredSpooling` layers (used by `Http.run` and `Http.Memory.Spooling`) declare `std.sys.Fs`, spill Spool plans, and always clean the file after dispatch on success, validation/handler error and `Abort`; `on_close` also cancels the request scope and removes the deterministic request spool file (disconnect cleanup). `HttpWorkerHandler.Spooling` provides the same cleanup on worker dispatch. `Http.run`/`runtime_start_server` now need `std.sys.Fs`.
   - `BodyStore`/`BodyState`: `BodyStore.state()` maps memory/spooled to `BodyState`; `Request` carries Copy `UploadLimits { max_body, max_parts, max_part_bytes, max_header_bytes }` bound at the exchange boundary (`Request.with_upload_limits`/`upload_limits`, defaults safe positive), so multipart extraction inside handlers sees the configured `[server.limits]` caps without adding services. `Http.Memory` passes the same `Routes`/Exchange pipeline; `Http.Memory.Spooling(limits, root)` exercises configured spooling/cleanup with no ports or network.

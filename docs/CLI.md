@@ -12,6 +12,12 @@ contract; the implementation follows it.
   with the `blood check` gate (rebuild/restart only when green). Starting the container and the
   server child inside the bare loop is proven by the Phase 3.1 live gate; the `dev` sections
   below describe exactly what runs today.
+- **Implemented (Phase 3.2):** `[db] pool_size`, `acquire_wait_ms` and `direct_url` (see
+  [`kardio db`](#kardio-db-migraterollbackstatusvalidatediffsquashseed--db-sqlitepostgres--json)),
+  production-start refusal with exit `2` before binding, and `[server.limits] spool_root` with
+  PID-named spool files. `kardio.Crypto` delegates Argon2id, HMAC and AES-GCM to Blood's
+  `crypto.Crypto` (AWS-LC in the generated `main`, `crypto.Unaudited` in tests); Blood's
+  cryptography bindings are unaudited.
 - **Planned:** `build` and the remaining entries under
   [Later-phase commands and flags](#later-phase-commands-and-flags-phase-2) except the Phase 2
   `check --deploy` preflight. A planned command does not run yet.
@@ -370,11 +376,22 @@ Always safe for agents with `--dry-run --json`. Output shape:
 
 Writes atomically. Refuses to overwrite files the user edited since generation unless `--force`.
 
-### `kardio db <migrate|rollback|status|validate|diff|squash> [--db sqlite|postgres] [--json]`
+### `kardio db <migrate|rollback|status|validate|diff|squash|seed> [--db sqlite|postgres] [--json]`
 
 Works on the database of `[db]` in `kardio.toml`, or of `[profiles.<name>.db]` for the profile in `KARDIO_PROFILE` or
 `[app] profile`: the same one as the server. The variable `KARDIO_PG_URL` replaces the PostgreSQL `url`. `--db` only
 confirms the driver: another one than in `kardio.toml` exits `2`.
+
+`[db]` also has `pool_size` (default `10` for both drivers) and `acquire_wait_ms` (default `5000`), with
+`KARDIO_DB_POOL_SIZE` and `KARDIO_DB_ACQUIRE_WAIT_MS` winning over the file. A `0` for either is rejected in the
+`prod` profile. When no connection is free within `acquire_wait_ms`, the request fails with a typed `DbError`
+(`pool_timeout`) and the HTTP boundary answers `503` with `Retry-After: 1`; the pool never blocks indefinitely.
+
+`direct_url` (env `KARDIO_DB_DIRECT_URL`) is used by `kardio db` only, for all seven actions
+(`migrate`, `rollback`, `status`, `validate`, `diff`, `squash`, `seed`). Runtime layers keep using `url`. When
+`direct_url` is set but unavailable, `kardio db` exits `1` with an error naming `direct_url` and does not fall back
+to `url`. Two concurrent `migrate` runs hold a PostgreSQL advisory lock or a SQLite file lock for the whole run and
+re-check the applied-migration state after acquiring it, so each migration applies once.
 
 - `migrate` — apply the pending migrations in order, each in its own transaction. A failed one changes nothing, the
   ones before it stay applied, and the message names it. It also creates the table `kardio_outbox`, and for SQLite the
@@ -390,6 +407,8 @@ confirms the driver: another one than in `kardio.toml` exits `2`.
 - `squash [--force]` — replace all migrations by one `0001_baseline.sql` made from the models. The file names the
   migrations that it replaces, so a database that has them does not run it again. Data that the models no longer
   hold needs `--force`.
+- `seed [--seed N] [--reset] [--json]` — deterministic, idempotent seeds over the configured database layer,
+  using `direct_url` like the other `kardio db` actions.
 
 Which migrations are applied is recorded only in the database, in the table `schema_migrations`.
 
@@ -474,6 +493,11 @@ never on route entries themselves:
 - invalid keys/values, ambiguous or unmatched targeted blocks and missing Spool bounds emit
   `kardio::route::invalid_limits` with a contract diff and a verified line-removal patch when
   mechanical; valid overrides resolve into effective per-route metadata exposed by `routes --json`.
+
+`[server.limits] spool_root` (default `var/spool`, env `KARDIO_SERVER_LIMITS_SPOOL_ROOT`) is where spooled
+request bodies are written. Spool files are named `kardio-<pid>-<shard>-<conn>-<request>.part`, so two
+processes in one spool root never write the same file. At startup the process removes files whose PID is no
+longer alive (a file left after SIGKILL is gone after the next start); files of a live process are never touched.
 
 ### `kardio routes [--json]`
 
@@ -647,6 +671,14 @@ Builds the app into a single release binary (or a `.wasm` module for pure handle
 and fingerprinted fullstack assets (views, assets, and SEO metadata). Refuses production builds that
 enable direct TLS while Blood's TLS is unaudited, unless the explicit `--allow-direct-tls` override
 is passed.
+
+### Production start refusal (Phase 3.2)
+
+The generated server refuses to start, with exit `2` and no server started, when the effective
+profile is `dev`, the `base_url` is loopback, or no `[db]` driver (`url` or `path`) is configured —
+the same conditions `kardio check --deploy` fails on, with the offending setting named in the
+message. This is a refusal, not a warning. `kardio check --deploy` itself still exits `1` on error
+diagnostics.
 
 ## Later-phase commands and flags (Phase 2+)
 
