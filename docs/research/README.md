@@ -30,6 +30,7 @@ Code samples are sketches and have not been compiled, unless a note marks them a
 | [Twelve-factor](twelve-factor.md) | Which of the twelve factors an app meets, and what we change or refuse |
 | [Next to Laravel and Rails](laravel-rails-parity.md) | What is missing for a complete framework, and how to compare honestly |
 | [Microservices](microservices.md) | Moving a module out of the monolith by configuration |
+| [What to borrow from blood-web](blood-web.md) | What the research of each phase checks in the framework of the Blood team |
 
 ## Reports from the research blocks
 

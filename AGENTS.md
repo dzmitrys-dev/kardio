@@ -53,6 +53,9 @@ A user-visible change is done when every text about it is true again, in the sam
   convenience that costs speed is opt-in.
 - Apps follow the twelve factors, with the differences in `docs/research/twelve-factor.md`: a value that differs between
   deploys is a setting read at start, never a constant or a rebuild, and a setting that nothing reads is an error.
+- The research of every phase checks what to borrow from [blood-web](https://github.com/anomalyco/blood-web), the framework
+  of the Blood team. Follow `docs/research/blood-web.md`: fresh clone, a `## From blood-web` section in `<NN>-RESEARCH.md`, a
+  verdict for each find. The owner approves it as a dependency.
 - Keep one canonical style: explicit `needs` / `fails`, validation through `where` refinements,
   services/layers instead of global state, tests through `provide { ... }`.
 - Do not put `@kardio.*` or `@derive(kardio.Table)` in `src/`; those are target-surface examples in
