@@ -1139,3 +1139,53 @@ test "dev pg compose up: password travels only in the environment" {
     assert DEV_PG_DEFAULT_USER == "kardio_dev"
     assert DEV_PG_DEFAULT_DB == "kardio_dev"
 }
+
+test "dev pg migrate: gate on healthy, no url and derivation; result event is redacted" {
+    let pg: DevDerivation = dev_derive(DevDbInput { driver: .Some("postgres"), url: .None, path: .None, image: .None })
+    let pg_url: DevDerivation = dev_derive(DevDbInput { driver: .Some("postgres"), url: .Some("postgres://localhost:5432/demo"), path: .None, image: .None })
+    let sqlite: DevDerivation = dev_derive(DevDbInput { driver: .Some("sqlite"), url: .None, path: .Some("var/dev.db"), image: .None })
+    // Healthy + no url migrates once (decision true exactly here).
+    assert dev_pg_migrate_decision(pg, false, true)
+    // Url configured: never, and no container decision either.
+    assert !dev_pg_migrate_decision(pg_url, true, true)
+    assert !dev_pg_migrate_decision(pg, true, true)
+    // Unhealthy: never, even with no url.
+    assert !dev_pg_migrate_decision(pg, false, false)
+    // Wrong derivation: never.
+    assert !dev_pg_migrate_decision(sqlite, false, true)
+    // The result event names the image only, never a connection.
+    let ok_event: DevEvent = dev_pg_migrate_result_event(pg, true)
+    assert ok_event.kind is .Database
+    assert ok_event.status == "migrated"
+    assert ok_event.message == "postgres:17"
+    assert !dev_event_line(ok_event).contains("postgres://")
+    assert !dev_event_line(ok_event).contains("password")
+    let bad_event: DevEvent = dev_pg_migrate_result_event(pg, false)
+    assert bad_event.status == "failed"
+    assert dev_event_line(bad_event) == "database: failed postgres:17"
+    // A url-configured start is a skip, not a migration.
+    assert dev_watch_database_event(pg, true, true).status == "skipped"
+}
+
+test "dev pg migrate config: url is the dev url from persisted state" {
+    provide { std.sys.Host } {
+        let t: std.r#test.TempDir = std.r#test.TempDir.with_prefix("kardio-dev-pg-migrate")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root: str = std.path.join(t.path(), "proj")
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.write_text(std.path.join(root, "kardio.toml"), "[db]\ndriver = \"postgres\"\n")?
+        let state: DevState = DevState { project: "shop-abc12345", port: 15432u16, app_port: 4000u16, password: "SENTINEL_PG_PASSWORD_12345" }
+        let cfg: kardio.DbConfig = dev_pg_migrate_config(root, "dev", state)?
+        assert cfg.url == .Some(dev_child_database_url(state, DEV_PG_DEFAULT_USER, DEV_PG_DEFAULT_DB))
+        match cfg.url {
+            .Some(url) => {
+                assert url.contains("kardio_dev")
+                assert url.contains("127.0.0.1:15432")
+            },
+            .None => assert false,
+        }
+        // The url is for the in-process migrate only; the helper
+        // never writes it into any plan/status text.
+        assert !dev_pg_migrate_config(root, "dev", state)?.url.is_none()
+    }
+}

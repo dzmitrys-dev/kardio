@@ -562,6 +562,39 @@ pub fn dev_pg_compose_config(ctx: DevContext, state: DevState) -> DevComposeConf
     }
 }
 
+/// Config for the in-process auto-migrate (D-05, Plan 03 Task 2):
+/// `db_config_with_env` so `DATABASE_URL` precedence matches the
+/// child, then the dev `DATABASE_URL` from the persisted state
+/// replaces any file `url` (a configured `url` never reaches
+/// here: `dev_pg_migrate_decision` gates it out). The returned
+/// config is for `db_run_configured` only; it is never printed.
+pub fn dev_pg_migrate_config(root: str, profile: str, state: DevState) -> kardio.DbConfig needs { std.sys.Fs, std.sys.Env } fails { CliError, std.sys.IoError, std.Malformed } {
+    let text = try {
+        std.sys.Fs.read_text(std.path.join(root, "kardio.toml"))?
+    } catch {
+        std.Malformed { .. } => fail CliError { kind: .Config, code: CODE_CONFIG_INVALID, message: "kardio.toml is not valid UTF-8", hint: "Save the file as UTF-8." },
+        _ => ?,
+    }
+    // `parse_db_config_with` refuses a postgres driver with no url
+    // (the dev container case, exactly what dev_load_context
+    // tolerates by falling back to an empty config), so fall back
+    // the same way and then set the dev url.
+    let cfg: kardio.DbConfig = try { db_config_with_env(text, profile)? } catch {
+        CliError { .. } => kardio.DbConfig {},
+    }
+    cfg.url = .Some(dev_child_database_url(state, DEV_PG_DEFAULT_USER, DEV_PG_DEFAULT_DB))
+    cfg
+}
+
+/// In-process auto-migrate through the same `sql.Db` layer as
+/// `db_run` / `db_run_configured` (D-05): no subprocess, no
+/// second config loader. Called only after health succeeds and
+/// only when `dev_pg_migrate_decision` passes.
+pub fn dev_pg_auto_migrate(root: str, profile: str, state: DevState) -> DbReport needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls } fails { CliError, std.sys.IoError, std.Malformed } {
+    let cfg: kardio.DbConfig = dev_pg_migrate_config(root, profile, state)?
+    db_run_configured(root, cfg, .Migrate)?
+}
+
 /// PostgreSQL branch of `kardio dev` (Phase 3.3, Plan 03, Task 1):
 /// load-or-create persisted state, write `.kardio/dev/compose.yaml`
 /// from `dev_compose_text`, start the container with the password
@@ -570,7 +603,7 @@ pub fn dev_pg_compose_config(ctx: DevContext, state: DevState) -> DevComposeConf
 /// with `PORT` and `DATABASE_URL` from the persisted state. No
 /// migration yet (Task 2); on health failure this returns 1 and
 /// Task 3 turns the start failure into a wait for a save.
-pub fn dev_run_postgres(ctx: DevContext, pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, ToolRunner, std.sys.Clock, std.os.Libc, std.sys.Signals, std.sys.Process, std.sys.Net, std.sys.Random } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+pub fn dev_run_postgres(ctx: DevContext, pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, ToolRunner, std.sys.Clock, std.os.Libc, std.sys.Signals, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, crypto.Crypto, tls.Tls } fails { std.sys.IoError, std.Malformed, std.Overflow } {
     let fresh_password: str = try {
         dev_generate_password()?
     } catch {
@@ -611,6 +644,25 @@ pub fn dev_run_postgres(ctx: DevContext, pc: ParsedCommand, facts: Facts) -> u8 
     if !health.healthy {
         std.sys.Stdio.eprintln("kardio dev: PostgreSQL did not become healthy within ${DEV_PG_HEALTH_ATTEMPTS} attempts (first_tcp=${match health.first_tcp { .Some(n) => std.text.show(n), .None => "none" }}, first_ps=${match health.first_ps { .Some(n) => std.text.show(n), .None => "none" }})")
         return 1
+    }
+    // In-process auto-migrate (D-05, Task 2): only when the health
+    // wait succeeded and the gate passes (healthy, no url,
+    // PostgreSQL derivation). A configured url starts no container
+    // and runs no migration; an unhealthy database never migrates.
+    if dev_pg_migrate_decision(ctx.derivation, ctx.has_url, health.healthy) {
+        let migrated: Result<DbReport, str> = try { .Ok(dev_pg_auto_migrate(ctx.root.clone(), ctx.resolved_profile.clone(), state.clone())?) } catch {
+            CliError { .. } => .Err("migration failed"),
+            std.sys.IoError { .. } => .Err("migration failed"),
+            std.Malformed { .. } => .Err("migration failed"),
+        }
+        match migrated {
+            .Ok(_) => std.sys.Stdio.write_out("${dev_event_line(dev_pg_migrate_result_event(ctx.derivation, true))}\n")?,
+            .Err(message) => {
+                std.sys.Stdio.write_out("${dev_event_line(dev_pg_migrate_result_event(ctx.derivation, false))}\n")?
+                std.sys.Stdio.eprintln("kardio dev: ${message}")
+                return 1
+            },
+        }
     }
     let app_port: u16 = dev_effective_app_port(state, pc.dev_port)
     let overrides: Vec<(str, str)> = dev_child_postgres_overrides_default(.Some(state.clone()), app_port)
@@ -656,7 +708,7 @@ pub fn dev_run_sqlite_tracer(ctx: DevContext, pc: ParsedCommand, facts: Facts) -
     }
 }
 
-pub fn run_dev_command(pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, ToolRunner, std.sys.Clock, std.os.Libc, std.sys.Signals, std.sys.Process, std.sys.Net, std.sys.Random } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+pub fn run_dev_command(pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, ToolRunner, std.sys.Clock, std.os.Libc, std.sys.Signals, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, crypto.Crypto, tls.Tls } fails { std.sys.IoError, std.Malformed, std.Overflow } {
     // `--tui` without a terminal exits 2 before any side effect (D-16).
     if pc.dev_tui && dev_tui_exit_code(facts, true) == 2u8 {
         return dev_emit_failure(pc, facts, dev_tui_guard_error())?
