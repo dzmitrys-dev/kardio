@@ -1,0 +1,73 @@
+namespace kardio.cli
+
+test "dev spawn probe: env entries are KEY=VALUE strings" {
+    assert dev_probe_env_entry("PORT", "4000") == "PORT=4000"
+    assert dev_probe_is_env_entry("PORT=4000")
+    assert dev_probe_is_env_entry("KARDIO_DEV_PROBE=probe-03.3")
+    assert !dev_probe_is_env_entry("PORT")
+    assert !dev_probe_is_env_entry("=4000")
+    assert !dev_probe_is_env_entry("")
+    assert dev_probe_entries([("PORT", "4000"), ("KARDIO_DEV_PROBE", "probe-03.3")]) == ["PORT=4000", "KARDIO_DEV_PROBE=probe-03.3"]
+    assert dev_probe_entries([]).is_empty()
+}
+
+test "dev spawn probe: entries from parent copy parent, override in place, append new" {
+    let parent: Vec<(str, str)> = [("HOME", "/home/dzmitry"), ("PORT", "1111"), ("PATH", "/usr/bin:/bin")]
+    let overrides: Vec<(str, str)> = [("PORT", "4000"), ("KARDIO_DEV_PROBE", "probe-03.3")]
+    assert dev_probe_entries_from_parent(parent, overrides) == ["HOME=/home/dzmitry", "PORT=4000", "PATH=/usr/bin:/bin", "KARDIO_DEV_PROBE=probe-03.3"]
+    // An override for a new key only appends; parent order is kept.
+    assert dev_probe_entries_from_parent([("A", "1")], [("B", "2")]) == ["A=1", "B=2"]
+    // No overrides keeps the parent list exactly.
+    assert dev_probe_entries_from_parent([("HOME", "/home/dzmitry")], []) == ["HOME=/home/dzmitry"]
+}
+
+test "dev spawn probe: Command.env Some replaces the parent environment" {
+    provide { std.sys.SystemProcess, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let report: str = dev_probe_child_env_report_with_overrides([("PORT", DEV_SPAWN_PROBE_PORT), (DEV_SPAWN_PROBE_KEY, DEV_SPAWN_PROBE_VALUE)])?
+        // The override keys are present, exactly as listed.
+        assert report.contains("PORT=4000")
+        assert report.contains("KARDIO_DEV_PROBE=probe-03.3")
+        // The parent's HOME, PATH and PWD are absent: `.Some` replaces,
+        // it does not inherit. This is the A1 proof.
+        assert !report.contains("HOME=")
+        assert !report.contains("PATH=")
+        assert !report.contains("PWD=")
+        assert !report.contains("USER=")
+    }
+}
+
+test "dev spawn probe: Command.env None inherits the parent environment" {
+    provide { std.sys.SystemProcess, std.sys.SystemStdio, std.sys.SystemEnv } {
+        // The parent host has HOME and PATH; assert that branch, then
+        // check the child sees the exact parent values.
+        let home_opt: Option<str> = std.sys.Env.var("HOME")
+        assert home_opt is .Some(_)
+        let .Some(home) = home_opt else {
+            assert false
+            return
+        }
+        assert !home.is_empty()
+        let report: str = dev_probe_child_env_report_inherit()?
+        assert report.contains("HOME=${home}")
+        let path_opt: Option<str> = std.sys.Env.var("PATH")
+        assert path_opt is .Some(_)
+        let .Some(path) = path_opt else {
+            assert false
+            return
+        }
+        assert !path.is_empty()
+        assert report.contains("PATH=${path}")
+    }
+}
+
+test "dev spawn probe: a bare KEY with no = fails the spawn" {
+    provide { std.sys.SystemProcess, std.sys.SystemStdio } {
+        let outcome: str = try {
+            let _ = dev_probe_child_env_report(.Some(["PORT"]))?
+            "spawned"
+        } catch {
+            std.sys.IoError { .. } => "rejected",
+        }
+        assert outcome == "rejected"
+    }
+}

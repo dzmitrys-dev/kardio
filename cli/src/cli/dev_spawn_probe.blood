@@ -1,0 +1,130 @@
+namespace kardio.cli
+
+// Phase 3.3 Wave 0 probe A1: `std.sys.Command.env` semantics.
+//
+// `blood show --docs std.sys.Command` (Blood 0.0.29) documents the
+// semantics, but RESEARCH.md A1 required a run before any spawn helper
+// is written. The probe below is the run: it spawns `/usr/bin/env`
+// with `env` set to a list containing only override keys, and the
+// child prints its whole environment, so replace-vs-inherit is
+// observable in the output. The tests in
+// `dev_spawn_probe_tests.blood` encode only what the run proved.
+//
+// Proved by run (see 03.3-PROBES.md):
+// - `.None` inherits the parent environment byte for byte.
+// - `.Some(entries)` replaces all of it. The child then sees only the
+//   listed entries: no `HOME`, `PATH` or `PWD` unless listed.
+// - Entries are `KEY=VALUE` strings. A bare `KEY` with no `=` fails
+//   spawn with `IoError` (`IoKind.Invalid`), so the split form is not
+//   accepted.
+// - `std.sys.Env.vars()` exists in 0.0.29, so a helper that must
+//   preserve the parent environment can enumerate it with
+//   `Env.vars()` and build the replacement list itself.
+// - `DATABASE_URL` and `PORT` must therefore travel only in the
+//   replacement list, never in argv (D-02).
+
+/// The override port used by the probe, matching the `app_port`
+/// start value in D-03.
+pub const DEV_SPAWN_PROBE_PORT: str = "4000"
+
+/// The unique probe key used to distinguish override entries from
+/// inherited parent entries in child output.
+pub const DEV_SPAWN_PROBE_KEY: str = "KARDIO_DEV_PROBE"
+
+/// The probe key's value, fixed so tests can assert it exactly.
+pub const DEV_SPAWN_PROBE_VALUE: str = "probe-03.3"
+
+/// One `KEY=VALUE` entry for `Command.env`, as proved by the probe.
+/// A bare `KEY` (no `=`) is rejected by the spawn, so callers must
+/// always build entries through this helper.
+pub fn dev_probe_env_entry(key: str, value: str) -> str {
+    "${key}=${value}"
+}
+
+/// Whether `entry` has the `KEY=VALUE` shape the probe proved: a
+/// non-empty key before the first `=`.
+pub fn dev_probe_is_env_entry(entry: str) -> bool {
+    let eq: u64 = match try entry.find("=") {
+        .Ok(at) => at,
+        .Err(std.NotFound { .. }) => return false,
+    }
+    eq > 0
+}
+
+/// Format overrides only, in order, as `KEY=VALUE` entries. When this
+/// list is passed as `Command.env`, the child sees nothing else.
+pub fn dev_probe_entries(overrides: Vec<(str, str)>) -> Vec<str> {
+    let out: Vec<str> = []
+    for (key, value) in overrides {
+        out.push(dev_probe_env_entry(key.clone(), value.clone()))
+    }
+    out
+}
+
+/// Build the replacement list for `Command.env` from the parent
+/// environment plus overrides. Because `.Some` replaces (proved),
+/// the parent entries must be copied first; an override replaces the
+/// parent entry for the same key in place, and new keys are appended
+/// in override order. This is the helper shape Plans 02/04/06 must
+/// use for `PORT`/`DATABASE_URL` instead of assuming inheritance.
+/// The override value for `key`, if any, using a `for ... else`
+/// search: the first matching override wins.
+priv fn dev_probe_override_value(key: str, overrides: Vec<(str, str)>) -> Option<str> {
+    for (okey, ovalue) in overrides {
+        if okey == key {
+            break .Some(ovalue.clone())
+        }
+    } else {
+        .None
+    }
+}
+
+pub fn dev_probe_entries_from_parent(parent: Vec<(str, str)>, overrides: Vec<(str, str)>) -> Vec<str> {
+    let out: Vec<str> = []
+    let used: Vec<str> = []
+    for (key, value) in parent {
+        match dev_probe_override_value(key.clone(), overrides) {
+            .Some(ovalue) => {
+                out.push(dev_probe_env_entry(key.clone(), ovalue))
+                used.push(key.clone())
+            },
+            .None => out.push(dev_probe_env_entry(key.clone(), value.clone())),
+        }
+    }
+    for (key, value) in overrides {
+        if !used.contains(key.clone()) {
+            out.push(dev_probe_env_entry(key.clone(), value.clone()))
+        }
+    }
+    out
+}
+
+/// Enumerate the parent environment with `std.sys.Env.vars()`.
+/// This exists in 0.0.29 (verified with `blood map --sig 'std.sys.Env*'`),
+/// so no `Env.all` stand-in or allowlist enumeration is needed.
+pub fn dev_probe_parent_vars() -> Vec<(str, str)> needs { std.sys.Env } {
+    std.sys.Env.vars()
+}
+
+/// Spawn `/usr/bin/env` with the given `Command.env` and return the
+/// child's stdout, which lists every environment entry the child
+/// actually received. `.None` inherits; `.Some` replaces.
+pub fn dev_probe_child_env_report(env: Option<Vec<str>>) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd: std.sys.Command = std.sys.command("/usr/bin/env")
+    cmd.env = env.clone()
+    let child: std.sys.IoChild = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    let out: std.sys.Output = child.close()?
+    out.stdout
+}
+
+/// Report the child environment for overrides only: the child sees
+/// exactly these entries and nothing inherited.
+pub fn dev_probe_child_env_report_with_overrides(overrides: Vec<(str, str)>) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    dev_probe_child_env_report(.Some(dev_probe_entries(overrides)))?
+}
+
+/// Report the child environment with `env` left `.None`: the child
+/// inherits the parent environment.
+pub fn dev_probe_child_env_report_inherit() -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    dev_probe_child_env_report(.None)?
+}
