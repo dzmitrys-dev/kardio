@@ -488,6 +488,142 @@ pub fn dev_child_path(root: str) -> str {
     std.path.join(root, ".kardio/dev/app")
 }
 
+/// Exit code of a `std.sys.Process` run, in the same shape as
+/// `ToolRunner.Live`: the code for a `.Code` exit, 255 otherwise.
+priv fn dev_process_code(out: std.sys.Output) -> u8 {
+    match out.status {
+        .Code { code } => code,
+        _ => 255u8,
+    }
+}
+
+/// Build, spawn and supervise the dev child (D-01/D-04). Shared by
+/// the SQLite tracer and the PostgreSQL branch so both build to
+/// `.kardio/dev/app` and supervise with the same drained order.
+/// Returns `.None` on a clean shutdown and `.Some(message)` on an
+/// initial start failure (build, spawn, readiness, or natural
+/// exit before a signal), without printing: the caller decides
+/// whether the failure exits (SQLite tracer) or waits for a save
+/// (PostgreSQL branch, D-06). The signal watcher is opened before
+/// the health poll so an early SIGINT/SIGTERM is queued, not
+/// fatal, and the child is never orphaned.
+pub fn dev_start_child(ctx: DevContext, pc: ParsedCommand, app_port: u16, overrides: Vec<(str, str)>, engine: str, compose_down: Option<Vec<str>>) -> Option<str> needs { std.sys.Stdio, std.sys.Env, ToolRunner, std.sys.Clock, std.os.Libc, std.sys.Signals, std.sys.Process, std.sys.Net } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let _ = pc
+    let build: ToolOutput = try {
+        run_tool(ctx.root, "blood", dev_build_args())?
+    } catch {
+        CliError { .. } => return .Some("blood build failed; no child started"),
+    }
+    if build.code != 0u8 {
+        return .Some("blood build failed (exit ${build.code}); no child started")
+    }
+    std.sys.Stdio.write_out("server: starting on port ${app_port}\n")?
+    let parent: Vec<(str, str)> = dev_child_parent_vars()
+    let child: std.sys.IoChild = try {
+        dev_child_spawn(dev_child_path(ctx.root), ctx.root.clone(), parent, overrides)?
+    } catch {
+        std.sys.IoError { .. } => return .Some("failed to spawn the built app at ${dev_child_path(ctx.root)}"),
+    }
+    let opened: Option<std.sys.SignalWatcher> = try {
+        Option.Some(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    match opened {
+        .Some(w) => {
+            if dev_child_health_poll(app_port, 50u64) {
+                let steps: Vec<DevShutdownStep> = dev_child_supervise_drained(ctx.root.clone(), engine.clone(), move w, move child, [], 1_000_000_000u64, dev_child_drain_ms(ctx.eff), compose_down)?
+                if steps.is_empty() { .Some("child exited before shutdown") } else { .None }
+            } else {
+                child.abort()
+                w.close() ?? ()
+                .Some("child did not become ready on port ${app_port} within the health budget")
+            }
+        },
+        .None => {
+            child.abort()
+            .Some("failed to open the signal watcher")
+        },
+    }
+}
+
+/// Compose config for the dev container from the persisted state
+/// (D-05): the derivation image and major, the state port, the
+/// default user/database, and the project volume. The password is
+/// never in the config; it travels only in `compose up`'s env.
+pub fn dev_pg_compose_config(ctx: DevContext, state: DevState) -> DevComposeConfig {
+    DevComposeConfig {
+        project: ctx.identity.project.clone(),
+        port: state.port,
+        volume: dev_volume_for_major(ctx.derivation.major, ctx.identity.project.clone()),
+        user: DEV_PG_DEFAULT_USER.clone(),
+        db: DEV_PG_DEFAULT_DB.clone(),
+        image: ctx.derivation.image.clone(),
+    }
+}
+
+/// PostgreSQL branch of `kardio dev` (Phase 3.3, Plan 03, Task 1):
+/// load-or-create persisted state, write `.kardio/dev/compose.yaml`
+/// from `dev_compose_text`, start the container with the password
+/// in the environment only, wait for health (TCP primary, `compose
+/// ps` fallback, 30 attempts x 1 s), then build and spawn the app
+/// with `PORT` and `DATABASE_URL` from the persisted state. No
+/// migration yet (Task 2); on health failure this returns 1 and
+/// Task 3 turns the start failure into a wait for a save.
+pub fn dev_run_postgres(ctx: DevContext, pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, ToolRunner, std.sys.Clock, std.os.Libc, std.sys.Signals, std.sys.Process, std.sys.Net, std.sys.Random } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let fresh_password: str = try {
+        dev_generate_password()?
+    } catch {
+        std.os.Errno { .. } => {
+            std.sys.Stdio.eprintln("kardio dev: failed to generate a dev password")
+            return 1
+        },
+    }
+    let state: DevState = dev_state_load_or_create(ctx.root, ctx.identity, 15432u16, [], [], fresh_password)?
+    dev_ensure_gitignore(ctx.root)?
+    std.sys.Stdio.write_out(dev_plan_text(ctx, pc.dev_port)?)?
+    let engine: Option<str> = dev_engine_name(ctx.root)?
+    let engine_name: str = match engine {
+        .Some(e) => e,
+        .None => {
+            std.sys.Stdio.eprintln("kardio dev: no Docker or Podman engine is available for the PostgreSQL app")
+            return 1
+        },
+    }
+    let generated: str = dev_generated_path(ctx.root)
+    let user_compose: Option<str> = dev_user_compose_exists(ctx.root)?
+    let compose_config: DevComposeConfig = dev_pg_compose_config(ctx, state)
+    write_atomic_text(generated, dev_compose_text(compose_config))?
+    let parent: Vec<(str, str)> = dev_child_parent_vars()
+    let up: std.sys.Output = try {
+        dev_run_process(ctx.root.clone(), engine_name.clone(), dev_compose_up_args(ctx.identity.project.clone(), generated.clone(), user_compose.clone()), parent, dev_pg_password_override(state.password.clone()))?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("kardio dev: compose up failed; no container started")
+            return 1
+        },
+    }
+    if dev_process_code(up) != 0u8 {
+        std.sys.Stdio.eprintln("kardio dev: compose up failed (exit ${dev_process_code(up)}); no container started")
+        return 1
+    }
+    let health: DevPgHealthResult = dev_pg_health_wait(ctx.root.clone(), engine_name.clone(), state.port, ctx.identity.project.clone(), generated.clone(), user_compose.clone(), DEV_PG_HEALTH_ATTEMPTS, DEV_PG_HEALTH_INTERVAL_MS)
+    if !health.healthy {
+        std.sys.Stdio.eprintln("kardio dev: PostgreSQL did not become healthy within ${DEV_PG_HEALTH_ATTEMPTS} attempts (first_tcp=${match health.first_tcp { .Some(n) => std.text.show(n), .None => "none" }}, first_ps=${match health.first_ps { .Some(n) => std.text.show(n), .None => "none" }})")
+        return 1
+    }
+    let app_port: u16 = dev_effective_app_port(state, pc.dev_port)
+    let overrides: Vec<(str, str)> = dev_child_postgres_overrides_default(.Some(state.clone()), app_port)
+    let started: Option<str> = dev_start_child(ctx, pc, app_port, overrides, engine_name.clone(), .Some(dev_compose_down_args(ctx.identity.project.clone(), generated.clone(), user_compose.clone())))?
+    match started {
+        .None => 0,
+        .Some(message) => {
+            std.sys.Stdio.eprintln("kardio dev: ${message}")
+            1
+        },
+    }
+}
+
 /// SQLite tracer for `kardio dev` (Phase 3.3, Plan 02, Task 1):
 /// load-or-create persisted state (including `app_port`), ensure
 /// `.kardio/dev/` is git-ignored, build the server entry to
@@ -510,50 +646,11 @@ pub fn dev_run_sqlite_tracer(ctx: DevContext, pc: ParsedCommand, facts: Facts) -
     dev_ensure_gitignore(ctx.root)?
     std.sys.Stdio.write_out(dev_plan_text(ctx, pc.dev_port)?)?
     let app_port: u16 = dev_effective_app_port(state, pc.dev_port)
-    let build: ToolOutput = try {
-        run_tool(ctx.root, "blood", dev_build_args())?
-    } catch {
-        CliError { kind, code, message, hint } => {
-            return dev_emit_failure(pc, facts, CliError { kind, code, message, hint })?
-        },
-    }
-    if build.code != 0u8 {
-        std.sys.Stdio.eprintln("kardio dev: blood build failed (exit ${build.code}); no child started")
-        return 1
-    }
-    std.sys.Stdio.write_out("server: starting on port ${app_port}\n")?
-    let parent: Vec<(str, str)> = dev_child_parent_vars()
-    let child: std.sys.IoChild = try {
-        dev_child_spawn(dev_child_path(ctx.root), ctx.root.clone(), parent, dev_child_port_overrides(app_port))?
-    } catch {
-        std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("kardio dev: failed to spawn the built app at ${dev_child_path(ctx.root)}")
-            return 1
-        },
-    }
-    // Open the signal watcher before the health poll so a
-    // SIGINT/SIGTERM arriving while the child starts is queued
-    // by the watcher instead of killing the process by default
-    // disposition (and orphaning the child).
-    let opened: Option<std.sys.SignalWatcher> = try {
-        Option.Some(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?)
-    } catch {
-        std.sys.IoError { .. } => Option.None,
-    }
-    match opened {
-        .Some(w) => {
-            if dev_child_health_poll(app_port, 50u64) {
-                let steps: Vec<DevShutdownStep> = dev_child_supervise_drained(ctx.root.clone(), "", move w, move child, [], 1_000_000_000u64, dev_child_drain_ms(ctx.eff), .None)?
-                if steps.is_empty() { 1 } else { 0 }
-            } else {
-                child.abort()
-                w.close() ?? ()
-                std.sys.Stdio.eprintln("kardio dev: child did not become ready on port ${app_port} within the health budget")
-                1
-            }
-        },
-        .None => {
-            child.abort()
+    let started: Option<str> = dev_start_child(ctx, pc, app_port, dev_child_port_overrides(app_port), "", .None)?
+    match started {
+        .None => 0,
+        .Some(message) => {
+            std.sys.Stdio.eprintln("kardio dev: ${message}")
             1
         },
     }
@@ -696,24 +793,9 @@ pub fn run_dev_command(pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.St
     if ctx.derivation.service is .None {
         return dev_run_sqlite_tracer(ctx, pc, facts)?
     }
-    dev_warn_docker_version(ctx.root)?
-    std.sys.Stdio.write_out(dev_plan_text(ctx, pc.dev_port)?)?
-    // PostgreSQL child env (Plan 02, Task 3): derive the
-    // `PORT`/`DATABASE_URL` overrides from the persisted state
-    // here so Plan 03 can pass them to `dev_child_spawn`
-    // without re-deriving the config. The container is not
-    // started in this plan; the overrides stay in memory and
-    // are never printed.
-    let _postgres_overrides: Vec<(str, str)> = dev_postgres_child_overrides(ctx, pc.dev_port)?
-    let _shutdown = dev_shutdown_plan_from(ctx.identity.project.clone(), dev_generated_path(ctx.root), dev_user_compose_exists(ctx.root)?, dev_child_drain_ms(ctx.eff))
-    let loop_events = try { dev_watch_loop(ctx.root, 0u64)? } catch {
-        CliError { kind, code, message, hint } => {
-            return dev_emit_failure(pc, facts, CliError { kind, code, message, hint })?
-        },
-        _ => ?,
-    }
-    for line in dev_events_line_log(loop_events) {
-        std.sys.Stdio.write_out("${line}\n")?
-    }
-    0
+    // PostgreSQL without a url (Plan 03): compose write, up with
+    // the password in the environment, TCP health with `compose ps`
+    // fallback, then build and spawn. The no-engine guard above has
+    // already exited 2 before any side effect.
+    return dev_run_postgres(ctx, pc, facts)?
 }

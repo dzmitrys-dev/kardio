@@ -479,3 +479,129 @@ pub fn dev_child_health_poll(port: u16, attempts: u64) -> bool needs { std.sys.N
     }
     false
 }
+
+/// One TCP probe for a published port (D-05 primary): a connect that
+/// succeeds means something is listening; the socket is closed
+/// immediately. Used by the PostgreSQL health wait and by the
+/// app-port-in-use check.
+pub fn dev_tcp_probe_once(port: u16) -> bool needs { std.sys.Net } {
+    try {
+        let fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        std.sys.Net.close_quiet(move fd)
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// PostgreSQL health bound (D-05, 3.1 prototype): 30 attempts at 1 s.
+/// The poll checks TCP first, then `compose ps` health; both first
+/// successes are recorded, and health requires both within the bound
+/// (see `dev_pg_health_decide`).
+pub const DEV_PG_HEALTH_ATTEMPTS: u64 = 30u64
+pub const DEV_PG_HEALTH_INTERVAL_MS: u64 = 1000u64
+
+/// Whether `compose ps --format '{{.Service}} {{.Health}}'` output
+/// reports a healthy service: any line whose whitespace-separated
+/// tokens include the word `healthy`. `unhealthy`, `starting` and
+/// empty output are not healthy.
+pub fn dev_pg_ps_healthy(text: str) -> bool {
+    for line in text.lines() {
+        for token in line.split(" ") {
+            if token == "healthy" {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Health decision (D-05): healthy only when the TCP probe and the
+/// `compose ps` health check have both been seen. TCP is checked
+/// first in every round; `compose ps` is the fallback/confirmation
+/// that a bare TCP accept does not prove `pg_isready` readiness.
+/// A single probe alone never migrates.
+pub fn dev_pg_health_decide(first_tcp: Option<u64>, first_ps: Option<u64>) -> bool {
+    first_tcp.is_some() && first_ps.is_some()
+}
+
+/// Result of the PostgreSQL health wait: whether both probes were
+/// seen, and the 1-based attempt numbers of the first TCP and first
+/// `compose ps` healthy observations (`.None` when not seen).
+@derive(Copy, Show, Eq)
+pub struct DevPgHealthResult {
+    pub healthy: bool,
+    pub first_tcp: Option<u64>,
+    pub first_ps: Option<u64>,
+}
+
+/// Run one external program with a replacement environment built
+/// from `parent` plus `overrides` (the `env-copy-parent` decision,
+/// PROBES A1), waiting for it to finish and returning its captured
+/// output. This is the env-capable sibling of `ToolRunner.Live`:
+/// `compose up -d` needs `KARDIO_DEV_PG_PASSWORD` in the environment
+/// only, and `compose ps` needs no password but shares the boundary.
+/// Overrides travel in `env` only, never in argv.
+pub fn dev_run_process(root: str, program: str, args: Vec<str>, parent: Vec<(str, str)>, overrides: Vec<(str, str)>) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd: std.sys.Command = std.sys.command(program.clone())
+    for a in args {
+        std.sys.arg(mut cmd, a.clone())
+    }
+    std.sys.in_dir(mut cmd, root.clone())
+    cmd.env = .Some(dev_child_entries_from_parent(parent, overrides))
+    std.sys.Process.run_status(cmd)?
+}
+
+/// The `compose up` override: the real password, environment only.
+/// The compose file keeps the `${KARDIO_DEV_PG_PASSWORD}` placeholder
+/// (dev_orchestrate.blood:140-144); this list is the only place the
+/// password crosses into a command, and it is never argv, plan,
+/// status or a log line.
+pub fn dev_pg_password_override(password: str) -> Vec<(str, str)> {
+    [("KARDIO_DEV_PG_PASSWORD", password.clone())]
+}
+
+/// `compose ps` health for one attempt, through the env-capable run
+/// boundary. Any run failure (missing engine, bad compose file) is
+/// inconclusive, not healthy.
+pub fn dev_compose_ps_healthy(root: str, engine: str, project: str, generated: str, user: Option<str>, parent: Vec<(str, str)>) -> bool needs { std.sys.Process } {
+    try {
+        let out: std.sys.Output = dev_run_process(root.clone(), engine.clone(), dev_compose_ps_args(project, generated, user), parent, [])?
+        dev_pg_ps_healthy(out.stdout)
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// PostgreSQL health wait (D-05): up to `attempts` rounds of 1 s.
+/// Each round probes TCP first (recording the first success), then
+/// `compose ps` (recording the first healthy observation). Once both
+/// have been seen the wait returns healthy; the remaining rounds
+/// only probe the side not yet seen. On exhaustion it returns
+/// `healthy = false` with whatever firsts were observed, so the
+/// caller can print one clear timeout error naming both.
+pub fn dev_pg_health_wait(root: str, engine: str, port: u16, project: str, generated: str, user: Option<str>, attempts: u64, interval_ms: u64) -> DevPgHealthResult needs { std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let parent: Vec<(str, str)> = dev_child_parent_vars()
+    let mut_first_tcp: Option<u64> = .None
+    let mut_first_ps: Option<u64> = .None
+    let i: u64 = 0
+    while i < attempts {
+        let attempt: u64 = i + 1u64
+        if mut_first_tcp.is_none() && dev_tcp_probe_once(port) {
+            mut_first_tcp = .Some(attempt)
+        }
+        if mut_first_tcp.is_none() || mut_first_ps.is_none() {
+            if mut_first_ps.is_none() && dev_compose_ps_healthy(root, engine, project, generated, user, parent) {
+                mut_first_ps = .Some(attempt)
+            }
+        }
+        if dev_pg_health_decide(mut_first_tcp, mut_first_ps) {
+            return DevPgHealthResult { healthy: true, first_tcp: mut_first_tcp, first_ps: mut_first_ps }
+        }
+        if i + 1u64 < attempts {
+            std.time.sleep(std.time.millis(interval_ms.to_i64()))
+        }
+        i += 1
+    }
+    DevPgHealthResult { healthy: false, first_tcp: mut_first_tcp, first_ps: mut_first_ps }
+}

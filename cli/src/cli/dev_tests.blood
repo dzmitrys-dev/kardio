@@ -1091,3 +1091,51 @@ test "dev state: --port override changes only effective app_port, persisted stat
         assert second.password == first.password
     }
 }
+
+test "dev pg health: compose ps parsing and both-probes decision" {
+    // A healthy service line is the only healthy observation.
+    assert dev_pg_ps_healthy("db healthy\n")
+    assert dev_pg_ps_healthy("db starting\ndb healthy\n")
+    assert !dev_pg_ps_healthy("db unhealthy\n")
+    assert !dev_pg_ps_healthy("db starting\n")
+    assert !dev_pg_ps_healthy("")
+    assert !dev_pg_ps_healthy("healthy-ish\n")
+    // Health requires both firsts (TCP primary, compose ps
+    // fallback/confirmation); one probe alone never migrates.
+    assert !dev_pg_health_decide(.None, .None)
+    assert !dev_pg_health_decide(.Some(1u64), .None)
+    assert !dev_pg_health_decide(.None, .Some(2u64))
+    assert dev_pg_health_decide(.Some(1u64), .Some(2u64))
+    assert dev_pg_health_decide(.Some(3u64), .Some(3u64))
+    assert DEV_PG_HEALTH_ATTEMPTS == 30u64
+    assert DEV_PG_HEALTH_INTERVAL_MS == 1000u64
+    // Compose ps args carry no password and use the generated file.
+    assert dev_compose_ps_args("shop-abc12345", ".kardio/dev/compose.yaml", .None) == ["compose", "-p", "shop-abc12345", "-f", ".kardio/dev/compose.yaml", "ps", "--format", "{{.Service}} {{.Health}}"]
+    assert dev_compose_ps_args("shop-abc12345", ".kardio/dev/compose.yaml", .Some("compose.dev.yaml")) == ["compose", "-p", "shop-abc12345", "-f", ".kardio/dev/compose.yaml", "-f", "compose.dev.yaml", "ps", "--format", "{{.Service}} {{.Health}}"]
+}
+
+test "dev pg compose up: password travels only in the environment" {
+    let sentinel = "SENTINEL_PG_PASSWORD_12345"
+    let config: DevComposeConfig = DevComposeConfig {
+        project: "shop-abc12345",
+        port: 15432u16,
+        volume: dev_volume_for_major(17u64, "shop-abc12345"),
+        user: DEV_PG_DEFAULT_USER.clone(),
+        db: DEV_PG_DEFAULT_DB.clone(),
+        image: "postgres:17",
+    }
+    // The compose text keeps the placeholder, never the password.
+    assert !dev_compose_text(config).contains(sentinel)
+    assert dev_compose_text(config).contains("{KARDIO_DEV_PG_PASSWORD}")
+    // Up args carry no password either.
+    let up: Vec<str> = dev_compose_up_args("shop-abc12345", ".kardio/dev/compose.yaml", .None)
+    assert !std.text.join(up, " ").contains(sentinel)
+    assert up == ["compose", "-p", "shop-abc12345", "-f", ".kardio/dev/compose.yaml", "up", "-d"]
+    // The override list is the single env seam for the password.
+    assert dev_pg_password_override(sentinel.clone()) == [("KARDIO_DEV_PG_PASSWORD", sentinel.clone())]
+    let parent: Vec<(str, str)> = [("HOME", "/home/dzmitry"), ("KARDIO_DEV_PG_PASSWORD", "old")]
+    assert dev_child_entries_from_parent(parent, dev_pg_password_override(sentinel.clone())) == ["HOME=/home/dzmitry", "KARDIO_DEV_PG_PASSWORD=${sentinel}"]
+    assert dev_child_entries_from_parent([("HOME", "/home/dzmitry")], dev_pg_password_override(sentinel.clone())) == ["HOME=/home/dzmitry", "KARDIO_DEV_PG_PASSWORD=${sentinel}"]
+    assert DEV_PG_DEFAULT_USER == "kardio_dev"
+    assert DEV_PG_DEFAULT_DB == "kardio_dev"
+}
