@@ -25,9 +25,12 @@ blood pkg fetch
 "$bin" check
 "$bin" test
 blood build -o ./shop-server
+# A free port: another program on 4000 would answer in place of this app.
+port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+export KARDIO_SERVER_BIND=127.0.0.1:$port
 ./shop-server > server.log 2>&1 & server=$!
 
-base=http://127.0.0.1:4000
+base=http://127.0.0.1:$port
 expect() { # expect CODE curl-arguments...
   local want=$1 got; shift
   got=$(curl -s -o body -m 5 -w '%{http_code}' "$@") || true

@@ -3,6 +3,7 @@
 //   KARDIO_BIN=./kardio-bin node scripts/record.mjs --check  fail if a recording is stale
 //   ... --only <name>  restrict to one recording (write or check)
 import { execFile, spawn } from 'node:child_process';
+import { createServer } from 'node:net';
 import { cp, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -230,22 +231,27 @@ const recordings = {
     await bloodRun(['pkg', 'fetch'], app);
     await bloodRun(['build', '-o', './shop-server'], app);
 
-    const server = spawn('./shop-server', [], { cwd: app, stdio: ['ignore', 'pipe', 'pipe'] });
+    // A free port: another program on 4000 would answer in place of the demo.
+    const port = await new Promise((done, reject) => {
+      const probe = createServer().on('error', reject);
+      probe.listen(0, '127.0.0.1', () => { const p = probe.address().port; probe.close(() => done(p)); });
+    });
+    const env = { ...process.env, KARDIO_SERVER_BIND: `127.0.0.1:${port}` };
+    const server = spawn('./shop-server', [], { cwd: app, env, stdio: ['ignore', 'pipe', 'pipe'] });
     let serverOutput = '';
     server.stdout.on('data', (d) => { serverOutput += d; });
     server.stderr.on('data', (d) => { serverOutput += d; });
 
-    const base = 'http://127.0.0.1:4000';
+    const base = `http://127.0.0.1:${port}`;
     const stop = () => { try { server.kill('SIGTERM'); } catch {} };
 
     try {
-      for (let i = 0; i < 100; i++) {
-        try {
-          const r = await fetch(`${base}/health/ready`);
-          if (r.ok) break;
-        } catch {}
-        await new Promise((r) => setTimeout(r, 100));
+      let ready = false;
+      for (let i = 0; i < 100 && !ready; i++) {
+        ready = await fetch(`${base}/health/ready`).then((r) => r.ok, () => false);
+        if (!ready) await new Promise((r) => setTimeout(r, 100));
       }
+      if (!ready) throw new Error('orders: the demo did not become ready');
 
       const postReqBody = { id: 0, title: 'Tea', total: 4 };
       const postRes = await fetch(`${base}/orders`, {

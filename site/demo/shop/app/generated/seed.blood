@@ -56,9 +56,9 @@ priv fn insert_order(rows: Vec<app.Order>, mut count: Count) -> Vec<app.Order> n
     out
 }
 
-/// Parents before children, all in one transaction.
-priv fn seed_all(seed: u64, reset: bool) -> kardio.cli.DbSeedResult needs { kardio.DbStore, sql.Db } fails { kardio.DbError, kardio.ValidationErrors, sql.Error, kardio.cli.CliError } {
-    kardio.cli.seed_prepare()?
+/// Parents before children, all in one transaction. A test calls it to fill
+/// `kardio.Db.Memory` with the same rows.
+pub fn seed_all(seed: u64, reset: bool) -> kardio.cli.DbSeedResult needs { kardio.DbStore } fails { kardio.DbError, kardio.ValidationErrors, kardio.cli.CliError } {
     let count: Count = kardio.Db.transaction({ tx =>
         provide { kardio.Db.InTx(tx) } {
             if reset {
@@ -90,27 +90,18 @@ priv fn seed_main() -> u8 needs { std.sys.Host, crypto.Crypto, tls.Tls } {
             return 2u8
         },
     }
-    let path: str = match db.config.path { .Some(p) => p.clone(), .None => "" }
     try {
+        kardio.cli.seed_prepare(db.config)?
         let result: kardio.cli.DbSeedResult = match kardio.select_db_layer(db.config) {
-            .Sqlite => provide { kardio.Db.Sqlite(db.config), sql.sqlite.Open(path, busy_ms: db.config.busy_timeout_ms) } { seed_all(seed, reset)? },
-            .Postgres => match kardio.postgres_open_pool(db.config)? {
-                .Some(pool) => {
-                    defer sql.pg.Pool.close(move pool)
-                    provide { kardio.Db.Postgres(db.config), sql.pg.Pooled(pool) } { seed_all(seed, reset)? }
-                },
-                .None => {
-                    std.sys.Stdio.eprintln("no PostgreSQL pool could be opened")
-                    return 2u8
-                },
-            },
-            .Memory => provide { kardio.Db.Memory, sql.sqlite.Memory } { seed_all(seed, reset)? },
+            .Sqlite => provide { kardio.Db.Sqlite(db.config) } { seed_all(seed, reset)? },
+            .Postgres => provide { kardio.Db.Postgres(db.config) } { seed_all(seed, reset)? },
+            .Memory => provide { kardio.Db.Memory } { seed_all(seed, reset)? },
         }
         std.sys.Stdio.write_out(std.json.encode(result)) ?? ()
         0u8
     } catch {
-        kardio.cli.CliError { message, hint, .. } => {
-            std.sys.Stdio.eprintln("$message. $hint")
+        kardio.cli.CliError { code, message, hint, .. } => {
+            std.sys.Stdio.eprintln("$code: $message\n$hint")
             1u8
         },
         kardio.ValidationErrors { errors } => {
@@ -121,8 +112,8 @@ priv fn seed_main() -> u8 needs { std.sys.Host, crypto.Crypto, tls.Tls } {
             std.sys.Stdio.eprintln(message)
             1u8
         },
-        _ => {
-            std.sys.Stdio.eprintln("the database refused the list of seeded rows")
+        kardio.PaginationKeyError { message, .. } => {
+            std.sys.Stdio.eprintln(message)
             1u8
         },
     }
