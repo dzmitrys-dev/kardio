@@ -1,0 +1,126 @@
+namespace kardio
+
+// Phase 3.3 Wave 0 probe A2: read-only enforcement point (D-12).
+//
+// No production guard is written here. These hermetic tests only
+// prove which seam, if any, currently rejects writes, so Plans 04
+// and 06 do not assume `sql.ReadOnly` stops `DbStore` writes:
+//
+// - `DbStore.run` is the single backend seam. On `Db.Memory` it
+//   accepts Insert, Update and Delete today.
+// - `Db.InTx` / `DbStore.In` forward `run` to the underlying
+//   `DbStore` (`src/db_store.blood:132,142`), so a guard on the
+//   outer `Db` service alone is bypassed by a transaction.
+// - `DbModel.insert_model` writes with no SQL string at all (the
+//   `orders.create(...)` analogue). It is not refused by any
+//   word search because there is no word to search.
+// - `sql.ReadOnly` is a `sql.Db` layer (`blood show --docs
+//   sql.ReadOnly`), not a `DbStore` layer. It rejects `sql.Db`
+//   `Exec` / `exec_script`, but `Db.Memory` delegates to
+//   `DbStore.Memory` directly (`src/db_memory.blood:259`) and
+//   never calls `sql.Db`, so wrapping `sql.Db` cannot stop it.
+
+/// Outcome of one `DbStore.run` attempt: `"ok"` or the `DbError`
+/// kind. A write currently succeeds, so the expected value is
+/// `"ok"` in every probe below.
+priv fn probe_store_outcome(op: StoreOp) -> str needs { DbStore } {
+    try {
+        let _ = DbStore.run(.None, op)?
+        "ok"
+    } catch {
+        DbError { kind, .. } => kind.clone(),
+    }
+}
+
+test "readonly probe: direct DbStore.run accepts Insert, Update and Delete on Db.Memory" {
+    provide { Db.Memory } {
+        assert probe_store_outcome(.Insert { table: "orders", columns: ["title"], key_columns: [], values: [sql.text("Tea")], unique: [], skip_existing: false }) == "ok"
+        assert probe_store_outcome(.Update { table: "orders", columns: ["title"], values: [sql.text("Coffee")], key: [("id", sql.int(1))], unique: [] }) == "ok"
+        assert probe_store_outcome(.Delete { table: "orders", columns: [], key: [("id", sql.int(1))] }) == "ok"
+        // Reads are also accepted, as expected; the point is that
+        // no seam here distinguishes writes from reads.
+        assert probe_store_outcome(.Count { table: "orders" }) == "ok"
+    }
+}
+
+test "readonly probe: Db.InTx forwards writes to the underlying DbStore" {
+    provide { Db.Memory } {
+        let outcome: str = try {
+            let _ = Db.transaction({ tx =>
+                provide { Db.InTx(tx) } {
+                    DbModel.insert_model("orders", ["title"], [sql.text("Tea")])?
+                }
+            })?
+            "ok"
+        } catch {
+            DbError { kind, .. } => kind.clone(),
+            ValidationErrors { .. } => "validation",
+        }
+        // A guard on the outer Db service would be bypassed here:
+        // Db.InTx.run forwards to DbStore.run(.Some(tx), op).
+        assert outcome == "ok"
+        assert Db.user_count()? == 0u64
+    }
+}
+
+test "readonly probe: a no-SQL-word write through DbModel.insert_model succeeds" {
+    provide { Db.Memory } {
+        // No SQL string appears in this call: table, columns and
+        // values only. This is the `orders.create(...)` case from
+        // D-12, which a word search cannot refuse.
+        let id: u64 = DbModel.insert_model("orders", ["title"], [sql.text("Tea")])?
+        assert id == 1u64
+        let rows: Vec<sql.Val> = DbModel.get_model("orders", ["title"], id)?
+        assert rows == [sql.text("Tea")]
+    }
+}
+
+test "readonly probe: sql.ReadOnly rejects sql.Db Exec and exec_script, allows Query" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        provide { sql.ReadOnly } {
+            let exec_result: Result<str, sql.Error> = try {
+                let _ = sql.Db.run(.Auto, .Exec, "CREATE TABLE probe (id INTEGER)", [], 0u64)?
+                .Ok("ok")
+            } catch {
+                e => .Err(e),
+            }
+            match exec_result {
+                .Ok(_) => assert false,
+                .Err(err) => assert err is sql.Error.Usage,
+            }
+            let script_result: Result<str, sql.Error> = try {
+                sql.Db.exec_script("CREATE TABLE probe2 (id INTEGER)")?
+                .Ok("ok")
+            } catch {
+                e => .Err(e),
+            }
+            match script_result {
+                .Ok(_) => assert false,
+                .Err(err) => assert err is sql.Error.Usage,
+            }
+            let query_result: Result<str, sql.Error> = try {
+                let _ = sql.Db.run(.Auto, .Query, "SELECT 1", [], 0u64)?
+                .Ok("ok")
+            } catch {
+                e => .Err(e),
+            }
+            match query_result {
+                .Ok(v) => assert v == "ok",
+                .Err(_) => assert false,
+            }
+        }
+    }
+}
+
+test "readonly probe: sql.ReadOnly wrapping sql.Db does not stop DbStore writes" {
+    provide { std.sys.Host, sql.sqlite.Memory, Db.Memory } {
+        provide { sql.ReadOnly } {
+            // `sql.ReadOnly` is active here, yet the DbStore path
+            // still writes: Db.Memory never calls sql.Db, so the
+            // sql.Db guard is not on this path at all.
+            let id: u64 = DbModel.insert_model("orders", ["title"], [sql.text("Tea")])?
+            assert id == 1u64
+            assert probe_store_outcome(.Delete { table: "orders", columns: [], key: [("id", sql.int(1))] }) == "ok"
+        }
+    }
+}
