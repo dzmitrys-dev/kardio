@@ -130,7 +130,10 @@ const GUIDE_STEPS = {
   },
 };
 
-const BETWEEN_RELEASES = new Set(['.kardio/generated.json', 'SKILLS.md', 'app/startup.blood', 'kardio.toml']);
+const BETWEEN_RELEASES = new Set(['.kardio/generated.json', 'SKILLS.md', 'app/startup.blood', 'kardio.toml',
+  // Generated entries added in Phase 3.3 (Plans 04/06): a 0.1.0 app has
+  // none of them and the upgrade path brings them on the next version move.
+  'app/generated/console.blood', 'app/generated/seed.blood', 'app/seeds.blood']);
 
 function expectStep(name, res, accepted) {
   if (accepted.includes(res.code)) return;
@@ -211,7 +214,16 @@ function runGate(root, fixtureRoot, kardioBin, tagOverride) {
     if (!cli) throw new Error('SKILLS.md of a new app names no Kardio version');
     const released = cli !== version;
     const all = compareTrees(untouched, freshApp);
-    const waits = (d) => !released && [...BETWEEN_RELEASES].some((f) => d.endsWith(`: ${f}`));
+    const waits = (d) => !released && (
+      [...BETWEEN_RELEASES].some((f) => d.endsWith(`: ${f}`)) ||
+      // A file-set diff whose only listed files are all newer-release
+      // entries (only in fresh, or only in upgraded) also waits.
+      (d.startsWith('file sets differ:') &&
+        d.slice('file sets differ: '.length).split('; ').every((part) => {
+          const listed = part.replace(/^only in (upgraded|fresh): /, '').split(', ').filter((f) => f !== '(none)');
+          return listed.every((f) => BETWEEN_RELEASES.has(f));
+        }))
+    );
     for (const d of all.filter(waits)) console.warn(`warning: no template snapshot after ${version} yet; ${d}`);
     const diffs = all.filter((d) => !waits(d));
     if (diffs.length) {
