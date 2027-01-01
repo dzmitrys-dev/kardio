@@ -178,10 +178,11 @@ const recordings = {
     try {
       const port = await wait(readPort, 60000);
       if (!port) throw new Error(`dev: no app_port in .kardio/dev/state\n--- output ---\n${out}`);
+      // The first start builds the whole app: 97 s with an empty cache on 4 cores.
       const before = await wait(async () => {
         const h = await fetchHealth(port);
         return h && h.status === 200 && h.body.includes('"status":"ok"') ? h : null;
-      }, 60000);
+      }, 300000);
       if (!before) throw new Error(`dev: initial /health did not answer ok\n--- output ---\n${out}`);
       // Green save: change the health answer, wait for the restart.
       const healthFile = join(app, 'app/actions/health.blood');

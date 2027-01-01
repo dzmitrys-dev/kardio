@@ -29,7 +29,7 @@ Decimal phases appear between their surrounding integers in numeric order.
 - [x] **Phase 3: Models, Migrations, and Database** - Lower models with relations/constraints to typed SQL over `pkg/sql`, shared migrations, transactions/outbox, pagination, seeds/factories, and drift checks across SQLite, PostgreSQL, and `Db.Memory`. (completed 2026-12-29)
 - [x] **Phase 3.1: Local Development** (INSERTED) - One command after cloning an app gives a running app with its database; missing services start in containers, and the orchestrator is refused in production. (closed 2026-12-31 with debt: DEV-01, DEV-02, CLI-16, DB-05 and CLI-10 go on in Phase 3.3)
 - [x] **Phase 3.2: Production Foundations** (INSERTED) - Passwords, cookies and tokens use AWS-LC; pool size and a direct database address are settings; the first load numbers exist. (closed 2026-12-31 with debt: LOAD-01 goes on in Phase 7.1)
-- [ ] **Phase 3.3: One Command Starts the App** (INSERTED) - `kardio dev` really starts the app and its database, shows each result at once and stops cleanly; seeds and the console work with the models of the app.
+- [x] **Phase 3.3: One Command Starts the App** (INSERTED) - `kardio dev` really starts the app and its database, shows each result at once and stops cleanly; seeds and the console work with the models of the app. (closed 2027-01-01 with disclosed debt: CLI-16 TTY leg and criterion 10 Podman)
 - [ ] **Phase 4: Optional ActiveRecord-Style Query Layer** - Add an opt-in model-centric API and typed query composition with explicit preloads, joins, transactions, pagination, and no lazy loading or callbacks.
 - [ ] **Phase 5: Views, Forms, Components, and SEO** - Typed HTML views in Blood, generated list, show and form pages, library components, assets and SEO checks; everything works without JavaScript.
 - [ ] **Phase 5.1: Interactivity and Drop-in JavaScript** (INSERTED) - Parts of a page update through the same routes, with no app script; web components, islands and full JavaScript apps can be added.
@@ -433,14 +433,14 @@ Plans:
   12. The author writes seeds and factories in Blood for the models of the app; `kardio db seed` runs them through `kardio.Db` in one transaction, twice with the same result, and `--reset` removes only what the seeds made. Proved on the demo with a real model on SQLite and PostgreSQL. The table `seed_users` is gone.
   13. `kardio eval` and `kardio run` call a model and a service of the app with its real layers, and `kardio console` keeps a session. The read-only mode refuses a write in the database layer, not by the words in the text; a test tries a write that contains no SQL word.
   14. README, site, `docs/CLI.md` and `templates/SKILLS.md` say what runs, and a recording on the site shows a save and the new answer.
-**Plans**: 6/7 plans executed
+**Plans**: 7/7 plans executed
 - [x] 03.3-01-PLAN.md
 - [x] 03.3-02-PLAN.md
 - [x] 03.3-03-PLAN.md
 - [x] 03.3-04-PLAN.md
 - [x] 03.3-05-PLAN.md
 - [x] 03.3-06-PLAN.md
-- [ ] 03.3-07-PLAN.md
+- [x] 03.3-07-PLAN.md
 **UI hint**: yes
 
 ### Phase 4: Optional ActiveRecord-Style Query Layer
@@ -702,7 +702,7 @@ Phases 8 and 11 keep their numbers but come last: neither a complete framework n
 | 3. Models, Migrations, and Database | 22/22 | Complete    | 2026-12-29 |
 | 3.1. Local Development | 7/7 | Complete, debt in 3.3 | 2026-12-31 |
 | 3.2. Production Foundations | 6/6 | Complete, debt in 7.1 | 2026-12-31 |
-| 3.3. One Command Starts the App | 6/7 | In Progress | - |
+| 3.3. One Command Starts the App | 7/7 | Complete, debt in 7.1 | 2027-01-01 |
 | 4. Optional ActiveRecord-Style Query Layer | 0/0 | Not started | - |
 | 5. Views, Forms, Components, and SEO | 0/0 | Not started | - |
 | 5.1. Interactivity and Drop-in JavaScript | 0/0 | Not started | - |

@@ -3,11 +3,11 @@ gsd_state_version: "1.0"
 milestone: v0.4.1
 current_phase: "03.3"
 current_phase_name: One Command Starts the App
-status: ready_to_plan
-stopped_at: Phases 3.1 and 3.2 closed with debt; Phase 3.3 next, then 4. Tag v0.1.0 is on 2003406, its GitHub release is a draft
+status: executing
+stopped_at: Phase 3.3 closed 2027-01-01 with disclosed debt (CLI-16 TTY leg, criterion 10 Podman, LOAD-01 in 7.1); Phase 4 next. Tag v0.1.0 is on 2003406, its GitHub release is a draft
 last_updated: "2027-01-01T00:00:00.000Z"
 last_activity: 2027-01-01
-last_activity_desc: "Moved to Blood 0.0.29, fixed WebSocket sockets, closed 3.1 and 3.2, added Phase 3.3"
+last_activity_desc: "Closed Phase 3.3: D-13 live lane, docs in step, Phase Gate verification, new-apps pin moved to 1491a08"
 state_head: 4b00592
 progress:
   total_phases: 20
@@ -28,10 +28,10 @@ See: .planning/PROJECT.md (updated 2026-12-27)
 ## Current Position
 
 Phases 2.1 and 2.2 closed 2026-12-31; first release v0.1.0 cut and pushed the same day (tag on 2003406).
-Phase: 3.3 — One Command Starts the App — not planned yet
-Current Plan: 7
+Phase: 3.3 — One Command Starts the App — complete (7/7 plans)
+Current Plan: 7 of 7 (complete)
 Total Plans in Phase: 7
-Status: Phases 3.1 and 3.2 are closed with debt: DEV-01, DEV-02, CLI-16, DB-05 and CLI-10 in Phase 3.3, REL-07 in Phase 4, LOAD-01 in Phase 7.1. Blood 0.0.30.
+Status: Phase 3.3 closed 2027-01-01 with disclosed debt: CLI-16 manual TTY leg and criterion 10 Podman (docs name Docker only), Phase 3.2 LOAD-01 re-audited and still open in 7.1. DEV-02, DB-05 and CLI-10 Complete; DEV-01 and CLI-16 Partly done. Blood 0.0.30.
 
 Progress: [███░░░░░░░] 26%
 
