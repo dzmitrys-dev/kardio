@@ -27,7 +27,7 @@ blood build kardio_cli.cli.main -o "$work/kardio-bin" || fail "blood build kardi
 # with a configured url), broken (invalid TOML: missing setting).
 copy_shop() {
   cp -r "$repo/site/demo/shop" "$1"
-  (cd "$1" && KARDIO_URL="file://$repo" && sed -i "s#https://github.com/dzmitrys-dev/kardio.git#$KARDIO_URL#" package.blood package.lock && blood pkg lock >/dev/null && blood pkg fetch >/dev/null) || fail "copy_shop $1 setup failed"
+  (cd "$1" && KARDIO_URL="file://$repo" && rev=$(git -C "$repo" rev-parse HEAD) && sed -i "s#https://github.com/dzmitrys-dev/kardio.git#$KARDIO_URL#" package.blood package.lock && sed -i "s#rev: \"[0-9a-f]*\"#rev: \"$rev\"#" package.blood package.lock && blood pkg lock >/dev/null && blood pkg fetch >/dev/null) || fail "copy_shop $1 setup failed"
   case "$2" in
     pg)
       python3 - "$1/kardio.toml" <<'PY' || fail "pg conversion failed"
@@ -214,6 +214,10 @@ if [ -n "$cid" ]; then docker unpause "$cid" >/dev/null 2>&1 || true; fi
 [ -n "$found" ] || fail "health-timeout: timeout error missing; log: $(cat "$work/shop-health.log")"
 kill -0 "$dev_pid" 2>/dev/null || fail "health-timeout: dev exited instead of waiting; log: $(cat "$work/shop-health.log")"
 stop_dev "$work/shop-health" "$work/shop-health.log"
+# The health-timeout path enters the watch loop without a compose
+# down, so the paused container would otherwise leak and hold 15432
+# for the next run. Take it down explicitly (volumes kept).
+docker compose -p "$project" -f "$work/shop-health/.kardio/dev/compose.yaml" down >/dev/null 2>&1 || true
 echo "health-timeout: ok (one error, waited for save)"
 
 echo "ok: dev-pg-proof passes (pg, url, port-in-use, missing-setting, health-timeout)"

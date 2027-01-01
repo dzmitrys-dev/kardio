@@ -23,7 +23,12 @@ cd "$work/shop"
 # Point the copied app at this checkout, as smoke-demo does, so the
 # unpushed kardio commit is used without editing the original demo.
 KARDIO_URL="file://$repo"
+# Bump the rev to HEAD first: the pinned commit predates the seed/console
+# generated entries (SeedOrder, Db.MemoryReadOnly), so building the demo
+# against it fails to load app/generated/seed.blood and console.blood.
+rev=$(git -C "$repo" rev-parse HEAD)
 sed -i "s#https://github.com/dzmitrys-dev/kardio.git#$KARDIO_URL#" package.blood package.lock
+sed -i "s#rev: \"[0-9a-f]*\"#rev: \"$rev\"#" package.blood package.lock
 blood pkg lock
 blood pkg fetch
 
