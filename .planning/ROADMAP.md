@@ -2,7 +2,7 @@
 
 ## Overview
 
-Kardio starts from a tested Blood seed library (Phase 0, validated) and builds the framework in twelve phases: the `kardio` CLI and agent contract; the HTTP router, runtime and channels; models, migrations and transactions; the optional query layer over `linq`; fullstack views, assets, forms, mail, storage, cache and SEO; login and access rules; background jobs, runtime operations and builds; Redis, events and message brokers; the realtime hub; the automatic admin panel; microservices; then hardening, API and agent surfaces, and publication.
+Kardio starts from a tested Blood seed library (Phase 0, validated) and builds the framework in thirteen phases: the `kardio` CLI and agent contract; the HTTP router, runtime and channels; models, migrations and transactions; the optional query layer over `linq`; fullstack views, assets, forms, mail, storage, cache and SEO; login and access rules; background jobs, runtime operations and builds; Redis, events and message brokers; the realtime hub; the automatic admin panel; microservices; then hardening, API and agent surfaces, and publication; and the launch.
 
 Every phase follows the project ideology in `PROJECT.md`: app authors, human or AI coding agents, write as little code as possible. Research behind Phases 6, 8 and 11 and the ideology is in `docs/research/`.
 
@@ -45,6 +45,7 @@ Decimal phases appear between their surrounding integers in numeric order.
 - [ ] **Phase 10: Automatic Admin Panel** - Ship an automatic yet flexibly configurable admin panel, written in Blood with the components of Phase 5, with auto-discovered resources, ActiveAdmin-style widgets/actions/views, auth/CSRF/masking/audit defaults, strict CSP, ops cards, and research-backed design borrowing from `sqlx-admin`.
 - [ ] **Phase 11: Microservices** - Move a module out of the monolith with one config line, with generated clients and visible network failures.
 - [ ] **Phase 12: Hardening and Ecosystem** - Add OpenAPI/typed client/agent MCP surfaces, cross-cutting static checks, invariant model-checking stories, benchmarks, and package publication.
+- [ ] **Phase 13: Launch and Adoption** - Win the first outside users before 1.0, then launch in waves: proof, launch posts, steady presence.
 
 ## Phase Details
 
@@ -689,12 +690,43 @@ Plans:
 **Plans**: TBD
 **UI hint**: no
 
+### Phase 13: Launch and Adoption
+**Goal**: People outside the project find Kardio, try it, put an app in production and stay; every public claim has a proof.
+**Depends on**: Phase 7.1 for waves 0 and 1; Phase 12 and the release of 1.0 for waves 2 to 4
+**Why two starts**: `STABILITY.md` lets 1.0 out only when three apps of other people have run in production for three months (REL-10). So the first users must come before 1.0, and the public launch after it.
+**Requirements**: LAUNCH-01, LAUNCH-02, LAUNCH-03, LAUNCH-04, LAUNCH-05, LAUNCH-06, LAUNCH-07, LAUNCH-08, LAUNCH-09
+**Research inputs**: `docs/research/launch-and-adoption.md`, `docs/research/blood-web.md`, `docs/research/presentation.md`, `docs/research/star-invitations.md`, `docs/research/load-and-production-readiness.md`.
+
+| Wave | Work | Starts when |
+|---|---|---|
+| 0. Ready | Own public app, tutorial tried by strangers, comparison page (LAUNCH-01..03) | Phase 7.1 is closed |
+| 1. First people | Three outside apps, helped personally (LAUNCH-04) | Four of five strangers finished the tutorial |
+| 2. Proof | Benchmark entries and the public test of agents (LAUNCH-05, LAUNCH-06) | 1.0 is released and the method page is ready |
+| 3. Launch | Show HN and the Blood Discord; on other days Product Hunt, r/webdev, Changelog News, technical articles (LAUNCH-07) | Wave 2 is public, and the owner has a free week |
+| 4. Presence | Skill and plugin catalogs, Context7, deploy template, talks, podcasts, regional sites (LAUNCH-08) | After the launch, without an end |
+
+**Success Criteria** (what must be TRUE):
+  1. The own app is public, its source is open, and it runs on a released version of Kardio.
+  2. Five strangers tried the tutorial, at least four finished without help, and each place where someone stopped has a fix or an issue.
+  3. Three outside apps run in production with the consent of their authors; REL-10 links to them.
+  4. The comparison page has a date, sources and a section on where the other framework is the better choice.
+  5. The benchmark entries are merged or have a written refusal; before that, Http11Probe and the checks of HttpArena ran privately and their failures are fixed. The page shows the tests Kardio loses.
+  6. The test of agents has 15 to 20 tasks and three conditions, and publishes prompts, results and failures.
+  7. Every command in the demo and in the posts was run on a clean machine on the day of the post.
+  8. Each catalog entry and manifest is generated from one source, and CI fails when one is out of date.
+  9. A review 30 days after the launch counts active outside repositories from public data and decides what comes next.
+**Stop conditions**: fewer than four of five finish the tutorial: no promotion. No outside app 90 days after wave 1 starts: talk to the people who left, and do not launch. Fewer than five new outside repositories 30 days after the launch: back to wave 1. Support takes more than half of the owner's time: pause.
+**Limits**: the thresholds are our proposals, no source gives them. The owner writes the posts and answers them. No paid promotion, no requests for votes, no bulk submissions to lists. Entries made before the launch keep their own rules.
+**Plans**: TBD
+**UI hint**: yes
+
 ## Progress
 
 **Execution Order:**
-1 → 2 → 2.1 → 2.2 → 3 → 3.1 → 3.2 → 3.3 → 4 → 5 → 5.1 → 5.2 → 6 → 7 → 7.1 → 9 → 10 → 12 → 8 → 11
+1 → 2 → 2.1 → 2.2 → 3 → 3.1 → 3.2 → 3.3 → 4 → 5 → 5.1 → 5.2 → 6 → 7 → 7.1 → 9 → 10 → 12 → 13 → 8 → 11
 
 Phases 8 and 11 keep their numbers but come last: neither a complete framework nor 1.0 needs brokers or microservices (`docs/research/laravel-rails-parity.md`).
+Waves 0 and 1 of Phase 13 run beside Phases 9 to 12, because 1.0 needs the first outside apps.
 
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
@@ -718,3 +750,4 @@ Phases 8 and 11 keep their numbers but come last: neither a complete framework n
 | 10. Automatic Admin Panel | 0/0 | Not started | - |
 | 11. Microservices | 0/0 | Not started | - |
 | 12. Hardening and Ecosystem | 0/0 | Not started | - |
+| 13. Launch and Adoption | 0/0 | Not started | - |

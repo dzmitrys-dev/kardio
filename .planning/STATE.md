@@ -10,7 +10,7 @@ last_activity: 2027-01-01
 last_activity_desc: "Checked Phase 3.3 live a second time, repaired it and closed its debts"
 state_head: 4b00592
 progress:
-  total_phases: 20
+  total_phases: 21
   completed_phases: 7
   total_plans: 97
   completed_plans: 97

@@ -1,6 +1,6 @@
 # Roadmap
 
-Status: **WIP**. Order may change as Blood's pre-1.0 compiler evolves. Phases 8 and 11 come last, after Phase 12.
+Status: **WIP**. Order may change as Blood's pre-1.0 compiler evolves. Phases 8 and 11 come last, after Phase 13.
 
 Detailed GSD roadmap with requirement IDs, dependencies, research links, and success criteria:
 [`.planning/ROADMAP.md`](.planning/ROADMAP.md). Requirements:
@@ -182,6 +182,13 @@ Phase 2 is implemented and accepted on Blood 0.0.25: repo, verify fixture and ge
 - [ ] Reference tasks measure how much code an app author writes; CI blocks growth. The same tasks run on Rails and Laravel.
 - [ ] Package publish and HOL listing.
 - [ ] A Vite app inside the release binary; Inertia as an optional package.
+
+## Phase 13 — Launch and adoption
+
+- [ ] Before 1.0: an app of our own on Kardio, a tutorial tried by strangers, and the first apps of other people.
+- [ ] An honest comparison with blood-web, the framework of the Blood team, and with Rails, Laravel and Phoenix.
+- [ ] Entries in public benchmarks, with the tests Kardio loses; a public test of how well coding agents use Kardio.
+- [ ] Then the launch, and plugins, catalogs and a deploy template.
 
 ## v2 / deferred
 

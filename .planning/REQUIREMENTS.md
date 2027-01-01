@@ -321,6 +321,18 @@ The ideology in `PROJECT.md`, as testable requirements. Research: `docs/research
 - [ ] **API-04**: A Vite app works in `kardio dev`, and its build is embedded in the release binary
 - [ ] **API-05**: Inertia is an optional package without server rendering
 
+### Launch & Adoption
+
+- [ ] **LAUNCH-01**: A public application of our own runs on Kardio, with its source open; each change it forced in the framework is recorded
+- [ ] **LAUNCH-02**: Five people who never used Kardio try the tutorial (DOCS-03), at least four finish without help, and every place where someone stopped is fixed or recorded
+- [ ] **LAUNCH-03**: A dated page compares Kardio with blood-web and with Rails, Laravel and Phoenix, says where the others are better, and is checked at each minor release
+- [ ] **LAUNCH-04**: Three applications of other people run in production, with the personal help of the owner, and their authors agreed to be named
+- [ ] **LAUNCH-05**: Kardio is entered in HttpArena, Http11Probe and the-benchmarker; one page gives method, raw data and the tests it loses; each release updates the entries
+- [ ] **LAUNCH-06**: A public test measures coding agents on Kardio tasks without our documentation, with `SKILLS.md`, and with contract patches; failures are published, and the owner approves the cost first
+- [ ] **LAUNCH-07**: Each launch post is written and answered by the owner, and the rules of the place are read again on the day
+- [ ] **LAUNCH-08**: One skill for app authors, catalog entries and a deploy template come from one source that CI checks; documentation indexes get no planned syntax
+- [ ] **LAUNCH-09**: Adoption is measured from public data without telemetry; the contribution limits are written before the launch
+
 ## v2 Requirements
 
 Deferred to future release. Tracked but not in current roadmap.
@@ -601,13 +613,22 @@ Which phases cover which requirements. Updated during roadmap creation.
 | LOAD-04 | Phase 7.1 | Pending |
 | LOAD-05 | Phase 7.1 | Pending |
 | EXT-01 | Phase 10 | Pending |
+| LAUNCH-01 | Phase 13 | Pending |
+| LAUNCH-02 | Phase 13 | Pending |
+| LAUNCH-03 | Phase 13 | Pending |
+| LAUNCH-04 | Phase 13 | Pending |
+| LAUNCH-05 | Phase 13 | Pending |
+| LAUNCH-06 | Phase 13 | Pending |
+| LAUNCH-07 | Phase 13 | Pending |
+| LAUNCH-08 | Phase 13 | Pending |
+| LAUNCH-09 | Phase 13 | Pending |
 
 **Coverage:**
-- v1 requirements: 224 total
-- Mapped to phases: 224
+- v1 requirements: 232 total
+- Mapped to phases: 232
 - Unmapped: 0 ✓
 
 ---
 
 *Requirements defined: 2026-12-26*
-*Last updated: 2026-12-31: added twelve-factor requirements (CONF-02..06, SCALE-01, OBS-06); the same day added Phases 3.2 and 7.1 (CRYPTO-03, DB-07..09, LOAD-01..05) and DX-06, TEST-02, AUTH-09, DOCS-03, EXT-01; moved DB-05 and CLI-10 to Phase 3.1; earlier, 2026-12-27: added DX-05 and DOCS-02 to Phase 2.2 (own services on the server, a demo that starts); earlier the same day added Phase 2.2 (releases and upgrades, REL); earlier the same day split Phase 5 into 5, 5.1 and 5.2, added Phase 2.1 (CLI output) and the view, interactivity and admin requirements; earlier the same day added Phase 3.1 (local development) and the missing batteries from `docs/research/cloud-patterns.md`; earlier the same day the ideology (DX), login providers and SSO, access rules, Redis, events and brokers, microservices; phases 6-9 became 7, 9, 10 and 12*
+*Last updated: 2027-01-01: added Phase 13 (LAUNCH-01..09) and corrected the total, which was 223 and not 224; 2026-12-31: added twelve-factor requirements (CONF-02..06, SCALE-01, OBS-06); the same day added Phases 3.2 and 7.1 (CRYPTO-03, DB-07..09, LOAD-01..05) and DX-06, TEST-02, AUTH-09, DOCS-03, EXT-01; moved DB-05 and CLI-10 to Phase 3.1; earlier, 2026-12-27: added DX-05 and DOCS-02 to Phase 2.2 (own services on the server, a demo that starts); earlier the same day added Phase 2.2 (releases and upgrades, REL); earlier the same day split Phase 5 into 5, 5.1 and 5.2, added Phase 2.1 (CLI output) and the view, interactivity and admin requirements; earlier the same day added Phase 3.1 (local development) and the missing batteries from `docs/research/cloud-patterns.md`; earlier the same day the ideology (DX), login providers and SSO, access rules, Redis, events and brokers, microservices; phases 6-9 became 7, 9, 10 and 12*

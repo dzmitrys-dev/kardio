@@ -151,6 +151,7 @@ A developer or coding agent can scaffold, check, test, and ship a full-stack Blo
 | Apps follow the twelve-factor method, with four written differences: defaults in a committed file, three safety profiles, SQLite on one server, one process with many cores | One release must run anywhere with other settings and no rebuild (`docs/research/twelve-factor.md`) | Direction asked for by the owner 2026-12-31; the differences and phases are proposed |
 | Pooler advice is derived from the stack, no product is recommended to everyone | One process needs no pooler; MySQL, SQL Server and others may come later (`docs/research/database-connections.md`) | Requested by the owner 2026-12-31 |
 | Phases 8 and 11 come after Phase 12 | Neither a complete framework nor 1.0 needs brokers or microservices (`docs/research/laravel-rails-parity.md`) | Approved by the owner 2026-12-31 |
+| A launch phase in waves with entry conditions, not one wide mailing; the owner writes the posts; the first outside apps come before 1.0 | Mass posts get banned, a launch alone brings no lasting users, and `STABILITY.md` asks for three outside apps (`docs/research/launch-and-adoption.md`) | Phase approved by the owner 2027-01-01; the early start of waves 0 and 1 is proposed |
 
 ---
 

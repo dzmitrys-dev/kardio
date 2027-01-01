@@ -20,8 +20,8 @@ that summarizes pages, so check the wording before you quote it; **[I]** our inf
   test with two million connections. **[V]**
 - **After TechEmpower.** Its archive notice [names no successor](https://github.com/TechEmpower/FrameworkBenchmarks/issues/10932).
   [HttpArena](https://github.com/MDA2AV/HttpArena) is an active candidate. It runs server and load
-  [on one host](https://www.http-arena.com/docs/hardware/), so it is outside evidence, not proof. **[V/I]** Whether it accepts a Blood
-  entry: **[N]**.
+  [on one host](https://www.http-arena.com/docs/hardware/), so it is outside evidence, not proof. **[V/I]** On
+  2027-01-01 it had three Blood entries, all of them engines and none a framework. **[V]**
 
 ## Tools
 
