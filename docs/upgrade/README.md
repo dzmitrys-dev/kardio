@@ -25,6 +25,10 @@ a guide names each step it cannot apply automatically.
   refusal with exit 2, PID spool naming, the `pool_size` default, and the `crypto.Crypto`
   (AWS-LC) backend move.
 - [Blood 0.0.29](blood-0.0.29.md) — `caps: [.Random]` for `crypto.awslc`, and `adopt_buffered` without `fd`.
+- [One command starts the app (Phase 3.3)](one-command-dev.md) — `kardio dev`
+  starts the app and its database, `kardio db seed` runs author factories,
+  and the console read-only guard; no breaks, one internal `kardio.Db.Memory`
+  change.
 
 ## Owner release procedure
 
