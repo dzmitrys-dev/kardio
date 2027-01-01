@@ -595,6 +595,36 @@ pub fn dev_pg_auto_migrate(root: str, profile: str, state: DevState) -> DbReport
     db_run_configured(root, cfg, .Migrate)?
 }
 
+
+/// Enter the watch loop for `root` and print its events as they
+/// arrive (D-06): the loop waits for the next save and returns on
+/// SIGINT/SIGTERM. Returns 0 on a clean loop exit, 1 when the loop
+/// itself cannot run. Used by every initial start failure so dev
+/// never exits on a failed start.
+pub fn dev_enter_watch_loop_root(root: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Signals, ToolRunner } {
+    let loop_events: Vec<DevEvent> = try { dev_watch_loop(root.clone(), 0u64)? } catch {
+        CliError { .. } => return 1,
+        std.sys.IoError { .. } => return 1,
+    }
+    for line in dev_events_line_log(loop_events) {
+        let _ = try { std.sys.Stdio.write_out("${line}\n")? } catch {
+            std.sys.IoError { .. } => return 1,
+        }
+    }
+    0
+}
+
+/// One clear error line, then wait for a save (D-06): the shared
+/// start-failure shape for the PostgreSQL branch. Exactly one
+/// `kardio dev:` line is printed, then the watch loop runs and
+/// returns its exit code, so the process does not exit on a
+/// health timeout, port in use, missing setting, or non-zero
+/// child exit.
+pub fn dev_pg_fail_and_wait(ctx: DevContext, message: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Signals, ToolRunner } {
+    std.sys.Stdio.eprintln("kardio dev: ${message}")
+    dev_enter_watch_loop_root(ctx.root.clone())
+}
+
 /// PostgreSQL branch of `kardio dev` (Phase 3.3, Plan 03, Task 1):
 /// load-or-create persisted state, write `.kardio/dev/compose.yaml`
 /// from `dev_compose_text`, start the container with the password
@@ -604,46 +634,62 @@ pub fn dev_pg_auto_migrate(root: str, profile: str, state: DevState) -> DbReport
 /// migration yet (Task 2); on health failure this returns 1 and
 /// Task 3 turns the start failure into a wait for a save.
 pub fn dev_run_postgres(ctx: DevContext, pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, ToolRunner, std.sys.Clock, std.os.Libc, std.sys.Signals, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, crypto.Crypto, tls.Tls } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let _ = facts
     let fresh_password: str = try {
         dev_generate_password()?
     } catch {
-        std.os.Errno { .. } => {
-            std.sys.Stdio.eprintln("kardio dev: failed to generate a dev password")
-            return 1
-        },
+        std.os.Errno { .. } => return dev_pg_fail_and_wait(ctx, "failed to generate a dev password"),
     }
-    let state: DevState = dev_state_load_or_create(ctx.root, ctx.identity, 15432u16, [], [], fresh_password)?
-    dev_ensure_gitignore(ctx.root)?
-    std.sys.Stdio.write_out(dev_plan_text(ctx, pc.dev_port)?)?
-    let engine: Option<str> = dev_engine_name(ctx.root)?
+    let state: DevState = try { dev_state_load_or_create(ctx.root.clone(), ctx.identity.clone(), 15432u16, [], [], fresh_password)? } catch {
+        std.sys.IoError { .. } => return dev_pg_fail_and_wait(ctx, "failed to load or create dev state"),
+        std.Malformed { .. } => return dev_pg_fail_and_wait(ctx, "failed to load or create dev state"),
+        std.Overflow { .. } => return dev_pg_fail_and_wait(ctx, "failed to load or create dev state"),
+    }
+    let _gitignore: () = try { dev_ensure_gitignore(ctx.root.clone())? } catch {
+        std.sys.IoError { .. } => return dev_pg_fail_and_wait(ctx, "failed to ensure .kardio/dev/ is git-ignored"),
+        std.Malformed { .. } => return dev_pg_fail_and_wait(ctx, "failed to ensure .kardio/dev/ is git-ignored"),
+    }
+    let plan_ok: bool = try { std.sys.Stdio.write_out(dev_plan_text(ctx, pc.dev_port)?)?; true } catch {
+        std.sys.IoError { .. } => return dev_pg_fail_and_wait(ctx, "failed to print the dev plan"),
+        std.Malformed { .. } => return dev_pg_fail_and_wait(ctx, "failed to print the dev plan"),
+        std.Overflow { .. } => return dev_pg_fail_and_wait(ctx, "failed to print the dev plan"),
+    }
+    let _ = plan_ok
+    // Port in use (D-06): a process already listening on the
+    // effective app_port is one clear error, then wait for a save,
+    // before any container work.
+    let app_port: u16 = dev_effective_app_port(state, pc.dev_port)
+    if dev_tcp_probe_once(app_port) {
+        return dev_pg_fail_and_wait(ctx, "app port ${app_port} is already in use")
+    }
+    let engine: Option<str> = try { dev_engine_name(ctx.root.clone())? } catch {
+        std.sys.IoError { .. } => return dev_pg_fail_and_wait(ctx, "no Docker or Podman engine is available for the PostgreSQL app"),
+    }
     let engine_name: str = match engine {
         .Some(e) => e,
-        .None => {
-            std.sys.Stdio.eprintln("kardio dev: no Docker or Podman engine is available for the PostgreSQL app")
-            return 1
-        },
+        .None => return dev_pg_fail_and_wait(ctx, "no Docker or Podman engine is available for the PostgreSQL app"),
     }
     let generated: str = dev_generated_path(ctx.root)
-    let user_compose: Option<str> = dev_user_compose_exists(ctx.root)?
+    let user_compose: Option<str> = try { dev_user_compose_exists(ctx.root.clone())? } catch {
+        std.sys.IoError { .. } => return dev_pg_fail_and_wait(ctx, "failed to read the project compose files"),
+    }
     let compose_config: DevComposeConfig = dev_pg_compose_config(ctx, state)
-    write_atomic_text(generated, dev_compose_text(compose_config))?
+    let written: () = try { write_atomic_text(generated.clone(), dev_compose_text(compose_config))? } catch {
+        std.sys.IoError { .. } => return dev_pg_fail_and_wait(ctx, "failed to write .kardio/dev/compose.yaml"),
+    }
+    let _ = written
     let parent: Vec<(str, str)> = dev_child_parent_vars()
     let up: std.sys.Output = try {
         dev_run_process(ctx.root.clone(), engine_name.clone(), dev_compose_up_args(ctx.identity.project.clone(), generated.clone(), user_compose.clone()), parent, dev_pg_password_override(state.password.clone()))?
     } catch {
-        std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("kardio dev: compose up failed; no container started")
-            return 1
-        },
+        std.sys.IoError { .. } => return dev_pg_fail_and_wait(ctx, "compose up failed; no container started"),
     }
     if dev_process_code(up) != 0u8 {
-        std.sys.Stdio.eprintln("kardio dev: compose up failed (exit ${dev_process_code(up)}); no container started")
-        return 1
+        return dev_pg_fail_and_wait(ctx, "compose up failed (exit ${dev_process_code(up)}); no container started")
     }
     let health: DevPgHealthResult = dev_pg_health_wait(ctx.root.clone(), engine_name.clone(), state.port, ctx.identity.project.clone(), generated.clone(), user_compose.clone(), DEV_PG_HEALTH_ATTEMPTS, DEV_PG_HEALTH_INTERVAL_MS)
     if !health.healthy {
-        std.sys.Stdio.eprintln("kardio dev: PostgreSQL did not become healthy within ${DEV_PG_HEALTH_ATTEMPTS} attempts (first_tcp=${match health.first_tcp { .Some(n) => std.text.show(n), .None => "none" }}, first_ps=${match health.first_ps { .Some(n) => std.text.show(n), .None => "none" }})")
-        return 1
+        return dev_pg_fail_and_wait(ctx, "PostgreSQL did not become healthy within ${DEV_PG_HEALTH_ATTEMPTS} attempts (first_tcp=${match health.first_tcp { .Some(n) => std.text.show(n), .None => "none" }}, first_ps=${match health.first_ps { .Some(n) => std.text.show(n), .None => "none" }})")
     }
     // In-process auto-migrate (D-05, Task 2): only when the health
     // wait succeeded and the gate passes (healthy, no url,
@@ -657,22 +703,14 @@ pub fn dev_run_postgres(ctx: DevContext, pc: ParsedCommand, facts: Facts) -> u8 
         }
         match migrated {
             .Ok(_) => std.sys.Stdio.write_out("${dev_event_line(dev_pg_migrate_result_event(ctx.derivation, true))}\n")?,
-            .Err(message) => {
-                std.sys.Stdio.write_out("${dev_event_line(dev_pg_migrate_result_event(ctx.derivation, false))}\n")?
-                std.sys.Stdio.eprintln("kardio dev: ${message}")
-                return 1
-            },
+            .Err(message) => return dev_pg_fail_and_wait(ctx, message),
         }
     }
-    let app_port: u16 = dev_effective_app_port(state, pc.dev_port)
     let overrides: Vec<(str, str)> = dev_child_postgres_overrides_default(.Some(state.clone()), app_port)
     let started: Option<str> = dev_start_child(ctx, pc, app_port, overrides, engine_name.clone(), .Some(dev_compose_down_args(ctx.identity.project.clone(), generated.clone(), user_compose.clone())))?
     match started {
         .None => 0,
-        .Some(message) => {
-            std.sys.Stdio.eprintln("kardio dev: ${message}")
-            1
-        },
+        .Some(message) => dev_pg_fail_and_wait(ctx, message),
     }
 }
 
@@ -713,13 +751,30 @@ pub fn run_dev_command(pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.St
     if pc.dev_tui && dev_tui_exit_code(facts, true) == 2u8 {
         return dev_emit_failure(pc, facts, dev_tui_guard_error())?
     }
+    let action: str = pc.dev_action ?? ""
     let ctx = try { dev_load_context(pc)? } catch {
         CliError { kind, code, message, hint } => {
+            // Bare dev with a missing setting (D-06): one clear
+            // error, then wait for the next save instead of
+            // exiting. Production-profile refusal keeps exit 2,
+            // and non-bare actions keep the normal failure path.
+            if action.is_empty() && code != CODE_DEV_PRODUCTION_PROFILE {
+                let root: Option<str> = try { .Some(find_project_root("")?) } catch {
+                    CliError { .. } => .None,
+                    std.sys.IoError { .. } => .None,
+                }
+                match root {
+                    .Some(r) => {
+                        std.sys.Stdio.eprintln("kardio dev: ${message}")
+                        return dev_enter_watch_loop_root(r)
+                    },
+                    .None => (),
+                }
+            }
             return dev_emit_failure(pc, facts, CliError { kind, code, message, hint })?
         },
         _ => ?,
     }
-    let action: str = pc.dev_action ?? ""
     if action == "plan" || action == "status" || action == "logs" {
         if action == "logs" {
             if pc.json {
