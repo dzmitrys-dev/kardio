@@ -729,18 +729,49 @@ test "dev watch: green check rebuilds, red check keeps the last working app" {
     assert dev_watch_decision(1u8) is .KeepRunning
     assert dev_watch_decision(2u8) is .KeepRunning
     provide { ToolRunner.Fake } {
+        // Green check runs build next, in order, and emits no
+        // restarting yet: replacement is a later spawn+stop step.
         ToolScript.queue(".", "blood", ["check"], ToolOutput { code: 0, stdout: "ok: check\n", stderr: "" })
+        ToolScript.queue(".", "blood", ["build", "app.generated.main", "-o", ".kardio/dev/app"], ToolOutput { code: 0, stdout: "ok: built\n", stderr: "" })
         let batch: Vec<watch.Event> = [watch.Event { path: "app/handlers.blood", kind: .Update }]
         let (events, action) = dev_watch_process_batch(".", batch)?
         assert action is .RebuildRestart
-        assert events.len() == 3u64
+        assert events.len() == 1u64
         assert events[0].kind is .Check
         assert events[0].status == "ok"
-        assert events[1].kind is .Server
-        assert events[2].kind is .Log
-        assert ToolScript.calls().len() == 1u64
-        assert ToolScript.calls()[0].program == "blood"
+        assert !std.text.show(events).contains("restarting")
+        assert ToolScript.calls().len() == 2u64
         assert ToolScript.calls()[0].args == ["check"]
+        assert ToolScript.calls()[1].args == ["build", "app.generated.main", "-o", ".kardio/dev/app"]
+        // Only after a successful spawn and stopping the old child
+        // does exactly one restarting event appear.
+        let replaced = dev_watch_replace_after_spawn(["app/handlers.blood"], true)
+        assert replaced.len() == 1u64
+        assert replaced[0].kind is .Server
+        assert replaced[0].status == "restarting"
+        assert dev_watch_replace_after_spawn(["app/handlers.blood"], false).is_empty()
+        assert dev_watch_should_replace(0u8, 0u8, true)
+        assert !dev_watch_should_replace(1u8, 0u8, true)
+        assert !dev_watch_should_replace(0u8, 1u8, true)
+        assert !dev_watch_should_replace(0u8, 0u8, false)
+    }
+    provide { ToolRunner.Fake } {
+        // Green check plus failed build: no build is followed by a
+        // restart, the old child is kept, and build output is never
+        // forwarded verbatim into the events.
+        ToolScript.queue(".", "blood", ["check"], ToolOutput { code: 0, stdout: "ok: check\n", stderr: "" })
+        ToolScript.queue(".", "blood", ["build", "app.generated.main", "-o", ".kardio/dev/app"], ToolOutput { code: 1, stdout: "build boom\n", stderr: "SENTINEL_SECRET_999\n" })
+        let batch: Vec<watch.Event> = [watch.Event { path: "app/handlers.blood", kind: .Update }]
+        let (events, action) = dev_watch_process_batch(".", batch)?
+        assert action is .KeepRunning
+        assert events.len() == 2u64
+        assert events[0].status == "ok"
+        assert events[1].kind is .Log
+        assert events[1].status == "build failed"
+        assert !std.text.show(events).contains("restarting")
+        assert !std.text.show(events).contains("SENTINEL_SECRET_999")
+        assert !std.text.show(events).contains("build boom")
+        assert ToolScript.calls().len() == 2u64
     }
     provide { ToolRunner.Fake } {
         // A red check must never stop the running app: no server event.

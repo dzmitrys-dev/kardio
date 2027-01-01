@@ -129,13 +129,41 @@ pub fn dev_watch_check_event(check_code: u8, paths: Vec<str>) -> DevEvent {
     }
 }
 
-/// Events emitted on a green check: rebuild and restart. On a red check
-/// the caller emits only the check event and the running app is kept.
-pub fn dev_watch_rebuild_events(paths: Vec<str>) -> Vec<DevEvent> {
-    let out: Vec<DevEvent> = []
-    out.push(DevEvent { kind: .Server, status: "restarting", message: match paths.get_cloned(0u64) { .Some(p) => p, .None => "save" } })
-    out.push(DevEvent { kind: .Log, status: "rebuild", message: "blood check passed" })
-    out
+/// The single `server: restarting` event, emitted only after a new
+/// child has been spawned and the old child stopped (D-01). Before
+/// that point no restarting event exists, so a green check or a
+/// successful build alone never prints it.
+pub fn dev_watch_restarting_event(paths: Vec<str>) -> DevEvent {
+    DevEvent { kind: .Server, status: "restarting", message: match paths.get_cloned(0u64) { .Some(p) => p, .None => "save" } }
+}
+
+/// Build-failure event: fixed redacted wording, never tool output.
+/// The old child keeps answering after a failed build (D-01).
+pub fn dev_watch_build_failed_event() -> DevEvent {
+    DevEvent { kind: .Log, status: "build failed", message: "keeping last working app" }
+}
+
+/// Spawn-failure event: fixed redacted wording, never tool output.
+/// The old child keeps answering after a failed spawn (D-01).
+pub fn dev_watch_spawn_failed_event() -> DevEvent {
+    DevEvent { kind: .Log, status: "spawn failed", message: "keeping last working app" }
+}
+
+/// Whether a save may replace the running child: check green, build
+/// green, and spawn succeeded. Any one failure keeps the old child.
+pub fn dev_watch_should_replace(check_code: u8, build_code: u8, spawn_ok: bool) -> bool {
+    check_code == 0u8 && build_code == 0u8 && spawn_ok
+}
+
+/// Events after the spawn attempt, once the caller has stopped the
+/// old child on success. Exactly one `restarting` on success, none
+/// on failure: the word is printed only on real replacement (D-01).
+pub fn dev_watch_replace_after_spawn(paths: Vec<str>, spawn_ok: bool) -> Vec<DevEvent> {
+    if spawn_ok {
+        [dev_watch_restarting_event(paths)]
+    } else {
+        []
+    }
 }
 
 /// Auto-migration gate (D-14): only a database Kardio started (a
@@ -182,25 +210,39 @@ pub fn dev_watch_run_check(root: str) -> ToolOutput needs { ToolRunner } fails {
     run_tool(root, "blood", ["check"])?
 }
 
-/// Process one watch batch through the check gate. Returns the events to
-/// emit and the action: a green check rebuilds/restarts, a red check
-/// keeps the last working app running and logs only the failure.
-/// An empty or non-source batch emits nothing and never runs a check.
+/// Run `blood build` to `.kardio/dev/app` (D-01) through the same
+/// boundary. Only a green check reaches this; a failed build keeps
+/// the old child running and its output is never forwarded verbatim.
+pub fn dev_watch_run_build(root: str) -> ToolOutput needs { ToolRunner } fails { CliError } {
+    run_tool(root, "blood", dev_build_args())?
+}
+
+/// Process one watch batch through the check-then-build gate (D-01).
+/// Order is fixed: check first, build only on green, and no
+/// `restarting` event yet. A red check emits only the check event and
+/// keeps the old child; a failed build emits the check event plus a
+/// build-error event and keeps the old child. A green check and a
+/// green build return `RebuildRestart` with only the check event:
+/// the caller must spawn the new child, stop the old one, and only
+/// then emit `dev_watch_replace_after_spawn`. An empty or non-source
+/// batch emits nothing and never runs a check.
 pub fn dev_watch_process_batch(root: str, batch: Vec<watch.Event>) -> (Vec<DevEvent>, DevWatchAction) needs { ToolRunner } fails { CliError } {
     let paths = dev_watch_filter_events(batch)
     if paths.is_empty() {
         return ([], .KeepRunning)
     }
     let check = dev_watch_run_check(root)?
-    let action = dev_watch_decision(check.code)
     let out: Vec<DevEvent> = []
     out.push(dev_watch_check_event(check.code, paths))
-    if action is .RebuildRestart {
-        for event in dev_watch_rebuild_events(paths) {
-            out.push(event.clone())
-        }
+    if dev_watch_decision(check.code) is .KeepRunning {
+        return (out, .KeepRunning)
     }
-    (out, action)
+    let build = dev_watch_run_build(root)?
+    if build.code != 0u8 {
+        out.push(dev_watch_build_failed_event())
+        return (out, .KeepRunning)
+    }
+    (out, .RebuildRestart)
 }
 
 /// Open the `watch` watcher for `root` with the `opencode` config.
