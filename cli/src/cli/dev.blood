@@ -382,6 +382,28 @@ priv fn dev_redacted_app_port(ctx: DevContext, override_port: Option<u16>) -> u1
     }
 }
 
+/// PostgreSQL child overrides from the persisted state, if any.
+/// A missing or malformed state yields a `PORT`-only list (the
+/// Plan 03 compose path then creates the state before spawning).
+/// The password and `DATABASE_URL` never leave this helper
+/// except into the child's environment.
+priv fn dev_postgres_child_overrides(ctx: DevContext, override_port: Option<u16>) -> Vec<(str, str)> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    match try { dev_state_load(ctx.root)? } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    } {
+        .Some(state) => {
+            let app_port: u16 = dev_effective_app_port(state, override_port)
+            dev_child_postgres_overrides_default(.Some(state), app_port)
+        },
+        .None => dev_child_postgres_overrides_default(.None, match override_port {
+            .Some(p) => p,
+            .None => DEV_APP_PORT_START,
+        }),
+    }
+}
+
 priv fn dev_plan_text(ctx: DevContext, override_port: Option<u16>) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
     let port = dev_redacted_port(ctx, override_port)?
     let app_port = dev_redacted_app_port(ctx, override_port)?
@@ -676,6 +698,13 @@ pub fn run_dev_command(pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.St
     }
     dev_warn_docker_version(ctx.root)?
     std.sys.Stdio.write_out(dev_plan_text(ctx, pc.dev_port)?)?
+    // PostgreSQL child env (Plan 02, Task 3): derive the
+    // `PORT`/`DATABASE_URL` overrides from the persisted state
+    // here so Plan 03 can pass them to `dev_child_spawn`
+    // without re-deriving the config. The container is not
+    // started in this plan; the overrides stay in memory and
+    // are never printed.
+    let _postgres_overrides: Vec<(str, str)> = dev_postgres_child_overrides(ctx, pc.dev_port)?
     let _shutdown = dev_shutdown_plan_from(ctx.identity.project.clone(), dev_generated_path(ctx.root), dev_user_compose_exists(ctx.root)?, dev_child_drain_ms(ctx.eff))
     let loop_events = try { dev_watch_loop(ctx.root, 0u64)? } catch {
         CliError { kind, code, message, hint } => {

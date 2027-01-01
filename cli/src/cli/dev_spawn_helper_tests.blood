@@ -1,0 +1,70 @@
+namespace kardio.cli
+
+// Hermetic tests for the child-env builder (Phase 03.3, Plan 02,
+// Task 3). Pure functions only: no Docker, no sockets, no
+// filesystem. The sentinel password must appear in the child
+// environment (as part of DATABASE_URL) and nowhere else:
+// not in argv, not in a redacted/printable representation.
+
+test "dev spawn helper: DATABASE_URL is built from persisted state, user, db and published port" {
+    let sentinel = "SENTINEL_PG_PASSWORD_98765"
+    let state = DevState { project: "shop-abc12345", port: 15432u16, app_port: 4000u16, password: sentinel.clone() }
+    assert dev_child_database_url(state, "kardio_dev", "kardio_dev") == "postgres://kardio_dev:SENTINEL_PG_PASSWORD_98765@127.0.0.1:15432/kardio_dev"
+    assert dev_child_database_url(state, "other_user", "other_db") == "postgres://other_user:SENTINEL_PG_PASSWORD_98765@127.0.0.1:15432/other_db"
+    // The published port comes from the persisted state, not
+    // from the app_port override.
+    let moved = DevState { project: "shop-abc12345", port: 20001u16, app_port: 4000u16, password: sentinel.clone() }
+    assert dev_child_database_url(moved, "kardio_dev", "kardio_dev") == "postgres://kardio_dev:SENTINEL_PG_PASSWORD_98765@127.0.0.1:20001/kardio_dev"
+}
+
+test "dev spawn helper: postgres overrides set PORT and DATABASE_URL, and only PORT without state" {
+    let sentinel = "SENTINEL_PG_PASSWORD_98765"
+    let state = DevState { project: "shop-abc12345", port: 15432u16, app_port: 4000u16, password: sentinel.clone() }
+    let overrides = dev_child_postgres_overrides(.Some(state), 4500u16, "kardio_dev", "kardio_dev")
+    assert overrides == [("PORT", "4500"), ("DATABASE_URL", "postgres://kardio_dev:SENTINEL_PG_PASSWORD_98765@127.0.0.1:15432/kardio_dev")]
+    let state_two = DevState { project: "shop-abc12345", port: 15432u16, app_port: 4000u16, password: sentinel.clone() }
+    assert dev_child_postgres_overrides_default(.Some(state_two), 4500u16) == overrides
+    // No state means no password, so no DATABASE_URL can be built.
+    assert dev_child_postgres_overrides(.None, 4000u16, "kardio_dev", "kardio_dev") == [("PORT", "4000")]
+    assert dev_child_postgres_overrides_default(.None, 4500u16) == [("PORT", "4500")]
+    // PORT reflects the effective app_port, never the PG port.
+    assert overrides[0] == ("PORT", "4500")
+}
+
+test "dev spawn helper: overrides reach the env list only, never argv or printed output" {
+    let sentinel = "SENTINEL_PG_PASSWORD_98765"
+    let state = DevState { project: "shop-abc12345", port: 15432u16, app_port: 4000u16, password: sentinel.clone() }
+    let overrides = dev_child_postgres_overrides_default(.Some(DevState { project: "shop-abc12345", port: 15432u16, app_port: 4000u16, password: sentinel.clone() }), 4000u16)
+    // The env list (what dev_child_spawn puts in cmd.env) carries
+    // both entries, replacing a stale parent PORT/DATABASE_URL
+    // and dropping profile keys.
+    let parent: Vec<(str, str)> = [("HOME", "/home/dzmitry"), ("PORT", "1111"), ("DATABASE_URL", "postgres://stale"), ("BLOOD_PROFILE_STATS_FD", "9")]
+    let env = dev_child_entries_from_parent(parent, overrides)
+    assert env == ["HOME=/home/dzmitry", "PORT=4000", "DATABASE_URL=postgres://kardio_dev:SENTINEL_PG_PASSWORD_98765@127.0.0.1:15432/kardio_dev"]
+    // argv is the build command; it must carry neither the
+    // password nor a DATABASE_URL, and no env entry at all.
+    assert dev_build_args() == ["build", "app.generated.main", "-o", ".kardio/dev/app"]
+    for arg in dev_build_args() {
+        assert !arg.contains(sentinel)
+        assert !arg.contains("DATABASE_URL")
+        assert !arg.contains("postgres://")
+    }
+    // A redacted/printable view of the same state carries neither
+    // the password nor the URL.
+    let redacted = dev_redacted(state)
+    assert !std.text.show(redacted).contains(sentinel)
+    assert !std.text.show(redacted).contains("postgres://")
+    assert !std.text.show(redacted).contains("DATABASE_URL")
+    assert redacted.port == 15432u16
+    assert redacted.app_port == 4000u16
+    // The override keys themselves are only PORT and DATABASE_URL.
+    assert overrides.len() == 2u64
+    assert overrides[0].0 == "PORT"
+    assert overrides[1].0 == "DATABASE_URL"
+}
+
+test "dev spawn helper: postgres defaults match the compose user and db" {
+    assert DEV_PG_DEFAULT_USER == "kardio_dev"
+    assert DEV_PG_DEFAULT_DB == "kardio_dev"
+    assert dev_child_postgres_overrides_default(.Some(DevState { project: "shop-abc12345", port: 15432u16, app_port: 4000u16, password: "010203" }), 4000u16) == dev_child_postgres_overrides(.Some(DevState { project: "shop-abc12345", port: 15432u16, app_port: 4000u16, password: "010203" }), 4000u16, DEV_PG_DEFAULT_USER, DEV_PG_DEFAULT_DB)
+}
