@@ -228,7 +228,7 @@ The ideology in `PROJECT.md`, as testable requirements. Research: `docs/research
 - [x] **MIG-02**: `kardio check` verifies `migrations/` against `kardio.Table` model definitions and reports schema/SQL contract diagnostics
 - [x] **DB-03**: `kardio.Db.transaction` works in mapper and active_record styles; enqueue-after-commit is the default and transactional outbox primitives make DB writes and Queue/Mail/Hub side effects atomic
 - [x] **DB-04**: Typed pagination primitives `Page<T>`/`PageParams` support limit/offset and cursor modes with a mandatory max limit, deterministic ordering, JSON envelope, and a typed view component
-- [ ] **DB-05**: `kardio db seed [--reset]` offers idempotent seeds, generated factories with seedable RNG, and fixtures/snapshots that run deterministically against memory and SQL layers
+- [x] **DB-05**: `kardio db seed [--reset]` offers idempotent seeds, generated factories with seedable RNG, and fixtures/snapshots that run deterministically against memory and SQL layers
 - [x] **DB-06**: Statement, lock, idle and transaction timeouts have safe defaults and end with a typed error
 - [x] **DB-07**: The pool size and the wait for a free connection are settings, and time limits also hold behind a transaction pooler
 - [x] **DB-08**: `direct_url` gives migrations a direct connection, and two migrations at the same time apply each file once
@@ -274,10 +274,10 @@ The ideology in `PROJECT.md`, as testable requirements. Research: `docs/research
 - [ ] **BUILD-01**: `kardio build --release [--out PATH]` produces a single release binary embedding migrations and static assets
 - [ ] **BUILD-02**: `kardio build --release --target wasm32` builds handlers whose `needs` contain only pure capabilities into a compact `wasm32-unknown-unknown` `.wasm` module
 - [ ] **BUILD-03**: `kardio build --release` refuses production builds that enable direct TLS while Blood's TLS stack is unaudited unless an explicit override is passed
-- [ ] **CLI-10**: `kardio console`, `kardio run`, and `kardio eval` execute against the app's real layers/profiles with deterministic test mode, read-only/Eval JSON modes, and no ambient global state
+- [x] **CLI-10**: `kardio console`, `kardio run`, and `kardio eval` execute against the app's real layers/profiles with deterministic test mode, read-only/Eval JSON modes, and no ambient global state
 - [ ] **DEPLOY-01**: `kardio ci` local pipeline (`check`/`test --changed`/lint/drift/security audit/seed-smoke) and deploy artifacts (multi-stage Dockerfile with non-root runner, systemd/Caddy/nginx examples, separate migrate command with no auto-migrate on boot, asset manifest/SRI, reproducible builds)
 - [ ] **DEPLOY-02**: Zero-downtime deployment/rollback recipe for future `[server] processes` mode (SO_REUSEPORT, readiness/drain alignment, rolling restart) and production preflight documentation
-- [ ] **DEV-02**: `kardio dev` derives services from `kardio.toml` and starts only those without a URL
+- [x] **DEV-02**: `kardio dev` derives services from `kardio.toml` and starts only those without a URL
 - [x] **DEV-03**: Projects and worktrees get separate names, ports, volumes and passwords
 - [x] **DEV-04**: `kardio dev plan`, `status` and `logs` have stable JSON without secret values
 - [x] **DEV-05**: `kardio dev` refuses production profiles and, by default, remote container engines; release binaries contain no orchestrator code
@@ -386,7 +386,7 @@ Which phases cover which requirements. Updated during roadmap creation.
 | CLI-07 | Phase 1 | Complete |
 | CLI-08 | Phase 1 | Complete |
 | CLI-09 | Phase 1 | Complete |
-| CLI-10 | Phase 3.3 | Partly done |
+| CLI-10 | Phase 3.3 | Complete |
 | CLI-11 | Phase 12 | Pending |
 | DOCS-01 | Phase 2 | Complete |
 | DOCS-02 | Phase 2.2 | Complete |
@@ -478,7 +478,7 @@ Which phases cover which requirements. Updated during roadmap creation.
 | MIG-02 | Phase 3 | Complete |
 | DB-03 | Phase 3 | Complete |
 | DB-04 | Phase 3 | Complete |
-| DB-05 | Phase 3.3 | Partly done |
+| DB-05 | Phase 3.3 | Complete |
 | JOB-01 | Phase 7 | Pending |
 | JOB-02 | Phase 7 | Pending |
 | JOB-03 | Phase 7 | Pending |
@@ -549,7 +549,7 @@ Which phases cover which requirements. Updated during roadmap creation.
 | SVC-07 | Phase 11 | Pending |
 | SVC-08 | Phase 11 | Pending |
 | API-03 | Phase 12 | Pending |
-| DEV-02 | Phase 3.3 | Partly done |
+| DEV-02 | Phase 3.3 | Complete |
 | DEV-03 | Phase 3.1 | Complete |
 | DEV-04 | Phase 3.1 | Complete |
 | DEV-05 | Phase 3.1 | Complete |
