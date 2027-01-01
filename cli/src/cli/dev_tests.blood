@@ -131,8 +131,8 @@ test "dev state: two worktrees persist different ports and passwords" {
         std.sys.Fs.make_dir_all(root_two)?
         let id_one: DevIdentity = dev_project_identity("shop", root_one)
         let id_two: DevIdentity = dev_project_identity("shop", root_two)
-        let state_one: DevState = dev_state_load_or_create(root_one, id_one, 15432u16, [], dev_password_from_bytes([1u8, 2u8, 3u8]))?
-        let state_two: DevState = dev_state_load_or_create(root_two, id_two, 15432u16, [state_one.port], dev_password_from_bytes([9u8, 8u8, 7u8]))?
+        let state_one: DevState = dev_state_load_or_create(root_one, id_one, 15432u16, [], [], dev_password_from_bytes([1u8, 2u8, 3u8]))?
+        let state_two: DevState = dev_state_load_or_create(root_two, id_two, 15432u16, [state_one.port], [], dev_password_from_bytes([9u8, 8u8, 7u8]))?
         assert state_one.project != state_two.project
         assert state_one.port != state_two.port
         assert state_one.password != state_two.password
@@ -161,8 +161,8 @@ test "dev state: second start reuses persisted port and password, --port overrid
         let root: str = std.path.join(t.path(), "proj")
         std.sys.Fs.make_dir_all(root)?
         let id: DevIdentity = dev_project_identity("shop", root)
-        let first: DevState = dev_state_load_or_create(root, id, 15432u16, [], dev_password_from_bytes([1u8, 2u8, 3u8]))?
-        let second: DevState = dev_state_load_or_create(root, id, 20000u16, [], dev_password_from_bytes([9u8, 8u8, 7u8]))?
+        let first: DevState = dev_state_load_or_create(root, id, 15432u16, [], [], dev_password_from_bytes([1u8, 2u8, 3u8]))?
+        let second: DevState = dev_state_load_or_create(root, id, 20000u16, [], [], dev_password_from_bytes([9u8, 8u8, 7u8]))?
         assert second.port == first.port
         assert second.password == first.password
         assert dev_effective_port(first, .Some(9999u16)) == 9999u16
@@ -184,7 +184,7 @@ test "dev state: folder under .kardio/dev/ and .gitignore covers it" {
         let root: str = std.path.join(t.path(), "proj")
         std.sys.Fs.make_dir_all(root)?
         let id: DevIdentity = dev_project_identity("shop", root)
-        let state: DevState = dev_state_load_or_create(root, id, 15432u16, [], dev_password_from_bytes([1u8, 2u8, 3u8]))?
+        let state: DevState = dev_state_load_or_create(root, id, 15432u16, [], [], dev_password_from_bytes([1u8, 2u8, 3u8]))?
         assert dev_state_dir(root) == std.path.join(root, ".kardio/dev")
         assert dev_state_path(root) == std.path.join(root, ".kardio/dev/state")
         assert std.sys.Fs.exists(dev_state_path(root))?
@@ -205,7 +205,7 @@ test "dev password never appears in derivation or redacted output" {
         let root: str = std.path.join(t.path(), "proj")
         std.sys.Fs.make_dir_all(root)?
         let id: DevIdentity = dev_project_identity("shop", root)
-        let state: DevState = dev_state_load_or_create(root, id, 15432u16, [], dev_password_from_bytes([1u8, 2u8, 3u8, 4u8, 5u8]))?
+        let state: DevState = dev_state_load_or_create(root, id, 15432u16, [], [], dev_password_from_bytes([1u8, 2u8, 3u8, 4u8, 5u8]))?
         assert state.password == "0102030405"
         let derivation: DevDerivation = dev_derive(DevDbInput { driver: .Some("postgres"), url: .None, path: .None, image: .None })
         assert !std.text.show(derivation).contains(state.password)
@@ -564,7 +564,7 @@ test "dev plan, status and logs --json decode against schemas/dev.schema.json" {
 test "dev plan, status and logs output contain no credential value" {
     provide { std.sys.Host } {
         let sentinel = "SENTINEL_PG_PASSWORD_12345"
-        let state = DevState { project: "shop-abc12345", port: 15432u16, password: sentinel.clone() }
+        let state = DevState { project: "shop-abc12345", port: 15432u16, app_port: 4000u16, password: sentinel.clone() }
         let redacted = dev_redacted(state)
         assert !std.text.show(redacted).contains(sentinel)
         let derivation = dev_derive(DevDbInput { driver: .Some("postgres"), url: .None, path: .None, image: .None })
@@ -588,7 +588,7 @@ test "dev status reports derived project, persisted ports and service state with
         let root: str = std.path.join(t.path(), "proj")
         std.sys.Fs.make_dir_all(root)?
         let id: DevIdentity = dev_project_identity("shop", root)
-        let state: DevState = dev_state_load_or_create(root, id, 15432u16, [], "SENTINEL_SECRET_999")?
+        let state: DevState = dev_state_load_or_create(root, id, 15432u16, [], [], "SENTINEL_SECRET_999")?
         let derivation = dev_derive(DevDbInput { driver: .Some("postgres"), url: .None, path: .None, image: .None })
         let result = dev_status_result(state.project.clone(), "dev", state.port, derivation, "persisted")
         assert result.project == state.project
@@ -778,7 +778,7 @@ test "dev watch: auto-migration only after health on a Kardio-started database" 
 }
 
 test "dev watch: --port override is temporary, persisted port unchanged" {
-    let state = DevState { project: "shop-abc12345", port: 15432u16, password: "010203" }
+    let state = DevState { project: "shop-abc12345", port: 15432u16, app_port: 4000u16, password: "010203" }
     assert dev_effective_port(state, .Some(9999u16)) == 9999u16
     assert dev_effective_port(state, .None) == 15432u16
     // The override is in-memory only: the stored state still says 15432.
@@ -979,4 +979,83 @@ test "dev tui: without a terminal exits 2 before opening a screen" {
     assert exit_code(err.kind) == 2u8
     // The guard is checked in run_dev_command before dev_load_context,
     // so no config, engine probe or screen happens on this path.
+}
+
+test "dev state: app_port persists starting at 4000 and first-free search is bounded" {
+    assert dev_first_free_app_port([]) == .Some(4000u16)
+    assert dev_first_free_app_port([4000u16]) == .Some(4001u16)
+    assert dev_first_free_app_port([4000u16, 4001u16, 4002u16]) == .Some(4003u16)
+    let full: Vec<u16> = []
+    let i: u64 = 0
+    while i <= 99u64 {
+        full.push((4000u16 + i.to_u16()))
+        i += 1
+    }
+    assert dev_first_free_app_port(full) == .None
+    assert dev_effective_app_port(DevState { project: "shop-abc12345", port: 15432u16, app_port: 4000u16, password: "010203" }, .Some(9999u16)) == 9999u16
+    assert dev_effective_app_port(DevState { project: "shop-abc12345", port: 15432u16, app_port: 4000u16, password: "010203" }, .None) == 4000u16
+    provide { std.sys.Host } {
+        let t: std.r#test.TempDir = std.r#test.TempDir.with_prefix("kardio-dev-app-port")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root: str = std.path.join(t.path(), "proj")
+        std.sys.Fs.make_dir_all(root)?
+        let id: DevIdentity = dev_project_identity("shop", root)
+        let state: DevState = dev_state_load_or_create(root, id, 15432u16, [], [], dev_password_from_bytes([1u8, 2u8, 3u8]))?
+        assert state.app_port == 4000u16
+        assert state.port == 15432u16
+        let text: str = std.sys.Fs.read_text(dev_state_path(root))?
+        assert text.contains("app_port=4000")
+        assert text.contains("port=15432")
+        match dev_state_load(root)? {
+            .Some(loaded) => {
+                assert loaded.app_port == 4000u16
+                assert loaded.port == 15432u16
+            },
+            .None => assert false,
+        }
+        // A second worktree with 4000 taken gets the next app_port.
+        let root_two: str = std.path.join(t.path(), "two")
+        std.sys.Fs.make_dir_all(root_two)?
+        let id_two: DevIdentity = dev_project_identity("shop", root_two)
+        let second: DevState = dev_state_load_or_create(root_two, id_two, 15432u16, [state.port], [state.app_port], dev_password_from_bytes([9u8, 8u8, 7u8]))?
+        assert second.app_port == 4001u16
+        assert second.port == 15433u16
+    }
+}
+
+test "dev state: old state file without app_port= is re-created" {
+    provide { std.sys.Host } {
+        let t: std.r#test.TempDir = std.r#test.TempDir.with_prefix("kardio-dev-old-state")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root: str = std.path.join(t.path(), "proj")
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.make_dir_all(dev_state_dir(root))?
+        std.sys.write_text(dev_state_path(root), "project=shop-old\nport=15432\npassword=oldpw\n")?
+        let id: DevIdentity = dev_project_identity("shop", root)
+        let state: DevState = dev_state_load_or_create(root, id, 15432u16, [], [], dev_password_from_bytes([1u8, 2u8, 3u8]))?
+        assert state.project == id.project
+        assert state.app_port == 4000u16
+        assert state.password != "oldpw"
+        let text: str = std.sys.Fs.read_text(dev_state_path(root))?
+        assert text.contains("app_port=4000")
+    }
+}
+
+test "dev child spawn helper: copy-parent env, PORT override, profile keys dropped" {
+    assert dev_child_env_entry("PORT", "4000") == "PORT=4000"
+    assert dev_child_port_overrides(4000u16) == [("PORT", "4000")]
+    let parent: Vec<(str, str)> = [("HOME", "/home/dzmitry"), ("PORT", "1111"), ("PATH", "/usr/bin:/bin"), ("BLOOD_PROFILE_STATS_FD", "9")]
+    assert dev_child_entries_from_parent(parent, dev_child_port_overrides(4000u16)) == ["HOME=/home/dzmitry", "PORT=4000", "PATH=/usr/bin:/bin"]
+    assert dev_child_entries_from_parent([("A", "1")], [("B", "2")]) == ["A=1", "B=2"]
+    assert dev_child_entries_from_parent([], []) == []
+    assert dev_child_is_profile_key("BLOOD_PROFILE_STATS_FD")
+    assert !dev_child_is_profile_key("HOME")
+    assert dev_build_args() == ["build", "app.generated.main", "-o", ".kardio/dev/app"]
+    assert dev_child_path("/work/proj") == "/work/proj/.kardio/dev/app"
+    // Redacted state carries both ports and no password.
+    let state: DevState = DevState { project: "shop-abc12345", port: 15432u16, app_port: 4000u16, password: "SENTINEL_SECRET_999" }
+    let redacted: DevStateRedacted = dev_redacted(state)
+    assert redacted.port == 15432u16
+    assert redacted.app_port == 4000u16
+    assert !std.text.show(redacted).contains("SENTINEL_SECRET_999")
 }

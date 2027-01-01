@@ -343,3 +343,98 @@ pub fn dev_child_supervise_drained(root: str, engine: str, move watcher: std.sys
     }
     dev_child_shutdown_order()
 }
+
+/// Env-capable spawn helper (D-01/D-02, Plan 01 decision
+/// `env-copy-parent`): `std.sys.Command.env` `.Some` *replaces*
+/// the parent environment, so the helper copies the parent list
+/// first and only then adds overrides. The override value for a
+/// key replaces the parent entry in place; new keys are appended.
+/// Profiling-channel keys are dropped, matching `.None`
+/// inheritance. Entries are `KEY=VALUE` only; a bare key fails
+/// the spawn (proved in `03.3-PROBES.md`, A1).
+pub const DEV_CHILD_PROFILE_KEYS: Vec<str> = ["BLOOD_PROFILE_STATS_FD", "BLOOD_PROFILE_ALLOC_SITES", "BLOOD_PROFILE_STATS_PPID"]
+
+pub fn dev_child_env_entry(key: str, value: str) -> str {
+    "${key}=${value}"
+}
+
+pub fn dev_child_is_profile_key(key: str) -> bool {
+    DEV_CHILD_PROFILE_KEYS.contains(key)
+}
+
+priv fn dev_child_override_value(key: str, overrides: Vec<(str, str)>) -> Option<str> {
+    for (okey, ovalue) in overrides {
+        if okey == key {
+            break .Some(ovalue.clone())
+        }
+    } else {
+        .None
+    }
+}
+
+pub fn dev_child_entries_from_parent(parent: Vec<(str, str)>, overrides: Vec<(str, str)>) -> Vec<str> {
+    let out: Vec<str> = []
+    let used: Vec<str> = []
+    for (key, value) in parent {
+        if dev_child_is_profile_key(key.clone()) {
+            continue
+        }
+        match dev_child_override_value(key.clone(), overrides) {
+            .Some(ovalue) => {
+                out.push(dev_child_env_entry(key.clone(), ovalue))
+                used.push(key.clone())
+            },
+            .None => out.push(dev_child_env_entry(key.clone(), value.clone())),
+        }
+    }
+    for (key, value) in overrides {
+        if !used.contains(key.clone()) {
+            out.push(dev_child_env_entry(key.clone(), value.clone()))
+        }
+    }
+    out
+}
+
+pub fn dev_child_parent_vars() -> Vec<(str, str)> needs { std.sys.Env } {
+    std.sys.Env.vars()
+}
+
+/// Overrides for a child that only needs `PORT` (SQLite tracer).
+/// The value travels in the environment only, never in argv.
+pub fn dev_child_port_overrides(app_port: u16) -> Vec<(str, str)> {
+    [("PORT", std.text.show(app_port))]
+}
+
+/// Spawn a child binary with a replacement environment built from
+/// the parent list plus `overrides`, in its working directory,
+/// using `std.sys.spawn_io` with `SpawnOptions.piped()`. The
+/// caller owns the returned `IoChild` (abort/close explicitly).
+pub fn dev_child_spawn(program: str, cwd: str, parent: Vec<(str, str)>, overrides: Vec<(str, str)>) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd: std.sys.Command = std.sys.command(program.clone())
+    std.sys.in_dir(mut cmd, cwd.clone())
+    cmd.env = .Some(dev_child_entries_from_parent(parent, overrides))
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+}
+
+/// Poll TCP readiness on `port` (health-tcp primary): a connect
+/// that succeeds means the child is listening. Bounded by
+/// `attempts`; each failed attempt sleeps 100 ms through the
+/// clock. Returns `false` when the budget is exhausted.
+pub fn dev_child_health_poll(port: u16, attempts: u64) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let i: u64 = 0
+    while i < attempts {
+        let connected: bool = try {
+            let fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+            std.sys.Net.close_quiet(move fd)
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if connected {
+            return true
+        }
+        std.time.sleep(std.time.millis(100i64))
+        i += 1
+    }
+    false
+}

@@ -43,10 +43,30 @@ pub fn dev_first_free_port(start: u16, taken: Vec<u16>) -> Option<u16> {
     .None
 }
 
+/// First `app_port` in the D-03 range 4000-4099 that is not in `taken`.
+/// The range is bounded so two worktrees cannot drift into the
+/// PostgreSQL published-port range; when every port in the range is
+/// taken the caller falls back to the start port.
+pub const DEV_APP_PORT_START: u16 = 4000u16
+pub const DEV_APP_PORT_END: u16 = 4099u16
+
+pub fn dev_first_free_app_port(taken: Vec<u16>) -> Option<u16> {
+    let i: u64 = DEV_APP_PORT_START.to_u64()
+    while i <= DEV_APP_PORT_END.to_u64() {
+        let candidate: u16 = i.to_u16()
+        if !taken.contains(candidate) {
+            return .Some(candidate)
+        }
+        i += 1
+    }
+    .None
+}
+
 @derive(Show, Eq)
 pub struct DevState {
     pub project: str,
     pub port: u16,
+    pub app_port: u16,
     pub password: str,
 }
 
@@ -54,10 +74,11 @@ pub struct DevState {
 pub struct DevStateRedacted {
     pub project: str,
     pub port: u16,
+    pub app_port: u16,
 }
 
 pub fn dev_redacted(state: DevState) -> DevStateRedacted {
-    DevStateRedacted { project: state.project.clone(), port: state.port }
+    DevStateRedacted { project: state.project.clone(), port: state.port, app_port: state.app_port }
 }
 
 pub fn dev_state_dir(root: str) -> str {
@@ -73,6 +94,8 @@ pub fn dev_state_text(state: DevState) -> str {
     out.push(state.project)
     out.push("\nport=")
     out.push(std.text.show(state.port))
+    out.push("\napp_port=")
+    out.push(std.text.show(state.app_port))
     out.push("\npassword=")
     out.push(state.password)
     out.push("\n")
@@ -82,18 +105,21 @@ pub fn dev_state_text(state: DevState) -> str {
 pub fn dev_state_parse(text: str) -> DevState fails { std.Malformed, std.Overflow } {
     let mut_project: Option<str> = .None
     let mut_port: Option<u16> = .None
+    let mut_app_port: Option<u16> = .None
     let mut_password: Option<str> = .None
     for line in text.lines() {
         if line.starts_with("project=") {
             mut_project = .Some(line["project=".len()..].clone())
         } else if line.starts_with("port=") {
             mut_port = .Some(std.num.parse_u16(line["port=".len()..].clone())?)
+        } else if line.starts_with("app_port=") {
+            mut_app_port = .Some(std.num.parse_u16(line["app_port=".len()..].clone())?)
         } else if line.starts_with("password=") {
             mut_password = .Some(line["password=".len()..].clone())
         }
     }
-    match (mut_project, mut_port, mut_password) {
-        (.Some(project), .Some(port), .Some(password)) => DevState { project: project.clone(), port, password: password.clone() },
+    match (mut_project, mut_port, mut_app_port, mut_password) {
+        (.Some(project), .Some(port), .Some(app_port), .Some(password)) => DevState { project: project.clone(), port, app_port, password: password.clone() },
         _ => fail std.Malformed { at: 0u64 },
     }
 }
@@ -111,15 +137,29 @@ pub fn dev_state_save(root: str, state: DevState) needs { std.sys.Fs } fails { s
     write_atomic_text(dev_state_path(root), dev_state_text(state))?
 }
 
-pub fn dev_state_load_or_create(root: str, identity: DevIdentity, port_start: u16, taken: Vec<u16>, fresh_password: str) -> DevState needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
-    match dev_state_load(root)? {
-        .Some(stored) => stored,
+pub fn dev_state_load_or_create(root: str, identity: DevIdentity, port_start: u16, taken: Vec<u16>, app_taken: Vec<u16>, fresh_password: str) -> DevState needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    // An old state file without `app_port=` fails `dev_state_parse`
+    // with `Malformed`; treat it as not-started and re-create it,
+    // rather than surfacing a parse error for a pre-D-03 file.
+    let stored: Option<DevState> = try {
+        dev_state_load(root)?
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+        _ => ?,
+    }
+    match stored {
+        .Some(existing) => existing,
         .None => {
             let port: u16 = match dev_first_free_port(port_start, taken) {
                 .Some(p) => p,
                 .None => port_start,
             }
-            let created: DevState = DevState { project: identity.project.clone(), port, password: fresh_password.clone() }
+            let app_port: u16 = match dev_first_free_app_port(app_taken) {
+                .Some(p) => p,
+                .None => DEV_APP_PORT_START,
+            }
+            let created: DevState = DevState { project: identity.project.clone(), port, app_port, password: fresh_password.clone() }
             dev_state_save(root, created)?
             created
         },
@@ -130,6 +170,16 @@ pub fn dev_effective_port(state: DevState, override_port: Option<u16>) -> u16 {
     match override_port {
         .Some(p) => p,
         .None => state.port,
+    }
+}
+
+/// Effective `app_port` for a `--port` override. Unlike the
+/// PostgreSQL `port`, `--port` (D-03) overrides `app_port` only
+/// and is never written back to the persisted state.
+pub fn dev_effective_app_port(state: DevState, override_port: Option<u16>) -> u16 {
+    match override_port {
+        .Some(p) => p,
+        .None => state.app_port,
     }
 }
 

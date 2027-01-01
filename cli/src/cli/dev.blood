@@ -353,21 +353,38 @@ priv fn dev_user_compose_exists(root: str) -> Option<str> needs { std.sys.Fs } f
 }
 
 priv fn dev_redacted_port(ctx: DevContext, override_port: Option<u16>) -> u16 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    // The PostgreSQL published port: `--port` never changes it
+    // (D-03); it overrides `app_port` only. The override argument
+    // is kept in the signature so callers do not have to split
+    // the two ports themselves.
+    let _ = override_port
     match try { dev_state_load(ctx.root)? } catch {
         std.sys.IoError { .. } => .None,
         std.Malformed { .. } => .None,
         std.Overflow { .. } => .None,
     } {
-        .Some(state) => dev_effective_port(state, override_port),
+        .Some(state) => state.port,
+        .None => 15432u16,
+    }
+}
+
+priv fn dev_redacted_app_port(ctx: DevContext, override_port: Option<u16>) -> u16 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    match try { dev_state_load(ctx.root)? } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    } {
+        .Some(state) => dev_effective_app_port(state, override_port),
         .None => match override_port {
             .Some(p) => p,
-            .None => 15432u16,
+            .None => DEV_APP_PORT_START,
         },
     }
 }
 
 priv fn dev_plan_text(ctx: DevContext, override_port: Option<u16>) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
     let port = dev_redacted_port(ctx, override_port)?
+    let app_port = dev_redacted_app_port(ctx, override_port)?
     let out = "kardio dev plan\n"
     out.push("project: ")
     out.push(ctx.identity.project)
@@ -375,6 +392,8 @@ priv fn dev_plan_text(ctx: DevContext, override_port: Option<u16>) -> str needs 
     out.push(ctx.resolved_profile)
     out.push("\nport: ")
     out.push(std.text.show(port))
+    out.push("\napp_port: ")
+    out.push(std.text.show(app_port))
     out.push("\nservice: ")
     out.push(match ctx.derivation.service {
         .Postgres => "postgres",
@@ -390,11 +409,14 @@ priv fn dev_plan_text(ctx: DevContext, override_port: Option<u16>) -> str needs 
 
 priv fn dev_status_text(ctx: DevContext, override_port: Option<u16>) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
     let port = dev_redacted_port(ctx, override_port)?
+    let app_port = dev_redacted_app_port(ctx, override_port)?
     let out = "kardio dev status\n"
     out.push("project: ")
     out.push(ctx.identity.project)
     out.push("\nport: ")
     out.push(std.text.show(port))
+    out.push("\napp_port: ")
+    out.push(std.text.show(app_port))
     out.push("\nservice: ")
     out.push(match ctx.derivation.service {
         .Postgres => "postgres",
@@ -434,7 +456,88 @@ priv fn dev_direct_tls_warnings(root: str, config: ProjectConfig, profile: str) 
     }
 }
 
-pub fn run_dev_command(pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, ToolRunner, std.sys.Clock, std.os.Libc, std.sys.Signals } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+/// Build arguments for the dev child (D-01): a single file at
+/// `.kardio/dev/app`, built from the default server entry.
+pub fn dev_build_args() -> Vec<str> {
+    ["build", "app.generated.main", "-o", ".kardio/dev/app"]
+}
+
+pub fn dev_child_path(root: str) -> str {
+    std.path.join(root, ".kardio/dev/app")
+}
+
+/// SQLite tracer for `kardio dev` (Phase 3.3, Plan 02, Task 1):
+/// load-or-create persisted state (including `app_port`), ensure
+/// `.kardio/dev/` is git-ignored, build the server entry to
+/// `.kardio/dev/app`, spawn it with `PORT` in the environment
+/// only, wait for TCP readiness, then supervise it with the
+/// D-17 drained order until SIGINT/SIGTERM. No compose, no
+/// PostgreSQL, no watch loop in this slice; Plans 03 and 05
+/// expand on it. The password and `DATABASE_URL` never appear
+/// in argv, plan text or logs.
+pub fn dev_run_sqlite_tracer(ctx: DevContext, pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, ToolRunner, std.sys.Clock, std.os.Libc, std.sys.Signals, std.sys.Process, std.sys.Net, std.sys.Random } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let fresh_password: str = try {
+        dev_generate_password()?
+    } catch {
+        std.os.Errno { .. } => {
+            std.sys.Stdio.eprintln("kardio dev: failed to generate a dev password")
+            return 1
+        },
+    }
+    let state: DevState = dev_state_load_or_create(ctx.root, ctx.identity, 15432u16, [], [], fresh_password)?
+    dev_ensure_gitignore(ctx.root)?
+    std.sys.Stdio.write_out(dev_plan_text(ctx, pc.dev_port)?)?
+    let app_port: u16 = dev_effective_app_port(state, pc.dev_port)
+    let build: ToolOutput = try {
+        run_tool(ctx.root, "blood", dev_build_args())?
+    } catch {
+        CliError { kind, code, message, hint } => {
+            return dev_emit_failure(pc, facts, CliError { kind, code, message, hint })?
+        },
+    }
+    if build.code != 0u8 {
+        std.sys.Stdio.eprintln("kardio dev: blood build failed (exit ${build.code}); no child started")
+        return 1
+    }
+    std.sys.Stdio.write_out("server: starting on port ${app_port}\n")?
+    let parent: Vec<(str, str)> = dev_child_parent_vars()
+    let child: std.sys.IoChild = try {
+        dev_child_spawn(dev_child_path(ctx.root), ctx.root.clone(), parent, dev_child_port_overrides(app_port))?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("kardio dev: failed to spawn the built app at ${dev_child_path(ctx.root)}")
+            return 1
+        },
+    }
+    // Open the signal watcher before the health poll so a
+    // SIGINT/SIGTERM arriving while the child starts is queued
+    // by the watcher instead of killing the process by default
+    // disposition (and orphaning the child).
+    let opened: Option<std.sys.SignalWatcher> = try {
+        Option.Some(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    match opened {
+        .Some(w) => {
+            if dev_child_health_poll(app_port, 50u64) {
+                let steps: Vec<DevShutdownStep> = dev_child_supervise_drained(ctx.root.clone(), "", move w, move child, [], 1_000_000_000u64, dev_child_drain_ms(ctx.eff), .None)?
+                if steps.is_empty() { 1 } else { 0 }
+            } else {
+                child.abort()
+                w.close() ?? ()
+                std.sys.Stdio.eprintln("kardio dev: child did not become ready on port ${app_port} within the health budget")
+                1
+            }
+        },
+        .None => {
+            child.abort()
+            1
+        },
+    }
+}
+
+pub fn run_dev_command(pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, ToolRunner, std.sys.Clock, std.os.Libc, std.sys.Signals, std.sys.Process, std.sys.Net, std.sys.Random } fails { std.sys.IoError, std.Malformed, std.Overflow } {
     // `--tui` without a terminal exits 2 before any side effect (D-16).
     if pc.dev_tui && dev_tui_exit_code(facts, true) == 2u8 {
         return dev_emit_failure(pc, facts, dev_tui_guard_error())?
@@ -562,6 +665,14 @@ pub fn run_dev_command(pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.St
             .Some(h) => std.sys.Stdio.eprintln("  hint: ${h}"),
             .None => (),
         }
+    }
+    // SQLite tracer (Plan 02, Task 1): a non-PostgreSQL service
+    // (SQLite, memory, or PostgreSQL with a configured url) runs
+    // the build-then-spawn slice directly. PostgreSQL without a
+    // url still takes the existing watch loop until Plan 03
+    // wires compose/health/migrate.
+    if ctx.derivation.service is .None {
+        return dev_run_sqlite_tracer(ctx, pc, facts)?
     }
     dev_warn_docker_version(ctx.root)?
     std.sys.Stdio.write_out(dev_plan_text(ctx, pc.dev_port)?)?
