@@ -6,13 +6,13 @@ test "console, run and eval parse with profile, read-only and json" {
     assert pc.profile == .Some("test")
     assert pc.read_only
     assert pc.json
-    let run = parse_args(["run", "1 + 2", "--profile", "dev"])?
+    let run = parse_args(["run", "customer.count()", "--profile", "dev"])?
     assert run.command == .Run
-    assert run.script == .Some("1 + 2")
+    assert run.script == .Some("customer.count()")
     assert run.profile == .Some("dev")
-    let ev = parse_args(["eval", "2 * 3", "--read-only"])?
+    let ev = parse_args(["eval", "customer.count()", "--read-only"])?
     assert ev.command == .Eval
-    assert ev.expression == .Some("2 * 3")
+    assert ev.expression == .Some("customer.count()")
     assert ev.read_only
     // A prod profile is allowed only for console/run/eval, not dev.
     let prod = parse_args(["eval", "1", "--profile", "prod"])?
@@ -37,66 +37,6 @@ test "console, run and eval parse with profile, read-only and json" {
     assert seed.seed == .Some(42)
     assert seed.seed_reset
     assert seed.json
-}
-
-test "eval is deterministic arithmetic and strings" {
-    assert kardio.eval_expression("1 + 2 * 3", true)? == "7"
-    assert kardio.eval_expression("(1 + 2) * 3", true)? == "9"
-    assert kardio.eval_expression("-5 + 2", true)? == "-3"
-    assert kardio.eval_expression("10 / 3", true)? == "3"
-    assert kardio.eval_expression("10 % 3", true)? == "1"
-    assert kardio.eval_expression("\"hello\"", true)? == "hello"
-    assert kardio.run_script("1 + 1\n2 + 2", true)? == "4"
-}
-
-test "read-only mode refuses writes and eval rejects bad input" {
-    let write = try {
-        kardio.eval_expression("INSERT INTO users VALUES (1)", true)?
-        "ok"
-    } catch {
-        kardio.ConsoleError { code, .. } => code.clone(),
-    }
-    assert write == kardio.CONSOLE_READ_ONLY_CODE
-    // The same expression is not a write in the pure language either
-    // way; read-only is a guard, not a parser, and non-read-only
-    // eval still cannot mutate anything.
-    let write_ok = try {
-        kardio.eval_expression("DELETE FROM users", false)?
-        "ok"
-    } catch {
-        kardio.ConsoleError { code, .. } => code.clone(),
-    }
-    assert write_ok == kardio.CONSOLE_EVAL_CODE
-    let div_zero = try {
-        kardio.eval_expression("1 / 0", true)?
-        "ok"
-    } catch {
-        kardio.ConsoleError { code, .. } => code.clone(),
-    }
-    assert div_zero == kardio.CONSOLE_EVAL_CODE
-    assert kardio.contains_write_attempt("delete from users")
-    assert !kardio.contains_write_attempt("1 + 2")
-}
-
-test "console config resolves through the effective-config seam" {
-    let text = "[app]\nname = \"demo\"\nprofile = \"dev\"\n[db]\ndriver = \"sqlite\"\nurl = \"sqlite://var/dev.db\"\n"
-    let lookup: Map<str, str> = Map.new()
-    let (eff, db) = kardio.console_config_from_text(text, .None, lookup)?
-    assert eff.profile == "dev"
-    assert db.path == .Some("var/dev.db")
-    assert db.url == .None
-    // Env over file: DATABASE_URL wins for a Postgres driver.
-    let pg_text = "[app]\nname = \"demo\"\n[db]\ndriver = \"postgres\"\nurl = \"postgres://localhost:5432/file\"\n"
-    let env_lookup: Map<str, str> = Map.new()
-    env_lookup.insert("DATABASE_URL", "postgres://localhost:5432/demo")
-    let (_, db2) = kardio.console_config_from_text(pg_text, .None, env_lookup)?
-    assert db2.url == .Some("postgres://localhost:5432/demo")
-    assert db2.path == .None
-    // Profile override selects the profile table's db settings.
-    let profiled = "[app]\nname = \"demo\"\n[db]\ndriver = \"sqlite\"\nurl = \"sqlite://var/dev.db\"\n[profiles.test.db]\ndriver = \"memory\"\nurl = \"memory://\"\n"
-    let (_, db3) = kardio.console_config_from_text(profiled, .Some("test"), Map.new<str, str>())?
-    assert db3.path == .None
-    assert db3.url == .None
 }
 
 /// Outcome of one `DbStore.run` attempt under a `Db` layer:
@@ -144,11 +84,6 @@ test "read-only Db layer refuses a no-SQL-word write through DbModel (orders.cre
             kardio.ValidationErrors { .. } => "validation",
         }
         assert outcome == "read_only"
-        // The DSL pre-filter flags the same call before the
-        // database, but the layer refusal above is the proof.
-        assert kardio.console_dsl_is_write("orders.create(title=\"x\", total=1)")
-        assert !kardio.console_dsl_is_write("orders.count()")
-        assert !kardio.console_dsl_is_write("orders.find(id=1)")
     }
 }
 
@@ -166,6 +101,30 @@ test "read-only Db layer refuses writes through Db.InTx" {
             kardio.ValidationErrors { .. } => "validation",
         }
         assert outcome == "read_only"
+    }
+}
+
+test "read-only Db.Sqlite refuses each write before the database sees it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("kardio-read-only")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.r#test.TempDir.join(dir, "app.db")?
+        provide { kardio.Db.Sqlite(kardio.DbConfig { path: .Some(path.clone()), read_only: true }) } {
+            for op in write_ops() { assert store_outcome(op) == "read_only" }
+            assert store_outcome(.Probe {}) == "ok"
+        }
+    }
+}
+
+test "read-only Db.Postgres refuses each write before the database sees it (KARDIO_TEST_PG_URL)" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Disabled } {
+        match std.sys.Env.var("KARDIO_TEST_PG_URL") {
+            .None => std.r#test.skip("KARDIO_TEST_PG_URL is not set"),
+            .Some(url) => provide { kardio.Db.Postgres(kardio.DbConfig { url: .Some(url.clone()), read_only: true }) } {
+                for op in write_ops() { assert store_outcome(op) == "read_only" }
+                assert store_outcome(.Probe {}) == "ok"
+            },
+        }
     }
 }
 
@@ -187,4 +146,65 @@ test "console json result is a single object" {
     assert encoded.contains("\"value\"")
     let decoded: kardio.ConsoleResult = std.json.decode(encoded)?
     assert decoded == result
+}
+
+priv fn call_error(text: str) -> str {
+    try { let _ = kardio.parse_console_call(text)?; "ok" } catch { kardio.ConsoleError { code, .. } => code.clone() }
+}
+
+test "a console call is a target, a method and named values" {
+    let call = kardio.parse_console_call(" customer.create( name = \"Ann \\\"A\\\" B, C\", email=ann@example.com , note=\"\") ")?
+    assert call.target == "customer"
+    assert call.method == "create"
+    assert call.args == [("name", "Ann \"A\" B, C"), ("email", "ann@example.com"), ("note", "")]
+    let service = kardio.parse_console_call("app.Pricing.quote()")?
+    assert service.target == "app.Pricing"
+    assert service.method == "quote"
+    assert service.args == []
+}
+
+test "a wrong console call says what is wrong" {
+    for text in ["", "1 + 2", "customer", "customer.count", "count()", "customer..count()", "customer.count() x", "DROP TABLE customers"] {
+        assert call_error(text) == kardio.CONSOLE_EVAL_CODE
+    }
+    for text in ["customer.find(1)", "customer.find(id=1, id=2)", "customer.find(name=\"open)", "customer.find(name=\"a\" id=1)"] {
+        assert call_error(text) == kardio.CONSOLE_ARGS_CODE
+    }
+}
+
+test "a console argument has the type of its field" {
+    let call = kardio.parse_console_call("deal.create(id=7, rate=2.5, open=true, title=12, closes_at=2026-01-02T00:00:00Z)")?
+    assert kardio.console_arg<u64>(call, "id")? == 7
+    assert kardio.console_arg<f64>(call, "rate")? == 2.5
+    assert kardio.console_arg<bool>(call, "open")?
+    assert kardio.console_arg<str>(call, "title")? == "12"
+    assert kardio.console_arg<Option<str>>(call, "note")? == .None
+    assert kardio.console_arg_or<u64>(call, "limit", 20)? == 20
+    assert kardio.console_arg_or<u64>(call, "id", 20)? == 7
+    let missing = try { let _ = kardio.console_arg<u64>(call, "customer_id")?; "ok" } catch { kardio.ConsoleError { message, .. } => message.clone() }
+    assert missing == "deal.create needs customer_id"
+    let wrong = try { let _ = kardio.console_arg<u64>(call, "rate")?; "ok" } catch { kardio.ConsoleError { message, .. } => message.clone() }
+    assert wrong == "argument rate cannot be \"2.5\""
+    let extra = try { kardio.console_only(call, ["id"])?; "ok" } catch { kardio.ConsoleError { message, .. } => message.clone() }
+    assert extra == "deal.create has no argument rate; it takes id"
+}
+
+test "the console entry reads its mode, text and flags" {
+    let options = kardio.console_options(["eval", "customer.count()", "--profile", "test", "--read-only", "--json"])?
+    assert options.mode == "eval"
+    assert options.input == "customer.count()"
+    assert options.profile == .Some("test")
+    assert options.read_only
+    assert options.json
+    assert kardio.console_options([])?.mode == "console"
+    let refused: Vec<Vec<str>> = [["eval"], ["run", " "], ["other"], ["eval", "a", "b"], ["console", "--what"]]
+    for bad in refused {
+        let outcome = try { let _ = kardio.console_options(bad)?; "ok" } catch { kardio.ConsoleError { code, .. } => code.clone() }
+        assert outcome == kardio.CONSOLE_EVAL_CODE
+    }
+}
+
+test "the read-only refusal has its own code" {
+    assert kardio.console_db_error(kardio.DbError { message: "no", kind: "read_only" }).code == kardio.CONSOLE_READ_ONLY_CODE
+    assert kardio.console_db_error(kardio.DbError { message: "no", kind: "not_found" }).code == kardio.CONSOLE_EVAL_CODE
 }

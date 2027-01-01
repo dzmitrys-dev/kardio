@@ -31,28 +31,26 @@ Available now:
 - `kardio test [--changed] --json` — run tests (targets forwarded to `blood test`; `--changed` runs only affected tests from the green baseline, plus invariant checks).
 - `kardio db migrate`, `kardio db status --json` — apply migrations; list applied, pending and drift. Also
   `rollback [--to VERSION]`, `validate`, `diff`, `squash`. `kardio db seed [--seed N] [--reset] [--json]`
-  is experimental: it runs the author-owned factories in `app/seeds.blood` through the generated
-  `app/generated/seed.blood` entry, in one `Db.transaction`, tracked in `_kardio_seeds` (a second run
-  inserts nothing; `--reset` removes only seed-made rows).
+  is experimental: three rows for each model, parents first, the same on every run. Write
+  `pub fn seed_<model>(seed: u64) -> Vec<app.Model>` in `app/seeds.blood` only to choose the rows.
+  `--reset` replaces seeded rows and keeps the others. Models without one `id: u64` key get none.
   `[db] pool_size` (default `10`) and `acquire_wait_ms` (default `5000`) tune the pool; `direct_url`
   is used by all seven `kardio db` actions when set (runtime keeps `url`; an unavailable `direct_url`
   exits `1` naming it, no fallback). After you change a model, add the migration that `kardio check`
   proposes; never edit an applied one.
-- `kardio console [--profile dev|test|prod] [--read-only] [--json]`, `kardio run <script> [...]` and
-  `kardio eval <expression> [...]` — experimental: they run the generated console entry on the app's
-  real layers and evaluate a model DSL over the generated `Db` operations
-  (`health.count()`, `health.find(id=1)`, `health.create(status="...")`, named arguments only).
-  `console` keeps a REPL until EOF or `q`; `eval` evaluates one expression; `run` evaluates a script
-  line by line. Human output is `<expression> => <result>`; `--json` prints one object. `--read-only`
-  refuses writes at the database layer (exit 1, `kardio::console::read_only`).
-- `kardio dev plan`, `kardio dev status --json`, `kardio dev logs --json` — derived dev plan, persisted
-  project/port and service state, recent log lines; no secret values. `kardio dev stop` stops without
-  deleting volumes; `reset` removes only this project's labelled volumes; `prune` removes leftovers of
-  deleted worktrees. A production profile and a remote engine are refused with exit 2 (the latter only
-  with `--allow-remote-engine`); `--profile` accepts only `dev`/`test`. Bare `kardio dev` is
-  experimental: it starts the database (a `postgres:17` container when no URL is set, auto-migrated) and
-  the app, runs `blood check` on every save, and rebuilds and restarts the app when the check is green.
-  `--tui` renders the same event stream; without a terminal it exits 2.
+- `kardio eval '<call>'`, `kardio run '<calls, one on each line>'`, `kardio console`, each with
+  `[--profile dev|test|prod] [--read-only] [--json]` — experimental: call the models and services of this app.
+  `kardio eval help` lists every call. Examples: `user.count()`, `user.list(limit=5)`, `user.find(id=1)`,
+  `user.create(email=a@example.com, name="Ann")`, `user.update(id=1, name=Bea)`, `app.Pricing.quote(net=200)`.
+  Arguments are `name=value` with the type of the field. To look at data use `--read-only`: the database
+  layer then refuses writes (exit 1, `kardio::console::read_only`).
+- `kardio dev` — experimental: starts the app and, for a PostgreSQL app without an address, a `postgres:17`
+  container with the migrations applied; checks on every save and restarts the app when the check is green.
+  Ctrl-C ends it and keeps the data. `kardio db` and `kardio eval` use that container while it runs.
+  `--tui` needs a terminal; agents read `kardio dev status --json` and `kardio dev logs --json`. `kardio dev
+  plan --json` shows what a start would do, `stop` removes the container, `reset` deletes this app's
+  database (not while `kardio dev` runs), `prune` deletes volumes of deleted worktrees. A production
+  profile and a remote engine are refused with exit 2.
 
 Planned, not implemented yet. Do not call these:
 

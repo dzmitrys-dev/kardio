@@ -39,7 +39,7 @@ The ideology in `PROJECT.md`, as testable requirements. Research: `docs/research
 - [x] **CLI-14**: Human output uses shared printed blocks over `pkg/tui` with the real terminal width and cleaned text; `check` shows a source excerpt
 - [x] **CLI-15**: `kardio new` without arguments asks for name, mode and database on a terminal; every question has an equal flag
 - [x] **CLI-17**: After the first passing `kardio test` the CLI prints one line that asks for a star, once for each user: only in a terminal, never in CI, with `--json` or `--dry-run`, and never again if the state cannot be saved; `KARDIO_NO_HINTS` turns it off and is documented
-- [ ] **CLI-16**: `kardio dev --tui` shows check, server, database, worker and log; the line log stays the default and uses the same events
+- [x] **CLI-16**: `kardio dev --tui` shows check, server, database, worker and log; the line log stays the default and uses the same events
 
 ### Releases and Upgrades
 
@@ -270,7 +270,7 @@ The ideology in `PROJECT.md`, as testable requirements. Research: `docs/research
 
 ### Dev Loop & Build
 
-- [ ] **DEV-01**: `kardio dev [--port N] [--profile dev]` watches source files, runs `blood check` on every save for fast feedback, rebuilds and restarts only when the check is green, and warns if a production profile requests direct TLS
+- [x] **DEV-01**: `kardio dev [--port N] [--profile dev]` watches source files, runs `blood check` on every save for fast feedback, rebuilds and restarts only when the check is green, and warns if a production profile requests direct TLS
 - [ ] **BUILD-01**: `kardio build --release [--out PATH]` produces a single release binary embedding migrations and static assets
 - [ ] **BUILD-02**: `kardio build --release --target wasm32` builds handlers whose `needs` contain only pure capabilities into a compact `wasm32-unknown-unknown` `.wasm` module
 - [ ] **BUILD-03**: `kardio build --release` refuses production builds that enable direct TLS while Blood's TLS stack is unaudited unless an explicit override is passed
@@ -499,7 +499,7 @@ Which phases cover which requirements. Updated during roadmap creation.
 | SVC-04 | Phase 11 | Pending |
 | SVC-05 | Phase 11 | Pending |
 | SVC-06 | Phase 11 | Pending |
-| DEV-01 | Phase 3.3 | Partly done |
+| DEV-01 | Phase 3.3 | Complete |
 | BUILD-01 | Phase 7 | Pending |
 | BUILD-02 | Phase 7 | Pending |
 | BUILD-03 | Phase 7 | Pending |
@@ -561,7 +561,7 @@ Which phases cover which requirements. Updated during roadmap creation.
 | CLI-14 | Phase 2.1 | Complete |
 | CLI-15 | Phase 2.1 | Complete |
 | CLI-17 | Phase 2.1 | Complete |
-| CLI-16 | Phase 3.3 | Partly done |
+| CLI-16 | Phase 3.3 | Complete |
 | WEB-04 | Phase 5 | Pending |
 | WEB-05 | Phase 5 | Pending |
 | WEB-06 | Phase 5 | Pending |

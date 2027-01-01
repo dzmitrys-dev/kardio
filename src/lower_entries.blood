@@ -1,0 +1,475 @@
+namespace kardio.cli
+
+// The two entries of an app beside the server: `app/generated/seed.blood` for
+// `kardio db seed` and `app/generated/console.blood` for `kardio console`,
+// `run` and `eval`. Both follow from the models, the services and
+// `app/seeds.blood`; the author writes none of their code.
+
+/// One operation of an app service that the console can call.
+@derive(Show, Eq)
+pub struct ServiceOp {
+    pub service: str,
+    pub name: str,
+    pub params: Vec<HandlerParam>,
+    pub output: str,
+    pub fails: Vec<str>,
+}
+
+/// What the author wrote that the entries depend on, besides the models.
+@derive(Show, Eq)
+pub struct EntryFacts {
+    /// Factories of `app/seeds.blood`: the name and the number of parameters.
+    pub factories: Vec<(str, u64)> = [],
+    pub services: Vec<ServiceOp> = [],
+    /// App types with `@derive(Show)`: the console can print them.
+    pub shown: Vec<str> = [],
+}
+
+const ENTRY_SEED_ROWS: u64 = 3
+
+priv fn entry_numbered(m: ModelDecl) -> bool {
+    let keys = lower_primary_keys(m)
+    keys.len() == 1 && keys[0].name == "id" && keys[0].type_name == "u64"
+}
+
+/// Parents before children. A model in a cycle keeps its place by name.
+priv fn entry_model_order(models: Vec<ModelDecl>) -> Vec<ModelDecl> {
+    let left = models.clone()
+    left.sort_by { a, b => a.name.cmp(b.name) }
+    let out: Vec<ModelDecl> = []
+    while !left.is_empty() {
+        let pick: u64 = 0
+        for i in 0..left.len() {
+            let waits = entry_parents(left[i]).any({ p => left.any({ m => m.name == p }) })
+            if !waits {
+                pick = i
+                break
+            }
+        }
+        let name: str = left[pick].name.clone()
+        out.push(left[pick].clone())
+        left.retain { m => m.name != name }
+    }
+    out
+}
+
+/// The models that a model points at, in the order of its fields.
+priv fn entry_parents(m: ModelDecl) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in m.fields {
+        match f.foreign_key {
+            .Some(fk) => if fk.model != m.name && !out.contains(fk.model) { out.push(fk.model.clone()) },
+            .None => {},
+        }
+    }
+    out
+}
+
+/// The value of a field in the row `i` of a made-up factory. `.None`: nothing
+/// fits every type of that name, so the author writes the factory.
+priv fn entry_seed_value(m: ModelDecl, f: ModelField, enums: Vec<EnumDecl>) -> Option<str> {
+    if f.nullable { return .Some(".None") }
+    match f.foreign_key {
+        .Some(fk) => return if fk.model == m.name { .None } else { .Some("${to_snake_case(fk.model)}[i % ${to_snake_case(fk.model)}.len()].id") },
+        .None => {},
+    }
+    let snake = to_snake_case(m.name)
+    match f.type_name {
+        "str" => .Some("\"${f.name} $${i + 1}-$${n}\""),
+        "u64" => .Some("n"),
+        "i64" => .Some("n.to_i64()"),
+        "f64" => .Some("n.to_f64()"),
+        "bool" => .Some("n % 2 == 0"),
+        "Email" => .Some("kardio.Email(\"$snake-$${i + 1}-$${n}@example.com\")"),
+        "Decimal" => .Some("kardio.Decimal(\"$${n}\")"),
+        "Timestamp" => .Some("kardio.Timestamp(\"2026-01-0$${i + 1}T00:00:00Z\")"),
+        "Uuid" => .Some("kardio.Uuid(\"00000000-0000-4000-8000-$${100000000000 + n * 10 + i}\")"),
+        "JsonValue" => .Some("kardio.JsonValue { text: \"{}\" }"),
+        _ => {
+            if f.type_name.starts_with("Vec<") { return .Some("[]") }
+            for e in enums {
+                if e.name == f.type_name {
+                    let names = std.text.join(["app.${e.name}.${lower_enum_variant(v)}" for v in e.values], ", ")
+                    return .Some("[$names][n % ${e.values.len()}]")
+                }
+            }
+            .None
+        },
+    }
+}
+
+/// The name of the author's factory for `m`, by model or by table.
+priv fn entry_factory(m: ModelDecl, facts: EntryFacts) -> Option<(str, u64)> {
+    for f in facts.factories {
+        if f.0 == "seed_${to_snake_case(m.name)}" || f.0 == "seed_${m.table}" { return .Some(f.clone()) }
+    }
+    .None
+}
+
+/// `app/generated/seed.blood`.
+pub fn lower_seed(models: Vec<ModelDecl>, facts: EntryFacts) -> str {
+    let enums = lower_enums(models)
+    let ordered = entry_model_order(models)
+    let seeded: Vec<ModelDecl> = []
+    let functions = ""
+    let calls = ""
+    let inserts: Vec<(str, str)> = []
+    // The models whose rows another factory takes.
+    let used: Vec<str> = []
+    let needs: Vec<str> = ["kardio.DbModel", "kardio.DbStore"]
+    for m in ordered {
+        let snake = to_snake_case(m.name)
+        let model = "app.${m.name}"
+        if !entry_numbered(m) {
+            functions.push("\n// ${m.name}: no seeds, because its key is not one `id: u64`.\n")
+            continue
+        }
+        let parents = entry_parents(m)
+        if parents.any({ p => !seeded.any({ s => s.name == p }) }) {
+            functions.push("\n// ${m.name}: no seeds, because it points at a model without seeds.\n")
+            continue
+        }
+        let parent_params = std.text.join([", ${to_snake_case(p)}: Vec<app.$p>" for p in parents], "")
+        let parent_args = std.text.join([", ${to_snake_case(p)}" for p in parents], "")
+        let rows = ""
+        match entry_factory(m, facts) {
+            .Some(f) => rows = "app.seeds.${f.0}(seed${if f.1 > 1u64 { parent_args } else { "" }})",
+            .None => {
+                let values: Vec<str> = []
+                let open = false
+                for f in m.fields {
+                    if f.primary_key { continue }
+                    match entry_seed_value(m, f, enums) {
+                        .Some(v) => values.push("${f.name}: $v"),
+                        .None => open = true,
+                    }
+                }
+                if open {
+                    functions.push("\n// ${m.name}: no seeds yet. Write `pub fn seed_$snake(seed: u64$parent_params) -> Vec<$model>` in app/seeds.blood.\n")
+                    continue
+                }
+                functions.push("\n/// Made-up rows. `seed_$snake` in app/seeds.blood replaces them.\npriv fn rows_$snake(seed: u64$parent_params) -> Vec<$model> {\n    let out: Vec<$model> = []\n")
+                for p in parents { functions.push("    if ${to_snake_case(p)}.is_empty() { return out }\n") }
+                functions.push("    for i in 0..${ENTRY_SEED_ROWS}u64 {\n")
+                let fields = std.text.join(values, ", ")
+                if values.any({ v => v.contains("$${n}") || v.contains(" n") || v.contains("[n ") }) { functions.push("        let n: u64 = kardio.cli.seed_draw(seed, i) % 1000\n") }
+                functions.push("        out.push($model { id: 0, $fields })\n    }\n    out\n}\n")
+                rows = "rows_$snake(seed$parent_args)"
+            },
+        }
+        let needs_row = if lower_is_library_user(m) { "kardio.Db, kardio.DbModel, kardio.DbStore" } else { "kardio.DbModel, kardio.DbStore" }
+        if lower_is_library_user(m) { needs = lower_names_add(["kardio.Db"], needs) }
+        functions.push("\npriv fn insert_$snake(rows: Vec<$model>, mut count: Count) -> Vec<$model> needs { $needs_row } fails { kardio.ValidationErrors, kardio.DbError } {\n")
+        functions.push("    let out: Vec<$model> = []\n    for i in 0..rows.len() {\n        match kardio.cli.seed_find(\"${m.table}\", i)? {\n")
+        functions.push("            .Some(id) => {\n                out.push(app.generated.Db.get_$snake(id)?)\n                count.skipped += 1\n            },\n")
+        functions.push("            .None => {\n                let made = app.generated.Db.insert_$snake(rows[i].clone())?\n                kardio.cli.seed_record(\"${m.table}\", i, made.id)?\n                out.push(made)\n                count.inserted += 1\n            },\n        }\n    }\n    out\n}\n")
+        if !rows.ends_with("(seed)") { for p in parents { if !used.contains(p) { used.push(p.clone()) } } }
+        inserts.push((m.name.clone(), "insert_$snake($rows, mut count)?"))
+        seeded.push(m.clone())
+    }
+    for call in inserts {
+        calls.push("            let ${if used.contains(call.0) { "" } else { "_" }}${to_snake_case(call.0)} = ${call.1}\n")
+    }
+    let tables = ""
+    for m in seeded {
+        let points: Vec<str> = []
+        for c in ordered {
+            for f in c.fields {
+                match f.foreign_key {
+                    .Some(fk) => if fk.model == m.name { points.push("(\"${c.table}\", \"${f.name}\")") },
+                    .None => {},
+                }
+            }
+        }
+        tables.push("                    kardio.cli.SeedTable { table: \"${m.table}\", referenced_by: [${std.text.join(points, ", ")}] },\n")
+    }
+    GENERATED_SEED
+        .replace("__FUNCTIONS__\n", functions)
+        .replace("__CALLS__\n", calls)
+        .replace("__TABLES__\n", tables)
+        .replace("__NEEDS__", std.text.join(needs, ", "))
+}
+
+priv fn entry_scalar(type_name: str) -> bool {
+    match type_name {
+        "str" | "u64" | "i64" | "f64" | "bool" | "kardio.Email" | "kardio.Uuid" | "kardio.Timestamp" | "kardio.Decimal" | "kardio.JsonValue" => true,
+        _ => false,
+    }
+}
+
+/// Whether the console can print a value of this type.
+priv fn entry_shown(type_name: str, shown: Vec<str>) -> bool {
+    for wrap in ["Option<", "Vec<"] {
+        if type_name.starts_with(wrap) && type_name.ends_with(">") { return entry_shown(type_name[wrap.len()..type_name.len() - 1].trim(), shown) }
+    }
+    entry_scalar(type_name) || shown.contains(type_name)
+}
+
+/// The arguments of `m` as they stand in a `help` line.
+priv fn entry_field_names(m: ModelDecl) -> Vec<str> {
+    [f.name.clone() for f in m.fields if !(entry_numbered(m) && f.primary_key)]
+}
+
+priv fn entry_names_literal(names: Vec<str>) -> str {
+    "[${std.text.join(["\"$n\"" for n in names], ", ")}]"
+}
+
+/// The value that the row has now; only a type that does not copy needs a clone.
+priv fn entry_now(f: ModelField, enums: Vec<EnumDecl>) -> str {
+    let copies = match f.type_name {
+        "u64" | "i64" | "f64" | "bool" => true,
+        _ => enums.any({ e => e.name == f.type_name }),
+    }
+    "now.${f.name}${if copies { "" } else { ".clone()" }}"
+}
+
+priv fn entry_console_model(m: ModelDecl, enums: Vec<EnumDecl>) -> str {
+    let snake = to_snake_case(m.name)
+    let model = "app.${m.name}"
+    let numbered = entry_numbered(m)
+    let keys = lower_primary_keys(m)
+    let key_names = [k.name.clone() for k in keys]
+    let plain: Vec<ModelField> = [f.clone() for f in m.fields if !f.primary_key]
+    let key_args = std.text.join(["kardio.console_arg<${lower_type(k.type_name)}>(call, \"${k.name}\")?" for k in keys], ", ")
+    let id = if numbered { "id: 0, " } else { "" }
+    let create = std.text.join(["${f.name}: kardio.console_arg<${lower_field_type(f)}>(call, \"${f.name}\")?" for f in m.fields if !(numbered && f.primary_key)], ", ")
+    let update = std.text.join([if f.primary_key { "${f.name}: ${entry_now(f, enums)}" } else { "${f.name}: kardio.console_arg_or<${lower_field_type(f)}>(call, \"${f.name}\", ${entry_now(f, enums)})?" } for f in m.fields], ", ")
+    let filters = std.text.join(["${f.name}: .None, " for f in plain], "")
+    let clock = if m.timestamps && !m.fields.any({ f => f.name == "updated_at" }) { ", std.sys.Clock" } else { "" }
+    let needs = if lower_is_library_user(m) { "kardio.Db, kardio.DbPaged, kardio.DbStore" } else { "kardio.DbModel, kardio.DbStore$clock" }
+    let all = lower_names_add(key_names, [f.name.clone() for f in plain])
+    let out = "\npriv fn call_$snake(call: kardio.ConsoleCall) -> str needs { $needs } fails { kardio.ConsoleError, kardio.DbError, kardio.ValidationErrors } {\n    match call.method {\n"
+    out.push("        \"count\" => {\n            kardio.console_only(call, [])?\n            kardio.console_count(\"${m.table}\")?\n        },\n")
+    out.push("        \"list\" => {\n            kardio.console_only(call, [\"limit\"])?\n            let limit: u64 = kardio.console_arg_or<u64>(call, \"limit\", 20)?\n")
+    out.push("            kardio.console_rows(app.generated.Db.query_$snake(app.generated.${lower_fragment_name(m)} { ${filters}order_by: \"${keys[0].name}\" }, kardio.PageParams { limit, sort_key: \"${keys[0].name}\" })?.items)\n        },\n")
+    out.push("        \"find\" => {\n            kardio.console_only(call, ${entry_names_literal(key_names)})?\n            std.text.show(app.generated.Db.get_$snake($key_args)?)\n        },\n")
+    out.push("        \"create\" => {\n            kardio.console_only(call, ${entry_names_literal(entry_field_names(m))})?\n            std.text.show(app.generated.Db.insert_$snake($model { $id$create })?)\n        },\n")
+    out.push("        \"update\" => {\n            kardio.console_only(call, ${entry_names_literal(all)})?\n            let now = app.generated.Db.get_$snake($key_args)?\n            std.text.show(app.generated.Db.update_$snake($key_args, $model { $update })?)\n        },\n")
+    out.push("        \"delete\" => {\n            kardio.console_only(call, ${entry_names_literal(key_names)})?\n            app.generated.Db.delete_$snake($key_args)?\n            \"deleted\"\n        },\n")
+    out.push("        _ => fail kardio.console_unknown_method(call, [\"count\", \"list\", \"find\", \"create\", \"update\", \"delete\"]),\n    }\n}\n")
+    out
+}
+
+/// The `name: value` list of a service parameter, or `.None` when the console
+/// cannot read its type.
+priv fn entry_service_arg(p: HandlerParam, models: Vec<ModelDecl>, enums: Vec<EnumDecl>) -> Option<(str, Vec<str>)> {
+    if entry_scalar(p.type_name) || enums.any({ e => p.type_name == "app.${e.name}" }) {
+        return .Some(("kardio.console_arg<${p.type_name}>(call, \"${p.name}\")?", [p.name.clone()]))
+    }
+    for m in models {
+        if p.type_name == "app.${m.name}" {
+            let fields = std.text.join([if f.primary_key && f.type_name == "u64" { "${f.name}: kardio.console_arg_or<u64>(call, \"${f.name}\", 0)?" } else { "${f.name}: kardio.console_arg<${lower_field_type(f)}>(call, \"${f.name}\")?" } for f in m.fields], ", ")
+            return .Some(("app.${m.name} { $fields }", [f.name.clone() for f in m.fields]))
+        }
+    }
+    .None
+}
+
+/// `app/generated/console.blood`.
+pub fn lower_console(models: Vec<ModelDecl>, facts: EntryFacts) -> str {
+    let enums = lower_enums(models)
+    let sorted = models.clone()
+    sorted.sort_by { a, b => a.name.cmp(b.name) }
+    let functions = ""
+    let targets = ""
+    let known: Vec<str> = []
+    let help: Vec<str> = []
+    let needs: Vec<str> = []
+    let shown = facts.shown.clone()
+    for m in sorted { shown.push("app.${m.name}") }
+    for e in enums { shown.push("app.${e.name}") }
+    for m in sorted {
+        let snake = to_snake_case(m.name)
+        functions.push(entry_console_model(m, enums))
+        targets.push("        \"$snake\"${if m.table != snake { " | \"${m.table}\"" } else { "" }} => call_$snake(call)?,\n")
+        known.push(snake.clone())
+        let keys = std.text.join(["${k.name}=..." for k in lower_primary_keys(m)], ", ")
+        let fields = std.text.join(["$n=..." for n in entry_field_names(m)], ", ")
+        let all = std.text.join(["${f.name}=..." for f in m.fields], ", ")
+        help.push("$snake.count()")
+        help.push("$snake.list(limit=20)")
+        help.push("$snake.find($keys)")
+        help.push("$snake.create($fields)")
+        help.push("$snake.update($all)")
+        help.push("$snake.delete($keys)")
+        needs = lower_names_add(needs, if lower_is_library_user(m) { ["kardio.Db", "kardio.DbPaged", "kardio.DbStore"] } else { ["kardio.DbModel", "kardio.DbStore"] })
+        if m.timestamps && !m.fields.any({ f => f.name == "updated_at" }) { needs = lower_names_add(needs, ["std.sys.Clock"]) }
+    }
+    let names: Vec<str> = []
+    for op in facts.services { if !names.contains(op.service) { names.push(op.service.clone()) } }
+    names.sort()
+    for service in names {
+        let arms = ""
+        let methods: Vec<str> = []
+        for op in facts.services {
+            if op.service != service { continue }
+            let args: Vec<str> = []
+            let arg_names: Vec<str> = []
+            let fits = op.output.is_empty() || op.output == "()" || entry_shown(op.output, shown)
+            for p in op.params {
+                match entry_service_arg(p, sorted, enums) {
+                    .Some(a) => {
+                        args.push(a.0.clone())
+                        for n in a.1 {
+                            if arg_names.contains(n) { fits = false }
+                            arg_names.push(n.clone())
+                        }
+                    },
+                    .None => fits = false,
+                }
+            }
+            if !fits {
+                arms.push("        // ${op.name}: the console has no text form for one of its types.\n")
+                continue
+            }
+            methods.push(op.name.clone())
+            help.push("$service.${op.name}(${std.text.join(["$n=..." for n in arg_names], ", ")})")
+            arms.push("        \"${op.name}\" => {\n            kardio.console_only(call, ${entry_names_literal(arg_names)})?\n")
+            for i in 0..args.len() { arms.push("            let a$i = ${args[i]}\n") }
+            let invoke = "$service.${op.name}(${std.text.join(["a$i" for i in 0..args.len()], ", ")})"
+            let silent = op.output.is_empty() || op.output == "()"
+            if op.fails.is_empty() {
+                arms.push(if silent { "            $invoke\n            \"ok\"\n" } else { "            std.text.show($invoke)\n" })
+            } else {
+                arms.push(if silent { "            try { $invoke?; \"ok\" } catch {\n" } else { "            try { std.text.show($invoke?) } catch {\n" })
+                for e in op.fails {
+                    match e {
+                        "kardio.DbError" => arms.push("                kardio.DbError { message, kind } => fail kardio.console_db_error(kardio.DbError { message, kind }),\n"),
+                        "kardio.ValidationErrors" => arms.push("                kardio.ValidationErrors { errors } => fail kardio.console_validation_error(kardio.ValidationErrors { errors }),\n"),
+                        // `e` is the error itself only when there is one type of it.
+                        _ => if shown.contains(e) && op.fails.len() == 1u64 {
+                            arms.push("                e => fail kardio.console_error(kardio.CONSOLE_EVAL_CODE, std.text.show(e)),\n")
+                        } else {
+                            arms.push("                $e { .. } => fail kardio.console_error(kardio.CONSOLE_EVAL_CODE, \"$service.${op.name} failed with $e\"),\n")
+                        },
+                    }
+                }
+                arms.push("            }\n")
+            }
+            arms.push("        },\n")
+        }
+        if methods.is_empty() { continue }
+        let fn_name = "call_service_${std.text.ascii_lower_str(service.replace(".", "_"))}"
+        functions.push("\npriv fn $fn_name(call: kardio.ConsoleCall) -> str needs { $service } fails { kardio.ConsoleError } {\n    match call.method {\n$arms        _ => fail kardio.console_unknown_method(call, ${entry_names_literal(methods)}),\n    }\n}\n")
+        targets.push("        \"$service\" => $fn_name(call)?,\n")
+        known.push(service.clone())
+        needs = lower_names_add(needs, [service.clone()])
+    }
+    let help_lines = std.text.join(["        \"${lower_escape(h)}\",\n" for h in help], "")
+    GENERATED_CONSOLE
+        .replace("__FUNCTIONS__\n", functions)
+        .replace("__TARGETS__\n", targets)
+        .replace("__KNOWN__", entry_names_literal(known))
+        .replace("__HELP__\n", help_lines)
+        .replace("__NEEDS__", std.text.join(needs, ", "))
+}
+
+priv fn entry_qualified(ns: str, type_name: str, types: Vec<str>) -> str {
+    for wrap in ["Option<", "Vec<"] {
+        if type_name.starts_with(wrap) && type_name.ends_with(">") { return "$wrap${entry_qualified(ns, type_name[wrap.len()..type_name.len() - 1].trim(), types)}>" }
+    }
+    let full = "$ns.$type_name"
+    if type_name.contains(".") || !types.contains(full) { type_name.clone() } else { full }
+}
+
+priv fn entry_namespace(text: str) -> str {
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.starts_with("namespace ") { return ck_ident_run(line[10..].trim()) }
+    }
+    "app"
+}
+
+/// Read the facts from the sources of an app, `(path, text)`.
+pub fn entry_facts(files: Vec<(str, str)>, models: Vec<ModelDecl>) -> EntryFacts {
+    let out = EntryFacts {}
+    let types: Vec<str> = ["app.${m.name}" for m in models]
+    for e in lower_enums(models) { types.push("app.${e.name}") }
+    let layers: Vec<CkLayerDecl> = []
+    let bundle = ""
+    for file in files {
+        let ns = entry_namespace(file.1)
+        let derived = false
+        for raw in file.1.lines() {
+            let line = raw.trim()
+            if line.starts_with("@derive(") {
+                derived = line.contains("Show")
+                continue
+            }
+            let work = ck_strip_pub(line)
+            if work.starts_with("struct ") || work.starts_with("enum ") || work.starts_with("error ") {
+                let after: str = work[if work.starts_with("struct ") { 7u64 } else if work.starts_with("enum ") { 5u64 } else { 6u64 }..].trim().clone()
+                let name = ck_qualify(ns, ck_ident_run(after))
+                types.push(name.clone())
+                if derived { out.shown.push(name) }
+            }
+            if !line.starts_with("@") && !line.starts_with("//") { derived = false }
+        }
+        for l in ck_collect_layers(file.0, file.1, ns) { layers.push(l.clone()) }
+        if file.0 == "app/startup.blood" { bundle = file.1.clone() }
+        if file.0 == "app/seeds.blood" {
+            for raw in file.1.lines() {
+                let line = raw.trim()
+                if !line.starts_with("pub fn seed_") { continue }
+                let name = ck_ident_run(line[7..])
+                out.factories.push((name.clone(), parse_handler_params(file.0, file.1, name).len()))
+            }
+        }
+    }
+    // A name such as `Orders.Memory` in the bundle is a layer of a service.
+    let provided: Vec<str> = []
+    for l in layers {
+        let short: str = if l.name.starts_with("app.") { l.name[4..].clone() } else { l.name.clone() }
+        if bundle.contains(l.name) || bundle.contains(" $short,") || bundle.contains(" $short ") { provided.push(l.service_qualified.clone()) }
+    }
+    for file in files {
+        let ns = entry_namespace(file.1)
+        let found: Vec<CkServiceDecl> = []
+        ck_collect_services(file.0, file.1, ns, mut found)
+        let lines = file.1.lines()
+        for s in found {
+            if !provided.contains(s.qualified) { continue }
+            let body = ""
+            let names: Vec<str> = []
+            let i: u64 = s.line
+            while i < lines.len() && lines[i].trim() != "}" {
+                let line = lines[i].trim()
+                if line.starts_with("fn ") { names.push(ck_ident_run(line[3..])) }
+                body.push(lines[i])
+                body.push("\n")
+                i += 1u64
+            }
+            if (lines.get_cloned(s.line - 1u64) ?? "").trim().ends_with("}") { continue }
+            for name in names {
+                match parse_handler_signature(file.0, body, name) {
+                    .Some(sig) => out.services.push(ServiceOp {
+                        service: s.qualified.clone(),
+                        name: name.clone(),
+                        params: [HandlerParam { name: p.name.clone(), type_name: entry_qualified(ns, p.type_name, types) } for p in sig.params],
+                        output: entry_qualified(ns, sig.output_type, types),
+                        fails: [entry_qualified(ns, e, types) for e in sig.fails],
+                    }),
+                    .None => {},
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Both entries of the app in `root`, `(path, text)`. `models` are all its
+/// models; `files` are its project files.
+pub fn lower_entries(root: str, files: Vec<str>, models: Vec<ModelDecl>) -> Vec<(str, str)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let sources: Vec<(str, str)> = []
+    for rel in files {
+        if !rel.starts_with("app/") || !rel.ends_with(".blood") || rel.starts_with("app/generated/") || rel.starts_with("app/models/") { continue }
+        let text: str = try { std.sys.Fs.read_text(std.path.join(root, rel))? } catch {
+            // Not UTF-8: Blood refuses the file itself, with its own message.
+            std.Malformed { .. } => continue,
+            _ => ?,
+        }
+        sources.push((rel.clone(), text))
+    }
+    let facts = entry_facts(sources, models)
+    [("app/generated/seed.blood", lower_seed(models, facts)), ("app/generated/console.blood", lower_console(models, facts))]
+}

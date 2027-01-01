@@ -1,110 +1,125 @@
 namespace kardio.cli
 
-// `kardio db seed`: deterministic, idempotent real-model seeds over
-// `kardio.Db` (D-08/D-09/D-10). The hermetic lane uses `Db.Memory` and a
-// real SQLite file; PostgreSQL runs only in the opt-in lane via
-// `KARDIO_TEST_PG_URL`. `seed_users` is gone.
+// The engine of `kardio db seed`, on memory, a SQLite file and, when
+// `KARDIO_TEST_PG_URL` is set, PostgreSQL. A parent and a child stand for the
+// models of an app; the generated entry makes the same calls.
 
-priv fn order_count() -> u64 needs { kardio.DbStore } fails { kardio.DbError } {
-    match kardio.DbStore.run(.None, .Count { table: "orders" })? {
+const SEED_TABLES: Vec<SeedTable> = [
+    SeedTable { table: "customers", referenced_by: [("deals", "customer_id")] },
+    SeedTable { table: "deals", referenced_by: [] },
+]
+
+priv fn rows_in(table: str) -> u64 needs { kardio.DbStore } fails { kardio.DbError } {
+    match kardio.DbStore.run(.None, .Count { table: table.clone() })? {
         .Count { rows } => rows,
         _ => 0u64,
     }
 }
 
-priv fn bookkeeping_count() -> u64 needs { kardio.DbStore } fails { kardio.DbError } {
-    match kardio.DbStore.run(.None, .Count { table: "_kardio_seeds" })? {
-        .Count { rows } => rows,
-        _ => 0u64,
+priv fn add_row(table: str, column: str, value: sql.Val, index: u64, mut count: (u64, u64)) -> u64 needs { kardio.DbModel, kardio.DbStore } fails { kardio.DbError, kardio.ValidationErrors } {
+    match seed_find(table, index)? {
+        .Some(id) => {
+            count.1 += 1
+            id
+        },
+        .None => {
+            let id: u64 = kardio.DbModel.insert_model(table, [column.clone()], [value.clone()])?
+            seed_record(table, index, id)?
+            count.0 += 1
+            id
+        },
     }
 }
 
-test "seed factory is deterministic: same seed, same values" {
-    let first = seed_orders(42)
-    let second = seed_orders(42)
-    assert first == second
-    assert first.len() == 3
-    assert first[0].title == second[0].title
-    assert first[0].total == second[0].total
-    assert seed_orders(43) != first
-    assert seed_draw(42, 0) == seed_draw(42, 0)
-    assert seed_draw(42, 0) != seed_draw(42, 1)
+/// Two customers and two deals. Returns how many rows are new and how many were there.
+priv fn seed_twice_two() -> (u64, u64) needs { kardio.DbModel, kardio.DbStore } fails { kardio.DbError, kardio.ValidationErrors } {
+    let count: (u64, u64) = (0, 0)
+    for i in 0..2u64 {
+        let customer = add_row("customers", "name", sql.text("customer $i"), i, mut count)?
+        let _ = add_row("deals", "customer_id", sql.int(customer.to_i64()), i, mut count)?
+    }
+    count
 }
 
-test "seed validation rejects bad fixtures before any write" {
-    let bad = try {
-        validate_seed_order(SeedOrder { title: "", total: 1 })?
+priv fn reset_code() -> str needs { kardio.DbStore } fails { kardio.DbError } {
+    try {
+        seed_reset(SEED_TABLES)?
         "ok"
     } catch {
         CliError { code, .. } => code.clone(),
-    }
-    assert bad == CODE_DB_SEED_INVALID
-    let good = try {
-        validate_seed_order(SeedOrder { title: "seeded-order-0-1", total: 15 })?
-        "ok"
-    } catch {
-        CliError { .. } => "error",
-    }
-    assert good == "ok"
-}
-
-test "seed is idempotent and reset clears only seed-created rows on memory" {
-    provide { std.sys.Host, kardio.Db.Memory, sql.sqlite.Memory } {
-        let first = run_seed_orders(42, false, seed_orders(42))?
-        assert first.command == "db.seed"
-        assert first.seed == 42
-        assert first.inserted == 3
-        assert first.skipped == 0
-        let second = run_seed_orders(42, false, seed_orders(42))?
-        assert second.inserted == 0
-        assert second.skipped == 3
-        assert order_count()? == 3
-        assert bookkeeping_count()? == 3
-        // A hand-written row is never recorded, so --reset leaves it alone.
-        let _ = kardio.DbModel.insert_model("orders", ["title", "total"], [sql.text("hand-written"), sql.int(99i64)])?
-        assert order_count()? == 4
-        let reset = run_seed_orders(42, true, seed_orders(42))?
-        assert reset.reset
-        assert reset.inserted == 3
-        assert order_count()? == 4
-        assert bookkeeping_count()? == 3
+        _ => ?,
     }
 }
 
-test "seed is deterministic and idempotent on a SQLite file" {
+/// The whole life of seeds on the database that is provided.
+priv fn check_engine() -> () needs { kardio.DbModel, kardio.DbStore } fails { kardio.DbError, kardio.ValidationErrors } {
+    assert seed_twice_two()? == (4, 0)
+    assert seed_twice_two()? == (0, 4)
+    let mine: u64 = kardio.DbModel.insert_model("customers", ["name"], [sql.text("written by hand")])?
+    // A row by hand under a seeded parent stops the reset.
+    let parent: u64 = match seed_find("customers", 0)? { .Some(id) => id, .None => 0u64 }
+    let child: u64 = kardio.DbModel.insert_model("deals", ["customer_id"], [sql.int(parent.to_i64())])?
+    assert reset_code()? == CODE_DB_SEED_INVALID
+    let _ = kardio.DbStore.run(.None, .Delete { table: "deals", columns: ["id"], key: [("id", sql.int(child.to_i64()))] })?
+    assert reset_code()? == "ok"
+    assert rows_in("customers")? == 1
+    assert rows_in("deals")? == 0
+    assert rows_in("_kardio_seeds")? == 0
+    assert kardio.DbModel.get_model("customers", ["name"], mine)? == [sql.text("written by hand")]
+    // A seeded row that somebody deleted is made again.
+    assert seed_twice_two()? == (4, 0)
+    let gone: u64 = match seed_find("deals", 1)? { .Some(id) => id, .None => 0u64 }
+    let _ = kardio.DbStore.run(.None, .Delete { table: "deals", columns: ["id"], key: [("id", sql.int(gone.to_i64()))] })?
+    assert seed_twice_two()? == (1, 3)
+}
+
+test "a draw depends on the seed and the index only" {
+    assert seed_draw(42, 0) == seed_draw(42, 0)
+    assert seed_draw(42, 0) != seed_draw(42, 1)
+    assert seed_draw(42, 0) != seed_draw(7, 0)
+}
+
+test "the seed entry reads --seed and --reset, and 42 is the default" {
+    assert seed_options([])? == (42, false)
+    assert seed_options(["--seed", "7", "--reset"])? == (7, true)
+    let refused: Vec<Vec<str>> = [["--seed"], ["--seed", "x"], ["--other"]]
+    for bad in refused {
+        let outcome = try { let _ = seed_options(bad)?; "ok" } catch { std.Malformed { .. } => "refused", std.Overflow { .. } => "overflow" }
+        assert outcome == "refused"
+    }
+}
+
+test "seeds run once, reset children first and keep rows by hand, in memory" {
+    provide { std.sys.Host, kardio.Db.Memory } {
+        check_engine()?
+    }
+}
+
+test "seeds run once, reset children first and keep rows by hand, on a SQLite file" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("kardio-seed")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = std.path.join(dir.path(), "seed.db")
         provide { sql.sqlite.Open(path, busy_ms: 5000) } {
-            sql.exec_script("CREATE TABLE IF NOT EXISTS orders (id INTEGER PRIMARY KEY, title TEXT NOT NULL, total INTEGER NOT NULL)")?
+            sql.exec_script("CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT NOT NULL); CREATE TABLE deals (id INTEGER PRIMARY KEY, customer_id INTEGER NOT NULL REFERENCES customers(id) ON DELETE CASCADE)")?
         }
         let config = kardio.DbConfig { path: .Some(path.clone()) }
-        provide { kardio.Db.Sqlite(config), sql.sqlite.Open(path, busy_ms: 5000) } {
-            let first = run_seed_orders(42, false, seed_orders(42))?
-            assert first.inserted == 3
-            let second = run_seed_orders(42, false, seed_orders(42))?
-            assert second.inserted == 0
-            assert second.skipped == 3
-            assert order_count()? == 3
-            // Hand-written row survives --reset; seed rows are replaced.
-            let _ = kardio.DbModel.insert_model("orders", ["title", "total"], [sql.text("keep-me"), sql.int(1i64)])?
-            assert order_count()? == 4
-            let reset = run_seed_orders(42, true, seed_orders(42))?
-            assert reset.inserted == 3
-            assert order_count()? == 4
-            assert bookkeeping_count()? == 3
+        provide { crypto.Unaudited, tls.Disabled } {
+            seed_prepare(config)?
+            seed_prepare(config)?
+        }
+        provide { kardio.Db.Sqlite(config) } {
+            check_engine()?
         }
     }
 }
 
-test "a failed transaction rolls back order and bookkeeping rows" {
-    provide { std.sys.Host, kardio.Db.Memory, sql.sqlite.Memory } {
+test "a failed seed leaves no row and no record" {
+    provide { std.sys.Host, kardio.Db.Memory } {
         let failed: str = try {
             let _ = kardio.Db.transaction({ tx =>
                 provide { kardio.Db.InTx(tx) } {
-                    let pk: u64 = seed_insert_order(SeedOrder { title: "rolled-back", total: 1 })?
-                    seed_record_order("order-0", pk)?
+                    let _ = seed_twice_two()?
                     fail kardio.DbError { message: "boom", kind: "test_rollback" }
                 }
             })?
@@ -114,12 +129,12 @@ test "a failed transaction rolls back order and bookkeeping rows" {
             kardio.ValidationErrors { .. } => "validation",
         }
         assert failed == "boom"
-        assert order_count()? == 0
-        assert bookkeeping_count()? == 0
+        assert rows_in("customers")? == 0
+        assert rows_in("_kardio_seeds")? == 0
     }
 }
 
-test "seed on PostgreSQL (KARDIO_TEST_PG_URL)" {
+test "seeds on Postgres keep ids over 32 bits (KARDIO_TEST_PG_URL)" {
     provide { std.sys.Host, crypto.Unaudited, tls.Disabled } {
         match std.sys.Env.var("KARDIO_TEST_PG_URL") {
             .None => std.r#test.skip("KARDIO_TEST_PG_URL is not set"),
@@ -129,18 +144,18 @@ test "seed on PostgreSQL (KARDIO_TEST_PG_URL)" {
                 defer sql.pg.Pool.close(move admin)
                 provide { sql.pg.Pooled(admin) } { sql.exec_script("CREATE SCHEMA $schema")? }
                 defer { provide { sql.pg.Pooled(admin) } { let _ = (try sql.exec_script("DROP SCHEMA $schema CASCADE")).ok() } }
-                let pool: sql.pg.Pool = sql.pg.Pool.open(sql.pg.PoolConfig.from_pg(pg.Config.from_url("$url?options=-c%20search_path%3D$schema")?))?
+                let scoped: str = "$url?options=-c%20search_path%3D$schema"
+                let pool: sql.pg.Pool = sql.pg.Pool.open(sql.pg.PoolConfig.from_pg(pg.Config.from_url(scoped)?))?
                 defer sql.pg.Pool.close(move pool)
                 provide { sql.pg.Pooled(pool) } {
-                    sql.exec_script("CREATE TABLE IF NOT EXISTS orders (id BIGSERIAL PRIMARY KEY, title TEXT NOT NULL, total BIGINT NOT NULL)")?
+                    sql.exec_script("CREATE TABLE customers (id BIGSERIAL PRIMARY KEY, name TEXT NOT NULL); CREATE TABLE deals (id BIGSERIAL PRIMARY KEY, customer_id BIGINT NOT NULL REFERENCES customers(id) ON DELETE CASCADE); ALTER SEQUENCE customers_id_seq RESTART WITH 5000000000")?
+                    // A list from an earlier Kardio had 32 bits for the id.
+                    sql.exec_script("CREATE TABLE _kardio_seeds (id BIGSERIAL PRIMARY KEY, model TEXT NOT NULL, key TEXT NOT NULL, pk INTEGER NOT NULL, UNIQUE (model, key))")?
                 }
-                let config = kardio.DbConfig { url: .Some("$url?options=-c%20search_path%3D$schema") }
-                provide { kardio.Db.Postgres(config), sql.pg.Pooled(pool) } {
-                    let first = run_seed_orders(42, false, seed_orders(42))?
-                    assert first.inserted == 3
-                    let second = run_seed_orders(42, false, seed_orders(42))?
-                    assert second.inserted == 0
-                    assert second.skipped == 3
+                let config = kardio.DbConfig { url: .Some(scoped) }
+                seed_prepare(config)?
+                provide { kardio.Db.Postgres(config) } {
+                    check_engine()?
                 }
             },
         }

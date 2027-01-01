@@ -101,20 +101,30 @@ jobs:
           ! grep -q "?1049" ./pty-new.log
           test "$(ls -A | grep -v '^pty-new.log$' | wc -l)" -eq 0
 
-  # Opt-in live dev lane (Phase 3.1, manual workflow_dispatch): starts
-  # PostgreSQL through the real generated compose path, waits for health,
-  # runs the PostgreSQL test subset against the live database, and shuts
-  # down with `docker compose down` without deleting volumes. The default
-  # `framework` lane stays hermetic (no Docker, no network).
+  # Opt-in live lane of `kardio dev`, seeds and the console (Phase 3.3, manual workflow_dispatch): real
+  # containers, signals and a pseudo-terminal, once with Docker and once with Podman. Docker is stopped for
+  # Podman, so that the lane cannot fall back to it. The default `framework` lane needs no container.
   dev-live:
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix: { engine: [docker, podman] }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
       - uses: ./.github/actions/setup-blood
+      - if: matrix.engine == 'podman'
+        run: |
+          sudo systemctl stop docker.socket docker.service
+          sudo mv "$(command -v docker)" /usr/local/bin/docker-is-off
+          systemctl --user start podman.socket
+      - run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet pyte==0.8.2
       - run: bash scripts/dev-live-lane.sh
+        env: { ENGINE: "${{ matrix.engine }}", PYTHON: "${{ runner.temp }}/venv/bin/python", JOBS: "2" }
 
   # Opt-in PgBouncer lane (Phase 03.2, Plan 03, D-08): starts
   # PostgreSQL + PgBouncer in transaction mode, proves statement_timeout
@@ -229,5 +239,5 @@ jobs:
       - uses: ./.github/actions/setup-blood
       - name: run PostgreSQL conformance subset
         run: |
-          KARDIO_TEST_PG_URL=postgres://postgres:postgres@localhost:5432/kardio_test blood test --json tests/conformance/conformance_tests.blood src/dbstate_tests.blood cli/src/cli/new_tests.blood -k Postgres > pg-lane.json || true
+          KARDIO_TEST_PG_URL=postgres://postgres:postgres@localhost:5432/kardio_test blood test --json tests/conformance/conformance_tests.blood src/dbstate_tests.blood src/dbseed_tests.blood cli/src/cli/console_tests.blood cli/src/cli/new_tests.blood -k Postgres > pg-lane.json || true
           node scripts/check-pg-lane.mjs pg-lane.json

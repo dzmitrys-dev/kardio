@@ -1,0 +1,106 @@
+namespace kardio.cli
+
+// The generated entries `app/generated/seed.blood` and `console.blood` for
+// models of the author's own, not for the models of a new app.
+
+const ENTRY_MODELS: str = """
+@derive(std.Json, kardio.Table(name: "customers"))
+struct Customer {
+    pub id: u64,
+    pub name: str unique,
+    pub email: Email refined=email,
+}
+@derive(std.Json, kardio.Table(name: "deals"))
+struct Deal {
+    pub id: u64,
+    pub customer_id: u64 foreign_key=Customer(id) on_delete=cascade,
+    pub stage: Stage enum=new|won|lost default=new,
+    pub closes_at: Option<Timestamp>,
+}
+@derive(std.Json, kardio.Table(name: "deal_tags"))
+struct DealTag {
+    pub deal_id: u64 primary_key foreign_key=Deal(id) on_delete=cascade,
+    pub tag: str primary_key,
+}
+"""
+
+const ENTRY_SERVICE: str = """
+namespace app
+
+@derive(Show)
+pub struct Quote { pub total: i64 }
+
+pub service Pricing {
+    fn quote(amount: i64) -> Quote fails { kardio.DbError }
+    fn stream(amount: std.sys.Fd) -> Quote
+}
+
+pub layer Pricing.Flat: Pricing {
+    fn quote(amount: i64) -> Quote fails { kardio.DbError } { Quote { total: amount } }
+    fn stream(amount: std.sys.Fd) -> Quote { Quote { total: 0 } }
+}
+"""
+
+priv fn entry_files(bundle: str, seeds: str) -> Vec<(str, str)> {
+    [("app/services/pricing.blood", ENTRY_SERVICE.clone()), ("app/startup.blood", bundle.clone()), ("app/seeds.blood", seeds.clone())]
+}
+
+priv fn at(text: str, part: str) -> u64 fails { std.NotFound } { text.find(part)? }
+
+test "seeds follow the models: parents first, one row list for each model" {
+    let models = parse_model_declarations("app/models/crm.blood", ENTRY_MODELS)?
+    let seed = lower_seed(models, EntryFacts {})
+    assert at(seed, "insert_customer(rows_customer(seed)")? < at(seed, "insert_deal(rows_deal(seed, customer)")?
+    assert seed.contains("customer_id: customer[i % customer.len()].id")
+    assert seed.contains("closes_at: .None")
+    assert seed.contains("app.Stage.")
+    assert seed.contains("table: \"customers\", referenced_by: [(\"deals\", \"customer_id\")]")
+    assert seed.contains("referenced_by: [(\"deal_tags\", \"deal_id\")]")
+    // The limit is written where the author looks for it.
+    assert seed.contains("// DealTag: no seeds, because its key is not one `id: u64`.")
+    assert !seed.contains("__")
+    assert !seed.contains("orders")
+}
+
+test "a factory of the author replaces the made-up rows" {
+    let models = parse_model_declarations("app/models/crm.blood", ENTRY_MODELS)?
+    let facts = entry_facts(entry_files("", "namespace app.seeds\n\npub fn seed_customers(seed: u64) -> Vec<app.Customer> { [] }\n\npub fn seed_deal(seed: u64, customer: Vec<app.Customer>) -> Vec<app.Deal> { [] }\n"), models)
+    assert facts.factories == [("seed_customers", 1), ("seed_deal", 2)]
+    let seed = lower_seed(models, facts)
+    assert seed.contains("insert_customer(app.seeds.seed_customers(seed)")
+    assert seed.contains("insert_deal(app.seeds.seed_deal(seed, customer)")
+    assert !seed.contains("rows_customer")
+}
+
+test "the console has every model, by name and by table" {
+    let models = parse_model_declarations("app/models/crm.blood", ENTRY_MODELS)?
+    let console = lower_console(models, EntryFacts {})
+    for part in ["\"customer\" | \"customers\" =>", "\"deal\" | \"deals\" =>", "\"deal_tag\" | \"deal_tags\" =>", "deal_tag.find(deal_id=..., tag=...)", "deal.create(customer_id=..., stage=..., closes_at=...)", "kardio.console_arg<app.Stage>(call, \"stage\")?"] {
+        assert console.contains(part)
+    }
+    assert !console.contains("__")
+    assert !console.contains("\"order\"")
+}
+
+test "the console has the services that the app provides" {
+    let models = parse_model_declarations("app/models/crm.blood", ENTRY_MODELS)?
+    let without = lower_console(models, entry_facts(entry_files("namespace app\n", ""), models))
+    assert !without.contains("Pricing")
+    let with_it = lower_console(models, entry_facts(entry_files("namespace app\npub layer Services = { app.Pricing.Flat, }\n", ""), models))
+    assert with_it.contains("app.Pricing.quote(amount=...)")
+    assert with_it.contains("\"app.Pricing\" => call_service_app_pricing(call)?")
+    // A type without a text form stays out, with the reason.
+    assert !with_it.contains("app.Pricing.stream(")
+    assert with_it.contains("// stream: the console has no text form for one of its types.")
+}
+
+// Regression: each failure of the seed entry was an internal error, exit 3.
+test "the error of the seed entry keeps its code and its hint" {
+    let refused = seed_entry_error(1u8, "kardio::db::seed_invalid: a row of deals: 1\nDelete that row.\n")
+    assert refused.code == "kardio::db::seed_invalid" && refused.message == "a row of deals: 1" && refused.hint == "Delete that row."
+    assert exit_code(refused.kind) == 1
+    let plain = seed_entry_error(2u8, "no such profile\n")
+    assert plain.code == CODE_DB_SEED_FAILED && plain.message == "no such profile"
+    assert exit_code(plain.kind) == 2
+    assert exit_code(seed_entry_error(255u8, "").kind) == 3
+}

@@ -6,41 +6,84 @@ sidebar:
 ---
 import Show from '../../../components/Show.astro';
 
-`kardio dev` is the local development loop. It starts the app and, for a PostgreSQL
-database named without a URL, a `postgres:17` container, waits for health, runs the
-migrations, and builds the app to `.kardio/dev/app`. The server answers on the persisted
-`app_port` (first free from 4000 to 4099).
+`kardio dev` starts your app and its database, and restarts the app after each save that passes the check.
 
 ```sh
 kardio dev
 ```
 
-On every save it runs `blood check` and prints the event as it happens. A green save
-rebuilds and restarts the app, with one `server: restarting` line after the new build is
-spawned. A red save or a failed build keeps the old app answering. Ctrl-C or SIGTERM stops
-the child and the container first, without deleting volumes.
-
-For a `DATABASE_URL` it starts neither container nor migration. Without Docker, a
-PostgreSQL app exits 2 and names the ways out: install Docker, set `DATABASE_URL`, or use
-a SQLite app. Production profiles are refused with exit 2. `--tui` renders the same event
-stream on a terminal; without a terminal it exits 2 before any side effect.
-
-`kardio dev plan`, `status` and `logs` accept `--json` (schema `schemas/dev.schema.json`,
-no secret values). `stop` runs `compose down` without deleting volumes, `reset` removes
-only this project's labelled volumes, and `prune` removes leftovers of deleted worktrees.
-Each worktree gets its own data and port, so two worktrees can run at the same time.
+A SQLite app needs nothing else. For a PostgreSQL app without an address Kardio starts a `postgres:17` container with
+Docker or Podman, waits until it is healthy and applies your migrations. When `DATABASE_URL` is set, it uses that database, starts
+no container and applies no migration.
 
 ## A save and the new answer
 
-The recording below is real output from the demo app. The first fetch answers `ok`; after
-a save changes `health.blood`, the app restarts and the same path answers `watch-green`:
+This is real output from the demo app. The first request answers `ok`. Then a save changes `health.blood`, and the
+same path answers `watch-green`:
 
 <Show dev="before" />
 
 <Show dev="after" />
 
-Seeds stay manual: `kardio db seed` runs the factories in `app/seeds.blood` through the
-generated `app/generated/seed.blood` entry, in one `Db.transaction`, tracked in
-`_kardio_seeds`. It never runs in the `kardio dev` auto-migration path. The console entry
-is `app/generated/console.blood`; `kardio console`, `run` and `eval` run it on the app's
-real layers, and `--read-only` refuses writes at `DbStore.run`.
+After a save with an error you see the error, and the old app keeps answering until the next save repairs it. The
+same is true when the app cannot start: the run waits for your repair.
+
+`kardio dev --tui` shows the check, the server, the database and the log on one screen. Press `q` to leave.
+
+## Stop, and start with the same data
+
+Ctrl-C ends the app and removes the container. The data stays in a volume, and the next start uses it. Each copy of the
+app has its own ports, password and data, so two worktrees can run at the same time.
+
+| Command | What it does |
+|---|---|
+| `kardio dev status` | Shows the ports and the state of the services |
+| `kardio dev logs` | Shows the last lines of the app |
+| `kardio dev reset` | Deletes the database of this copy only |
+| `kardio dev prune` | Deletes the databases of worktrees that are gone |
+
+`plan`, `status` and `logs` have `--json` for scripts and coding agents.
+
+## Rows to work with
+
+```sh
+kardio db seed
+```
+
+Each of your models gets three rows that fit its types, enums and foreign keys. A second run adds nothing. `--reset`
+replaces these rows and keeps the ones that you wrote, and `--seed 7` picks other values.
+
+To choose the rows of one model, write a function in `app/seeds.blood`. The demo has one for `Order`:
+
+```blood
+pub fn seed_orders(seed: u64) -> Vec<app.Order> {
+    let out: Vec<app.Order> = []
+    for i in 0..3u64 {
+        let n = kardio.cli.seed_draw(seed, i) % 1000
+        out.push(app.Order { id: 0, title: "seeded-order-${i}-${n}", total: n * 10 + 5 })
+    }
+    out
+}
+```
+
+A test can start with the same rows: `app.generated.seed.seed_all(42, false)?` fills the database that the test provides.
+
+## Look at the data
+
+```sh
+kardio eval 'order.list(limit=2)' --read-only
+kardio eval 'order.create(title="Tea", total=42)'
+kardio console
+```
+
+Every model has `count`, `list`, `find`, `create`, `update` and `delete`, and your own services are there under their
+names. In `kardio console`, `help` lists all calls. With `--read-only` the database layer refuses every write.
+
+## Limits
+
+- All of this is experimental, and for your machine only: a production profile and a remote container engine are refused.
+- Podman needs a program for `podman compose`, such as `docker-compose`. Kardio is tested with that one.
+- A model whose key is not one `id: u64` gets no seeds.
+- `kardio dev` applies new migrations only to the container that it started.
+
+All flags and exit codes are in the [commands reference](https://github.com/dzmitrys-dev/kardio/blob/main/docs/CLI.md).

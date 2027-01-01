@@ -12,6 +12,11 @@ pub const CODE_DEV_REMOTE_ENGINE: str = "kardio::dev::remote_engine"
 pub const CODE_DEV_NO_ENGINE: str = "kardio::dev::no_engine"
 pub const CODE_DEV_NOT_IMPLEMENTED: str = "kardio::dev::not_implemented"
 
+/// How many lines `kardio dev logs` shows.
+pub const DEV_LOGS_LINES: u64 = 200u64
+/// The first port tried for the dev PostgreSQL container.
+pub const DEV_PG_PORT_START: u16 = 15432u16
+
 /// `--profile` wins over `KARDIO_PROFILE`, which wins over `[app] profile`.
 pub fn dev_resolved_profile(flag: Option<str>, env: Option<str>, config_profile: str) -> str {
     match flag {
@@ -94,7 +99,7 @@ pub fn dev_is_remote_host(host: Option<str>) -> bool {
     }
 }
 
-/// The engine context to resolve: `DOCKER_HOST` first, then `PODMAN_HOST`.
+/// The engine context to resolve: `DOCKER_HOST` first, then `CONTAINER_HOST` of Podman.
 pub fn dev_engine_context(docker_host: Option<str>, podman_host: Option<str>) -> Option<str> {
     match docker_host {
         .Some(h) => if h.trim().is_empty() { podman_host.clone() } else { .Some(h.clone()) },
@@ -267,16 +272,46 @@ pub fn dev_volume_rm_args(name: str) -> Vec<str> {
     ["volume", "rm", name.clone()]
 }
 
-/// Remove `names` through the engine, returning the first non-zero
-/// exit code, or 0 when every removal succeeded.
+/// Remove `names` through the engine. The first refusal of the engine is the
+/// error, in its own words.
 pub fn dev_remove_volumes(root: str, engine: str, names: Vec<str>) -> u8 needs { ToolRunner } fails { CliError } {
     for name in names {
         let out = run_tool(root, engine, dev_volume_rm_args(name))?
         if out.code != 0 {
-            return out.code
+            fail CliError { kind: .Findings, code: CODE_DEV_VOLUME.clone(), message: "volume $name was not removed: ${out.stderr.trim()}", hint: "stop the container that uses it, then run the command again" }
         }
     }
     0
+}
+
+pub const CODE_DEV_VOLUME: str = "kardio::dev::volume"
+pub const CODE_DEV_RUNNING: str = "kardio::dev::running"
+
+/// Whether a `kardio dev` runs for this app: it holds the lock of its port.
+priv fn dev_is_running(root: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    try {
+        match dev_state_load(root)? {
+            .Some(state) => {
+                let held: Option<std.sys.Fs.Lock> = std.sys.Fs.try_lock_path(dev_port_lock(state.port))?
+                match move held {
+                    .Some(lock) => {
+                        std.sys.Fs.Lock.release(move lock)
+                        false
+                    },
+                    .None => true,
+                }
+            },
+            .None => false,
+        }
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.Malformed { .. } => false,
+        std.Overflow { .. } => false,
+    }
+}
+
+priv fn dev_port_lock(port: u16) -> str needs { std.sys.Env } {
+    std.path.join(std.sys.temp_dir(), "kardio-dev-port-${port}")
 }
 
 priv struct DevContext {
@@ -488,68 +523,264 @@ pub fn dev_child_path(root: str) -> str {
     std.path.join(root, ".kardio/dev/app")
 }
 
-/// Exit code of a `std.sys.Process` run, in the same shape as
-/// `ToolRunner.Live`: the code for a `.Code` exit, 255 otherwise.
-priv fn dev_process_code(out: std.sys.Output) -> u8 {
-    match out.status {
+/// Exit code of a process: the code for a `.Code` exit, 255 otherwise.
+pub fn dev_exit_code(status: std.sys.Exit) -> u8 {
+    match status {
         .Code { code } => code,
         _ => 255u8,
     }
 }
 
-/// Build, spawn and supervise the dev child (D-01/D-04). Shared by
-/// the SQLite tracer and the PostgreSQL branch so both build to
-/// `.kardio/dev/app` and supervise with the same drained order.
-/// Returns `.None` on a clean shutdown and `.Some(message)` on an
-/// initial start failure (build, spawn, readiness, or natural
-/// exit before a signal), without printing: the caller decides
-/// whether the failure exits (SQLite tracer) or waits for a save
-/// (PostgreSQL branch, D-06). The signal watcher is opened before
-/// the health poll so an early SIGINT/SIGTERM is queued, not
-/// fatal, and the child is never orphaned.
-pub fn dev_start_child(ctx: DevContext, pc: ParsedCommand, app_port: u16, overrides: Vec<(str, str)>, engine: str, compose_down: Option<Vec<str>>) -> Option<str> needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, ToolRunner, std.sys.Clock, std.os.Libc, std.sys.Signals, std.sys.Process, std.sys.Net, terminal.HostSys, terminal.TermWakeCtlSys, std.os.ExitCleanup } fails { std.sys.IoError, std.Malformed, std.Overflow } {
-    let _ = pc
-    let build: ToolOutput = try {
-        run_tool(ctx.root, "blood", dev_build_args())?
-    } catch {
-        CliError { .. } => return .Some("blood build failed; no child started"),
+/// How one start of the app ended.
+@derive(Show, Eq)
+pub enum DevRunEnd {
+    /// The author stopped the run.
+    Stopped,
+    /// The app does not run. The next save starts it again.
+    Failed { message: str, detail: Vec<str> },
+    /// `kardio.toml` changed: derive everything again.
+    Reload,
+}
+
+/// `blood check`, then `blood build`. `.None` means green.
+priv fn dev_check_and_build(mut s: DevSession, paths: Vec<str>) -> Option<DevRunEnd> needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Signals, std.sys.Stdio, terminal.HostSys, terminal.TermWakeCtlSys, std.os.ExitCleanup } {
+    let check: DevToolRun = match dev_session_tool(mut s, "blood", ["check"], []) {
+        .Some(run) => run,
+        .None => return .Some(.Stopped),
     }
-    if build.code != 0u8 {
-        return .Some("blood build failed (exit ${build.code}); no child started")
+    dev_session_emit(mut s, dev_watch_check_event(check.code, paths, check.lines))
+    if dev_watch_decision(check.code) is .KeepRunning {
+        return .Some(.Failed { message: "blood check failed (exit ${check.code})", detail: [] })
     }
-    std.sys.Stdio.write_out("server: starting on port ${app_port}\n")?
-    let parent: Vec<(str, str)> = dev_child_parent_vars()
-    let child: std.sys.IoChild = try {
-        dev_child_spawn(dev_child_path(ctx.root), ctx.root.clone(), parent, overrides)?
-    } catch {
-        std.sys.IoError { .. } => return .Some("failed to spawn the built app at ${dev_child_path(ctx.root)}"),
+    match dev_session_tool(mut s, "blood", dev_build_args(), []) {
+        .Some(build) => if build.code == 0u8 {
+            .None
+        } else {
+            .Some(.Failed { message: "blood build failed (exit ${build.code})", detail: dev_detail(build.lines) })
+        },
+        .None => .Some(.Stopped),
     }
-    let opened: Option<std.sys.SignalWatcher> = try {
-        Option.Some(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?)
-    } catch {
-        std.sys.IoError { .. } => Option.None,
+}
+
+/// Wait until the app answers, ends or the author stops the run.
+priv fn dev_wait_ready(mut s: DevSession, mut child: std.sys.IoChild, app_port: u16) -> Option<DevRunEnd> needs { std.sys.Net, std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Signals, std.sys.Stdio, terminal.HostSys, terminal.TermWakeCtlSys, std.os.ExitCleanup } {
+    for _round: u64 in 0..DEV_READY_ROUNDS {
+        if dev_child_exit(mut child, 5u64) is .Some(exit) {
+            let _ = dev_session_pump(mut s, 0u64)
+            return .Some(.Failed { message: "the app ended at start (${dev_exit_text(exit)})", detail: [] })
+        }
+        if dev_tcp_probe_once(app_port) {
+            return .None
+        }
+        if !dev_session_pump(mut s, DEV_PUMP_MS) {
+            return .Some(.Stopped)
+        }
     }
-    match opened {
-        .Some(w) => {
-            if dev_child_health_poll(app_port, 50u64) {
-                // Single poll cycle (D-04): watcher + child + emission
-                // together, drained shutdown on signal. The signal
-                // watcher opened before the health poll is passed in,
-                // so an early SIGINT/SIGTERM is queued, not lost.
-                // The caller owns compose down on natural child exit
-                // (steps == []).
-                let steps: Vec<DevShutdownStep> = dev_watch_loop_with_child(ctx.root.clone(), 0u64, move w, .Some(child), app_port, overrides.clone(), engine.clone(), compose_down, dev_child_drain_ms(ctx.eff), pc.dev_tui)?
-                if steps.is_empty() { .Some("child exited before shutdown") } else { .None }
-            } else {
-                child.abort()
-                w.close() ?? ()
-                .Some("child did not become ready on port ${app_port} within the health budget")
-            }
+    .Some(.Failed { message: "the app does not listen on port ${app_port} after ${DEV_READY_ROUNDS * DEV_PUMP_MS / 1000u64} s", detail: [] })
+}
+
+/// Pumps of `DEV_PUMP_MS` until the app must listen: ten seconds.
+pub const DEV_READY_ROUNDS: u64 = 100u64
+
+priv fn dev_ready_event(app_port: u16) -> DevEvent {
+    DevEvent { kind: .Server, status: "ready", message: "http://127.0.0.1:${app_port}" }
+}
+
+pub fn dev_exit_text(exit: std.sys.Exit) -> str {
+    match exit {
+        .Code { code } => "exit ${code}",
+        .Signal { number } => "signal ${number}",
+        .Unknown => "no exit code",
+    }
+}
+
+/// Replace the running app after a green save. The old app is stopped only
+/// when the new one is alive after `DEV_SETTLE_MS`.
+priv fn dev_replace_app(mut s: DevSession, move old: std.sys.IoChild, paths: Vec<str>, overrides: Vec<(str, str)>, drain_ms: u64) -> std.sys.IoChild needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let started: Option<std.sys.IoChild> = dev_session_spawn_app(mut s, overrides)
+    match move started {
+        .Some(new) => if dev_child_exit(mut new, DEV_SETTLE_MS) is .Some(exit) {
+            new.abort()
+            dev_session_emit(mut s, dev_watch_kept_event("new build ended (${dev_exit_text(exit)})", []))
+            old
+        } else {
+            dev_child_stop(move old, drain_ms)
+            dev_session_emit(mut s, dev_watch_restarting_event(paths))
+            new
         },
         .None => {
-            child.abort()
-            .Some("failed to open the signal watcher")
+            dev_session_emit(mut s, dev_watch_kept_event("spawn failed", []))
+            old
         },
+    }
+}
+
+/// Take `wanted`, or the next free port of `start..start + count`. The lock
+/// tells the other runs of `kardio dev`, because nothing listens on the port
+/// until the app is built. `ours`: the program that listens on `wanted` now is
+/// the container of this app.
+pub fn dev_take_port(wanted: u16, start: u16, count: u16, ours: bool, busy: (u16) -> bool from { busy }) -> Option<(u16, std.sys.Fs.Lock)> needs { std.sys.Fs, std.sys.Env } {
+    let ports: Vec<u16> = [wanted]
+    for i: u16 in 0..count { if start + i != wanted { ports.push(start + i) } }
+    for port in ports {
+        let held: Option<std.sys.Fs.Lock> = try { std.sys.Fs.try_lock_path(dev_port_lock(port))? } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        match move held {
+            .Some(lock) => {
+                if (ours && port == wanted) || !busy(port) {
+                    return .Some((port, move lock))
+                }
+                std.sys.Fs.Lock.release(move lock)
+            },
+            .None => {},
+        }
+    }
+    .None
+}
+
+/// One start of the app on ports that no other program uses. A port that the
+/// author gave with `--port` is never replaced.
+priv fn dev_run_once(mut s: DevSession, pc: ParsedCommand, ctx: DevContext, paths: Vec<str>) -> DevRunEnd needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Signals, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, crypto.Crypto, tls.Tls, ToolRunner, terminal.HostSys, terminal.TermWakeCtlSys, std.os.ExitCleanup } {
+    let state: DevState = match dev_session_state(ctx) {
+        .Ok(found) => found,
+        .Err(message) => return .Failed { message, detail: [] },
+    }
+    s.secret = state.password.clone()
+    let wanted: u16 = dev_effective_app_port(state, pc.dev_port)
+    let taken: Option<(u16, std.sys.Fs.Lock)> = dev_take_port(wanted, DEV_APP_PORT_START, if pc.dev_port is .Some(_) { 0u16 } else { 100u16 }, false, { p => dev_tcp_probe_once(p) })
+    let (app_port, app_lock): (u16, std.sys.Fs.Lock) = match move taken {
+        .Some((port, lock)) => (port, move lock),
+        .None => return .Failed { message: "app port ${wanted} is already in use; stop the other program, or start with --port N", detail: [] },
+    }
+    if pc.dev_port.is_none() { state.app_port = app_port }
+    let end: DevRunEnd = match ctx.derivation.service {
+        .None => dev_run_saved(mut s, pc, ctx, state, app_port, paths),
+        .Postgres => {
+            let database: Option<(u16, std.sys.Fs.Lock)> = dev_take_port(state.port, DEV_PG_PORT_START, 20u16, dev_database_is_ours(ctx), { p => dev_tcp_probe_once(p) })
+            match move database {
+                .Some((port, lock)) => {
+                    state.port = port
+                    let end: DevRunEnd = dev_run_saved(mut s, pc, ctx, state, app_port, paths)
+                    std.sys.Fs.Lock.release(move lock)
+                    end
+                },
+                .None => .Failed { message: "no free port for PostgreSQL from ${DEV_PG_PORT_START}", detail: [] },
+            }
+        },
+    }
+    std.sys.Fs.Lock.release(move app_lock)
+    end
+}
+
+priv fn dev_run_saved(mut s: DevSession, pc: ParsedCommand, ctx: DevContext, state: DevState, app_port: u16, paths: Vec<str>) -> DevRunEnd needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Signals, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, crypto.Crypto, tls.Tls, ToolRunner, terminal.HostSys, terminal.TermWakeCtlSys, std.os.ExitCleanup } {
+    let saved: bool = try { dev_state_save(ctx.root, state)?; true } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !saved {
+        return .Failed { message: "could not write .kardio/dev/state", detail: [] }
+    }
+    dev_run_app(mut s, pc, ctx, state, app_port, paths)
+}
+
+/// The database, a check, a build, the process, and then every save until
+/// something ends the run.
+priv fn dev_run_app(mut s: DevSession, pc: ParsedCommand, ctx: DevContext, state: DevState, app_port: u16, paths: Vec<str>) -> DevRunEnd needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Signals, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, crypto.Crypto, tls.Tls, ToolRunner, terminal.HostSys, terminal.TermWakeCtlSys, std.os.ExitCleanup } {
+    if dev_check_and_build(mut s, paths) is .Some(end) {
+        return end
+    }
+    let overrides: Vec<(str, str)> = match ctx.derivation.service {
+        .None => dev_child_port_overrides(app_port),
+        .Postgres => match dev_start_database(mut s, ctx, state) {
+            .Ok(running) => dev_child_postgres_overrides_default(.Some(running), app_port),
+            .Err(end) => return end,
+        },
+    }
+    dev_session_emit(mut s, DevEvent { kind: .Server, status: "starting", message: "on port ${app_port}" })
+    let started: Option<std.sys.IoChild> = dev_session_spawn_app(mut s, overrides)
+    let child: std.sys.IoChild = match move started {
+        .Some(c) => c,
+        .None => return .Failed { message: "could not start the built app at .kardio/dev/app", detail: [] },
+    }
+    let drain_ms: u64 = dev_child_drain_ms(ctx.eff)
+    if dev_wait_ready(mut s, mut child, app_port) is .Some(end) {
+        dev_child_stop(move child, drain_ms)
+        return end
+    }
+    dev_session_emit(mut s, dev_ready_event(app_port))
+    loop {
+        if !dev_session_pump(mut s, DEV_PUMP_MS) {
+            dev_child_stop(move child, drain_ms)
+            return .Stopped
+        }
+        if dev_child_exit(mut child, 5u64) is .Some(exit) {
+            child.abort()
+            dev_session_emit(mut s, DevEvent { kind: .Server, status: "exited", message: dev_exit_text(exit) })
+            return .Failed { message: "the app ended (${dev_exit_text(exit)})", detail: [] }
+        }
+        let saved: Vec<str> = dev_session_take_changes(mut s)
+        if saved.is_empty() {
+            continue
+        }
+        match dev_check_and_build(mut s, saved) {
+            .Some(.Stopped) => {
+                dev_child_stop(move child, drain_ms)
+                return .Stopped
+            },
+            .Some(.Failed { message, detail }) => {
+                dev_session_emit(mut s, dev_watch_kept_event(if message.contains("build") { "build failed" } else { "check failed" }, detail))
+                continue
+            },
+            .Some(.Reload) => (),
+            .None => (),
+        }
+        if saved.contains("kardio.toml") {
+            match dev_reload_error(pc) {
+                .Some(message) => {
+                    dev_session_emit(mut s, dev_watch_kept_event("kardio.toml is not valid", [message]))
+                    continue
+                },
+                .None => {
+                    dev_child_stop(move child, drain_ms)
+                    return .Reload
+                },
+            }
+        }
+        if ctx.derivation.service is .Postgres && !dev_session_migrate(mut s, ctx, state) {
+            dev_session_emit(mut s, dev_watch_kept_event("migration failed", []))
+            continue
+        }
+        child = dev_replace_app(mut s, move child, saved, overrides, drain_ms)
+        if dev_wait_ready(mut s, mut child, app_port) is .Some(end) {
+            dev_child_stop(move child, drain_ms)
+            return end
+        }
+        dev_session_emit(mut s, dev_ready_event(app_port))
+    }
+}
+
+/// The text of the error in `kardio.toml`, if there is one.
+priv fn dev_reload_error(pc: ParsedCommand) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    try {
+        let _ = dev_load_context(pc)?
+        .None
+    } catch {
+        CliError { message, .. } => .Some(message),
+        std.sys.IoError { .. } => .Some("kardio.toml could not be read"),
+    }
+}
+
+/// The persisted state: the password and the ports of the last run.
+priv fn dev_session_state(ctx: DevContext) -> Result<DevState, str> needs { std.sys.Fs, std.sys.Random } {
+    try {
+        let state: DevState = dev_state_load_or_create(ctx.root, ctx.identity, DEV_PG_PORT_START, dev_generate_password()?)?
+        dev_ensure_gitignore(ctx.root)?
+        .Ok(state)
+    } catch {
+        std.os.Errno { .. } => .Err("could not make a password for the dev database"),
+        std.sys.IoError { .. } => .Err("could not write .kardio/dev/state or .gitignore"),
+        std.Malformed { .. } => .Err("could not read .kardio/dev/state or .gitignore"),
+        std.Overflow { .. } => .Err("could not read the ports in .kardio/dev/state"),
     }
 }
 
@@ -602,147 +833,166 @@ pub fn dev_pg_auto_migrate(root: str, profile: str, state: DevState) -> DbReport
 }
 
 
-/// Enter the watch loop for `root` and print its events as they
-/// arrive (D-06): the loop waits for the next save and returns on
-/// SIGINT/SIGTERM. Returns 0 on a clean loop exit, 1 when the loop
-/// itself cannot run. Used by every initial start failure so dev
-/// never exits on a failed start.
-pub fn dev_enter_watch_loop_root(root: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Signals, ToolRunner } {
-    try { dev_watch_loop(root.clone(), 0u64)?; 0 } catch {
-        std.sys.IoError { .. } => 1,
-    }
-}
-
-/// One clear error line, then wait for a save (D-06): the shared
-/// start-failure shape for the PostgreSQL branch. Exactly one
-/// `kardio dev:` line is printed, then the watch loop runs and
-/// returns its exit code, so the process does not exit on a
-/// health timeout, port in use, missing setting, or non-zero
-/// child exit.
-pub fn dev_pg_fail_and_wait(ctx: DevContext, message: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Signals, ToolRunner } {
-    std.sys.Stdio.eprintln("kardio dev: ${message}")
-    dev_enter_watch_loop_root(ctx.root.clone())
-}
-
-/// PostgreSQL branch of `kardio dev` (Phase 3.3, Plan 03, Task 1):
-/// load-or-create persisted state, write `.kardio/dev/compose.yaml`
-/// from `dev_compose_text`, start the container with the password
-/// in the environment only, wait for health (TCP primary, `compose
-/// ps` fallback, 30 attempts x 1 s), then build and spawn the app
-/// with `PORT` and `DATABASE_URL` from the persisted state. No
-/// migration yet (Task 2); on health failure this returns 1 and
-/// Task 3 turns the start failure into a wait for a save.
-pub fn dev_run_postgres(ctx: DevContext, pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, ToolRunner, std.sys.Clock, std.os.Libc, std.sys.Signals, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, crypto.Crypto, tls.Tls, terminal.HostSys, terminal.TermWakeCtlSys, std.os.ExitCleanup } fails { std.sys.IoError, std.Malformed, std.Overflow } {
-    let _ = facts
-    let fresh_password: str = try {
-        dev_generate_password()?
+/// Run the migrations and show one database event. True when they passed.
+priv fn dev_session_migrate(mut s: DevSession, ctx: DevContext, state: DevState) -> bool needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls } {
+    let problem: Option<str> = try {
+        let _ = dev_pg_auto_migrate(ctx.root, ctx.resolved_profile, state)?
+        .None
     } catch {
-        std.os.Errno { .. } => return dev_pg_fail_and_wait(ctx, "failed to generate a dev password"),
+        CliError { message, .. } => .Some(message),
+        std.sys.IoError { .. } => .Some("the migration files could not be read"),
+        std.Malformed { .. } => .Some("a migration file is not valid UTF-8"),
     }
-    let state: DevState = try { dev_state_load_or_create(ctx.root.clone(), ctx.identity.clone(), 15432u16, [], [], fresh_password)? } catch {
-        std.sys.IoError { .. } => return dev_pg_fail_and_wait(ctx, "failed to load or create dev state"),
-        std.Malformed { .. } => return dev_pg_fail_and_wait(ctx, "failed to load or create dev state"),
-        std.Overflow { .. } => return dev_pg_fail_and_wait(ctx, "failed to load or create dev state"),
+    let event = dev_pg_migrate_result_event(ctx.derivation, problem.is_none())
+    if problem is .Some(message) {
+        event.detail = [dev_mask_line(message, s.secret)]
     }
-    let _gitignore: () = try { dev_ensure_gitignore(ctx.root.clone())? } catch {
-        std.sys.IoError { .. } => return dev_pg_fail_and_wait(ctx, "failed to ensure .kardio/dev/ is git-ignored"),
-        std.Malformed { .. } => return dev_pg_fail_and_wait(ctx, "failed to ensure .kardio/dev/ is git-ignored"),
-    }
-    let plan_ok: bool = try { std.sys.Stdio.write_out(dev_plan_text(ctx, pc.dev_port)?)?; true } catch {
-        std.sys.IoError { .. } => return dev_pg_fail_and_wait(ctx, "failed to print the dev plan"),
-        std.Malformed { .. } => return dev_pg_fail_and_wait(ctx, "failed to print the dev plan"),
-        std.Overflow { .. } => return dev_pg_fail_and_wait(ctx, "failed to print the dev plan"),
-    }
-    let _ = plan_ok
-    // Port in use (D-06): a process already listening on the
-    // effective app_port is one clear error, then wait for a save,
-    // before any container work.
-    let app_port: u16 = dev_effective_app_port(state, pc.dev_port)
-    if dev_tcp_probe_once(app_port) {
-        return dev_pg_fail_and_wait(ctx, "app port ${app_port} is already in use")
-    }
-    let engine: Option<str> = try { dev_engine_name(ctx.root.clone())? } catch {
-        std.sys.IoError { .. } => return dev_pg_fail_and_wait(ctx, "no Docker or Podman engine is available for the PostgreSQL app"),
+    dev_session_emit(mut s, event)
+    problem.is_none()
+}
+
+/// Start the container, wait until PostgreSQL is healthy, and migrate.
+/// The password travels in the environment only. `Ok` holds the state with
+/// the port that the container really has.
+priv fn dev_start_database(mut s: DevSession, ctx: DevContext, state: DevState) -> Result<DevState, DevRunEnd> needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Signals, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, crypto.Crypto, tls.Tls, ToolRunner, terminal.HostSys, terminal.TermWakeCtlSys, std.os.ExitCleanup } {
+    let engine: Option<str> = try { dev_engine_name(ctx.root)? } catch {
+        std.sys.IoError { .. } => .None,
     }
     let engine_name: str = match engine {
         .Some(e) => e,
-        .None => return dev_pg_fail_and_wait(ctx, "no Docker or Podman engine is available for the PostgreSQL app"),
+        .None => return .Err(.Failed { message: "no Docker or Podman engine is available for the PostgreSQL app", detail: [] }),
     }
+    let project = ctx.identity.project.clone()
     let generated: str = dev_generated_path(ctx.root)
-    let user_compose: Option<str> = try { dev_user_compose_exists(ctx.root.clone())? } catch {
-        std.sys.IoError { .. } => return dev_pg_fail_and_wait(ctx, "failed to read the project compose files"),
+    let user_compose: Option<str> = try { dev_user_compose_exists(ctx.root)? } catch {
+        std.sys.IoError { .. } => .None,
     }
-    let compose_config: DevComposeConfig = dev_pg_compose_config(ctx, state)
-    let written: () = try { write_atomic_text(generated.clone(), dev_compose_text(compose_config))? } catch {
-        std.sys.IoError { .. } => return dev_pg_fail_and_wait(ctx, "failed to write .kardio/dev/compose.yaml"),
-    }
-    let _ = written
-    let parent: Vec<(str, str)> = dev_child_parent_vars()
-    let up: std.sys.Output = try {
-        dev_run_process(ctx.root.clone(), engine_name.clone(), dev_compose_up_args(ctx.identity.project.clone(), generated.clone(), user_compose.clone()), parent, dev_pg_password_override(state.password.clone()))?
+    let running = state.clone()
+    let written: bool = try {
+        write_atomic_text(generated, dev_compose_text(dev_pg_compose_config(ctx, running)))?
+        true
     } catch {
-        std.sys.IoError { .. } => return dev_pg_fail_and_wait(ctx, "compose up failed; no container started"),
+        std.sys.IoError { .. } => false,
     }
-    if dev_process_code(up) != 0u8 {
-        return dev_pg_fail_and_wait(ctx, "compose up failed (exit ${dev_process_code(up)}); no container started")
+    if !written {
+        return .Err(.Failed { message: "could not write .kardio/dev/compose.yaml", detail: [] })
     }
-    let health: DevPgHealthResult = dev_pg_health_wait(ctx.root.clone(), engine_name.clone(), state.port, ctx.identity.project.clone(), generated.clone(), user_compose.clone(), DEV_PG_HEALTH_ATTEMPTS, DEV_PG_HEALTH_INTERVAL_MS)
-    if !health.healthy {
-        return dev_pg_fail_and_wait(ctx, "PostgreSQL did not become healthy within ${DEV_PG_HEALTH_ATTEMPTS} attempts (first_tcp=${match health.first_tcp { .Some(n) => std.text.show(n), .None => "none" }}, first_ps=${match health.first_ps { .Some(n) => std.text.show(n), .None => "none" }})")
+    dev_session_emit(mut s, DevEvent { kind: .Database, status: "starting", message: "${ctx.derivation.image} on 127.0.0.1:${running.port}" })
+    let up: DevToolRun = match dev_session_tool(mut s, engine_name, dev_compose_up_args(project, generated, user_compose), dev_pg_password_override(running.password)) {
+        .Some(run) => run,
+        .None => return .Err(.Stopped),
     }
-    // In-process auto-migrate (D-05, Task 2): only when the health
-    // wait succeeded and the gate passes (healthy, no url,
-    // PostgreSQL derivation). A configured url starts no container
-    // and runs no migration; an unhealthy database never migrates.
-    if dev_pg_migrate_decision(ctx.derivation, ctx.has_url, health.healthy) {
-        let migrated: Result<DbReport, str> = try { .Ok(dev_pg_auto_migrate(ctx.root.clone(), ctx.resolved_profile.clone(), state.clone())?) } catch {
-            CliError { .. } => .Err("migration failed"),
-            std.sys.IoError { .. } => .Err("migration failed"),
-            std.Malformed { .. } => .Err("migration failed"),
+    if up.code != 0u8 {
+        return .Err(.Failed { message: "compose up failed (exit ${up.code}); PostgreSQL does not run", detail: dev_detail_end(up.lines) })
+    }
+    let port_open = false
+    let ready = false
+    for _ in 0..DEV_PG_HEALTH_ATTEMPTS {
+        port_open = port_open || dev_tcp_probe_once(running.port)
+        ready = ready || dev_compose_ready(ctx.root, engine_name, project, generated, user_compose, dev_child_parent_vars())
+        if port_open && ready {
+            break
         }
-        match migrated {
-            .Ok(_) => std.sys.Stdio.write_out("${dev_event_line(dev_pg_migrate_result_event(ctx.derivation, true))}\n")?,
-            .Err(message) => return dev_pg_fail_and_wait(ctx, message),
+        if !dev_session_pump(mut s, DEV_PG_HEALTH_INTERVAL_MS) {
+            return .Err(.Stopped)
         }
     }
-    let overrides: Vec<(str, str)> = dev_child_postgres_overrides_default(.Some(state.clone()), app_port)
-    let started: Option<str> = dev_start_child(ctx, pc, app_port, overrides, engine_name.clone(), .Some(dev_compose_down_args(ctx.identity.project.clone(), generated.clone(), user_compose.clone())))?
-    match started {
-        .None => 0,
-        .Some(message) => dev_pg_fail_and_wait(ctx, message),
+    if !(port_open && ready) {
+        return .Err(.Failed { message: "PostgreSQL did not become healthy within ${DEV_PG_HEALTH_ATTEMPTS} attempts (port open: $port_open, pg_isready answers: $ready)", detail: [] })
+    }
+    if dev_pg_migrate_decision(ctx.derivation, ctx.has_url, true) && !dev_session_migrate(mut s, ctx, running) {
+        return .Err(.Failed { message: "migration failed", detail: [] })
+    }
+    .Ok(running)
+}
+
+/// Whether the container of this app runs already, for example after a crash.
+priv fn dev_database_is_ours(ctx: DevContext) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, ToolRunner } {
+    try {
+        match dev_engine_name(ctx.root)? {
+            .Some(engine) => dev_compose_ready(ctx.root, engine, ctx.identity.project, dev_generated_path(ctx.root), dev_user_compose_exists(ctx.root)?, dev_child_parent_vars()),
+            .None => false,
+        }
+    } catch {
+        std.sys.IoError { .. } => false,
     }
 }
 
-/// SQLite tracer for `kardio dev` (Phase 3.3, Plan 02, Task 1):
-/// load-or-create persisted state (including `app_port`), ensure
-/// `.kardio/dev/` is git-ignored, build the server entry to
-/// `.kardio/dev/app`, spawn it with `PORT` in the environment
-/// only, wait for TCP readiness, then supervise it with the
-/// D-17 drained order until SIGINT/SIGTERM. No compose, no
-/// PostgreSQL, no watch loop in this slice; Plans 03 and 05
-/// expand on it. The password and `DATABASE_URL` never appear
-/// in argv, plan text or logs.
-pub fn dev_run_sqlite_tracer(ctx: DevContext, pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, ToolRunner, std.sys.Clock, std.os.Libc, std.sys.Signals, std.sys.Process, std.sys.Net, std.sys.Random, terminal.HostSys, terminal.TermWakeCtlSys, std.os.ExitCleanup } fails { std.sys.IoError, std.Malformed, std.Overflow } {
-    let fresh_password: str = try {
-        dev_generate_password()?
+/// Stop the container of this app and keep its volume. Runs at the end of
+/// every PostgreSQL run, also when the app never started.
+priv fn dev_stop_database(ctx: DevContext) needs { std.sys.Fs, ToolRunner } {
+    let _ = try {
+        if std.sys.Fs.exists(dev_generated_path(ctx.root))? && dev_engine_name(ctx.root)? is .Some(engine) {
+            let _ = run_tool(ctx.root, engine, dev_compose_down_args(ctx.identity.project, dev_generated_path(ctx.root), dev_user_compose_exists(ctx.root)?))?
+        }
+        true
     } catch {
-        std.os.Errno { .. } => {
-            std.sys.Stdio.eprintln("kardio dev: failed to generate a dev password")
-            return 1
-        },
+        CliError { .. } => false,
+        std.sys.IoError { .. } => false,
     }
-    let state: DevState = dev_state_load_or_create(ctx.root, ctx.identity, 15432u16, [], [], fresh_password)?
-    dev_ensure_gitignore(ctx.root)?
-    std.sys.Stdio.write_out(dev_plan_text(ctx, pc.dev_port)?)?
-    let app_port: u16 = dev_effective_app_port(state, pc.dev_port)
-    let started: Option<str> = dev_start_child(ctx, pc, app_port, dev_child_port_overrides(app_port), "", .None)?
-    match started {
-        .None => 0,
-        .Some(message) => {
-            std.sys.Stdio.eprintln("kardio dev: ${message}")
-            1
-        },
+}
+
+/// Bare `kardio dev`: start the app, and start it again after every save
+/// until the author stops the run. A failed start never ends the run (D-06).
+priv fn dev_run_loop(root: str, pc: ParsedCommand, first: Option<DevContext>, problem: str) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Signals, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, crypto.Crypto, tls.Tls, ToolRunner, terminal.HostSys, terminal.TermWakeCtlSys, std.os.ExitCleanup } fails { std.sys.IoError } {
+    let view = DevTuiState { events: [] }
+    if first is .Some(ctx) {
+        view.project = ctx.identity.project.clone()
+        view.database = match ctx.derivation.service { .Postgres => ctx.derivation.image.clone(), .None => "" }
     }
+    // A closed output is an error of the write, not the end of this process.
+    std.sys.Process.ignore_sigpipe()
+    let s: DevSession = dev_session_open(root, "", view, pc.dev_tui)?
+    let ctx: Option<DevContext> = first.clone()
+    let message = problem.clone()
+    let paths: Vec<str> = []
+    let used_database: Option<DevContext> = .None
+    loop {
+        let end: DevRunEnd = match ctx {
+            .Some(c) => {
+                if c.derivation.service is .Postgres {
+                    used_database = .Some(c.clone())
+                }
+                dev_run_once(mut s, pc, c, paths)
+            },
+            .None => .Failed { message: message.clone(), detail: [] },
+        }
+        match move end {
+            .Stopped => break,
+            .Failed { message: reason, detail } => {
+                dev_session_error(mut s, reason, detail)
+                dev_session_emit(mut s, DevEvent { kind: .Log, status: "waiting", message: "for the next save" })
+                while s.changed.is_empty() && dev_session_pump(mut s, DEV_PUMP_MS) {}
+                if s.stop {
+                    break
+                }
+            },
+            .Reload => (),
+        }
+        paths = dev_session_take_changes(mut s)
+        let loaded: Result<DevContext, str> = try { .Ok(dev_load_context(pc)?) } catch {
+            CliError { message: text, .. } => .Err(text),
+            std.sys.IoError { .. } => .Err("kardio.toml could not be read"),
+        }
+        match loaded {
+            .Ok(c) => ctx = .Some(c),
+            .Err(text) => {
+                ctx = .None
+                message = text
+            },
+        }
+    }
+    dev_session_emit(mut s, DevEvent { kind: .Server, status: "stopped", message: "" })
+    if used_database is .Some(c) {
+        dev_stop_database(c)
+    }
+    // With `--tui` the screen is gone now: leave its last lines behind.
+    let last: Vec<str> = dev_session_close(move s)
+    let from: u64 = if last.len() > 10u64 { last.len() - 10u64 } else { 0u64 }
+    for line in last[from..] {
+        std.sys.Stdio.write_out("${line}\n")?
+    }
+    0
 }
 
 pub fn run_dev_command(pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, ToolRunner, std.sys.Clock, std.os.Libc, std.sys.Signals, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, crypto.Crypto, tls.Tls, terminal.HostSys, terminal.TermWakeCtlSys, std.os.ExitCleanup } fails { std.sys.IoError, std.Malformed, std.Overflow } {
@@ -764,8 +1014,7 @@ pub fn run_dev_command(pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.St
                 }
                 match root {
                     .Some(r) => {
-                        std.sys.Stdio.eprintln("kardio dev: ${message}")
-                        return dev_enter_watch_loop_root(r)
+                        return dev_run_loop(r, pc, .None, message)?
                     },
                     .None => (),
                 }
@@ -776,11 +1025,22 @@ pub fn run_dev_command(pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.St
     }
     if action == "plan" || action == "status" || action == "logs" {
         if action == "logs" {
+            let secret: str = match dev_state_load(ctx.root)? {
+                .Some(state) => state.password,
+                .None => "",
+            }
+            let lines = dev_log_tail(ctx.root, secret, DEV_LOGS_LINES)
             if pc.json {
-                emit_json(dev_logs_result(ctx.identity.project.clone(), []))?
+                emit_json(dev_logs_result(ctx.identity.project.clone(), lines))?
                 return 0
             }
-            std.sys.Stdio.write_out("kardio dev logs\n(no log lines recorded yet)\n")?
+            if lines.is_empty() {
+                std.sys.Stdio.write_out("kardio dev logs\n(the app has written nothing yet)\n")?
+                return 0
+            }
+            for line in lines {
+                std.sys.Stdio.write_out("${line}\n")?
+            }
             return 0
         }
         if pc.json {
@@ -823,7 +1083,7 @@ pub fn run_dev_command(pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.St
             }
         }
         if present {
-            let remote = dev_is_remote_host(dev_engine_context(std.sys.Env.var("DOCKER_HOST"), std.sys.Env.var("PODMAN_HOST")))
+            let remote = dev_is_remote_host(dev_engine_context(std.sys.Env.var("DOCKER_HOST"), std.sys.Env.var("CONTAINER_HOST")))
             match dev_remote_error(remote, pc.dev_allow_remote) {
                 .Some(err) => return dev_emit_failure(pc, facts, err)?,
                 .None => (),
@@ -866,6 +1126,13 @@ pub fn run_dev_command(pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.St
         if listed.code != 0 {
             return listed.code
         }
+        if action == "reset" {
+            if dev_is_running(ctx.root) {
+                return dev_emit_failure(pc, facts, CliError { kind: .Findings, code: CODE_DEV_RUNNING.clone(), message: "kardio dev runs for this app and uses the database", hint: "stop it with Ctrl-C, then run kardio dev reset again" })?
+            }
+            // A container can be left from a run that was killed.
+            dev_stop_database(ctx)
+        }
         let volumes = dev_parse_volume_ls(listed.stdout)
         let targets = if action == "reset" {
             dev_reset_targets(ctx.identity.project.clone(), volumes)
@@ -891,17 +1158,8 @@ pub fn run_dev_command(pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.St
             .None => (),
         }
     }
-    // SQLite tracer (Plan 02, Task 1): a non-PostgreSQL service
-    // (SQLite, memory, or PostgreSQL with a configured url) runs
-    // the build-then-spawn slice directly. PostgreSQL without a
-    // url still takes the existing watch loop until Plan 03
-    // wires compose/health/migrate.
-    if ctx.derivation.service is .None {
-        return dev_run_sqlite_tracer(ctx, pc, facts)?
+    if dev_session_state(ctx) is .Ok(_) {
+        std.sys.Stdio.write_out(dev_plan_text(ctx, pc.dev_port)?)?
     }
-    // PostgreSQL without a url (Plan 03): compose write, up with
-    // the password in the environment, TCP health with `compose ps`
-    // fallback, then build and spawn. The no-engine guard above has
-    // already exited 2 before any side effect.
-    return dev_run_postgres(ctx, pc, facts)?
+    return dev_run_loop(ctx.root.clone(), pc, .Some(ctx.clone()), "")?
 }

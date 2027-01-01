@@ -1,0 +1,117 @@
+namespace kardio.cli
+
+/// The output of the app in `kardio dev`. The app writes to
+/// `.kardio/dev/app.log`. The session shows a short form of each new line,
+/// and `kardio dev logs` prints the lines as the app wrote them. The dev
+/// password is masked in both.
+/// A log file larger than this starts again with the next app start.
+pub const DEV_LOG_MAX: u64 = 5_000_000u64
+
+pub fn dev_log_path(root: str) -> str {
+    std.path.join(root, ".kardio/dev/app.log")
+}
+
+/// Mask the dev password and the password part of any URL in a line.
+pub fn dev_mask_line(line: str, secret: str) -> str {
+    let text = if secret.is_empty() { line.clone() } else { line.replace(secret, "***") }
+    let out = ""
+    let rest = text
+    loop {
+        let scheme: u64 = try { rest.find("://")? + 3u64 } catch {
+            std.NotFound { .. } => break,
+        }
+        let tail = rest[scheme..].clone()
+        let end: u64 = 0
+        while end < tail.len() && tail.byte(end) != ' ' && tail.byte(end) != '/' && tail.byte(end) != '"' {
+            end += 1
+        }
+        let authority = tail[0..end].clone()
+        out.push(rest[0..scheme])
+        let (colon, at): (u64, u64) = try { (authority.find(":")?, authority.find("@")?) } catch {
+            std.NotFound { .. } => (0u64, 0u64),
+        }
+        if colon < at {
+            out.push(authority[0..colon])
+            out.push(":***")
+            out.push(authority[at..])
+        } else {
+            out.push(authority)
+        }
+        rest = tail[end..].clone()
+    }
+    out.push(rest)
+    out
+}
+
+/// Whole lines at the start of `text`, and how many bytes they take.
+/// A line without its end stays in the file for the next read.
+pub fn dev_whole_lines(text: str) -> (Vec<str>, u64) {
+    let used: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == '\n' {
+            used = i + 1u64
+        }
+        i += 1
+    }
+    let lines: Vec<str> = []
+    for line in text[0..used].lines() {
+        lines.push(line.clone())
+    }
+    (lines, used)
+}
+
+/// The last `count` lines of the log of the app, with secrets masked.
+pub fn dev_log_tail(root: str, secret: str, count: u64) -> Vec<str> needs { std.sys.Fs } {
+    let text: str = try { std.sys.decode_utf8_lossy(std.sys.Fs.read(dev_log_path(root))?) } catch {
+        std.sys.IoError { .. } => return [],
+    }
+    let all: Vec<str> = []
+    for line in text.lines() {
+        all.push(dev_mask_line(line.clone(), secret))
+    }
+    let from: u64 = if all.len() > count { all.len() - count } else { 0u64 }
+    all[from..].to_vec()
+}
+
+
+/// The value of `name="value"` in a telemetry line.
+priv fn dev_log_field(line: str, name: str) -> str fails { std.NotFound } {
+    let mark = " ${name}=\""
+    let rest = line[line.find(mark)? + mark.len()..].clone()
+    rest[0..rest.find("\"")?].clone()
+}
+
+/// The short form of a line of the app, or `.None` for a line that only
+/// `kardio dev logs` shows. One request is one line: `GET /health 200 0.2 ms`.
+/// Hidden are the counters, spans and info events of the framework and the
+/// list of settings at each start. A warning, an error and every line that
+/// the author printed are always shown.
+pub fn dev_app_line(line: str) -> Option<str> {
+    if line.starts_with("counter name=") || line.starts_with("span name=") {
+        return .None
+    }
+    if line.starts_with("kardio: ") && line.contains(" from ") {
+        return .None
+    }
+    if !line.starts_with("ts=") || !line.contains(" level=") {
+        return .Some(line.clone())
+    }
+    let of_framework = line.contains(" level=info kind=request ") || line.contains(" level=info kind=http ") || line.contains(" level=info kind=runtime ")
+    if !of_framework {
+        let from: u64 = (try { line.find(" level=")? } catch { std.NotFound { .. } => 0u64 }) + 1u64
+        return .Some(line[from..].clone())
+    }
+    if !line.contains(" name=request_end ") {
+        return .None
+    }
+    // A line that does not have the known fields is shown as it is.
+    try {
+        let tenths: u64 = std.num.parse_u64(dev_log_field(line, "duration_ns")?)? / 100_000u64
+        .Some("${dev_log_field(line, "method")?} ${dev_log_field(line, "path")?} ${dev_log_field(line, "status")?} ${tenths / 10u64}.${tenths % 10u64} ms")
+    } catch {
+        std.NotFound { .. } => .Some(line.clone()),
+        std.Malformed { .. } => .Some(line.clone()),
+        std.Overflow { .. } => .Some(line.clone()),
+    }
+}

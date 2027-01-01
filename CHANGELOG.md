@@ -32,22 +32,23 @@ What changed for people who use Kardio. Anything can change before 1.0.
   The server kept the closed connection's socket number in its list, and the system gives that number to the next
   connection. Now one loop owns every WebSocket socket, and a number leaves the list before the socket closes.
 - The server stops at once when open WebSocket connections are closed. It waited for the whole `drain_ms` before.
+- An app that cannot start because of a secret says why. It printed only a code, such as `kardio::security::secret_missing`.
+- `kardio.Db.Memory` returns the columns that a query asks for, in that order, as SQLite and PostgreSQL do. It
+  returned the columns of the insert.
 
 ### Added
 
-- Experimental: `kardio db seed [--seed N] [--reset] [--json]` runs the author-owned factories in
-  `app/seeds.blood` through the generated `app/generated/seed.blood` entry, in one transaction
-  tracked in `_kardio_seeds` (memory, SQLite and PostgreSQL). A second run inserts nothing;
-  `--reset` removes only seed-made rows.
-- Experimental: `kardio console`, `kardio run` and `kardio eval` run the generated
-  `app/generated/console.blood` entry on the app's real `Db` layer and services, evaluating a
-  model/service DSL (`orders.count()`, `orders.create(...)`, `app.Orders.save(...)`). `--read-only`
-  refuses writes at the database layer.
-- `kardio dev` starts the app and its database: a `postgres:17` container when no URL is set,
-  auto-migrated, then the app on the persisted `app_port`. It runs `blood check` on every save and
-  rebuilds and restarts the app when the check is green, with a `--tui` screen over the same event
-  stream. Production profiles and remote engines are refused (exit 2). Podman is not proved on
-  this machine; the docs name Docker only.
+- Experimental: `kardio dev` starts the app and, for a PostgreSQL app without an address, a `postgres:17` container
+  with the migrations applied. It checks on every save and restarts the app when the check is green; after a red
+  check the old app keeps answering and the error is shown. `--tui` shows it on one screen. Ctrl-C keeps the data.
+  Two copies of an app can run at the same time. [One command](docs/CLI.md#kardio-dev---port-n---profile-dev---tui---allow-remote-engine)
+- Experimental: `kardio db seed [--seed N] [--reset] [--json]` fills the tables of your own models, parents first,
+  with rows that fit their types and foreign keys. You write a factory in `app/seeds.blood` only to choose the rows.
+  A test gets the same rows from `app.generated.seed.seed_all`.
+- Experimental: `kardio console`, `kardio run` and `kardio eval` call the models and services of your app, such as
+  `user.list(limit=2)`; `help` lists the calls. With `--read-only` the database layer refuses every write.
+- `kardio new --db postgres` leaves `[db] url` unset, so that `kardio dev` starts the database. Set `DATABASE_URL`
+  for a database of your own. Before, `kardio db` in a new app named an address that did not exist.
 - `[log] level` filters log events on stdout (`debug` / `info` / `warn` / `error`); `KARDIO_LOG_LEVEL`
   overrides it. The move of log events to stdout is documented in
   [kardio-log-stdout](docs/upgrade/log-stdout.md#kardio-log-stdout) (the events themselves moved to stdout in 0.1.0).

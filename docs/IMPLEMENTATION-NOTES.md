@@ -118,17 +118,15 @@ database and no secret is committed to the repo. `scripts/check-pg-lane.mjs` fai
 - **`sql` in the app.** Generated model code writes `sql.Val`. Blood has no name for the type of another package, so
   `kardio new` declares `sql` in `package.blood` of the app. Handlers still use `kardio.Db`; `kardio check` refuses `sql.*` in them.
 - **Not there yet:** relations in queries, joins and aggregates (Phase 4), typed
-  migrations, and the reason of a `500` in the server log. Seeds are implemented in Phase 3.3
-  (`app/seeds.blood` factories, `_kardio_seeds` bookkeeping); `kardio dev` starts the app and
-  its database in Phase 3.3, with Podman support still disclosed debt (Docker only).
+  migrations, and the reason of a `500` in the server log. Seeds and the console cover your
+  own models since Phase 3.3, with two limits: a model whose key is not one `id: u64` gets no seeds, and the
+  console leaves out a service operation with a type that has no text form, such as `Vec<u8>`.
 
 ## Known limits of deploy settings (measured 2026-12-31)
 
-- `KARDIO_PROFILE`, `KARDIO_PG_URL` and the `env:` references of secrets are the only variables. `PORT` and `DATABASE_URL`
-  are not read.
 - `kardio check --deploy` sees its own environment, not the one of the server. Set the same variables for both.
 - Each event is one unbuffered write. A slow reader of stdout slows the requests down, and events are lost only when
-  stdout is closed or full. There is no level setting.
+  stdout is closed or full. `[log] level` leaves out the ones that you do not need.
 - An unused setting stops `check --deploy`, but not the start: the server warns and goes on.
 
 Planned: Phases 3.1 and 3.2 (`docs/research/twelve-factor.md`).
@@ -1337,8 +1335,7 @@ All three must pass before a commit.
       `kardio::startup::missing_layer` at the handler file:line (DX-05, Phase 2.2). Hand-editing
       `app/generated/server.blood` still reports `kardio::generated::user_edited`.
     - `kardio build --release`, `kardio doctor`, `kardio ci` and the manager
-      commands are planned (Phases 7/12); `kardio dev` is implemented in Phase 3.3 (Docker only,
-      Podman disclosed debt); generated apps include the server entry that calls
+      commands are planned (Phases 7/12); `kardio dev` is implemented in Phase 3.3; generated apps include the server entry that calls
       `kardio.Http.run`. `scripts/smoke-new-app.sh` runs in CI: it builds a new app, sends requests to
       its port and stops it with SIGTERM. Behavior behind a real proxy is not tested.
       A test now builds the generated server; before 2026-12-27 `blood build` refused the third

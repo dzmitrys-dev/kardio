@@ -56,7 +56,9 @@ test "dev compose text pins postgres:17, loopback only, pg_isready healthcheck" 
     }
     let text: str = dev_compose_text(config)
     assert text.contains("image: postgres:17")
-    assert text.contains("pg_isready -h 127.0.0.1 -U $${POSTGRES_USER} -d $${POSTGRES_DB}")
+    assert text.contains("pg_isready -h 127.0.0.1 -U kardio_dev -d kardio_dev")
+    // Compose replaces each `${...}`; only the password comes from the environment.
+    assert std.text.split(text, "$").len() == 2
     assert text.contains("timeout: 3s")
     assert text.contains("127.0.0.1:15432:5432")
     assert text.contains("kardio_pg17_shop-abc12345:/var/lib/postgresql/data")
@@ -67,8 +69,6 @@ test "dev compose text pins postgres:17, loopback only, pg_isready healthcheck" 
     assert dev_is_loopback_only(text)
     assert !dev_is_loopback_only("ports:\n  - \"0.0.0.0:15432:5432\"\n")
     assert !dev_is_loopback_only("ports:\n  - \"15432:5432\"\n")
-    assert dev_health_primary() == DEV_CHILD_HEALTH_PRIMARY
-    assert dev_health_primary() == "tcp"
 }
 
 test "dev compose text uses the [dev.db] image override and its major" {
@@ -91,7 +91,7 @@ test "dev compose.dev.yaml is a second file, passed through untouched" {
     assert args == ["-f", ".kardio/dev/compose.yaml", "-f", "compose.dev.yaml"]
     assert dev_compose_file_args(".kardio/dev/compose.yaml", .None) == ["-f", ".kardio/dev/compose.yaml"]
     let up: Vec<str> = dev_compose_up_args("shop-abc12345", ".kardio/dev/compose.yaml", .Some("compose.dev.yaml"))
-    assert up == ["compose", "-p", "shop-abc12345", "-f", ".kardio/dev/compose.yaml", "-f", "compose.dev.yaml", "up", "-d"]
+    assert up == ["compose", "-p", "shop-abc12345", "-f", ".kardio/dev/compose.yaml", "-f", "compose.dev.yaml", "up", "-d", "--quiet-pull"]
     let joined: str = std.text.join(up, " ")
     assert !joined.contains("SENTINEL_USER_CONTENT")
     let config: DevComposeConfig = DevComposeConfig {
@@ -105,7 +105,7 @@ test "dev compose.dev.yaml is a second file, passed through untouched" {
     assert !dev_compose_text(config).contains("SENTINEL_USER_CONTENT")
 }
 
-test "dev identity: two worktrees of one app differ in name, hash, volume and port" {
+test "dev identity: two worktrees of one app differ in name, hash and volume" {
     let one: DevIdentity = dev_project_identity("shop", "/work/one")
     let two: DevIdentity = dev_project_identity("shop", "/work/two")
     assert one.hash != two.hash
@@ -113,15 +113,11 @@ test "dev identity: two worktrees of one app differ in name, hash, volume and po
     assert one.project != two.project
     assert one.project.starts_with("shop-")
     assert dev_volume_for_major(17u64, one.project) != dev_volume_for_major(17u64, two.project)
-    assert dev_first_free_port(15432u16, []) == .Some(15432u16)
-    assert dev_first_free_port(15432u16, [15432u16]) == .Some(15433u16)
-    assert dev_first_free_port(15432u16, [15432u16, 15433u16]) == .Some(15434u16)
-    assert dev_first_free_port(65535u16, [65535u16]) == .None
     assert dev_password_from_bytes([1u8, 2u8, 3u8]) != dev_password_from_bytes([9u8, 8u8, 7u8])
     assert dev_password_from_bytes([0u8, 1u8, 15u8, 16u8]) == "00010f10"
 }
 
-test "dev state: two worktrees persist different ports and passwords" {
+test "dev state: two worktrees have their own project and password" {
     provide { std.sys.Host } {
         let t: std.r#test.TempDir = std.r#test.TempDir.with_prefix("kardio-dev-state")?
         defer std.r#test.TempDir.close_quiet(move t)
@@ -131,13 +127,11 @@ test "dev state: two worktrees persist different ports and passwords" {
         std.sys.Fs.make_dir_all(root_two)?
         let id_one: DevIdentity = dev_project_identity("shop", root_one)
         let id_two: DevIdentity = dev_project_identity("shop", root_two)
-        let state_one: DevState = dev_state_load_or_create(root_one, id_one, 15432u16, [], [], dev_password_from_bytes([1u8, 2u8, 3u8]))?
-        let state_two: DevState = dev_state_load_or_create(root_two, id_two, 15432u16, [state_one.port], [], dev_password_from_bytes([9u8, 8u8, 7u8]))?
+        let state_one: DevState = dev_state_load_or_create(root_one, id_one, 15432u16, dev_password_from_bytes([1u8, 2u8, 3u8]))?
+        let state_two: DevState = dev_state_load_or_create(root_two, id_two, 15432u16, dev_password_from_bytes([9u8, 8u8, 7u8]))?
         assert state_one.project != state_two.project
-        assert state_one.port != state_two.port
         assert state_one.password != state_two.password
         assert state_one.port == 15432u16
-        assert state_two.port == 15433u16
         assert std.sys.Fs.exists(std.path.join(root_one, ".kardio/dev/state"))?
         assert std.sys.Fs.exists(std.path.join(root_two, ".kardio/dev/state"))?
         match dev_state_load(root_one)? {
@@ -161,8 +155,8 @@ test "dev state: second start reuses persisted port and password, --port overrid
         let root: str = std.path.join(t.path(), "proj")
         std.sys.Fs.make_dir_all(root)?
         let id: DevIdentity = dev_project_identity("shop", root)
-        let first: DevState = dev_state_load_or_create(root, id, 15432u16, [], [], dev_password_from_bytes([1u8, 2u8, 3u8]))?
-        let second: DevState = dev_state_load_or_create(root, id, 20000u16, [], [], dev_password_from_bytes([9u8, 8u8, 7u8]))?
+        let first: DevState = dev_state_load_or_create(root, id, 15432u16, dev_password_from_bytes([1u8, 2u8, 3u8]))?
+        let second: DevState = dev_state_load_or_create(root, id, 20000u16, dev_password_from_bytes([9u8, 8u8, 7u8]))?
         assert second.port == first.port
         assert second.password == first.password
         assert dev_effective_port(first, .Some(9999u16)) == 9999u16
@@ -184,7 +178,7 @@ test "dev state: folder under .kardio/dev/ and .gitignore covers it" {
         let root: str = std.path.join(t.path(), "proj")
         std.sys.Fs.make_dir_all(root)?
         let id: DevIdentity = dev_project_identity("shop", root)
-        let state: DevState = dev_state_load_or_create(root, id, 15432u16, [], [], dev_password_from_bytes([1u8, 2u8, 3u8]))?
+        let state: DevState = dev_state_load_or_create(root, id, 15432u16, dev_password_from_bytes([1u8, 2u8, 3u8]))?
         assert dev_state_dir(root) == std.path.join(root, ".kardio/dev")
         assert dev_state_path(root) == std.path.join(root, ".kardio/dev/state")
         assert std.sys.Fs.exists(dev_state_path(root))?
@@ -205,7 +199,7 @@ test "dev password never appears in derivation or redacted output" {
         let root: str = std.path.join(t.path(), "proj")
         std.sys.Fs.make_dir_all(root)?
         let id: DevIdentity = dev_project_identity("shop", root)
-        let state: DevState = dev_state_load_or_create(root, id, 15432u16, [], [], dev_password_from_bytes([1u8, 2u8, 3u8, 4u8, 5u8]))?
+        let state: DevState = dev_state_load_or_create(root, id, 15432u16, dev_password_from_bytes([1u8, 2u8, 3u8, 4u8, 5u8]))?
         assert state.password == "0102030405"
         let derivation: DevDerivation = dev_derive(DevDbInput { driver: .Some("postgres"), url: .None, path: .None, image: .None })
         assert !std.text.show(derivation).contains(state.password)
@@ -588,7 +582,7 @@ test "dev status reports derived project, persisted ports and service state with
         let root: str = std.path.join(t.path(), "proj")
         std.sys.Fs.make_dir_all(root)?
         let id: DevIdentity = dev_project_identity("shop", root)
-        let state: DevState = dev_state_load_or_create(root, id, 15432u16, [], [], "SENTINEL_SECRET_999")?
+        let state: DevState = dev_state_load_or_create(root, id, 15432u16, "SENTINEL_SECRET_999")?
         let derivation = dev_derive(DevDbInput { driver: .Some("postgres"), url: .None, path: .None, image: .None })
         let result = dev_status_result(state.project.clone(), "dev", state.port, derivation, "persisted")
         assert result.project == state.project
@@ -714,84 +708,14 @@ test "dev watch: source filter excludes .kardio, .git and target, dedupes" {
     assert !dev_watch_is_source_path("README.md")
     assert !dev_watch_is_source_path("app/generated/x.blood.tmp")
     let batch: Vec<watch.Event> = [
+        watch.Event { path: "/srv/target/shop/app/handlers.blood", kind: .Update },
         watch.Event { path: "app/handlers.blood", kind: .Update },
-        watch.Event { path: "app/handlers.blood", kind: .Update },
-        watch.Event { path: ".kardio/dev/state", kind: .Create },
+        watch.Event { path: "/srv/target/shop/.kardio/dev/state", kind: .Create },
         watch.Event { path: "kardio.toml", kind: .Update },
         watch.Event { path: "README.md", kind: .Update },
     ]
-    assert dev_watch_filter_events(batch) == ["app/handlers.blood", "kardio.toml"]
-    assert dev_watch_filter_events([]).is_empty()
-}
-
-test "dev watch: green check rebuilds, red check keeps the last working app" {
-    assert dev_watch_decision(0u8) is .RebuildRestart
-    assert dev_watch_decision(1u8) is .KeepRunning
-    assert dev_watch_decision(2u8) is .KeepRunning
-    provide { ToolRunner.Fake } {
-        // Green check runs build next, in order, and emits no
-        // restarting yet: replacement is a later spawn+stop step.
-        ToolScript.queue(".", "blood", ["check"], ToolOutput { code: 0, stdout: "ok: check\n", stderr: "" })
-        ToolScript.queue(".", "blood", ["build", "app.generated.main", "-o", ".kardio/dev/app"], ToolOutput { code: 0, stdout: "ok: built\n", stderr: "" })
-        let batch: Vec<watch.Event> = [watch.Event { path: "app/handlers.blood", kind: .Update }]
-        let (events, action) = dev_watch_process_batch(".", batch)?
-        assert action is .RebuildRestart
-        assert events.len() == 1u64
-        assert events[0].kind is .Check
-        assert events[0].status == "ok"
-        assert !std.text.show(events).contains("restarting")
-        assert ToolScript.calls().len() == 2u64
-        assert ToolScript.calls()[0].args == ["check"]
-        assert ToolScript.calls()[1].args == ["build", "app.generated.main", "-o", ".kardio/dev/app"]
-        // Only after a successful spawn and stopping the old child
-        // does exactly one restarting event appear.
-        let replaced = dev_watch_replace_after_spawn(["app/handlers.blood"], true)
-        assert replaced.len() == 1u64
-        assert replaced[0].kind is .Server
-        assert replaced[0].status == "restarting"
-        assert dev_watch_replace_after_spawn(["app/handlers.blood"], false).is_empty()
-        assert dev_watch_should_replace(0u8, 0u8, true)
-        assert !dev_watch_should_replace(1u8, 0u8, true)
-        assert !dev_watch_should_replace(0u8, 1u8, true)
-        assert !dev_watch_should_replace(0u8, 0u8, false)
-    }
-    provide { ToolRunner.Fake } {
-        // Green check plus failed build: no build is followed by a
-        // restart, the old child is kept, and build output is never
-        // forwarded verbatim into the events.
-        ToolScript.queue(".", "blood", ["check"], ToolOutput { code: 0, stdout: "ok: check\n", stderr: "" })
-        ToolScript.queue(".", "blood", ["build", "app.generated.main", "-o", ".kardio/dev/app"], ToolOutput { code: 1, stdout: "build boom\n", stderr: "SENTINEL_SECRET_999\n" })
-        let batch: Vec<watch.Event> = [watch.Event { path: "app/handlers.blood", kind: .Update }]
-        let (events, action) = dev_watch_process_batch(".", batch)?
-        assert action is .KeepRunning
-        assert events.len() == 2u64
-        assert events[0].status == "ok"
-        assert events[1].kind is .Log
-        assert events[1].status == "build failed"
-        assert !std.text.show(events).contains("restarting")
-        assert !std.text.show(events).contains("SENTINEL_SECRET_999")
-        assert !std.text.show(events).contains("build boom")
-        assert ToolScript.calls().len() == 2u64
-    }
-    provide { ToolRunner.Fake } {
-        // A red check must never stop the running app: no server event.
-        ToolScript.queue(".", "blood", ["check"], ToolOutput { code: 1, stdout: "error\n", stderr: "SENTINEL_SECRET_999\n" })
-        let batch: Vec<watch.Event> = [watch.Event { path: "app/handlers.blood", kind: .Update }]
-        let (events, action) = dev_watch_process_batch(".", batch)?
-        assert action is .KeepRunning
-        assert events.len() == 1u64
-        assert events[0].status == "failed"
-        assert !std.text.show(events).contains("SENTINEL_SECRET_999")
-        assert !std.text.show(events).contains("error")
-    }
-    provide { ToolRunner.Fake } {
-        // A non-source batch never runs a check at all.
-        let batch: Vec<watch.Event> = [watch.Event { path: ".kardio/dev/state", kind: .Create }]
-        let (events, action) = dev_watch_process_batch(".", batch)?
-        assert action is .KeepRunning
-        assert events.is_empty()
-        assert ToolScript.calls().is_empty()
-    }
+    assert dev_watch_filter_events("/srv/target/shop", batch) == ["app/handlers.blood", "kardio.toml"]
+    assert dev_watch_filter_events("/srv", []).is_empty()
 }
 
 test "dev watch: auto-migration only after health on a Kardio-started database" {
@@ -833,95 +757,6 @@ test "dev watch: line log appends worker absent and names check, server, databas
     assert dev_event_line(DevEvent { kind: .Log, status: "rebuild", message: "blood check passed" }) == "log: rebuild blood check passed"
 }
 
-test "dev watch: loop emits immediately and stops on injected SIGTERM" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemStdio, std.os.Libc, std.sys.Signals.Test, ToolRunner.Fake } {
-        let t: std.r#test.TempDir = std.r#test.TempDir.with_prefix("kardio-dev-watch")?
-        defer std.r#test.TempDir.close_quiet(move t)
-        std.sys.Signals.Test.inject(std.sys.Signal.Term)
-        // Immediate emission: the loop returns () and prints in the
-        // round, so there is no collected Vec to assert on; the
-        // signal watcher is closed on the signal path.
-        dev_watch_loop(t.path(), 1u64)?
-        assert std.sys.Signals.Test.open_count() == 0u64
-    }
-}
-
-test "dev watch: child poll round keeps a running child, drain stops it" {
-    provide { std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Signals.Test } {
-        let cmd: std.sys.Command = std.sys.command("sleep")
-        std.sys.arg(mut cmd, "30")
-        let spawned: Option<std.sys.IoChild> = try {
-            .Some(std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?)
-        } catch {
-            std.sys.IoError { .. } => .None,
-        }
-        match spawned {
-            .Some(child) => {
-                let (next, exited) = dev_child_poll_round(child)
-                assert exited.is_none()
-                assert next.is_some()
-                match next {
-                    .Some(c) => dev_child_drain_and_stop(.Some(c), 10u64),
-                    .None => assert false,
-                }
-            },
-            .None => assert false,
-        }
-    }
-}
-
-test "dev watch: loop with child returns no steps on natural exit" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemStdio, std.os.Libc, std.sys.Signals.Test, ToolRunner.Fake, terminal.HostSys, terminal.TermWakeCtlSys, std.os.ExitCleanup } {
-        let t: std.r#test.TempDir = std.r#test.TempDir.with_prefix("kardio-dev-watch-child")?
-        defer std.r#test.TempDir.close_quiet(move t)
-        let opened: Option<std.sys.SignalWatcher> = try {
-            Option.Some(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?)
-        } catch {
-            std.sys.IoError { .. } => .None,
-        }
-        let watcher: std.sys.SignalWatcher = match opened {
-            .Some(w) => w,
-            .None => {
-                assert false
-                return
-            },
-        }
-        let cmd: std.sys.Command = std.sys.command("/bin/false")
-        let spawned: Option<std.sys.IoChild> = try {
-            .Some(std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?)
-        } catch {
-            std.sys.IoError { .. } => .None,
-        }
-        match spawned {
-            .Some(child) => {
-                let steps = dev_watch_loop_with_child(t.path(), 5u64, move watcher, .Some(child), 4000u16, [], "", .None, 10u64, false)?
-                assert steps.is_empty()
-                assert std.sys.Signals.Test.open_count() == 0u64
-            },
-            .None => {
-                watcher.close() ?? ()
-                assert false
-            },
-        }
-    }
-}
-
-test "dev tui: state push in round order renders as the line log" {
-    let events: Vec<DevEvent> = [
-        DevEvent { kind: .Check, status: "ok", message: "app/handlers.blood" },
-        DevEvent { kind: .Server, status: "restarting", message: "app/handlers.blood" },
-        DevEvent { kind: .Log, status: "build failed", message: "keeping last working app" },
-    ]
-    let mut_state: DevTuiState = DevTuiState { events: [] }
-    for event in events {
-        mut_state = dev_tui_state_push(mut_state, event.clone())
-    }
-    assert dev_tui_lines(mut_state) == dev_events_line_log(events)
-    assert dev_tui_render(mut_state.events.clone()) == std.text.join(dev_events_line_log(events), "\n")
-    // Worker remains absent until Phase 7.
-    assert dev_tui_lines(mut_state)[dev_tui_lines(mut_state).len() - 1u64] == "worker: absent"
-}
-
 test "dev children: shutdown plan carries drain_ms and compose down without -v" {
     let plan = dev_shutdown_plan_from("shop-abc12345", ".kardio/dev/compose.yaml", .Some("compose.dev.yaml"), 250u64)
     assert plan.drain_ms == 250u64
@@ -953,117 +788,10 @@ test "dev children: shutdown on signal with drain, non-shutdown signal untouched
     let (plan_term, stopped_term) = dev_child_shutdown_on_signal_with_drain(child, .Term, 5000u64)
     assert plan_term.steps == plan.steps
     assert !stopped_term.running
-    let (ignored, untouched) = dev_child_shutdown_on_signal_with_drain(child, .Hup, 5000u64)
+    let (ignored, untouched) = dev_child_shutdown_on_signal_with_drain(child, .Usr1, 5000u64)
     assert ignored.steps.is_empty()
     assert ignored.drain_ms == 0u64
     assert untouched.running
-}
-
-test "dev children: drained supervisor runs compose down on SIGINT, no orphan" {
-    provide { std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Signals.Test, ToolRunner.Fake } {
-        ToolScript.queue(".", "docker", ["compose", "-p", "shop-abc12345", "-f", ".kardio/dev/compose.yaml", "down"], ToolOutput { code: 0, stdout: "", stderr: "" })
-        let opened: Option<std.sys.SignalWatcher> = try {
-            Option.Some(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?)
-        } catch {
-            std.sys.IoError { .. } => Option.None,
-        }
-        let watcher: std.sys.SignalWatcher = match opened {
-            .Some(w) => w,
-            .None => {
-                assert false
-                return
-            },
-        }
-        let cmd: std.sys.Command = std.sys.command("sleep")
-        std.sys.arg(mut cmd, "30")
-        let spawned: Option<std.sys.IoChild> = try {
-            .Some(std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?)
-        } catch {
-            std.sys.IoError { .. } => Option.None,
-        }
-        match spawned {
-            .Some(child) => {
-                std.sys.Signals.Test.inject(std.sys.Signal.Int)
-                let steps: Vec<DevShutdownStep> = dev_child_supervise_drained(".", "docker", move watcher, move child, ["last log line"], 10u64, 10u64, .Some(["compose", "-p", "shop-abc12345", "-f", ".kardio/dev/compose.yaml", "down"]))?
-                assert steps == [.Drain, .StopChild, .RestoreTerminal, .PrintLastLines]
-                assert std.sys.Signals.Test.open_count() == 0u64
-                assert ToolScript.calls().len() == 1u64
-                assert ToolScript.calls()[0].args == ["compose", "-p", "shop-abc12345", "-f", ".kardio/dev/compose.yaml", "down"]
-            },
-            .None => {
-                watcher.close() ?? ()
-                assert false
-            },
-        }
-    }
-}
-
-test "dev children: drained supervisor returns no steps on early child exit" {
-    provide { std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Signals.Test, ToolRunner.Fake } {
-        let opened: Option<std.sys.SignalWatcher> = try {
-            Option.Some(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?)
-        } catch {
-            std.sys.IoError { .. } => Option.None,
-        }
-        let watcher: std.sys.SignalWatcher = match opened {
-            .Some(w) => w,
-            .None => {
-                assert false
-                return
-            },
-        }
-        let cmd: std.sys.Command = std.sys.command("/bin/false")
-        let spawned: Option<std.sys.IoChild> = try {
-            .Some(std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?)
-        } catch {
-            std.sys.IoError { .. } => Option.None,
-        }
-        match spawned {
-            .Some(child) => {
-                let steps: Vec<DevShutdownStep> = dev_child_supervise_drained(".", "docker", move watcher, move child, [], 10u64, 10u64, .Some(["compose", "-p", "shop-abc12345", "-f", ".kardio/dev/compose.yaml", "down"]))?
-                assert steps.is_empty()
-                assert std.sys.Signals.Test.open_count() == 0u64
-                // Natural exit: no compose down, no orphan.
-                assert ToolScript.calls().is_empty()
-            },
-            .None => {
-                watcher.close() ?? ()
-                assert false
-            },
-        }
-    }
-}
-
-test "dev tui: same events render as line log and as a screen" {
-    let events: Vec<DevEvent> = [
-        DevEvent { kind: .Check, status: "ok", message: "app/handlers.blood" },
-        DevEvent { kind: .Server, status: "restarting", message: "app/handlers.blood" },
-        DevEvent { kind: .Database, status: "migrating", message: "postgres:17" },
-        DevEvent { kind: .Log, status: "rebuild", message: "blood check passed" },
-    ]
-    let state = dev_tui_state_from_events(events)
-    assert dev_tui_lines(state) == dev_events_line_log(events)
-    let frame = dev_tui_render(events)
-    assert frame == std.text.join(dev_events_line_log(events), "\n")
-    assert frame.contains("check: ok app/handlers.blood")
-    assert frame.contains("server: restarting app/handlers.blood")
-    assert frame.contains("database: migrating postgres:17")
-    assert frame.contains("worker: absent")
-    assert frame.contains("log: rebuild blood check passed")
-    // A worker event replaces the absent line.
-    let with_worker: Vec<DevEvent> = [DevEvent { kind: .Worker, status: "empty", message: "phase 7" }]
-    assert dev_tui_render(with_worker) == "worker: empty phase 7"
-    assert dev_tui_config().alt_screen
-    assert !dev_tui_config().mouse
-}
-
-test "dev tui: q, Esc and Ctrl-C quit, other keys redraw" {
-    let state = dev_tui_state_from_events([])
-    assert dev_tui_handle_event(mut state, terminal.Event.Key { code: 'q', mods: 0u8, kind: terminal.KEY_PRESS }) is .Quit
-    assert dev_tui_handle_event(mut state, terminal.Event.Key { code: terminal.KEY_ESCAPE, mods: 0u8, kind: terminal.KEY_PRESS }) is .Quit
-    assert dev_tui_handle_event(mut state, terminal.Event.Key { code: 'c', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }) is .Quit
-    assert dev_tui_handle_event(mut state, terminal.Event.Key { code: 'x', mods: 0u8, kind: terminal.KEY_PRESS }) is .Redraw
-    assert dev_tui_handle_event(mut state, terminal.Event.Key { code: 'q', mods: 0u8, kind: terminal.KEY_RELEASE }) is .None
 }
 
 test "dev tui: without a terminal exits 2 before opening a screen" {
@@ -1090,17 +818,7 @@ test "dev tui: without a terminal exits 2 before opening a screen" {
     // so no config, engine probe or screen happens on this path.
 }
 
-test "dev state: app_port persists starting at 4000 and first-free search is bounded" {
-    assert dev_first_free_app_port([]) == .Some(4000u16)
-    assert dev_first_free_app_port([4000u16]) == .Some(4001u16)
-    assert dev_first_free_app_port([4000u16, 4001u16, 4002u16]) == .Some(4003u16)
-    let full: Vec<u16> = []
-    let i: u64 = 0
-    while i <= 99u64 {
-        full.push((4000u16 + i.to_u16()))
-        i += 1
-    }
-    assert dev_first_free_app_port(full) == .None
+test "dev state: app_port persists starting at 4000" {
     assert dev_effective_app_port(DevState { project: "shop-abc12345", port: 15432u16, app_port: 4000u16, password: "010203" }, .Some(9999u16)) == 9999u16
     assert dev_effective_app_port(DevState { project: "shop-abc12345", port: 15432u16, app_port: 4000u16, password: "010203" }, .None) == 4000u16
     provide { std.sys.Host } {
@@ -1109,7 +827,7 @@ test "dev state: app_port persists starting at 4000 and first-free search is bou
         let root: str = std.path.join(t.path(), "proj")
         std.sys.Fs.make_dir_all(root)?
         let id: DevIdentity = dev_project_identity("shop", root)
-        let state: DevState = dev_state_load_or_create(root, id, 15432u16, [], [], dev_password_from_bytes([1u8, 2u8, 3u8]))?
+        let state: DevState = dev_state_load_or_create(root, id, 15432u16, dev_password_from_bytes([1u8, 2u8, 3u8]))?
         assert state.app_port == 4000u16
         assert state.port == 15432u16
         let text: str = std.sys.Fs.read_text(dev_state_path(root))?
@@ -1122,13 +840,6 @@ test "dev state: app_port persists starting at 4000 and first-free search is bou
             },
             .None => assert false,
         }
-        // A second worktree with 4000 taken gets the next app_port.
-        let root_two: str = std.path.join(t.path(), "two")
-        std.sys.Fs.make_dir_all(root_two)?
-        let id_two: DevIdentity = dev_project_identity("shop", root_two)
-        let second: DevState = dev_state_load_or_create(root_two, id_two, 15432u16, [state.port], [state.app_port], dev_password_from_bytes([9u8, 8u8, 7u8]))?
-        assert second.app_port == 4001u16
-        assert second.port == 15433u16
     }
 }
 
@@ -1141,7 +852,7 @@ test "dev state: old state file without app_port= is re-created" {
         std.sys.Fs.make_dir_all(dev_state_dir(root))?
         std.sys.write_text(dev_state_path(root), "project=shop-old\nport=15432\npassword=oldpw\n")?
         let id: DevIdentity = dev_project_identity("shop", root)
-        let state: DevState = dev_state_load_or_create(root, id, 15432u16, [], [], dev_password_from_bytes([1u8, 2u8, 3u8]))?
+        let state: DevState = dev_state_load_or_create(root, id, 15432u16, dev_password_from_bytes([1u8, 2u8, 3u8]))?
         assert state.project == id.project
         assert state.app_port == 4000u16
         assert state.password != "oldpw"
@@ -1176,7 +887,7 @@ test "dev state: --port override changes only effective app_port, persisted stat
         let root: str = std.path.join(t.path(), "proj")
         std.sys.Fs.make_dir_all(root)?
         let id: DevIdentity = dev_project_identity("shop", root)
-        let first: DevState = dev_state_load_or_create(root, id, 15432u16, [], [], dev_password_from_bytes([1u8, 2u8, 3u8]))?
+        let first: DevState = dev_state_load_or_create(root, id, 15432u16, dev_password_from_bytes([1u8, 2u8, 3u8]))?
         assert first.app_port == 4000u16
         assert first.port == 15432u16
         // --port is an in-memory override of app_port only (D-03).
@@ -1194,33 +905,19 @@ test "dev state: --port override changes only effective app_port, persisted stat
         }
         // A second load-or-create with different inputs still reuses
         // the persisted ports and password.
-        let second: DevState = dev_state_load_or_create(root, id, 20000u16, [], [], dev_password_from_bytes([9u8, 8u8, 7u8]))?
+        let second: DevState = dev_state_load_or_create(root, id, 20000u16, dev_password_from_bytes([9u8, 8u8, 7u8]))?
         assert second.app_port == 4000u16
         assert second.port == 15432u16
         assert second.password == first.password
     }
 }
 
-test "dev pg health: compose ps parsing and both-probes decision" {
-    // A healthy service line is the only healthy observation.
-    assert dev_pg_ps_healthy("db healthy\n")
-    assert dev_pg_ps_healthy("db starting\ndb healthy\n")
-    assert !dev_pg_ps_healthy("db unhealthy\n")
-    assert !dev_pg_ps_healthy("db starting\n")
-    assert !dev_pg_ps_healthy("")
-    assert !dev_pg_ps_healthy("healthy-ish\n")
-    // Health requires both firsts (TCP primary, compose ps
-    // fallback/confirmation); one probe alone never migrates.
-    assert !dev_pg_health_decide(.None, .None)
-    assert !dev_pg_health_decide(.Some(1u64), .None)
-    assert !dev_pg_health_decide(.None, .Some(2u64))
-    assert dev_pg_health_decide(.Some(1u64), .Some(2u64))
-    assert dev_pg_health_decide(.Some(3u64), .Some(3u64))
+test "dev pg health: PostgreSQL itself is asked" {
     assert DEV_PG_HEALTH_ATTEMPTS == 30u64
     assert DEV_PG_HEALTH_INTERVAL_MS == 1000u64
-    // Compose ps args carry no password and use the generated file.
-    assert dev_compose_ps_args("shop-abc12345", ".kardio/dev/compose.yaml", .None) == ["compose", "-p", "shop-abc12345", "-f", ".kardio/dev/compose.yaml", "ps", "--format", "{{.Service}} {{.Health}}"]
-    assert dev_compose_ps_args("shop-abc12345", ".kardio/dev/compose.yaml", .Some("compose.dev.yaml")) == ["compose", "-p", "shop-abc12345", "-f", ".kardio/dev/compose.yaml", "-f", "compose.dev.yaml", "ps", "--format", "{{.Service}} {{.Health}}"]
+    // PostgreSQL itself is asked, over TCP, and no password is in the arguments.
+    assert dev_compose_ready_args("shop-abc12345", ".kardio/dev/compose.yaml", .None) == ["compose", "-p", "shop-abc12345", "-f", ".kardio/dev/compose.yaml", "exec", "-T", "db", "pg_isready", "-q", "-h", "127.0.0.1"]
+    assert dev_compose_ready_args("shop-abc12345", ".kardio/dev/compose.yaml", .Some("compose.dev.yaml"))[5..7] == ["-f", "compose.dev.yaml"]
 }
 
 test "dev pg compose up: password travels only in the environment" {
@@ -1239,7 +936,7 @@ test "dev pg compose up: password travels only in the environment" {
     // Up args carry no password either.
     let up: Vec<str> = dev_compose_up_args("shop-abc12345", ".kardio/dev/compose.yaml", .None)
     assert !std.text.join(up, " ").contains(sentinel)
-    assert up == ["compose", "-p", "shop-abc12345", "-f", ".kardio/dev/compose.yaml", "up", "-d"]
+    assert up == ["compose", "-p", "shop-abc12345", "-f", ".kardio/dev/compose.yaml", "up", "-d", "--quiet-pull"]
     // The override list is the single env seam for the password.
     assert dev_pg_password_override(sentinel.clone()) == [("KARDIO_DEV_PG_PASSWORD", sentinel.clone())]
     let parent: Vec<(str, str)> = [("HOME", "/home/dzmitry"), ("KARDIO_DEV_PG_PASSWORD", "old")]
@@ -1296,5 +993,40 @@ test "dev pg migrate config: url is the dev url from persisted state" {
         // The url is for the in-process migrate only; the helper
         // never writes it into any plan/status text.
         assert !dev_pg_migrate_config(root, "dev", state)?.url.is_none()
+    }
+}
+
+/// The port that a run gets, and then gives back.
+priv fn port_for(wanted: u16, count: u16, ours: bool, busy: Vec<u16>) -> Option<u16> needs { std.sys.Fs, std.sys.Env } {
+    let taken = dev_take_port(wanted, 61000u16, count, ours, { p => busy.contains(p) })
+    match move taken {
+        .Some((port, lock)) => {
+            std.sys.Fs.Lock.release(move lock)
+            .Some(port)
+        },
+        .None => .None,
+    }
+}
+
+test "dev ports: a run skips ports that are busy or that another run holds" {
+    provide { std.sys.Host } {
+        assert port_for(61000u16, 5u16, false, []) == .Some(61000u16)
+        assert port_for(61003u16, 5u16, false, []) == .Some(61003u16)
+        assert port_for(61000u16, 5u16, false, [61000u16, 61001u16]) == .Some(61002u16)
+        // The container of this app listens on its own port after a crash.
+        assert port_for(61000u16, 5u16, true, [61000u16]) == .Some(61000u16)
+        // `--port` has no other choice.
+        assert port_for(61000u16, 0u16, false, [61000u16]) == .None
+        // Nothing listens yet, but another `kardio dev` builds its app.
+        let other = dev_take_port(61000u16, 61000u16, 5u16, false, { _ => false })
+        match move other {
+            .Some((port, lock)) => {
+                assert port == 61000u16
+                assert port_for(61000u16, 5u16, false, []) == .Some(61001u16)
+                std.sys.Fs.Lock.release(move lock)
+            },
+            .None => assert false,
+        }
+        assert port_for(61000u16, 5u16, false, []) == .Some(61000u16)
     }
 }

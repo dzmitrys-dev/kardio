@@ -19,8 +19,8 @@ export const works = [
   '`KARDIO_PROFILE` chooses the profile at start, `[profiles.<name>.db]` its database, and events go to stdout: text in `dev`, one JSON object per line in `prod`',
   '`/health/ready` probes the database (`SELECT 1`) and answers 503 while it is away; a handler 500 logs a sanitized `kardio::http::handler_error` event and `dev` responses expose `error_type` and `location`',
   'JSON schemas use versioned URLs and open fields; `api/public.txt` and `api/cli.txt` baselines and the demo quickstart are checked in CI, including a live PostgreSQL lane on main pushes',
-  '`kardio dev` `plan` / `status` / `logs` / `stop` / `reset` / `prune` derive a local PostgreSQL plan with guards, redacted `--json` and loopback-only bindings; bare `kardio dev` starts the database and the app, checks on every save and restarts the app when the check is green',
-  '`kardio db seed` runs your `app/seeds.blood` factories in one transaction, tracked in `_kardio_seeds`; `kardio console`, `run` and `eval` run the generated console entry on the app\'s real layers',
+  '`kardio dev` `plan` / `status` / `logs` / `stop` / `reset` / `prune` derive a local PostgreSQL plan with guards, redacted `--json` and loopback-only bindings; bare `kardio dev` starts the database and the app, checks on every save and restarts the app when the check is green; `--tui` shows it on one screen',
+  '`kardio db seed` fills the tables of your own models, parents first, and `kardio console`, `run` and `eval` call your models and services',
   '`kardio.Crypto` delegates Argon2id, HMAC and AES-GCM to `crypto.Crypto` (AWS-LC in the generated `main`); `[db] pool_size`/`acquire_wait_ms`/`direct_url` and `[server.limits] spool_root` are settings, and a production start refuses `dev`/loopback/missing-driver with exit 2',
 ];
 

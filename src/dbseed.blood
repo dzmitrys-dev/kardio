@@ -1,17 +1,16 @@
 namespace kardio.cli
 
-// `kardio db seed`: idempotent, deterministic seeds over `kardio.Db`.
-// The seed is an explicit input; no global random source is consulted.
-// Seed-made rows are tracked in `_kardio_seeds` (model + deterministic
-// key), so `--reset` deletes only rows recorded there and leaves
-// hand-written rows alone. No `seeded` column is added to app models.
-// The generated seed entry (`app.generated.seed`) calls `run_seed_orders`
-// with its author-owned factory output inside one `Db.transaction`;
-// `run_seed`/`seed_users` are retired (no `seed_users` table).
-// Fixtures are validated before any side effect.
+// `kardio db seed`: rows for development, the same on every run.
+//
+// `app/generated/seed.blood` inserts the rows of each model through
+// `app.generated.Db` in one transaction. This file keeps the list of what a
+// seed made, in the table `_kardio_seeds` (table name, number of the row, id),
+// so that a second run adds nothing and `--reset` removes only those rows.
 
 pub const CODE_DB_SEED_INVALID: str = "kardio::db::seed_invalid"
 pub const CODE_DB_SEED_FAILED: str = "kardio::db::seed_failed"
+
+priv const SEEDS: str = "_kardio_seeds"
 
 /// One deterministic draw from a seed. `index` distinguishes draws from
 /// the same seed, so the same `(seed, index)` always yields the same
@@ -25,203 +24,130 @@ pub fn seed_draw(seed: u64, index: u64) -> u64 {
     out
 }
 
-/// One seed `orders` row (title, total). The generated entry maps its
-/// `app.seeds.seed_orders` factory output onto this shape.
+/// A seeded table and the columns that point at it, `(table, column)`.
 @derive(Show, Eq)
-pub struct SeedOrder {
-    pub title: str,
-    pub total: u64,
+pub struct SeedTable {
+    pub table: str,
+    pub referenced_by: Vec<(str, str)>,
 }
 
-/// The deterministic factory: three orders derived from `seed`, in a
-/// fixed order, identical on every layer.
-pub fn seed_orders(seed: u64) -> Vec<SeedOrder> {
-    let out: Vec<SeedOrder> = []
-    let i: u64 = 0
-    while i < 3u64 {
-        let n = seed_draw(seed, i) % 1000
-        out.push(SeedOrder { title: "seeded-order-${i}-${n}", total: n * 10 + 5 })
-        i += 1
+const SEED_LIST_SQLITE: str = "CREATE TABLE IF NOT EXISTS _kardio_seeds (id INTEGER PRIMARY KEY, model TEXT NOT NULL, key TEXT NOT NULL, pk INTEGER NOT NULL, UNIQUE (model, key))"
+// The second statement is for a list that an earlier Kardio made with 32-bit ids.
+const SEED_LIST_POSTGRES: str = "CREATE TABLE IF NOT EXISTS _kardio_seeds (id BIGSERIAL PRIMARY KEY, model TEXT NOT NULL, key TEXT NOT NULL, pk BIGINT NOT NULL, UNIQUE (model, key)); ALTER TABLE _kardio_seeds ALTER COLUMN pk TYPE BIGINT"
+
+/// Create the list of seeded rows in the database of `config`. This runs before
+/// the transaction, because DDL has no place in it; an empty list is safe to keep.
+pub fn seed_prepare(config: kardio.DbConfig) -> () needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls } fails { kardio.DbError } {
+    let refused = kardio.DbError { message: "the database refused the table _kardio_seeds", kind: "config" }
+    match kardio.select_db_layer(config) {
+        .Memory => {},
+        .Sqlite => try {
+            provide { sql.sqlite.Open(config.path ?? "", busy_ms: config.busy_timeout_ms) } { sql.exec_script(SEED_LIST_SQLITE)? }
+        } catch { _ => fail refused },
+        .Postgres => {
+            let opened: Option<sql.pg.Pool> = kardio.postgres_open_pool(config)?
+            match move opened {
+                .Some(pool) => {
+                    defer sql.pg.Pool.close(move pool)
+                    try { provide { sql.pg.Pooled(pool) } { sql.exec_script(SEED_LIST_POSTGRES)? } } catch { _ => fail refused }
+                },
+                .None => fail kardio.DbError { message: "driver = \"postgres\" needs a url", kind: "config" },
+            }
+        },
+    }
+}
+
+priv fn seed_key(table: str, index: u64) -> Vec<(str, sql.Val)> {
+    [("model", sql.text(table)), ("key", sql.text("$index"))]
+}
+
+priv fn seed_forget(table: str, key: str) -> () needs { kardio.DbStore } fails { kardio.DbError } {
+    let _ = kardio.DbStore.run(.None, .Delete { table: SEEDS, columns: ["model", "key", "pk"], key: [("model", sql.text(table)), ("key", sql.text(key))] })?
+}
+
+priv fn seed_row_exists(table: str, id: u64) -> bool needs { kardio.DbStore } fails { kardio.DbError } {
+    match kardio.DbStore.run(.None, .Get { table: table.clone(), columns: ["id"], key: [("id", sql.int(id.to_i64()))], lock: false })? {
+        .Row { values } => values.is_some(),
+        _ => false,
+    }
+}
+
+/// The id of a row that an earlier run made. A row that somebody deleted since
+/// then is made again.
+pub fn seed_find(table: str, index: u64) -> Option<u64> needs { kardio.DbStore } fails { kardio.DbError } {
+    let found: Option<u64> = match kardio.DbStore.run(.None, .Get { table: SEEDS, columns: ["pk"], key: seed_key(table, index), lock: false })? {
+        .Row { values } => match values {
+            .Some(row) => match row[0] { .Int(n) => .Some(n.to_u64()), _ => .None },
+            .None => .None,
+        },
+        _ => .None,
+    }
+    let id: u64 = match found { .Some(v) => v, .None => return .None }
+    if seed_row_exists(table, id)? { return .Some(id) }
+    seed_forget(table, "$index")?
+    .None
+}
+
+pub fn seed_record(table: str, index: u64, id: u64) -> () needs { kardio.DbModel } fails { kardio.ValidationErrors, kardio.DbError } {
+    kardio.DbModel.insert_model_by_key(SEEDS, ["model", "key", "pk"], ["model", "key"], [sql.text(table), sql.text("$index"), sql.int(id.to_i64())])?
+}
+
+priv fn seed_rows_of(table: str) -> Vec<(str, u64)> needs { kardio.DbStore } fails { kardio.DbError } {
+    let out: Vec<(str, u64)> = []
+    match kardio.DbStore.run(.None, .Select { table: SEEDS, columns: ["key", "pk"], key_columns: ["model", "key"], filter: [("model", sql.text(table))], window: kardio.RowWindow { order: ["pk"] } })? {
+        .Rows { rows } => for row in rows {
+            match (row.values[0], row.values[1]) {
+                (.Text(key), .Int(id)) => out.push((key.clone(), id.to_u64())),
+                _ => {},
+            }
+        },
+        _ => {},
     }
     out
 }
 
-/// Validate one fixture row before any side effect: the title must
-/// not be empty.
-pub fn validate_seed_order(order: SeedOrder) -> () fails { CliError } {
-    if order.title.is_empty() {
-        fail db_error(.Findings, CODE_DB_SEED_INVALID.clone(), "seed fixture order title must not be empty", "Fix the factory output before seeding.")
-    }
-    ()
-}
-
-/// Create `_kardio_seeds` (dialect-specific `id` type; the
-/// `UNIQUE (model, key)` pair is the reset contract). `CREATE TABLE IF
-/// NOT EXISTS` is idempotent. This DDL runs on the `sql.Db` layer,
-/// which has no `Db.transaction` connection, so it runs before the
-/// transaction: bookkeeping *rows* are inside the transaction and roll
-/// back together with the `orders` rows, leaving no partial
-/// bookkeeping rows; the table itself is safe to re-create.
-pub fn seed_ensure_bookkeeping() -> () needs { sql.Db } fails { sql.Error } {
-    if sql.Db.dialect() is .Postgres {
-        sql.exec_script("CREATE TABLE IF NOT EXISTS _kardio_seeds (id BIGSERIAL PRIMARY KEY, model TEXT NOT NULL, key TEXT NOT NULL, pk INTEGER NOT NULL, UNIQUE (model, key))")?
-    } else {
-        sql.exec_script("CREATE TABLE IF NOT EXISTS _kardio_seeds (id INTEGER PRIMARY KEY, model TEXT NOT NULL, key TEXT NOT NULL, pk INTEGER NOT NULL, UNIQUE (model, key))")?
-    }
-    ()
-}
-
-/// Whether a seed key is already recorded in `_kardio_seeds`.
-pub fn seed_record_exists(key: str) -> bool needs { kardio.DbStore } fails { kardio.DbError } {
-    match kardio.DbStore.run(.None, .Get { table: "_kardio_seeds", columns: ["model", "key", "pk"], key: [("model", sql.text("orders")), ("key", sql.text(key.clone()))], lock: false })? {
-        .Row { values } => values.is_some(),
-        _ => false,
-    }
-}
-
-pub fn seed_insert_order(order: SeedOrder) -> u64 needs { kardio.DbModel } fails { kardio.ValidationErrors, kardio.DbError } {
-    kardio.DbModel.insert_model("orders", ["title", "total"], [sql.text(order.title.clone()), sql.int(order.total.to_i64())])?
-}
-
-pub fn seed_record_order(key: str, pk: u64) -> () needs { kardio.DbModel } fails { kardio.ValidationErrors, kardio.DbError } {
-    kardio.DbModel.insert_model_by_key("_kardio_seeds", ["model", "key", "pk"], ["model", "key"], [sql.text("orders"), sql.text(key.clone()), sql.int(pk.to_i64())])?
-}
-
-/// Delete only the `orders` rows recorded in `_kardio_seeds`, then
-/// clear the bookkeeping rows. Hand-written rows are never recorded,
-/// so they survive `--reset`.
-pub fn seed_reset_orders() -> () needs { kardio.DbStore } fails { kardio.DbError } {
-    let out = kardio.DbStore.run(.None, .Select { table: "_kardio_seeds", columns: ["model", "key", "pk"], key_columns: [], filter: [("model", sql.text("orders"))], window: kardio.RowWindow { order: ["pk"] } })?
-    match out {
-        .Rows { rows } => {
-            for row in rows {
-                if row.values.len() < 3u64 { continue }
-                let pk: u64 = match row.values[2] { .Int(n) => n.to_u64(), _ => continue }
-                let key: str = match row.values[1] { .Text(s) => s.clone(), _ => continue }
-                let _ = kardio.DbStore.run(.None, .Delete { table: "orders", columns: ["title", "total"], key: [("id", sql.int(pk.to_i64()))] })?
-                let _ = kardio.DbStore.run(.None, .Delete { table: "_kardio_seeds", columns: ["model", "key", "pk"], key: [("model", sql.text("orders")), ("key", sql.text(key))] })?
-            }
-        },
-        _ => (),
-    }
-    ()
-}
-
-/// Run the seed factories in one `Db.transaction`. All fixtures are
-/// validated before the first side effect; a second run inserts
-/// nothing because its keys are already recorded. With `reset`, only
-/// recorded rows are removed first, then the factories re-run.
-pub fn run_seed_orders(seed: u64, reset: bool, orders: Vec<SeedOrder>) -> DbSeedResult needs { kardio.DbStore, sql.Db } fails { kardio.DbError, kardio.ValidationErrors, sql.Error, CliError } {
-    for order in orders {
-        validate_seed_order(order)?
-    }
-    seed_ensure_bookkeeping()?
-    let counts: (u64, u64) = kardio.Db.transaction({ tx =>
-        provide { kardio.Db.InTx(tx) } {
-            if reset { seed_reset_orders()? }
-            let inserted: u64 = 0
-            let skipped: u64 = 0
-            let i: u64 = 0
-            while i < orders.len() {
-                let key = "order-${i}"
-                if seed_record_exists(key)? {
-                    skipped += 1
-                } else {
-                    let pk: u64 = seed_insert_order(orders[i].clone())?
-                    seed_record_order(key, pk)?
-                    inserted += 1
+/// Remove what the seeds made, children before parents. A row of the author
+/// that points at a seeded row stops the reset: the database could delete it
+/// in a cascade.
+pub fn seed_reset(tables: Vec<SeedTable>) -> () needs { kardio.DbStore } fails { kardio.DbError, CliError } {
+    let n: u64 = tables.len()
+    while n > 0u64 {
+        n -= 1u64
+        let t: SeedTable = tables[n].clone()
+        for row in seed_rows_of(t.table)? {
+            for child in t.referenced_by {
+                match kardio.DbStore.run(.None, .Select { table: child.0.clone(), columns: [child.1.clone()], key_columns: [child.1.clone()], filter: [(child.1.clone(), sql.int(row.1.to_i64()))], window: kardio.RowWindow { order: [child.1.clone()], limit: .Some(1) } })? {
+                    .Rows { rows } => if !rows.is_empty() {
+                        fail db_error(.Findings, CODE_DB_SEED_INVALID.clone(), "a row of ${child.0} that no seed made points at ${t.table} ${row.1}", "Delete or move that row, then run kardio db seed --reset again.")
+                    },
+                    _ => {},
                 }
-                i += 1u64
             }
-            (inserted, skipped)
+            let _ = kardio.DbStore.run(.None, .Delete { table: t.table.clone(), columns: ["id"], key: [("id", sql.int(row.1.to_i64()))] })?
+            seed_forget(t.table, row.0)?
         }
-    })?
-    DbSeedResult { schema_version: "1", command: "db.seed", seed, inserted: counts.0, skipped: counts.1, reset }
-}
-
-/// One seed `health_reports` row (status). The generated entry maps
-/// its `app.seeds.seed_health` factory output onto this shape.
-@derive(Show, Eq)
-pub struct SeedHealth {
-    pub status: str,
-}
-
-/// Validate one health fixture row before any side effect: the status
-/// must not be empty.
-pub fn validate_seed_health(health: SeedHealth) -> () fails { CliError } {
-    if health.status.is_empty() {
-        fail db_error(.Findings, CODE_DB_SEED_INVALID.clone(), "seed fixture health status must not be empty", "Fix the factory output before seeding.")
-    }
-    ()
-}
-
-/// Whether a `health_reports` seed key is already recorded in
-/// `_kardio_seeds`.
-pub fn seed_record_health_exists(key: str) -> bool needs { kardio.DbStore } fails { kardio.DbError } {
-    match kardio.DbStore.run(.None, .Get { table: "_kardio_seeds", columns: ["model", "key", "pk"], key: [("model", sql.text("health_reports")), ("key", sql.text(key))], lock: false })? {
-        .Row { values } => values.is_some(),
-        _ => false,
     }
 }
 
-pub fn seed_insert_health(health: SeedHealth) -> u64 needs { kardio.DbModel } fails { kardio.ValidationErrors, kardio.DbError } {
-    kardio.DbModel.insert_model("health_reports", ["status"], [sql.text(health.status.clone())])?
-}
-
-pub fn seed_record_health(key: str, pk: u64) -> () needs { kardio.DbModel } fails { kardio.ValidationErrors, kardio.DbError } {
-    kardio.DbModel.insert_model_by_key("_kardio_seeds", ["model", "key", "pk"], ["model", "key"], [sql.text("health_reports"), sql.text(key), sql.int(pk.to_i64())])?
-}
-
-/// Delete only the `health_reports` rows recorded in `_kardio_seeds`,
-/// then clear the bookkeeping rows. Hand-written rows are never
-/// recorded, so they survive `--reset`.
-pub fn seed_reset_health() -> () needs { kardio.DbStore } fails { kardio.DbError } {
-    let out = kardio.DbStore.run(.None, .Select { table: "_kardio_seeds", columns: ["model", "key", "pk"], key_columns: [], filter: [("model", sql.text("health_reports"))], window: kardio.RowWindow { order: ["pk"] } })?
-    match out {
-        .Rows { rows } => {
-            for row in rows {
-                if row.values.len() < 3u64 { continue }
-                let pk: u64 = match row.values[2] { .Int(n) => n.to_u64(), _ => continue }
-                let key: str = match row.values[1] { .Text(s) => s.clone(), _ => continue }
-                let _ = kardio.DbStore.run(.None, .Delete { table: "health_reports", columns: ["status"], key: [("id", sql.int(pk.to_i64()))] })?
-                let _ = kardio.DbStore.run(.None, .Delete { table: "_kardio_seeds", columns: ["model", "key", "pk"], key: [("model", sql.text("health_reports")), ("key", sql.text(key))] })?
-            }
-        },
-        _ => (),
-    }
-    ()
-}
-
-/// Run the health seed factories in one `Db.transaction`, the generic
-/// counterpart of `run_seed_orders` for the `health_reports` table
-/// every scaffold ships. All fixtures are validated before the first
-/// side effect; a second run inserts nothing because its keys are
-/// already recorded. With `reset`, only recorded rows are removed
-/// first, then the factories re-run.
-pub fn run_seed_health(seed: u64, reset: bool, healths: Vec<SeedHealth>) -> DbSeedResult needs { kardio.DbStore, sql.Db } fails { kardio.DbError, kardio.ValidationErrors, sql.Error, CliError } {
-    for health in healths {
-        validate_seed_health(health)?
-    }
-    seed_ensure_bookkeeping()?
-    let counts: (u64, u64) = kardio.Db.transaction({ tx =>
-        provide { kardio.Db.InTx(tx) } {
-            if reset { seed_reset_health()? }
-            let inserted: u64 = 0
-            let skipped: u64 = 0
-            let i: u64 = 0
-            while i < healths.len() {
-                let key = "health-${i}"
-                if seed_record_health_exists(key.clone())? {
-                    skipped += 1
-                } else {
-                    let pk: u64 = seed_insert_health(healths[i].clone())?
-                    seed_record_health(key, pk)?
-                    inserted += 1
-                }
-                i += 1u64
-            }
-            (inserted, skipped)
+/// Read `[--seed N] [--reset]`; the seed is 42 when it is not given.
+pub fn seed_options(args: Vec<str>) -> (u64, bool) fails { std.Malformed, std.Overflow } {
+    let seed: u64 = 42
+    let reset = false
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--reset" {
+            reset = true
+        } else if args[i] == "--seed" && i + 1u64 < args.len() {
+            i += 1u64
+            seed = std.num.parse_u64(args[i])?
+        } else {
+            fail std.Malformed { at: i }
         }
-    })?
-    DbSeedResult { schema_version: "1", command: "db.seed", seed, inserted: counts.0, skipped: counts.1, reset }
+        i += 1u64
+    }
+    (seed, reset)
+}
+
+pub fn seed_result(seed: u64, reset: bool, inserted: u64, skipped: u64) -> DbSeedResult {
+    DbSeedResult { schema_version: "1", command: "db.seed", seed, inserted, skipped, reset }
 }

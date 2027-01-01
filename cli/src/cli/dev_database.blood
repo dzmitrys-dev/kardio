@@ -1,0 +1,55 @@
+namespace kardio.cli
+
+/// The database of `kardio dev` for the other commands.
+///
+/// A PostgreSQL app without a `url` gets a container from `kardio dev`.
+/// `kardio db`, `console`, `run` and `eval` must reach the same database, so
+/// they read its address from `.kardio/dev/state`. The address crosses into a
+/// child process in the environment only and is never printed.
+pub fn dev_database_url(root: str, text: str, profile: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    if profile != "dev" && profile != "test" {
+        return .None
+    }
+    for name in ["DATABASE_URL", "KARDIO_DB_URL", "KARDIO_PG_URL"] {
+        if !(std.sys.Env.var(name) ?? "").trim().is_empty() {
+            return .None
+        }
+    }
+    let state: Option<DevState> = try { dev_state_load(root)? } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    let address: str = match state {
+        .Some(s) => dev_child_database_url(s, DEV_PG_DEFAULT_USER, DEV_PG_DEFAULT_DB),
+        .None => return .None,
+    }
+    if dev_database_is_missing(text, profile, address) { .Some(address) } else { .None }
+}
+
+/// Whether `[db]` names PostgreSQL and lacks only its address.
+pub fn dev_database_is_missing(text: str, profile: str, address: str) -> bool {
+    let complete: bool = try { let _ = parse_db_config(text, profile)?; true } catch {
+        CliError { .. } => false,
+    }
+    let with_address: bool = try { parse_db_config_with_url(text, profile, .Some(address.clone()))?.url.is_some() } catch {
+        CliError { .. } => false,
+    }
+    !complete && with_address
+}
+
+/// The `[db]` settings of a command: the environment and the file first, then
+/// the database of `kardio dev`.
+pub fn dev_db_config(root: str, text: str, profile: str) -> kardio.DbConfig needs { std.sys.Fs, std.sys.Env } fails { CliError } {
+    if dev_database_url(root, text, profile) is .Some(address) {
+        return parse_db_config_with_url(text, profile, .Some(address))?
+    }
+    try { db_config_with_env(text, profile)? } catch {
+        CliError { kind, code, message, hint } => {
+            if dev_database_is_missing(text, profile, "postgres://127.0.0.1/app") {
+                fail CliError { kind, code, message: "the PostgreSQL app has no database address", hint: "start kardio dev, which runs PostgreSQL in a container, or set DATABASE_URL" }
+            }
+            fail CliError { kind, code, message, hint }
+        },
+    }
+}

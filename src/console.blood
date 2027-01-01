@@ -1,15 +1,17 @@
 namespace kardio
 
-// `kardio console`, `run` and `eval`: the app's real layers and
-// profiles, loaded through the same effective-config seam as a
-// normal start (`load_startup_config` + `startup_db_config`).
-// No ambient globals: every input is an explicit root/profile.
-// Read-only mode never writes: the expression language has no
-// side effects by construction, and write attempts are refused.
+// `kardio console`, `run` and `eval`.
+//
+// `app/generated/console.blood` has one function for each model and service of
+// the app. This file has what they share: the call syntax, the typed
+// arguments, the session and the output. The database layer alone refuses a
+// write in read-only mode; nothing here looks at the words of a call.
 
-pub const CONSOLE_READ_ONLY_CODE: str = "kardio::console::read_only_write"
+pub const CONSOLE_READ_ONLY_CODE: str = "kardio::console::read_only"
 pub const CONSOLE_EVAL_CODE: str = "kardio::console::eval_failed"
-pub const CONSOLE_CONFIG_CODE: str = "kardio::console::config_failed"
+pub const CONSOLE_ARGS_CODE: str = "kardio::console::bad_args"
+pub const CONSOLE_NAME_CODE: str = "kardio::console::unknown_model"
+pub const CONSOLE_METHOD_CODE: str = "kardio::console::unknown_method"
 
 @derive(Show, Eq)
 pub struct ConsoleError {
@@ -27,263 +29,302 @@ pub struct ConsoleResult {
     pub value: str,
 }
 
-priv fn console_error(code: str, message: str) -> ConsoleError {
+/// One call, `target.method(name=value, ...)`, with its arguments as text.
+@derive(Show, Eq)
+pub struct ConsoleCall {
+    pub target: str,
+    pub method: str,
+    pub args: Vec<(str, str)>,
+}
+
+/// The command line of the generated entry.
+@derive(Show, Eq)
+pub struct ConsoleOptions {
+    pub mode: str,
+    pub input: str,
+    pub profile: Option<str>,
+    pub read_only: bool,
+    pub json: bool,
+}
+
+pub fn console_error(code: str, message: str) -> ConsoleError {
     ConsoleError { code: code.clone(), message: message.clone() }
 }
 
-priv fn console_driver(config: DbConfig) -> str {
-    match select_db_layer(config) {
-        .Memory => "memory",
-        .Sqlite => "sqlite",
-        .Postgres => "postgres",
+priv fn console_syntax_error() -> ConsoleError {
+    console_error(CONSOLE_EVAL_CODE, "write a call: model.method(name=value, ...). help lists the calls of this app")
+}
+
+priv fn console_is_name(text: str) -> bool {
+    if text.is_empty() { return false }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let ok = (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 46u8
+        if !ok { return false }
+    }
+    true
+}
+
+/// Split the text between the brackets. A value is bare up to the next comma,
+/// or stands in double quotes, where `\"` and `\\` are the two escapes.
+priv fn console_parse_args(inner: str) -> Vec<(str, str)> fails { ConsoleError } {
+    let out: Vec<(str, str)> = []
+    let rest: str = inner.trim().clone()
+    while !rest.is_empty() {
+        let eq: u64 = try { rest.find("=")? } catch {
+            std.NotFound { .. } => fail console_error(CONSOLE_ARGS_CODE, "write each argument as name=value, not \"$rest\""),
+        }
+        let name: str = rest[..eq].trim().clone()
+        if !console_is_name(name) { fail console_error(CONSOLE_ARGS_CODE, "write each argument as name=value, not \"$rest\"") }
+        if out.any({ a => a.0 == name }) { fail console_error(CONSOLE_ARGS_CODE, "argument $name is given twice") }
+        let after: str = rest[eq + 1u64..].trim().clone()
+        let value: str = ""
+        let end: u64 = 0
+        if after.starts_with("\"") {
+            let closed = false
+            let i: u64 = 1
+            let plain: u64 = 1
+            while i < after.len() && !closed {
+                let b = after.byte(i)
+                if b == 92u8 && i + 1u64 < after.len() && (after.byte(i + 1u64) == 34u8 || after.byte(i + 1u64) == 92u8) {
+                    value.push(after[plain..i])
+                    plain = i + 1u64
+                    i += 2u64
+                } else {
+                    if b == 34u8 {
+                        value.push(after[plain..i])
+                        closed = true
+                    }
+                    i += 1u64
+                }
+            }
+            if !closed { fail console_error(CONSOLE_ARGS_CODE, "the quote of argument $name is not closed") }
+            end = i
+        } else {
+            end = try { after.find(",")? } catch { std.NotFound { .. } => after.len() }
+            value = after[..end].trim().clone()
+        }
+        out.push((name, value))
+        let tail: str = after[end..].trim().clone()
+        if tail.is_empty() { break }
+        if !tail.starts_with(",") { fail console_error(CONSOLE_ARGS_CODE, "put a comma between the arguments, before \"$tail\"") }
+        rest = tail[1..].trim().clone()
+    }
+    out
+}
+
+pub fn parse_console_call(text: str) -> ConsoleCall fails { ConsoleError } {
+    let trimmed: str = text.trim().clone()
+    let open: u64 = try { trimmed.find("(")? } catch { std.NotFound { .. } => fail console_syntax_error() }
+    if !trimmed.ends_with(")") { fail console_syntax_error() }
+    let path: str = trimmed[..open].trim().clone()
+    let parts: Vec<str> = path.split(".")
+    if parts.len() < 2u64 || !console_is_name(path) || parts.any({ p => p.is_empty() }) { fail console_syntax_error() }
+    let method: str = parts[parts.len() - 1u64].clone()
+    ConsoleCall {
+        target: path[..path.len() - method.len() - 1u64].clone(),
+        method,
+        args: console_parse_args(trimmed[open + 1u64..trimmed.len() - 1u64])?,
     }
 }
 
-/// DSL pre-filter (D-12, second layer): whether a console
-/// expression is a *write call* in the model/service DSL —
-/// `orders.create(...)`, `orders.update(...)`,
-/// `orders.delete(...)`, or `app.Orders.save(...)`. It blocks
-/// write calls before they reach the database, but it is never
-/// the enforcement proof: `DbStore.run` refuses the underlying
-/// `Insert`/`Update`/`Delete` even when the expression contains
-/// no SQL word and this pre-filter is bypassed. Kept as a
-/// hermetic seam for the generated console entry's guard.
-pub fn console_dsl_is_write(expr: str) -> bool {
-    let trimmed = expr.trim()
-    for method in [".create(", ".update(", ".delete(", ".save("] {
-        if trimmed.contains(method) {
-            return true
+/// Refuse an argument that the method does not have.
+pub fn console_only(call: ConsoleCall, names: Vec<str>) -> () fails { ConsoleError } {
+    for a in call.args {
+        if !names.contains(a.0) {
+            let known = if names.is_empty() { "it takes none" } else { "it takes ${std.text.join(names, ", ")}" }
+            fail console_error(CONSOLE_ARGS_CODE, "${call.target}.${call.method} has no argument ${a.0}; $known")
         }
-    }
-    false
-}
-
-/// Whether the text tries to write (SQL write verbs or `write`).
-/// Retained only as a hermetic seam; the app path no longer
-/// enforces read-only by word search (D-12).
-pub fn contains_write_attempt(text: str) -> bool {
-    let upper = std.text.ascii_upper_str(text)
-    for word in ["INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "CREATE", "TRUNCATE", "WRITE"] {
-        if upper.contains(word) {
-            return true
-        }
-    }
-    false
-}
-
-priv fn skip_spaces(s: str, pos: u64) -> u64 {
-    let mut_pos = pos
-    while mut_pos < s.len() && (s.byte(mut_pos) == 32u8 || s.byte(mut_pos) == 9u8) {
-        mut_pos += 1
-    }
-    mut_pos
-}
-
-priv fn parse_number(s: str, pos: u64) -> (i64, u64) fails { ConsoleError } {
-    let mut_pos = pos
-    let value: i64 = 0
-    let mut_value: i64 = 0
-    let _ = value
-    while mut_pos < s.len() && s.byte(mut_pos) >= 48u8 && s.byte(mut_pos) <= 57u8 {
-        mut_value = mut_value * 10 + (s.byte(mut_pos) - 48u8).to_i64()
-        mut_pos += 1
-    }
-    if mut_pos == pos {
-        fail console_error(CONSOLE_EVAL_CODE, "expected a number at position ${pos}")
-    }
-    (mut_value, mut_pos)
-}
-
-priv fn parse_factor(s: str, pos: u64) -> (i64, u64) fails { ConsoleError } {
-    let start = skip_spaces(s, pos)
-    if start >= s.len() {
-        fail console_error(CONSOLE_EVAL_CODE, "unexpected end of expression")
-    }
-    let byte = s.byte(start)
-    if byte == 45u8 {
-        let (value, end) = parse_factor(s, start + 1)?
-        (-value, end)
-    } else if byte == 40u8 {
-        let (value, end) = parse_expr(s, start + 1)?
-        let after = skip_spaces(s, end)
-        if after >= s.len() || s.byte(after) != 41u8 {
-            fail console_error(CONSOLE_EVAL_CODE, "expected ')' in expression")
-        }
-        (value, after + 1)
-    } else {
-        parse_number(s, start)?
     }
 }
 
-priv fn parse_term(s: str, pos: u64) -> (i64, u64) fails { ConsoleError } {
-    let (mut_value, mut_end) = parse_factor(s, pos)?
-    loop {
-        let after = skip_spaces(s, mut_end)
-        if after >= s.len() || (s.byte(after) != 42u8 && s.byte(after) != 47u8 && s.byte(after) != 37u8) {
-            break (mut_value, mut_end)
-        }
-        let op = s.byte(after)
-        let (rhs, end) = parse_factor(s, after + 1)?
-        if op == 47u8 && rhs == 0i64 {
-            fail console_error(CONSOLE_EVAL_CODE, "division by zero")
-        }
-        if op == 37u8 && rhs == 0i64 {
-            fail console_error(CONSOLE_EVAL_CODE, "remainder by zero")
-        }
-        mut_value = match op {
-            42u8 => mut_value * rhs,
-            47u8 => mut_value / rhs,
-            _ => mut_value % rhs,
-        }
-        mut_end = end
+priv fn console_find(call: ConsoleCall, name: str) -> Option<str> {
+    for a in call.args {
+        if a.0 == name { return .Some(a.1.clone()) }
     }
+    .None
 }
 
-priv fn parse_expr(s: str, pos: u64) -> (i64, u64) fails { ConsoleError } {
-    let (mut_value, mut_end) = parse_term(s, pos)?
-    loop {
-        let after = skip_spaces(s, mut_end)
-        if after >= s.len() || (s.byte(after) != 43u8 && s.byte(after) != 45u8) {
-            break (mut_value, mut_end)
-        }
-        let op = s.byte(after)
-        let (rhs, end) = parse_term(s, after + 1)?
-        mut_value = if op == 43u8 { mut_value + rhs } else { mut_value - rhs }
-        mut_end = end
+/// Read a typed value: the type itself decides, through the same `DbField`
+/// that reads it from the database.
+priv fn console_value<T: DbField>(text: str) -> Option<T> {
+    let forms: Vec<sql.Val> = [sql.text(text)]
+    if (try std.num.parse_i64(text)).ok() is .Some(n) { forms.push(sql.int(n)) }
+    if (try std.num.parse_f64(text)).ok() is .Some(n) { forms.push(sql.real(n)) }
+    if text == "true" || text == "false" { forms.push(sql.bool(text == "true")) }
+    for form in forms {
+        if (try T.from_db(form)).ok() is .Some(value) { return .Some(value) }
     }
+    .None
 }
 
-/// Evaluate one expression: a quoted string, or integer arithmetic
-/// with `+ - * / %` and parentheses. Pure: no side effects exist.
-pub fn eval_expression(expr: str, read_only: bool) -> Result<str, ConsoleError> {
-    if read_only && contains_write_attempt(expr) {
-        return Result.Err(console_error(CONSOLE_READ_ONLY_CODE, "read-only mode refuses writes"))
-    }
-    let trimmed = expr.trim()
-    if trimmed.starts_with("\"") && trimmed.ends_with("\"") && trimmed.len() >= 2u64 {
-        return Result.Ok(trimmed[1..trimmed.len() - 1].clone())
-    }
-    let result: Result<str, ConsoleError> = try {
-        let (value, end) = parse_expr(trimmed, 0)?
-        if skip_spaces(trimmed, end) != trimmed.len() {
-            fail console_error(CONSOLE_EVAL_CODE, "unexpected trailing input in expression")
-        }
-        Result.Ok("$value")
-    } catch {
-        ConsoleError { code, message } => Result.Err(ConsoleError { code, message }),
-    }
-    result
+priv fn console_absent<T: DbField>() -> Option<T> {
+    (try T.from_db(sql.null())).ok()
 }
 
-/// Evaluate each non-empty line of a script; the last value wins.
-pub fn run_script(script: str, read_only: bool) -> Result<str, ConsoleError> {
-    let last: str = ""
-    for line in script.lines() {
-        if line.trim().is_empty() {
-            continue
-        }
-        last = eval_expression(line, read_only)?
-    }
-    if last.is_empty() {
-        return Result.Err(console_error(CONSOLE_EVAL_CODE, "script is empty"))
-    }
-    Result.Ok(last)
-}
-
-/// Resolve the effective config and the `[db]` config from `text`
-/// through the Plan 02 seam, with an injected environment map
-/// (env over file over default). The same seam `load_startup_config`
-/// uses; production callers pass `env_lookup_from_env()`.
-pub fn console_config_from_text(text: str, profile_override: Option<str>, env_lookup: Map<str, str>) -> (kardio.cli.EffectiveConfig, DbConfig) fails { ConsoleError } {
-    let eff: kardio.cli.EffectiveConfig = try {
-        kardio.cli.parse_effective_config_with_env(text, profile_override, env_lookup)?
-    } catch {
-        kardio.cli.CliError { code, message, .. } => fail console_error(CONSOLE_CONFIG_CODE, "$code: $message"),
-    }
-    let pg_url: Option<str> = match env_lookup.lookup("DATABASE_URL") {
-        .Some(v) => if v.trim().is_empty() { .None } else { .Some(v.trim().clone()) },
-        .None => match env_lookup.lookup("KARDIO_DB_URL") {
-            .Some(v) => if v.trim().is_empty() { .None } else { .Some(v.trim().clone()) },
-            .None => match env_lookup.lookup("KARDIO_PG_URL") {
-                .Some(v) => if v.trim().is_empty() { .None } else { .Some(v.trim().clone()) },
-                .None => .None,
-            },
+/// The argument `name`. An optional field may be left out.
+pub fn console_arg<T: DbField>(call: ConsoleCall, name: str) -> T fails { ConsoleError } {
+    match console_find(call, name) {
+        .Some(text) => match console_value<T>(text) {
+            .Some(value) => value,
+            .None => fail console_error(CONSOLE_ARGS_CODE, "argument $name cannot be \"$text\""),
+        },
+        .None => match console_absent<T>() {
+            .Some(value) => value,
+            .None => fail console_error(CONSOLE_ARGS_CODE, "${call.target}.${call.method} needs $name"),
         },
     }
-    let db: DbConfig = try {
-        kardio.cli.parse_db_config_with_url(text, eff.profile, pg_url)?
-    } catch {
-        kardio.cli.CliError { code, message, .. } => fail console_error(CONSOLE_CONFIG_CODE, "$code: $message"),
-    }
-    (eff, db)
 }
 
-/// Load the real effective config and `[db]` config for `root`
-/// through `load_startup_config` and `startup_db_config`, exactly
-/// as a normal start does.
-pub fn resolve_console_config(root: str, profile_override: Option<str>) -> Result<(kardio.cli.EffectiveConfig, DbConfig), ConsoleError> needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
-    let eff: kardio.cli.EffectiveConfig = match load_startup_config(root) {
-        .Ok(value) => value,
-        .Err(err) => return Result.Err(console_error(CONSOLE_CONFIG_CODE, "${err.code}: ${err.message}")),
-    }
-    let material: Result<BootstrapCrypto, BootstrapError> = bootstrap_crypto_material(eff.profile, eff.security.crypto, eff.security.secret_refs.clone())
-    let resolved: Result<DbConfig, BootstrapError> = match material {
-        .Ok(value) => startup_db_config(root, eff.profile, value.material),
-        .Err(err) => Result.Err(err),
-    }
-    match resolved {
-        .Ok(db) => Result.Ok((eff, db)),
-        .Err(err) => Result.Err(console_error(CONSOLE_CONFIG_CODE, "${err.code}: ${err.message}")),
+/// The argument `name`, or the value that the row has now.
+pub fn console_arg_or<T: DbField>(call: ConsoleCall, name: str, move current: T) -> T fails { ConsoleError } {
+    if console_find(call, name).is_none() { return current }
+    console_arg<T>(call, name)?
+}
+
+/// The error for a name that the app does not have, with the names it has.
+pub fn console_unknown_target(call: ConsoleCall, known: Vec<str>) -> ConsoleError {
+    console_error(CONSOLE_NAME_CODE, "this app has no model or service \"${call.target}\"; it has ${std.text.join(known, ", ")}")
+}
+
+pub fn console_unknown_method(call: ConsoleCall, known: Vec<str>) -> ConsoleError {
+    console_error(CONSOLE_METHOD_CODE, "${call.target} has no method \"${call.method}\"; it has ${std.text.join(known, ", ")}")
+}
+
+pub fn console_count(table: str) -> str needs { DbStore } fails { DbError } {
+    match DbStore.run(.None, .Count { table: table.clone() })? {
+        .Count { rows } => std.text.show(rows),
+        _ => fail unexpected_output(),
     }
 }
 
-/// A console session descriptor: profile and driver from the real
-/// config, no ambient state.
-pub fn console_session(root: str, profile_override: Option<str>, read_only: bool, json: bool) -> Result<ConsoleResult, ConsoleError> needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
-    match resolve_console_config(root, profile_override) {
-        .Ok((eff, db)) => Result.Ok(ConsoleResult {
-            profile: eff.profile.clone(),
-            driver: console_driver(db),
-            read_only,
-            json,
-            command: "console",
-            value: "ready",
-        }),
-        .Err(err) => Result.Err(err),
-    }
+/// One row on each line.
+pub fn console_rows<T: Show>(rows: Vec<T>) -> str {
+    if rows.is_empty() { return "no rows" }
+    std.text.join([std.text.show(row) for row in rows], "\n")
 }
 
-/// `kardio eval`: resolve through the seam, then evaluate one
-/// expression. Read-only mode refuses writes.
-pub fn eval_command(root: str, profile_override: Option<str>, expression: str, read_only: bool, json: bool) -> Result<ConsoleResult, ConsoleError> needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
-    let (eff, db) = match resolve_console_config(root, profile_override) {
-        .Ok(pair) => pair,
+pub fn console_db_error(err: DbError) -> ConsoleError {
+    console_error(if err.kind == "read_only" { CONSOLE_READ_ONLY_CODE } else { CONSOLE_EVAL_CODE }, err.message)
+}
+
+pub fn console_validation_error(err: ValidationErrors) -> ConsoleError {
+    console_error(CONSOLE_EVAL_CODE, std.text.join(["${e.field} ${e.message}" for e in err.errors], "; "))
+}
+
+/// Read `console|eval|run [TEXT] [--profile NAME] [--read-only] [--json]`.
+pub fn console_options(args: Vec<str>) -> ConsoleOptions fails { ConsoleError } {
+    let out = ConsoleOptions { mode: args.get_cloned(0) ?? "console", input: "", profile: .None, read_only: false, json: false }
+    if out.mode != "console" && out.mode != "eval" && out.mode != "run" { fail console_error(CONSOLE_EVAL_CODE, "unknown mode \"${out.mode}\"") }
+    let i: u64 = 1
+    while i < args.len() {
+        let arg: str = args[i].clone()
+        if arg == "--read-only" {
+            out.read_only = true
+        } else if arg == "--json" {
+            out.json = true
+        } else if arg == "--profile" && i + 1u64 < args.len() {
+            i += 1u64
+            out.profile = .Some(args[i].clone())
+        } else if out.input.is_empty() && !arg.starts_with("--") {
+            out.input = arg
+        } else {
+            fail console_error(CONSOLE_EVAL_CODE, "unexpected argument \"$arg\"")
+        }
+        i += 1u64
+    }
+    if out.mode != "console" && out.input.trim().is_empty() {
+        fail console_error(CONSOLE_EVAL_CODE, "${out.mode} needs a call, for example ${out.mode} 'model.count()'")
+    }
+    out
+}
+
+priv fn console_print(line: str) -> () needs { std.sys.Stdio } {
+    let out: str = line.clone()
+    out.push("\n")
+    std.sys.Stdio.write_out(out) ?? ()
+}
+
+/// Run the calls of one `console`, `eval` or `run`, and return the exit code.
+/// `eval` answers one call; `help` lists the calls.
+@inline
+pub fn console_run(options: ConsoleOptions, driver: str, profile: str, help: Vec<str>, eval: (str) -> Result<str, ConsoleError> from { eval }) -> u8 needs { std.sys.Stdio } {
+    let person = options.mode == "console" && std.sys.Stdio.is_tty(0) && !options.json
+    if person {
+        console_print("${driver}, profile ${profile}${if options.read_only { ", read-only" } else { "" }}. help lists the calls, q leaves.")
+    }
+    let script: Vec<str> = if options.mode == "run" { [l.clone() for l in options.input.lines()] } else { [options.input.clone()] }
+    let reader = std.io.StdinLineReader.new(std.io.Options { max_line_bytes: 65536u64, buffer_bytes: 0u64 })
+    let next: u64 = 0
+    let last: str = ""
+    loop {
+        let line: Option<str> = .None
+        if options.mode == "console" {
+            if person { std.sys.Stdio.write_out("kardio> ") ?? () }
+            line = try { reader.next_line()? } catch {
+                _ => {
+                    std.sys.Stdio.eprintln("error: ${CONSOLE_EVAL_CODE}: the input cannot be read")
+                    return 1u8
+                },
+            }
+        } else if next < script.len() {
+            line = .Some(script[next].clone())
+            next += 1u64
+        }
+        let text: str = match line { .Some(t) => t.trim().clone(), .None => break }
+        if text.is_empty() || text.starts_with("#") { continue }
+        if options.mode == "console" && (text == "q" || text == "quit" || text == "exit") { break }
+        let answer: Result<str, ConsoleError> = if text == "help" { Result.Ok(std.text.join(help, "\n")) } else { eval(text) }
+        match answer {
+            .Ok(value) => {
+                last = value.clone()
+                if options.json {
+                    if options.mode != "run" {
+                        console_print(std.json.encode(ConsoleResult { profile: profile.clone(), driver: driver.clone(), read_only: options.read_only, json: true, command: options.mode.clone(), value }))
+                    }
+                } else if person || text == "help" {
+                    console_print(value)
+                } else {
+                    console_print("$text => $value")
+                }
+            },
+            .Err(err) => {
+                std.sys.Stdio.eprintln("error: ${err.code}: ${err.message}")
+                // A session goes on after an error; a script stops at it.
+                if options.mode != "console" { return 1u8 }
+            },
+        }
+    }
+    if options.mode == "run" && options.json {
+        console_print(std.json.encode(ConsoleResult { profile: profile.clone(), driver: driver.clone(), read_only: options.read_only, json: true, command: "run", value: last }))
+    }
+    if person { console_print("") }
+    0u8
+}
+
+/// The database and profile of a generated entry (`seed`, `console`).
+pub struct EntryDatabase {
+    pub config: DbConfig,
+    pub profile: str,
+    pub driver: str,
+}
+
+/// Read `kardio.toml` and the environment in the same way as a start of the app.
+pub fn entry_database(profile: Option<str>) -> Result<EntryDatabase, BootstrapError> needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
+    let eff: kardio.cli.EffectiveConfig = match load_startup_config(".") {
+        .Ok(v) => v,
         .Err(err) => return Result.Err(err),
     }
-    let value = eval_expression(expression, read_only)?
-    Result.Ok(ConsoleResult {
-        profile: eff.profile.clone(),
-        driver: console_driver(db),
-        read_only,
-        json,
-        command: "eval",
-        value,
-    })
-}
-
-/// `kardio run`: resolve through the seam, then evaluate a script.
-pub fn run_command(root: str, profile_override: Option<str>, script: str, read_only: bool, json: bool) -> Result<ConsoleResult, ConsoleError> needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
-    let (eff, db) = match resolve_console_config(root, profile_override) {
-        .Ok(pair) => pair,
+    let boot: BootstrapCrypto = match bootstrap_crypto_material(eff.profile, eff.security.crypto, eff.security.secret_refs) {
+        .Ok(v) => v,
         .Err(err) => return Result.Err(err),
     }
-    let value = run_script(script, read_only)?
-    Result.Ok(ConsoleResult {
-        profile: eff.profile.clone(),
-        driver: console_driver(db),
-        read_only,
-        json,
-        command: "run",
-        value,
-    })
+    let name: str = match profile { .Some(p) => p.clone(), .None => eff.profile.clone() }
+    match startup_db_config(".", name, boot.material) {
+        .Ok(config) => {
+            let driver = match select_db_layer(config) { .Memory => "memory", .Sqlite => "sqlite", .Postgres => "postgres" }
+            Result.Ok(EntryDatabase { config, profile: name, driver: driver.clone() })
+        },
+        .Err(err) => Result.Err(err),
+    }
 }

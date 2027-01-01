@@ -1,0 +1,322 @@
+namespace kardio.cli
+
+/// One run of `kardio dev`, from the first line to the exit code.
+///
+/// The session owns the three things that must be closed on every path:
+/// the signal watcher, the file watcher and, with `--tui`, the terminal.
+/// Every wait goes through `dev_session_pump`, also the wait for
+/// `blood check`, `blood build` and the container, so Ctrl-C, `q`, a new
+/// log line and a resize are handled at once and not after the build.
+pub struct DevSession {
+    pub root: str,
+    /// The generated database password. It is masked in every line.
+    pub secret: str,
+    pub view: DevTuiState,
+    pub stop: bool,
+    /// Saved source files that no check has seen yet.
+    pub changed: Vec<str>,
+    pub log_at: u64,
+    /// The next pump draws a new frame.
+    priv redraw: bool,
+    priv signals: std.sys.SignalWatcher,
+    priv files: watch.Watch,
+    priv screen: Option<DevScreen>,
+}
+
+/// The open `--tui` terminal.
+priv struct DevScreen {
+    priv rt: tui.Runtime<u8>,
+    priv host: terminal.Host,
+    priv wake: terminal.WakeChannel,
+}
+
+/// What a tool run by the session gave back.
+@derive(Show, Eq)
+pub struct DevToolRun {
+    pub code: u8,
+    pub lines: Vec<str>,
+}
+
+/// How long one pump waits for input when nothing happens.
+pub const DEV_PUMP_MS: u64 = 100u64
+/// A new build must live this long before the old app is stopped.
+pub const DEV_SETTLE_MS: u64 = 500u64
+/// The non-empty lines of a tool, stderr first, with secrets masked.
+pub fn dev_tool_lines(out: std.sys.Output, secret: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    for text in [out.stderr.clone(), out.stdout.clone()] {
+        for line in text.lines() {
+            if !line.trim().is_empty() {
+                lines.push(dev_mask_line(line.clone(), secret))
+            }
+        }
+    }
+    lines
+}
+
+/// Path of a saved file as the author knows it: relative to the app.
+pub fn dev_relative_path(root: str, path: str) -> str {
+    let prefix = if root.ends_with("/") { root.clone() } else { "${root}/" }
+    if path.starts_with(prefix) { path[prefix.len()..].clone() } else { path.clone() }
+}
+
+/// Open the session. The signal watcher comes first: a Ctrl-C during the
+/// first build is then waiting in the queue and not lost.
+pub fn dev_session_open(root: str, secret: str, move view: DevTuiState, use_tui: bool) -> DevSession needs { std.sys.Fs, std.os.Libc, std.sys.Signals, std.sys.Env, terminal.HostSys, terminal.TermWakeCtlSys, std.os.ExitCleanup } fails { std.sys.IoError } {
+    let signals: std.sys.SignalWatcher = std.sys.Signals.open(DEV_STOP_SIGNALS)?
+    let opened: Option<watch.Watch> = try { dev_watch_open(root)? } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let files: watch.Watch = match move opened {
+        .Some(w) => move w,
+        .None => {
+            signals.close() ?? ()
+            fail std.sys.IoError { kind: .Other { code: 1i32 }, path: root.clone() }
+        },
+    }
+    let screen: Option<DevScreen> = if use_tui { .Some(dev_screen_open()) } else { .None }
+    DevSession { root: root.clone(), secret: secret.clone(), view, stop: false, changed: [], log_at: 0u64, redraw: true, signals: move signals, files: move files, screen: move screen }
+}
+
+/// Give back the terminal, then the two watchers. Returns what the screen
+/// showed last, so the author still sees it after the screen is gone.
+pub fn dev_session_close(move s: DevSession) -> Vec<str> needs { std.os.Libc, std.sys.Fs, std.sys.Signals, terminal.HostSys, terminal.TermWakeCtlSys, std.os.ExitCleanup } {
+    let DevSession { view, signals, files, screen, .. } = move s
+    let last: Vec<str> = match move screen {
+        .Some(open) => {
+            dev_screen_close(move open)
+            dev_tui_log_lines(view)
+        },
+        .None => [],
+    }
+    files.close()
+    signals.close() ?? ()
+    last
+}
+
+priv fn dev_screen_open() -> DevScreen needs { std.sys.Env, std.os.Libc, terminal.HostSys, terminal.TermWakeCtlSys, std.os.ExitCleanup } {
+    let config = dev_tui_config()
+    let wake = terminal.WakeChannel.open()
+    let host = tui.open_host(config)
+    let size = host.size()
+    let cols: u16 = if size.ws_col > 0u16 { size.ws_col } else { 80u16 }
+    let rows: u16 = if size.ws_row > 0u16 { size.ws_row } else { 24u16 }
+    let rt: tui.Runtime<u8> = tui.Runtime.new<u8>(cols, rows, .Dark, terminal.caps_from_env(), config)
+    rt.note_host_size(size)
+    DevScreen { rt: move rt, host: move host, wake: move wake }
+}
+
+/// Leave the alternate screen and give the terminal its settings back.
+priv fn dev_screen_close(move screen: DevScreen) needs { std.os.Libc, terminal.HostSys, terminal.TermWakeCtlSys, std.os.ExitCleanup } {
+    let DevScreen { rt: _, host, wake } = move screen
+    let _ = terminal.Host.close(move host)
+    terminal.WakeChannel.close(move wake)
+}
+
+/// Draw when something changed, then wait for a key, a resize or the
+/// timeout. Returns true when the author asked to quit or the terminal
+/// is gone.
+priv fn dev_screen_step(mut screen: DevScreen, view: DevTuiState, wait_ms: u64) -> bool needs { std.os.Libc, terminal.HostSys, terminal.TermWakeCtlSys, std.os.ExitCleanup } {
+    if !screen.host.is_tty() {
+        return true
+    }
+    if screen.rt.is_dirty() {
+        let cols = screen.rt.cols
+        let rows = screen.rt.rows
+        let _ = screen.rt.render(screen.host.now()) { mut v => dev_tui_draw(view, cols, rows, mut v) }
+        if !screen.rt.flush(mut screen.host) {
+            return true
+        }
+    }
+    let ready: i32 = screen.wake.wait_host(mut screen.host, -1i32, (wait_ms * 1_000_000u64).to_i64())
+    if ready < 0i32 {
+        return ready != -std.os.EINTR
+    }
+    if (ready & (terminal.WAIT_RESIZE | terminal.WAIT_RESUMED)) != 0i32 {
+        let size = screen.host.size()
+        screen.rt.resize(size.ws_col, size.ws_row)
+        screen.rt.note_host_size(size)
+        screen.rt.mark_dirty()
+    }
+    let events: Vec<terminal.Event> = []
+    let scratch: [u8; 1024] = [0; 1024]
+    let got: i64 = if (ready & terminal.WAIT_INPUT) != 0i32 { screen.host.read(1u64, mut scratch) } else { 0i64 }
+    if got < 0i64 {
+        return true
+    }
+    let report = screen.host.last_read_was_report()
+    screen.rt.step_host_bytes(scratch[0..got.to_u64()], report, screen.host.now(), mut events)
+    for ev in events {
+        if dev_tui_handle_event(ev) is .Quit {
+            return true
+        }
+    }
+    false
+}
+
+/// Show one event now: one line in the log, or a new frame with `--tui`.
+/// A failed write never ends the loop.
+pub fn dev_session_emit(mut s: DevSession, event: DevEvent) needs { std.sys.Stdio } {
+    if s.screen.is_none() {
+        let text = if event.kind is .Error { "" } else { "${dev_event_line(event)}\n" }
+        for line in event.detail {
+            text.push("  ${line}\n")
+        }
+        if event.kind is .Error {
+            std.sys.Stdio.eprintln(dev_event_line(event))
+        }
+        // Nobody reads any more, as after `kardio dev | head`: end the run, so
+        // that the app and its container do not stay behind.
+        let read: bool = try { std.sys.Stdio.write_out(text)?; true } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !read { s.stop = true }
+    }
+    dev_tui_push(mut s.view, event)
+    s.redraw = true
+}
+
+/// One clear error line. The caller then waits for the next save.
+pub fn dev_session_error(mut s: DevSession, message: str, detail: Vec<str>) needs { std.sys.Stdio } {
+    dev_session_emit(mut s, DevEvent { kind: .Error, status: "", message: message.clone(), detail: detail.clone() })
+}
+
+/// Show the lines that the app wrote since the last look.
+priv fn dev_session_read_log(mut s: DevSession) needs { std.sys.Fs, std.sys.Stdio } {
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    let read: bool = try {
+        let fd: std.os.Fd = std.sys.Fs.open(dev_log_path(s.root), .Read)?
+        let got: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Fs.read_at(fd, s.log_at, 65536u64, mut chunk)?) } catch {
+            std.sys.IoError { kind, path } => .Err(std.sys.IoError { kind, path }),
+        }
+        std.sys.Fs.close(move fd)?
+        got.is_ok()
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !read || chunk.len() == 0u64 {
+        return
+    }
+    let (lines, used) = dev_whole_lines(std.text.from_utf8_lossy(chunk.view_of()))
+    s.log_at += used
+    for line in lines {
+        if dev_app_line(line) is .Some(short) {
+            dev_session_emit(mut s, DevEvent { kind: .App, status: "", message: dev_mask_line(short, s.secret) })
+        }
+    }
+}
+
+/// One turn: new log lines, a frame, keys, signals and saved files.
+/// Returns false when the run must end.
+pub fn dev_session_pump(mut s: DevSession, wait_ms: u64) -> bool needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Signals, std.sys.Stdio, terminal.HostSys, terminal.TermWakeCtlSys, std.os.ExitCleanup } {
+    dev_session_read_log(mut s)
+    let signal_ns: u64 = wait_ms * 1_000_000u64
+    let taken: Option<DevScreen> = std.mem.replace(mut s.screen, .None)
+    match move taken {
+        .Some(screen) => {
+            if s.redraw {
+                screen.rt.mark_dirty()
+                s.redraw = false
+            }
+            if dev_screen_step(mut screen, s.view, wait_ms) {
+                s.stop = true
+            }
+            signal_ns = 1u64
+            // The slot is empty here; the match only satisfies the checker.
+            match move std.mem.replace(mut s.screen, .Some(move screen)) {
+                .Some(other) => dev_screen_close(move other),
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    let sig: Option<std.sys.Signal> = try { std.sys.Signals.wait(s.signals, .Some(signal_ns))? } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if sig.is_some() {
+        s.stop = true
+    }
+    let batch: Vec<watch.Event> = []
+    let _n: u64 = try { s.files.next_batch(mut batch, 10u64)? } catch {
+        std.sys.IoError { .. } => 0u64,
+    }
+    for path in dev_watch_filter_events(s.root, batch) {
+        if !s.changed.contains(path) {
+            s.changed.push(path.clone())
+        }
+    }
+    !s.stop
+}
+
+/// Take the saves that wait for a check.
+pub fn dev_session_take_changes(mut s: DevSession) -> Vec<str> {
+    std.mem.replace(mut s.changed, [])
+}
+
+/// Run a tool and keep the session alive meanwhile. `.None` means that the
+/// author stopped the run: the tool and its children are then killed.
+pub fn dev_session_tool(mut s: DevSession, program: str, args: Vec<str>, overrides: Vec<(str, str)>) -> Option<DevToolRun> needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Signals, std.sys.Stdio, terminal.HostSys, terminal.TermWakeCtlSys, std.os.ExitCleanup } {
+    let cmd: std.sys.Command = std.sys.command(program.clone())
+    for a in args {
+        std.sys.arg(mut cmd, a.clone())
+    }
+    std.sys.in_dir(mut cmd, s.root.clone())
+    cmd.env = .Some(dev_child_entries_from_parent(dev_child_parent_vars(), overrides))
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stdin = .Null
+    let child: std.sys.IoChild = try { std.sys.spawn_io(cmd, opts)? } catch {
+        std.sys.IoError { .. } => return .Some(DevToolRun { code: 127u8, lines: ["${program} could not run; check that it is on PATH"] }),
+    }
+    loop {
+        let done: bool = try { child.wait_within(5_000_000u64)?.is_some() } catch {
+            std.sys.IoError { .. } => true,
+        }
+        if done {
+            break
+        }
+        if !dev_session_pump(mut s, DEV_PUMP_MS) {
+            child.abort()
+            return .None
+        }
+    }
+    try {
+        let out: std.sys.Output = child.close()?
+        .Some(DevToolRun { code: dev_exit_code(out.status), lines: dev_tool_lines(out, s.secret) })
+    } catch {
+        std.sys.IoError { .. } => .Some(DevToolRun { code: 255u8, lines: ["${program} ended without a result"] }),
+    }
+}
+
+/// Start the built app. Its output goes to `.kardio/dev/app.log`, which the
+/// session shows and `kardio dev logs` reads, so the app can never block on
+/// a full pipe.
+pub fn dev_session_spawn_app(mut s: DevSession, overrides: Vec<(str, str)>) -> Option<std.sys.IoChild> needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let path = dev_log_path(s.root)
+    try {
+        let size: u64 = if std.sys.Fs.exists(path)? { std.sys.Fs.stat(path)?.len } else { 0u64 }
+        if size == 0u64 || size > DEV_LOG_MAX {
+            std.sys.Fs.write(path, [])?
+            s.log_at = 0u64
+        }
+        .Some(dev_child_spawn(dev_child_path(s.root), s.root.clone(), dev_child_parent_vars(), overrides, path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+/// Whether the child ended. The exit is kept, so a later stop is safe.
+pub fn dev_child_exit(mut child: std.sys.IoChild, wait_ms: u64) -> Option<std.sys.Exit> {
+    try { child.wait_within(wait_ms * 1_000_000u64)? } catch {
+        std.sys.IoError { .. } => .Some(.Unknown),
+    }
+}
+
+/// Stop the app the way production does: SIGTERM, up to `drain_ms` to
+/// finish open requests, then a kill of whatever is left.
+pub fn dev_child_stop(move child: std.sys.IoChild, drain_ms: u64) needs { std.sys.Process } {
+    let _ = try { std.sys.Process.kill(child.pid().to_u64(), 15i32)?; true } catch {
+        std.os.Errno { .. } => false,
+    }
+    let _ = dev_child_exit(mut child, drain_ms)
+    child.abort()
+}

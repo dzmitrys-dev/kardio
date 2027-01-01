@@ -1,0 +1,168 @@
+namespace kardio.cli
+
+// Tests of one `kardio dev` run on real processes: `sh` stands for the
+// tools and for the app, and the signal is injected. The same run with a
+// real app, a real terminal and real signals is `scripts/dev-loop-proof.py`.
+
+priv fn script(root: str, name: str, body: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(root, name)
+    std.sys.Fs.write(path, std.bytes.of_str("#!/bin/sh\n${body}\n"))?
+    path
+}
+
+test "dev mask: the dev password and the password in any URL are hidden" {
+    assert dev_mask_line("user=kardio_dev password=s3cret", "s3cret") == "user=kardio_dev password=***"
+    assert dev_mask_line("at postgres://kardio_dev:other@127.0.0.1:15432/kardio_dev now", "") == "at postgres://kardio_dev:***@127.0.0.1:15432/kardio_dev now"
+    assert dev_mask_line("a://u:p@h and b://x:y@z/p", "") == "a://u:***@h and b://x:***@z/p"
+    // No password: nothing to hide, and nothing is lost.
+    assert dev_mask_line("listening on http://127.0.0.1:4000/health?a=b:c@d", "") == "listening on http://127.0.0.1:4000/health?a=b:c@d"
+    assert dev_mask_line("plain", "") == "plain"
+}
+
+test "dev log: one request is one short line, and nothing of the author is hidden" {
+    let end = "ts=1 level=info kind=request name=request_end request_id=aa trace_id=bb span_id=cc msg=\"request completed\" method=\"GET\" path=\"/health\" route_id=\"2\" status=\"200\" duration_ns=\"227380\" outcome=\"completed\""
+    assert dev_app_line(end) == .Some("GET /health 200 0.2 ms")
+    assert dev_app_line("ts=1 level=info kind=request name=request_start msg=\"request started\"").is_none()
+    assert dev_app_line("ts=1 level=info kind=runtime name=drain_stop msg=\"runtime drain\"").is_none()
+    assert dev_app_line("counter name=http.server.requests delta=1").is_none()
+    assert dev_app_line("span name=http.request trace_id=aa").is_none()
+    assert dev_app_line("kardio: server.bind from env:PORT").is_none()
+    assert dev_app_line("kardio: profile dev, bind 127.0.0.1:4000") == .Some("kardio: profile dev, bind 127.0.0.1:4000")
+    assert dev_app_line("ts=1 level=error kind=http name=handler msg=\"boom\"") == .Some("level=error kind=http name=handler msg=\"boom\"")
+    assert dev_app_line("ts=1 level=info kind=orders name=paid msg=\"order 7\"") == .Some("level=info kind=orders name=paid msg=\"order 7\"")
+    assert dev_app_line("hello from the author") == .Some("hello from the author")
+}
+
+test "dev log: only whole lines are taken" {
+    let (lines, used) = dev_whole_lines("one\ntwo\nthr")
+    assert lines == ["one", "two"]
+    assert used == 8u64
+    let (none, zero) = dev_whole_lines("half")
+    assert none.is_empty()
+    assert zero == 0u64
+}
+
+test "dev watch: only a green check goes on, and a red one carries its error" {
+    assert dev_watch_decision(0u8) is .RebuildRestart
+    assert dev_watch_decision(1u8) is .KeepRunning
+    assert dev_watch_check_event(0u8, ["app/a.blood"], ["ignored"]).detail.is_empty()
+    let red = dev_watch_check_event(1u8, ["app/a.blood"], ["nope is not bound", " --> app/a.blood:4:33"])
+    assert dev_event_line(red) == "check: failed app/a.blood"
+    assert red.detail == ["nope is not bound", " --> app/a.blood:4:33"]
+    let many: Vec<str> = []
+    for i: u64 in 0..100u64 {
+        many.push("line ${i}")
+    }
+    let cut = dev_detail(many)
+    assert cut.len() == DEV_DETAIL_MAX + 1u64
+    assert cut[DEV_DETAIL_MAX] == "... and 60 more lines; run blood check to see them"
+    let end = dev_detail_end(many)
+    assert end.len() == DEV_DETAIL_MAX + 1u64
+    assert end[0] == "60 earlier lines are left out ..." && end[DEV_DETAIL_MAX] == "line 99"
+    assert dev_detail_end(["one"]) == ["one"]
+}
+
+test "dev session: each stop signal ends the run and both watchers are closed" {
+    for sig in DEV_STOP_SIGNALS {
+        provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, std.sys.Signals.Test, terminal.HostSys, terminal.TermWakeCtlSys, std.os.ExitCleanup } {
+            let t: std.r#test.TempDir = std.r#test.TempDir.with_prefix("kardio-dev-session")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let s = dev_session_open(t.path(), "", DevTuiState { events: [] }, false)?
+            assert dev_session_pump(mut s, 10u64)
+            std.sys.Signals.Test.inject(sig)
+            assert !dev_session_pump(mut s, 10u64)
+            assert s.stop
+            assert dev_session_close(move s).is_empty()
+            assert std.sys.Signals.Test.open_count() == 0u64
+        }
+    }
+}
+
+test "dev session: a tool gives its code and its lines, without the password" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemStdio, std.os.Libc, std.sys.Signals.Test, terminal.HostSys, terminal.TermWakeCtlSys, std.os.ExitCleanup } {
+        let t: std.r#test.TempDir = std.r#test.TempDir.with_prefix("kardio-dev-tool")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let tool = script(t.path(), "tool.sh", "echo out; echo \"error $$TOKEN\" >&2; exit 3")?
+        let s = dev_session_open(t.path(), "s3cret", DevTuiState { events: [] }, false)?
+        assert dev_session_tool(mut s, "sh", [tool], [("TOKEN", "s3cret")]) == .Some(DevToolRun { code: 3u8, lines: ["error ***", "out"] })
+        match dev_session_tool(mut s, "kardio-no-such-tool", [], []) {
+            .Some(run) => assert run.code != 0u8,
+            .None => assert false,
+        }
+        // A stop during the tool ends the tool, it does not wait for it.
+        std.sys.Signals.Test.inject(std.sys.Signal.Int)
+        assert dev_session_tool(mut s, "sleep", ["30"], []).is_none()
+        let _ = dev_session_close(move s)
+    }
+}
+
+test "dev session: the output of the app is shown and stop lets the app finish" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemStdio, std.os.Libc, std.sys.Signals.Test, terminal.HostSys, terminal.TermWakeCtlSys, std.os.ExitCleanup } {
+        let t: std.r#test.TempDir = std.r#test.TempDir.with_prefix("kardio-dev-app")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.Fs.make_dir_all(std.path.join(t.path(), ".kardio/dev"))?
+        let app = script(t.path(), "app.sh", "trap 'echo bye; exit 0' TERM; echo \"up with s3cret\"; while :; do sleep 0.05; done")?
+        let s = dev_session_open(t.path(), "s3cret", DevTuiState { events: [] }, false)?
+        let spawned: Option<std.sys.IoChild> = try { .Some(dev_child_spawn("/bin/sh", t.path(), [], [("PATH", "/usr/bin:/bin")], dev_log_path(t.path()), [app])?) } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let .Some(child) = move spawned else {
+            let _ = dev_session_close(move s)
+            assert false
+            return
+        }
+        for _i: u64 in 0..50u64 {
+            if !s.view.events.is_empty() {
+                break
+            }
+            assert dev_session_pump(mut s, 50u64)
+        }
+        assert dev_tui_log_lines(s.view) == ["app: up with ***"]
+        assert dev_child_exit(mut child, 5u64).is_none()
+        dev_child_stop(move child, 5000u64)
+        assert dev_log_tail(t.path(), "s3cret", 10u64) == ["up with ***", "bye"]
+        assert dev_log_tail(t.path(), "s3cret", 1u64) == ["bye"]
+        let _ = dev_session_close(move s)
+    }
+}
+
+test "dev tui: the rows hold the last state and the log holds every event" {
+    let state = DevTuiState { events: [], project: "shop-abc12345", database: "postgres:17" }
+    assert dev_tui_row(state, .Check) == ("waiting", "")
+    assert dev_tui_row(state, .Database) == ("waiting", "postgres:17")
+    assert dev_tui_row(DevTuiState { events: [] }, .Database) == ("none", "")
+    dev_tui_push(mut state, DevEvent { kind: .Server, status: "ready", message: "http://127.0.0.1:4000" })
+    dev_tui_push(mut state, dev_watch_check_event(1u8, ["app/a.blood"], ["nope is not bound"]))
+    dev_tui_push(mut state, DevEvent { kind: .App, status: "", message: "GET /health" })
+    assert dev_tui_row(state, .Server) == ("ready", "http://127.0.0.1:4000")
+    assert dev_tui_row(state, .Check) == ("failed", "app/a.blood")
+    // The same lines as the line log, in the same order.
+    assert dev_tui_log_lines(state) == ["server: ready http://127.0.0.1:4000", "check: failed app/a.blood", "  nope is not bound", "app: GET /health"]
+    let screen = dev_tui_render(state, 60u16, 20u16)
+    for want in ["kardio dev", "shop-abc12345", "postgres:17", "http://127.0.0.1:4000", "nope is not bound", "app: GET /health", "q stops the app and quits"] {
+        assert screen.contains(want)
+    }
+}
+
+test "dev tui: a small screen shows the newest lines and the keys" {
+    let state = DevTuiState { events: [] }
+    for i: u64 in 0..1500u64 {
+        dev_tui_push(mut state, DevEvent { kind: .App, status: "", message: "line ${i}" })
+    }
+    assert state.events.len() <= DEV_TUI_EVENTS
+    let screen = dev_tui_render(state, 40u16, 12u16)
+    assert screen.contains("app: line 1499")
+    assert !screen.contains("app: line 1490")
+    assert screen.contains("q stops the app")
+    assert dev_tui_wrap("abcdefg", 3u64) == ["abc", "def", "g"]
+    assert dev_tui_wrap("", 3u64) == [""]
+}
+
+test "dev tui: q, Esc and Ctrl-C quit, other keys do not" {
+    let keys: Vec<(u32, u8)> = [('q', 0u8), (terminal.KEY_ESCAPE, 0u8), ('c', terminal.MOD_CTRL)]
+    for (code, mods) in keys {
+        assert dev_tui_handle_event(terminal.Event.Key { code, mods, kind: terminal.KEY_PRESS }) is .Quit
+        assert dev_tui_handle_event(terminal.Event.Key { code, mods, kind: terminal.KEY_RELEASE }) is .None
+    }
+    assert dev_tui_handle_event(terminal.Event.Key { code: 'c', mods: 0u8, kind: terminal.KEY_PRESS }) is .None
+}

@@ -70,7 +70,7 @@ Phase 2 is implemented and accepted on Blood 0.0.25: repo, verify fixture and ge
 - [x] One call that locks a row, applies a function and saves it.
 - [x] `kardio db migrate|rollback|status|validate|diff|squash` for SQLite and PostgreSQL; schema drift.
 - [x] Time limits for statements, locks and transactions.
-- [ ] Later: relations in queries (Phase 4), the page component (Phase 5), seeds (Phase 3.3), the outbox worker (Phase 7).
+- [ ] Later: relations in queries (Phase 4), the page component (Phase 5), the outbox worker (Phase 7).
 
 ## Phase 3.1 — Local development
 
@@ -88,10 +88,10 @@ Phase 2 is implemented and accepted on Blood 0.0.25: repo, verify fixture and ge
 
 ## Phase 3.3 — One command starts the app; seeds and console
 
-- [ ] `kardio dev` starts the app and its missing database (Docker or Podman), checks on every save, and restarts the app when the check is green.
-- [ ] Each result appears at once; a failed check keeps the last working app running.
-- [ ] `kardio dev --tui`: one screen for check, server, database, worker and log.
-- [ ] Seeds and factories for your own models; `kardio console`/`run`/`eval` that can use your models and services.
+- [x] `kardio dev` starts the app and its missing database (Docker or Podman), checks on every save, and restarts the app when the check is green.
+- [x] Each result appears at once; a failed check keeps the last working app running.
+- [x] `kardio dev --tui`: one screen for check, server, database, worker and log.
+- [x] Seeds and factories for your own models; `kardio console`/`run`/`eval` that can use your models and services.
 
 ## Phase 4 — Optional ActiveRecord-style query layer
 

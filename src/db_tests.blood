@@ -392,6 +392,39 @@ test "a missing table asks for a migration" {
     }
 }
 
+/// Inserts and an update that name a part of the columns, then reads that name
+/// other columns in another order.
+priv fn partial_columns() -> (Option<Vec<sql.Val>>, Vec<Vec<sql.Val>>) needs { DbStore } fails { DbError } {
+    let _ = DbStore.run(.None, .Insert { table: "notes", columns: ["title", "total"], key_columns: [], values: [sql.text("a"), sql.int(1i64)], unique: [], skip_existing: false })?
+    let _ = DbStore.run(.None, .Insert { table: "notes", columns: ["total"], key_columns: [], values: [sql.int(2i64)], unique: [], skip_existing: false })?
+    let _ = DbStore.run(.None, .Update { table: "notes", columns: ["title"], values: [sql.text("b")], key: [("total", sql.int(2i64))], unique: [] })?
+    let one: Option<Vec<sql.Val>> = match DbStore.run(.None, .Get { table: "notes", columns: ["total", "title"], key: [("title", sql.text("b"))], lock: false })? {
+        .Row { values } => values.clone(),
+        _ => .None,
+    }
+    let all: Vec<Vec<sql.Val>> = match DbStore.run(.None, .Select { table: "notes", columns: ["total"], key_columns: [], filter: [], window: RowWindow { order: ["total"] } })? {
+        .Rows { rows } => [row.values.clone() for row in rows],
+        _ => [],
+    }
+    (one, all)
+}
+
+// Regression: Db.Memory returned the columns of the insert, whatever a read asked for.
+test "Db.Memory returns the columns that a read asks for, as Db.Sqlite does" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("kardio-db-columns")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.r#test.TempDir.join(dir, "columns.db")?
+        provide { sql.sqlite.Open(path, busy_ms: 1_000) } {
+            sql.exec_script("CREATE TABLE notes (id INTEGER PRIMARY KEY, title TEXT, total INTEGER)")?
+        }
+        let memory = provide { Db.Memory } { partial_columns()? }
+        let sqlite = provide { Db.Sqlite(DbConfig { path: .Some(path.clone()) }) } { partial_columns()? }
+        assert memory == (.Some([sql.int(2i64), sql.text("b")]), [[sql.int(1i64)], [sql.int(2i64)]])
+        assert sqlite == memory
+    }
+}
+
 test "Db.Memory probe succeeds immediately" {
     provide { Db.Memory } {
         Db.probe(1_000u64)?

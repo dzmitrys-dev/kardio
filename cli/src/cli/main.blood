@@ -414,6 +414,29 @@ priv fn db_action(pc: ParsedCommand) -> Option<DbAction> {
     }
 }
 
+/// The error of a seed entry that ended with `code`: 1 is a refusal that the
+/// author can repair, 2 a wrong setting. The entry writes either a message, or
+/// `<error code>: <message>` and a hint on the next line.
+pub fn seed_entry_error(code: u8, stderr: str) -> CliError {
+    let text: str = stderr.trim()
+    let out = CliError {
+        kind: if code == 1u8 { .Findings } else if code == 2u8 { .Config } else { .Internal },
+        code: CODE_DB_SEED_FAILED.clone(),
+        message: text.clone(),
+        hint: "Fix the cause and run `kardio db seed` again.",
+    }
+    if text.starts_with("kardio::") {
+        let lines: Vec<str> = std.text.split(text, "\n")
+        let parts: Vec<str> = std.text.split(lines[0], ": ")
+        if parts.len() > 1u64 && lines.len() > 1u64 {
+            out.code = parts[0].clone()
+            out.message = std.text.join(parts.slice(1u64, parts.len()), ": ")
+            out.hint = lines[1].clone()
+        }
+    }
+    out
+}
+
 /// Build and run the generated seed entry (`app.generated.seed.main`)
 /// as a subprocess (D-08): DB config crosses via environment only
 /// (`DATABASE_URL` when a URL is configured), never in argv, and the
@@ -440,7 +463,7 @@ priv fn run_seed_subprocess(root: str, config: kardio.DbConfig, seed: u64, reset
         _ => 255u8,
     }
     if code != 0u8 {
-        fail CliError { kind: .Internal, code: CODE_DB_SEED_FAILED.clone(), message: out.stderr.trim(), hint: "Fix the cause and run `kardio db seed` again." }
+        fail seed_entry_error(code, out.stderr)
     }
     let result: DbSeedResult = try {
         std.json.decode<DbSeedResult>(out.stdout)?
@@ -458,7 +481,7 @@ priv fn run_db_action(pc: ParsedCommand, action: DbAction) -> DbReport needs { s
         std.Malformed { .. } => fail CliError { kind: .Config, code: CODE_CONFIG_INVALID, message: "kardio.toml is not valid UTF-8", hint: "Save the file as UTF-8." },
         _ => ?,
     }
-    let config = db_config_with_env(text, profile_from_env() ?? project.profile)?
+    let config = dev_db_config(root, text, profile_from_env() ?? project.profile)?
     let driver = if kardio.select_db_layer(config) is .Postgres { "postgres" } else { "sqlite" }
     match pc.db {
         .Some(asked) => if asked != driver {
@@ -509,9 +532,16 @@ priv fn run_db_command(pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.St
     db_report_exit_code(report)
 }
 
-priv fn console_error_to_cli(err: kardio.ConsoleError) -> CliError {
-    let kind = if err.code == kardio.CONSOLE_CONFIG_CODE { ErrorKind.Config } else { ErrorKind.Findings }
-    CliError { kind, code: err.code.clone(), message: err.message.clone(), hint: "run kardio console, run or eval with a valid profile and expression" }
+/// The address of the database that `kardio dev` runs for this app.
+priv fn console_database_url(root: str, asked: Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    try {
+        let profile = asked ?? profile_from_env() ?? load_config(root)?.profile
+        dev_database_url(root, std.sys.Fs.read_text(std.path.join(root, "kardio.toml"))?, profile)
+    } catch {
+        CliError { .. } => .None,
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
 }
 
 /// Build and run the generated console entry
@@ -565,58 +595,31 @@ priv fn run_console_command(pc: ParsedCommand, facts: Facts) -> u8 needs { std.s
     if pc.read_only { entry_args.push("--read-only") }
     if pc.json { entry_args.push("--json") }
     let parent: Vec<(str, str)> = dev_child_parent_vars()
+    let overrides: Vec<(str, str)> = match console_database_url(root, pc.profile) {
+        .Some(address) => [("DATABASE_URL", address)],
+        .None => [],
+    }
     let program = std.path.join(root, ".kardio/console/app")
     if pc.command == .Console {
-        // REPL: forward stdin through the child's stdin pipe and
-        // its stdout/stderr back, in one batch (the entry loops
-        // until EOF or `q`, then exits).
-        // dev_child_spawn takes no args, so build the piped
-        // spawn here with entry_args, mirroring dev_child_spawn.
-        let mut_cmd: std.sys.Command = std.sys.command(program.clone())
+        // A session: the entry reads the terminal itself and answers
+        // each line at once.
+        let session: std.sys.Command = std.sys.command(program.clone())
         for a in entry_args {
-            std.sys.arg(mut mut_cmd, a.clone())
+            std.sys.arg(mut session, a.clone())
         }
-        std.sys.in_dir(mut mut_cmd, root.clone())
-        mut_cmd.env = .Some(dev_child_entries_from_parent(parent, []))
-        let child: std.sys.IoChild = std.sys.spawn_io(mut_cmd, std.sys.SpawnOptions.piped())?
-        let mut_buf: std.bytes.Bytes = std.bytes.Bytes.new()
-        loop {
-            let n: u64 = std.sys.Stdio.read_in(mut mut_buf) ?? 0u64
-            if n == 0u64 {
-                break
-            }
-        }
-        child.write_all(mut_buf.view_of()) ?? ()
-        child.close_stdin()
-        let out: std.sys.Output = child.close()?
+        std.sys.in_dir(mut session, root.clone())
+        session.env = .Some(dev_child_entries_from_parent(parent, overrides))
+        let child: std.sys.IoChild = std.sys.spawn_io(session, std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true })?
+        dev_exit_code(child.close_exit()?)
+    } else {
+        let out: std.sys.Output = dev_run_process(root, program, entry_args, parent, overrides)?
         if !out.stdout.is_empty() {
             std.sys.Stdio.write_out(out.stdout)?
         }
         if !out.stderr.is_empty() {
-            std.sys.Stdio.eprintln(out.stderr)
+            std.sys.Stdio.eprintln(out.stderr.trim_end())
         }
-        match out.status {
-            .Code { code } => code,
-            _ => 255u8,
-        }
-    } else {
-        let out: std.sys.Output = dev_run_process(root, program, entry_args, parent, [])?
-        match out.status {
-            .Code { code } => {
-                if code != 0u8 {
-                    if !out.stderr.is_empty() {
-                        std.sys.Stdio.eprintln(out.stderr)
-                    }
-                    code
-                } else {
-                    if !out.stdout.is_empty() {
-                        std.sys.Stdio.write_out(out.stdout)?
-                    }
-                    0u8
-                }
-            },
-            _ => 255u8,
-        }
+        dev_exit_code(out.status)
     }
 }
 

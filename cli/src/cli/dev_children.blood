@@ -7,12 +7,9 @@ namespace kardio.cli
 // the Task 2 checkpoint decisions, named here so Plans 03 and 05
 // cannot drift from them.
 //
-// Health decision (health-tcp, Task 2): TCP connect to the published
-// port is the primary readiness probe; `compose ps` health is the
-// fallback, used by `doctor`. The prototype seam checked `ps` first —
-// that order is superseded by this decision (probe evidence: TCP
-// succeeded at 559 ms, `ps` healthy at 5963 ms, and a bare TCP accept
-// does not prove `pg_isready` readiness, so `doctor` keeps `ps`).
+// Health: the published port accepts a connection, and `pg_isready` answers
+// inside the container. Kardio asks itself and does not read the state of the
+// engine: Podman runs a healthcheck only with the timers of systemd.
 // Watch decision (watch-package, Task 2): file watching uses the
 // first-party `watch` package (`watch.Watch.open`, `attach`,
 // `next_batch`), added to `cli/package.blood` after the legitimacy
@@ -25,13 +22,6 @@ namespace kardio.cli
 // is `try_wait` plus one bounded `wait_within`, so a child that
 // already exited is reaped in the same round.
 pub const DEV_CHILD_POLL_NS: u64 = 200_000_000u64
-
-/// Health-poll primary (health-tcp): TCP connect to the published
-/// loopback port.
-pub const DEV_CHILD_HEALTH_PRIMARY: str = "tcp"
-
-/// Health-poll fallback (health-tcp): `compose ps` health, in doctor.
-pub const DEV_CHILD_HEALTH_FALLBACK: str = "compose-ps-in-doctor"
 
 /// Watch mechanism (watch-package): the `watch` package, not polling.
 pub const DEV_CHILD_WATCH_MECHANISM: str = "watch-package"
@@ -68,13 +58,12 @@ pub fn dev_child_exit_code_for_profile(profile: str) -> u8 {
     }
 }
 
-/// Only SIGINT and SIGTERM trigger shutdown (D-17).
+/// The signals that end `kardio dev`. SIGHUP is one of them: a closed
+/// terminal window must not leave the app behind with its port.
+pub const DEV_STOP_SIGNALS: Vec<std.sys.Signal> = [.Int, .Term, .Hup]
+
 pub fn dev_child_is_shutdown_signal(sig: std.sys.Signal) -> bool {
-    match sig {
-        .Int => true,
-        .Term => true,
-        _ => false,
-    }
+    DEV_STOP_SIGNALS.contains(sig)
 }
 
 /// Shutdown steps in the only allowed order (D-17), as data. The
@@ -118,87 +107,6 @@ pub fn dev_child_shutdown_on_signal(child: DevChildState, sig: std.sys.Signal) -
     (dev_child_shutdown_order(), stopped)
 }
 
-/// Real supervisor over `spawn_io` and `SignalWatcher` (D-17). Each
-/// poll round runs `try_wait` first, then one bounded
-/// `wait_within(DEV_CHILD_POLL_NS)` — probe evidence showed
-/// `try_wait` alone never reaps a child in Blood 0.0.28, while
-/// `wait_within` does, so the loop never relies on `try_wait` alone.
-/// On SIGINT/SIGTERM the child is aborted explicitly, the watcher is
-/// closed explicitly, the last log lines are printed, and the D-17
-/// order is returned. A natural child exit returns no shutdown steps.
-/// Cleanup is explicit on every path (`abort`/`close`), never `defer`:
-/// a crash between the polls must not leave an orphaned child.
-/// `max_polls` bounds the skeleton loop; Plan 05 replaces it with the
-/// production wait loop, but the bound itself is part of the seam.
-pub fn dev_child_supervise(move watcher: std.sys.SignalWatcher, move child: std.sys.IoChild, last_lines: Vec<str>, max_polls: u64) -> Vec<DevShutdownStep> needs { std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { std.sys.IoError } {
-    let c = child
-    let w = watcher
-    let polls: u64 = 0
-    while polls < max_polls {
-        let quick: Option<std.sys.Exit> = try {
-            c.try_wait()?
-        } catch {
-            std.sys.IoError { .. } => {
-                c.abort()
-                w.close() ?? ()
-                return []
-            },
-        }
-        if quick.is_some() {
-            let _closed: Option<std.sys.Output> = try {
-                .Some(c.close()?)
-            } catch {
-                std.sys.IoError { .. } => Option.None,
-            }
-            w.close() ?? ()
-            return []
-        }
-        let waited: Option<std.sys.Exit> = try {
-            c.wait_within(DEV_CHILD_POLL_NS)?
-        } catch {
-            std.sys.IoError { .. } => {
-                c.abort()
-                w.close() ?? ()
-                return []
-            },
-        }
-        if waited.is_some() {
-            let _closed: Option<std.sys.Output> = try {
-                .Some(c.close()?)
-            } catch {
-                std.sys.IoError { .. } => Option.None,
-            }
-            w.close() ?? ()
-            return []
-        }
-        let sig: Option<std.sys.Signal> = try {
-            std.sys.Signals.wait(w, Option.Some(DEV_CHILD_POLL_NS))?
-        } catch {
-            std.sys.IoError { .. } => Option.None,
-        }
-        match sig {
-            .Some(s) => if dev_child_is_shutdown_signal(s) {
-                c.abort()
-                w.close() ?? ()
-                for line in last_lines {
-                    std.sys.Stdio.write_out(line)?
-                    std.sys.Stdio.write_out("\n")?
-                }
-                return dev_child_shutdown_order()
-            },
-            .None => (),
-        }
-        polls += 1
-    }
-    c.abort()
-    w.close() ?? ()
-    for line in last_lines {
-        std.sys.Stdio.write_out(line)?
-        std.sys.Stdio.write_out("\n")?
-    }
-    dev_child_shutdown_order()
-}
-
 /// Shutdown plan handed by `dev` dispatch (D-17): the `drain_ms` from the
 /// effective config and the `compose down` command (no `-v`) from Plan 04.
 /// The steps are always the D-17 order; `drain_ms` is data so the drain
@@ -232,187 +140,6 @@ pub fn dev_child_shutdown_on_signal_with_drain(child: DevChildState, sig: std.sy
         last_lines: child.last_lines.clone(),
     }
     (DevChildShutdownPlan { drain_ms, steps: dev_child_shutdown_order(), compose_down_args: [] }, stopped)
-}
-
-/// Production supervisor with drain and `compose down` (D-17). On
-/// SIGINT/SIGTERM it first gives the child up to `drain_ms` to exit
-/// gracefully (`wait_within`), then aborts it, then runs the supplied
-/// `compose down` command through `run_tool` (never deleting volumes),
-/// then closes the watcher, then prints the last log lines. The
-/// `--tui` variant restores the terminal before printing last lines;
-/// here the terminal restore is represented by closing the watcher
-/// before printing, in the same order as `dev_child_shutdown_order`.
-/// A natural child exit returns no steps and runs no `compose down`
-/// (the caller owns the compose lifecycle on that path). Cleanup is
-/// explicit on every path, never `defer`.
-pub fn dev_child_supervise_drained(root: str, engine: str, move watcher: std.sys.SignalWatcher, move child: std.sys.IoChild, last_lines: Vec<str>, max_polls: u64, drain_ms: u64, compose_down: Option<Vec<str>>) -> Vec<DevShutdownStep> needs { std.sys.Process, std.sys.Signals, std.sys.Stdio, ToolRunner } fails { std.sys.IoError } {
-    let c = child
-    let w = watcher
-    let polls: u64 = 0
-    while polls < max_polls {
-        let quick: Option<std.sys.Exit> = try {
-            c.try_wait()?
-        } catch {
-            std.sys.IoError { .. } => {
-                c.abort()
-                w.close() ?? ()
-                return []
-            },
-        }
-        if quick.is_some() {
-            let _closed: Option<std.sys.Output> = try {
-                .Some(c.close()?)
-            } catch {
-                std.sys.IoError { .. } => Option.None,
-            }
-            w.close() ?? ()
-            return []
-        }
-        let waited: Option<std.sys.Exit> = try {
-            c.wait_within(DEV_CHILD_POLL_NS)?
-        } catch {
-            std.sys.IoError { .. } => {
-                c.abort()
-                w.close() ?? ()
-                return []
-            },
-        }
-        if waited.is_some() {
-            let _closed: Option<std.sys.Output> = try {
-                .Some(c.close()?)
-            } catch {
-                std.sys.IoError { .. } => Option.None,
-            }
-            w.close() ?? ()
-            return []
-        }
-        let sig: Option<std.sys.Signal> = try {
-            std.sys.Signals.wait(w, Option.Some(DEV_CHILD_POLL_NS))?
-        } catch {
-            std.sys.IoError { .. } => Option.None,
-        }
-        match sig {
-            .Some(s) => if dev_child_is_shutdown_signal(s) {
-                // Drain: give the child up to drain_ms to exit on its own.
-                let drained: Option<std.sys.Exit> = try {
-                    c.wait_within(drain_ms * 1_000_000u64)?
-                } catch {
-                    std.sys.IoError { .. } => Option.None,
-                }
-                if drained.is_none() {
-                    c.abort()
-                } else {
-                    let _closed: Option<std.sys.Output> = try {
-                        .Some(c.close()?)
-                    } catch {
-                        std.sys.IoError { .. } => Option.None,
-                    }
-                }
-                match compose_down {
-                    .Some(args) => {
-                        let _ = try { run_tool(root, engine, args)? } catch {
-                            CliError { .. } => ToolOutput { code: 0, stdout: "", stderr: "" },
-                        }
-                    },
-                    .None => (),
-                }
-                w.close() ?? ()
-                for line in last_lines {
-                    std.sys.Stdio.write_out(line)?
-                    std.sys.Stdio.write_out("\n")?
-                }
-                return dev_child_shutdown_order()
-            },
-            .None => (),
-        }
-        polls += 1
-    }
-    c.abort()
-    match compose_down {
-        .Some(args) => {
-            let _ = try { run_tool(root, engine, args)? } catch {
-                CliError { .. } => ToolOutput { code: 0, stdout: "", stderr: "" },
-            }
-        },
-        .None => (),
-    }
-    w.close() ?? ()
-    for line in last_lines {
-        std.sys.Stdio.write_out(line)?
-        std.sys.Stdio.write_out("\n")?
-    }
-    dev_child_shutdown_order()
-}
-
-/// One child poll round for the single poll cycle (D-04): `try_wait`
-/// first, then one bounded `wait_within(DEV_CHILD_POLL_NS)`. Returns
-/// the child still running as `.Some(child)` with no exit, or
-/// `(None, Some(exit))` once the child is reaped and closed. An
-/// `IoError` from either poll aborts the child and reports no exit,
-/// matching `dev_child_supervise_drained`'s error paths. The caller
-/// owns the returned child on the running path.
-pub fn dev_child_poll_round(move child: std.sys.IoChild) -> (Option<std.sys.IoChild>, Option<std.sys.Exit>) needs { std.sys.Process } {
-    let quick: Option<std.sys.Exit> = try {
-        child.try_wait()?
-    } catch {
-        std.sys.IoError { .. } => {
-            child.abort()
-            return (.None, .None)
-        },
-    }
-    if quick.is_some() {
-        let _closed: Option<std.sys.Output> = try {
-            .Some(child.close()?)
-        } catch {
-            std.sys.IoError { .. } => .None,
-        }
-        return (.None, quick)
-    }
-    let waited: Option<std.sys.Exit> = try {
-        child.wait_within(DEV_CHILD_POLL_NS)?
-    } catch {
-        std.sys.IoError { .. } => {
-            child.abort()
-            return (.None, .None)
-        },
-    }
-    if waited.is_some() {
-        let _closed: Option<std.sys.Output> = try {
-            .Some(child.close()?)
-        } catch {
-            std.sys.IoError { .. } => .None,
-        }
-        return (.None, waited)
-    }
-    (.Some(child), .None)
-}
-
-/// Drain then stop a child on shutdown (D-07, D-17): give it up to
-/// `drain_ms` to exit on its own, then abort it if still running.
-/// A `.None` child is a no-op. This is the signal branch of
-/// `dev_child_supervise_drained` split out for the single poll
-/// cycle, which polls the watcher and the child together.
-pub fn dev_child_drain_and_stop(move child: Option<std.sys.IoChild>, drain_ms: u64) needs { std.sys.Process } {
-    match child {
-        .Some(c) => {
-            let mut_c: std.sys.IoChild = c
-            let drained: Option<std.sys.Exit> = try {
-                mut_c.wait_within(drain_ms * 1_000_000u64)?
-            } catch {
-                std.sys.IoError { .. } => .None,
-            }
-            if drained.is_none() {
-                mut_c.abort()
-            } else {
-                let _closed: Option<std.sys.Output> = try {
-                    .Some(mut_c.close()?)
-                } catch {
-                    std.sys.IoError { .. } => .None,
-                }
-            }
-        },
-        .None => (),
-    }
 }
 
 /// Env-capable spawn helper (D-01/D-02, Plan 01 decision
@@ -521,11 +248,19 @@ pub fn dev_child_postgres_overrides_default(state: Option<DevState>, app_port: u
 /// the parent list plus `overrides`, in its working directory,
 /// using `std.sys.spawn_io` with `SpawnOptions.piped()`. The
 /// caller owns the returned `IoChild` (abort/close explicitly).
-pub fn dev_child_spawn(program: str, cwd: str, parent: Vec<(str, str)>, overrides: Vec<(str, str)>) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+/// Standard output and error are appended to `log_path`.
+pub fn dev_child_spawn(program: str, cwd: str, parent: Vec<(str, str)>, overrides: Vec<(str, str)>, log_path: str, args: Vec<str> = []) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
     let cmd: std.sys.Command = std.sys.command(program.clone())
+    for a in args {
+        std.sys.arg(mut cmd, a.clone())
+    }
     std.sys.in_dir(mut cmd, cwd.clone())
     cmd.env = .Some(dev_child_entries_from_parent(parent, overrides))
-    std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stdin = .Null
+    opts.stdout = .File { path: log_path.clone(), append: true }
+    opts.stderr = .MergeStdout
+    std.sys.spawn_io(cmd, opts)?
 }
 
 /// Poll TCP readiness on `port` (health-tcp primary): a connect
@@ -568,50 +303,16 @@ pub fn dev_tcp_probe_once(port: u16) -> bool needs { std.sys.Net } {
 /// PostgreSQL health bound (D-05, 3.1 prototype): 30 attempts at 1 s.
 /// The poll checks TCP first, then `compose ps` health; both first
 /// successes are recorded, and health requires both within the bound
-/// (see `dev_pg_health_decide`).
+/// for the database.
 pub const DEV_PG_HEALTH_ATTEMPTS: u64 = 30u64
 pub const DEV_PG_HEALTH_INTERVAL_MS: u64 = 1000u64
-
-/// Whether `compose ps --format '{{.Service}} {{.Health}}'` output
-/// reports a healthy service: any line whose whitespace-separated
-/// tokens include the word `healthy`. `unhealthy`, `starting` and
-/// empty output are not healthy.
-pub fn dev_pg_ps_healthy(text: str) -> bool {
-    for line in text.lines() {
-        for token in line.split(" ") {
-            if token == "healthy" {
-                return true
-            }
-        }
-    }
-    false
-}
-
-/// Health decision (D-05): healthy only when the TCP probe and the
-/// `compose ps` health check have both been seen. TCP is checked
-/// first in every round; `compose ps` is the fallback/confirmation
-/// that a bare TCP accept does not prove `pg_isready` readiness.
-/// A single probe alone never migrates.
-pub fn dev_pg_health_decide(first_tcp: Option<u64>, first_ps: Option<u64>) -> bool {
-    first_tcp.is_some() && first_ps.is_some()
-}
-
-/// Result of the PostgreSQL health wait: whether both probes were
-/// seen, and the 1-based attempt numbers of the first TCP and first
-/// `compose ps` healthy observations (`.None` when not seen).
-@derive(Copy, Show, Eq)
-pub struct DevPgHealthResult {
-    pub healthy: bool,
-    pub first_tcp: Option<u64>,
-    pub first_ps: Option<u64>,
-}
 
 /// Run one external program with a replacement environment built
 /// from `parent` plus `overrides` (the `env-copy-parent` decision,
 /// PROBES A1), waiting for it to finish and returning its captured
 /// output. This is the env-capable sibling of `ToolRunner.Live`:
 /// `compose up -d` needs `KARDIO_DEV_PG_PASSWORD` in the environment
-/// only, and `compose ps` needs no password but shares the boundary.
+/// only, and `compose exec` needs no password but shares the boundary.
 /// Overrides travel in `env` only, never in argv.
 pub fn dev_run_process(root: str, program: str, args: Vec<str>, parent: Vec<(str, str)>, overrides: Vec<(str, str)>) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
     let cmd: std.sys.Command = std.sys.command(program.clone())
@@ -632,47 +333,12 @@ pub fn dev_pg_password_override(password: str) -> Vec<(str, str)> {
     [("KARDIO_DEV_PG_PASSWORD", password.clone())]
 }
 
-/// `compose ps` health for one attempt, through the env-capable run
-/// boundary. Any run failure (missing engine, bad compose file) is
-/// inconclusive, not healthy.
-pub fn dev_compose_ps_healthy(root: str, engine: str, project: str, generated: str, user: Option<str>, parent: Vec<(str, str)>) -> bool needs { std.sys.Process } {
+/// Whether PostgreSQL in the container accepts connections over TCP. A run that
+/// fails, for example without an engine, is a no.
+pub fn dev_compose_ready(root: str, engine: str, project: str, generated: str, user: Option<str>, parent: Vec<(str, str)>) -> bool needs { std.sys.Process } {
     try {
-        let out: std.sys.Output = dev_run_process(root.clone(), engine.clone(), dev_compose_ps_args(project, generated, user), parent, [])?
-        dev_pg_ps_healthy(out.stdout)
+        dev_run_process(root.clone(), engine.clone(), dev_compose_ready_args(project, generated, user), parent, [])?.status == .Code { code: 0u8 }
     } catch {
         std.sys.IoError { .. } => false,
     }
-}
-
-/// PostgreSQL health wait (D-05): up to `attempts` rounds of 1 s.
-/// Each round probes TCP first (recording the first success), then
-/// `compose ps` (recording the first healthy observation). Once both
-/// have been seen the wait returns healthy; the remaining rounds
-/// only probe the side not yet seen. On exhaustion it returns
-/// `healthy = false` with whatever firsts were observed, so the
-/// caller can print one clear timeout error naming both.
-pub fn dev_pg_health_wait(root: str, engine: str, port: u16, project: str, generated: str, user: Option<str>, attempts: u64, interval_ms: u64) -> DevPgHealthResult needs { std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Env } {
-    let parent: Vec<(str, str)> = dev_child_parent_vars()
-    let mut_first_tcp: Option<u64> = .None
-    let mut_first_ps: Option<u64> = .None
-    let i: u64 = 0
-    while i < attempts {
-        let attempt: u64 = i + 1u64
-        if mut_first_tcp.is_none() && dev_tcp_probe_once(port) {
-            mut_first_tcp = .Some(attempt)
-        }
-        if mut_first_tcp.is_none() || mut_first_ps.is_none() {
-            if mut_first_ps.is_none() && dev_compose_ps_healthy(root, engine, project, generated, user, parent) {
-                mut_first_ps = .Some(attempt)
-            }
-        }
-        if dev_pg_health_decide(mut_first_tcp, mut_first_ps) {
-            return DevPgHealthResult { healthy: true, first_tcp: mut_first_tcp, first_ps: mut_first_ps }
-        }
-        if i + 1u64 < attempts {
-            std.time.sleep(std.time.millis(interval_ms.to_i64()))
-        }
-        i += 1
-    }
-    DevPgHealthResult { healthy: false, first_tcp: mut_first_tcp, first_ps: mut_first_ps }
 }

@@ -69,7 +69,9 @@ test "render_template renders both modes without leftover tokens" {
     assert !api.contains("{{")
     assert api.contains("mode = \"api\"")
     assert api.contains("driver = \"postgres\"")
-    assert api.contains("url = \"postgres://localhost:5432/demo\"")
+    // No address: `kardio dev` starts the database of such an app.
+    assert api.contains("# url = ")
+    assert !api.contains("\nurl = \"postgres")
     assert api.contains("views = false")
     assert api.contains("assets = false")
     assert api.contains("seo = false")
@@ -112,8 +114,10 @@ test "rendered [db] block parses back through parse_db_config_text and GENERATED
     assert sqlite_cfg.url == .None
     assert kardio.select_db_layer(sqlite_cfg) == .Sqlite
     let api = render_template(KARDIO_TOML, "demo", "api", "dev", "postgres", "mapper", false, false, false, false, false, false, "demo - Kardio", "Fullstack Kardio scaffold for demo with a health route and next commands.")
-    let pg_cfg = kardio.parse_db_config_text(api)?
-    assert pg_cfg.url == .Some("postgres://localhost:5432/demo")
+    assert dev_database_is_missing(api, "dev", "postgres://127.0.0.1:15432/demo")
+    assert !dev_database_is_missing(full, "dev", "postgres://127.0.0.1:15432/demo")
+    let pg_cfg = parse_db_config_with_url(api, "dev", .Some("postgres://127.0.0.1:15432/demo"))?
+    assert pg_cfg.url == .Some("postgres://127.0.0.1:15432/demo")
     assert pg_cfg.path == .None
     assert kardio.select_db_layer(pg_cfg) == .Postgres
     // The server takes the layer that the configuration names, not a fixed one.
@@ -255,8 +259,6 @@ test "generated route templates match lower_routes output for fresh apps" {
     assert lower_routes(api.routes, api.channels, api.streams, api.blocks, api.error_maps, [health_sig2.clone(), create_sig2.clone()], []) == GENERATED_ROUTES_API
     assert lower_http_helpers(api.routes, api.channels, api.streams, [health_sig2, create_sig2]) == GENERATED_HTTP_HELPERS_API
     assert lower_server() == GENERATED_SERVER
-    assert lower_seed() == GENERATED_SEED
-    assert lower_console() == GENERATED_CONSOLE
 }
 
 test "fullstack scaffold metadata css and routes fidelity" {
@@ -424,8 +426,6 @@ test "generated server resolves health_details_token and provides Health.Databas
     assert configure_at < resolve_at
     assert resolve_at < custom_at
     assert lower_server() == GENERATED_SERVER
-    assert lower_seed() == GENERATED_SEED
-    assert lower_console() == GENERATED_CONSOLE
     assert TESTS_PRELUDE.contains("kardio.Health.Memory")
     assert TESTS_PRELUDE.contains("kardio.Db.Memory")
 }
@@ -453,48 +453,31 @@ test "D-04 aws-lc guard rejects unsupported targets and names AWS-LC" {
     assert !GENERATED_SERVER.contains("crypto.Unaudited")
 }
 
-test "seed templates: plan_new writes seeds and generated entry, seed entry selects Db layer" {
+/// The models and facts of a new app, as `kardio check` reads them again.
+priv fn scaffold_entries(planned: Vec<PlannedFile>) -> (Vec<ModelDecl>, EntryFacts) fails { CliError } {
+    let models = parse_model_declarations("app/models/health.blood", HEALTH_MODEL)?
+    for m in parse_model_declarations("app/models/user.blood", USER_MODEL)? { models.push(m.clone()) }
+    let sources: Vec<(str, str)> = [(p.path.clone(), p.content.clone()) for p in planned if p.path.starts_with("app/") && !p.path.starts_with("app/generated/") && !p.path.starts_with("app/models/")]
+    (models, entry_facts(sources, models))
+}
+
+test "a new app has the seed and console entries that kardio check makes" {
     for planned in [plan_new("demo", .Fullstack, "sqlite")?, plan_new("demo", .Api, "sqlite")?] {
-        let seeds = find_planned_tpl(planned, "app/seeds.blood")
-        assert seeds.path == "app/seeds.blood"
-        assert seeds.content.contains("namespace app.seeds")
-        assert seeds.content.contains("kardio.cli.seed_draw")
-        let entry = find_planned_tpl(planned, "app/generated/seed.blood")
-        assert entry.path == "app/generated/seed.blood"
-        assert entry.content == GENERATED_SEED
-        assert entry.content == lower_seed()
-        assert entry.content.contains("namespace app.generated.seed")
-        assert entry.content.contains("match kardio.select_db_layer(db_config)")
-        assert entry.content.contains("kardio.Db.Sqlite(db_config)")
-        assert entry.content.contains("kardio.Db.Postgres(db_config)")
-        assert entry.content.contains("kardio.Db.Memory")
-        assert entry.content.contains("seed_health")
-        assert entry.content.contains("Db.transaction")
-        assert entry.content.contains("_kardio_seeds")
-        assert !entry.content.contains("Http.run")
-        assert !entry.content.contains("app.Routes")
-        assert !entry.content.contains("seed_users")
+        let (models, facts) = scaffold_entries(planned)?
+        let seed = find_planned_tpl(planned, "app/generated/seed.blood").content.clone()
+        assert seed == lower_seed(models, facts)
+        assert seed.contains("namespace app.generated.seed")
+        // The factory of app/seeds.blood, and made-up rows for the other model.
+        assert seed.contains("app.seeds.seed_health(seed)")
+        assert seed.contains("priv fn rows_user(seed: u64) -> Vec<app.User> {")
+        let console = find_planned_tpl(planned, "app/generated/console.blood").content.clone()
+        assert console == lower_console(models, facts)
+        assert console.contains("namespace app.generated.console")
+        assert console.contains("\"health\" | \"health_reports\" => call_health(call)?")
+        assert console.contains("\"user\" | \"users\" => call_user(call)?")
+        assert console.contains("kardio.Db.MemoryReadOnly")
+        assert console.contains("db.config.read_only = options.read_only")
+        assert !seed.contains("__") && !console.contains("__")
     }
 }
 
-test "console templates: plan_new writes generated console entry, entry selects Db layer" {
-    for planned in [plan_new("demo", .Fullstack, "sqlite")?, plan_new("demo", .Api, "sqlite")?] {
-        let entry = find_planned_tpl(planned, "app/generated/console.blood")
-        assert entry.path == "app/generated/console.blood"
-        assert entry.content == GENERATED_CONSOLE
-        assert entry.content == lower_console()
-        assert entry.content.contains("namespace app.generated.console")
-        assert entry.content.contains("match kardio.select_db_layer(mut_config)")
-        assert entry.content.contains("kardio.Db.Sqlite(mut_config)")
-        assert entry.content.contains("kardio.Db.Postgres(mut_config)")
-        assert entry.content.contains("kardio.Db.MemoryReadOnly")
-        assert entry.content.contains("kardio.Db.Memory")
-        assert entry.content.contains("app.startup.Services")
-        assert entry.content.contains("StdinLineReader")
-        assert entry.content.contains("mut_config.read_only = parsed.read_only")
-        assert entry.content.contains("health")
-        assert entry.content.contains("health_reports")
-        assert !entry.content.contains("Http.run")
-        assert !entry.content.contains("app.Routes")
-    }
-}

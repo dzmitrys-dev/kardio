@@ -664,9 +664,10 @@ are rejected by `kardio check`. `kardio doctor [--environment|--profile]`
 validates config/profile merge, DB/migrations, storage/mail/queue/hub connectivity, asset manifest,
 and deploy preflight with stable JSON diagnostics.
 
-`kardio db seed [--reset]` offers idempotent seeds, generated factories with seedable RNG, and
-fixtures/snapshots; `kardio console`/`run`/`eval` use the app's real layers/profiles with read-only
-and JSON modes. `kardio ci` runs the local pipeline (`check`, `test --changed`, lint, drift, security
+`kardio db seed [--seed N] [--reset]` fills the tables of the app's own models with generated, repeatable rows;
+a factory in `app/seeds.blood` overrides the rows of one model. `kardio console`/`run`/`eval` call the models and
+services of the app on its real layers, with read-only and JSON modes. A test fills its database with the same
+rows through `app.generated.seed.seed_all`. `kardio ci` runs the local pipeline (`check`, `test --changed`, lint, drift, security
 audit, seed-smoke); deploy artifacts include a non-root multi-stage Dockerfile, systemd/Caddy/nginx
 examples, a separate migrate command (no auto-migrate on boot), asset manifest/SRI, reproducible
 builds, and a zero-downtime/rollback recipe for the future process mode.

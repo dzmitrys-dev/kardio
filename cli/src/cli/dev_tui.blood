@@ -1,36 +1,35 @@
 namespace kardio.cli
 
-/// `--tui` screen for `kardio dev` (Phase 3.1, Plan 05, Task 4, D-16,
-/// CLI-16). The TUI renders the same `DevEvent` stream as the line log
-/// (see `dev_watch.blood`), sectioned by the event kind prefix:
-/// `check:`, `server:`, `database:`, `worker:` and `log:`. Worker is
-/// absent or empty in 3.1 (Phase 7 owns it). `--tui` without a terminal
-/// exits 2 before any screen opens, and quitting restores the terminal
-/// (the `tui.run` host does this; `dev_child_supervise_drained` keeps
-/// the same shutdown order for the loop). Following `new_dialog.blood`
-/// and the output-mode patterns: a pipe stays plain, `--json` is not
-/// used for the loop, and events are rendered only from redacted
-/// fields (T-03.1-15).
+/// `--tui` screen for `kardio dev` (D-16, CLI-16). It shows the same
+/// `DevEvent` stream as the line log: one row for the last state of check,
+/// server, database and worker, and the log below. The session
+/// (`dev_session.blood`) owns the terminal; this file only draws.
 /// Exit-2 code for `--tui` without a terminal.
 pub const CODE_DEV_TUI_NO_TERMINAL: str = "kardio::dev::tui_no_terminal"
 
-/// TUI state: the event stream as accumulated by the watch loop.
+/// What the screen shows: the events so far and who the app is.
 @derive(Show, Eq)
 pub struct DevTuiState {
     pub events: Vec<DevEvent>,
+    pub project: str = "",
+    /// What the database row says before any database event.
+    pub database: str = "",
 }
+
+/// How many events the screen remembers.
+pub const DEV_TUI_EVENTS: u64 = 1000u64
 
 pub fn dev_tui_state_from_events(events: Vec<DevEvent>) -> DevTuiState {
     DevTuiState { events: events.clone() }
 }
 
-/// Append one event to the TUI state, in the round it occurs.
-/// The poll cycle uses this instead of printing, so the TUI and
-/// the line log see the same stream in the same order (D-04).
-pub fn dev_tui_state_push(state: DevTuiState, event: DevEvent) -> DevTuiState {
-    let events = state.events.clone()
-    events.push(event.clone())
-    DevTuiState { events }
+/// Append one event. Old events leave in blocks, so a long run stays small.
+pub fn dev_tui_push(mut state: DevTuiState, event: DevEvent) {
+    state.events.push(event.clone())
+    if state.events.len() > DEV_TUI_EVENTS {
+        let keep = DEV_TUI_EVENTS / 2u64
+        state.events = state.events[state.events.len() - keep..].to_vec()
+    }
 }
 
 /// The TUI lines are exactly the line-log lines for the same events:
@@ -55,18 +54,107 @@ pub fn dev_tui_config() -> tui.RunConfig {
     }
 }
 
-/// Draw one frame: one `v.text` row per event line.
-pub fn dev_tui_draw(state: DevTuiState, mut v: tui.View<u8>) {
-    v.col(tui.Box { width: .Fill }, { mut v =>
-        for line in dev_tui_lines(state) {
-            v.text(line)
+/// The last event of one kind.
+priv fn dev_tui_last(state: DevTuiState, kind: DevEventKind) -> Option<DevEvent> {
+    let found: Option<DevEvent> = .None
+    for event in state.events {
+        if event.kind == kind {
+            found = .Some(event.clone())
         }
-    })
+    }
+    found
 }
 
-/// Handle one terminal event: `q`, Esc or Ctrl-C quits (the host
-/// restores the terminal); any other key redraws.
-pub fn dev_tui_handle_event(mut state: DevTuiState, ev: terminal.Event) -> tui.Action {
+/// Status and message of the row for one part of the run.
+pub fn dev_tui_row(state: DevTuiState, kind: DevEventKind) -> (str, str) {
+    match dev_tui_last(state, kind) {
+        .Some(event) => (event.status.clone(), event.message.clone()),
+        .None => match kind {
+            .Database => if state.database.is_empty() { ("none", "") } else { ("waiting", state.database.clone()) },
+            .Worker => ("none", ""),
+            _ => ("waiting", ""),
+        },
+    }
+}
+
+/// The log below the rows: every event, and the error lines under it.
+pub fn dev_tui_log_lines(state: DevTuiState) -> Vec<str> {
+    let out: Vec<str> = []
+    for event in state.events {
+        out.push(dev_event_line(event))
+        for line in event.detail {
+            out.push("  ${line}")
+        }
+    }
+    out
+}
+
+/// Cut a line into rows of `width` characters. Nothing is lost at the
+/// right edge: the end of an error line often names the fix.
+pub fn dev_tui_wrap(line: str, width: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let row = ""
+    let used: u64 = 0
+    for c in line.chars() {
+        if used == width {
+            out.push(row)
+            row = ""
+            used = 0
+        }
+        row.push_char(c)
+        used += 1
+    }
+    out.push(row)
+    out
+}
+
+/// Rows that are not log: title, blank, four parts, blank, blank, keys.
+const DEV_TUI_CHROME: u64 = 9u64
+
+/// Draw one frame for a screen of `cols` x `rows`. The newest log rows win.
+pub fn dev_tui_draw(state: DevTuiState, cols: u16, rows: u16, mut v: tui.View<u8>) {
+    let theme = v.theme()
+    let width: u64 = if cols > 4u16 { cols.to_u64() - 2u64 } else { 2u64 }
+    let room: u64 = if rows.to_u64() > DEV_TUI_CHROME { rows.to_u64() - DEV_TUI_CHROME } else { 1u64 }
+    let wrapped: Vec<str> = []
+    for line in dev_tui_log_lines(state) {
+        for part in dev_tui_wrap(line, width) {
+            wrapped.push(part.clone())
+        }
+    }
+    let from: u64 = if wrapped.len() > room { wrapped.len() - room } else { 0u64 }
+    v.col(tui.Box { width: .Fill, height: .Fill, padding: tui.Insets.x(1u8) }) { mut v =>
+        v.row(tui.Box { gap: 2u8 }) { mut v =>
+            v.text("kardio dev", .{ bold: true })
+            v.text_untrusted(state.project, .{ foreground: theme.quiet.foreground })
+        }
+        v.text("")
+        for (name, kind) in [("check", DevEventKind.Check), ("server", DevEventKind.Server), ("database", DevEventKind.Database), ("worker", DevEventKind.Worker)] {
+            let (status, message) = dev_tui_row(state, kind)
+            let pen = match status {
+                "ok" | "ready" | "migrated" | "restarting" => theme.ok,
+                "failed" | "exited" => theme.danger,
+                _ => theme.quiet,
+            }
+            v.row(tui.Box {}) { mut v =>
+                v.text(name, .{ width: .Fixed { cells: 10u16 }, foreground: theme.quiet.foreground })
+                v.text(status, .{ width: .Fixed { cells: 12u16 }, foreground: pen.foreground, bold: true })
+                v.text_untrusted(message, .{ width: .Fill })
+            }
+        }
+        v.text("")
+        v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
+            for line in wrapped[from..] {
+                v.text_untrusted(line)
+            }
+        }
+        v.text("")
+        v.text("q stops the app and quits", .{ foreground: theme.quiet.foreground })
+    }
+}
+
+/// `q`, Esc or Ctrl-C quits; any other event changes nothing.
+pub fn dev_tui_handle_event(ev: terminal.Event) -> tui.Action {
     match ev {
         .Key { code, mods, kind, .. } => {
             if kind == terminal.KEY_RELEASE {
@@ -76,7 +164,7 @@ pub fn dev_tui_handle_event(mut state: DevTuiState, ev: terminal.Event) -> tui.A
             if code == terminal.KEY_ESCAPE || (ctrl && (code == 'c' || code == 'C')) || code == 'q' {
                 tui.Action.Quit
             } else {
-                tui.Action.Redraw
+                tui.Action.None
             }
         },
         _ => tui.Action.None,
@@ -103,49 +191,9 @@ pub fn dev_tui_guard_error() -> CliError {
     }
 }
 
-/// Render the events through `tui.TestApp` and return the captured
-/// plain text, one row per line. Used by tests to prove the TUI and
-/// the line log render the same stream.
-pub fn dev_tui_render(events: Vec<DevEvent>) -> str {
-    let state = dev_tui_state_from_events(events)
-    let lines = dev_tui_lines(state)
-    let rows: u16 = if lines.len() > 0u64 { lines.len().to_u16() } else { 1u16 }
-    let app: tui.TestApp<u8> = tui.TestApp.new<u8>(80u16, rows)
-    let _ = app.draw { mut v => dev_tui_draw(state, mut v) }
+/// The screen as plain text, for tests.
+pub fn dev_tui_render(state: DevTuiState, cols: u16, rows: u16) -> str {
+    let app: tui.TestApp<u8> = tui.TestApp.new<u8>(cols, rows)
+    let _ = app.draw { mut v => dev_tui_draw(state, cols, rows, mut v) }
     app.text()
-}
-
-/// Run the real `--tui` host over the same `DevEvent` stream as the
-/// line log (D-04, CLI-16). The host shape is copied from
-/// `run_new_dialog` (`new_dialog.blood:296-316`): a `tui.TestApp`
-/// runtime, a `terminal.WakeChannel`, a `std.sync.Channel`, and
-/// `tui.run` with `dev_tui_draw` / `dev_tui_handle_event`. `tui.run`
-/// restores the terminal on quit, Ctrl-C and SIGTERM, and the
-/// caller owns the drained shutdown order afterwards (D-07).
-/// Returns 0 on a clean quit, 1 if the host could not run.
-pub fn dev_tui_run(events: Vec<DevEvent>) -> u8 needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env } {
-    let state = dev_tui_state_from_events(events)
-    let config = dev_tui_config()
-    let lines = dev_tui_lines(state)
-    let rows: u16 = if lines.len() > 24u64 { 24u16 } else if lines.len() > 0u64 { lines.len().to_u16() } else { 1u16 }
-    let app: tui.TestApp<u8> = tui.TestApp.new<u8>(80u16, rows)
-    let rt = app.rt
-    rt.set_theme(tui.Theme.dark(std.sys.ColorDepth.C16))
-    rt.modes.mouse = false
-    rt.modes.kitty = 0u8
-    rt.inline_rows = 0u16
-    terminal.encoder_inline(mut rt.enc)
-    let wake = terminal.WakeChannel.open()
-    defer terminal.WakeChannel.close(move wake)
-    let inbox = std.sync.Channel.new<u8>(16u64)
-    defer std.sync.Channel.release(inbox)
-    let status = tui.run(mut rt, mut state, config, wake, inbox,
-        { mut s, mut v => dev_tui_draw(s, mut v) },
-        { _, move _m => tui.Action.None },
-        { mut s, ev, _ => dev_tui_handle_event(mut s, ev) })
-    if status == 0 {
-        0u8
-    } else {
-        1u8
-    }
 }

@@ -5,7 +5,7 @@ namespace kardio.cli
 /// `next_batch`, the watch-package decision recorded in 03.1-PROTOTYPE.md);
 /// `std.sys.Fs` content-hash polling is only a fallback probe, never the
 /// primary loop. On every save the loop runs `blood check` through the
-/// existing `run_tool` boundary and rebuilds/restarts only when the exit
+/// session (`dev_session.blood`) and rebuilds/restarts only when the exit
 /// code is zero; a red check keeps the last working app running. Events
 /// are redacted: only paths and codes are emitted, never check or server
 /// stdout/stderr verbatim and never credential values (T-03.1-15).
@@ -13,8 +13,8 @@ namespace kardio.cli
 pub const DEV_WATCH_POLL_MS: u64 = 200u64
 
 /// One event from the shared stream that feeds both the line log and
-/// `--tui` (D-16). `message` is redacted by construction: a path or a
-/// fixed status word, never raw tool output.
+/// `--tui` (D-16). `App` is a line that the app printed, `Error` is a start
+/// that failed.
 @derive(Copy, Show, Eq)
 pub enum DevEventKind {
     Check,
@@ -22,6 +22,8 @@ pub enum DevEventKind {
     Database,
     Worker,
     Log,
+    App,
+    Error,
 }
 
 @derive(Show, Eq)
@@ -29,6 +31,8 @@ pub struct DevEvent {
     pub kind: DevEventKind,
     pub status: str,
     pub message: str,
+    /// Lines below the event, for example the error of a red check.
+    pub detail: Vec<str> = [],
 }
 
 /// What a save may do after `blood check` (D-13).
@@ -40,13 +44,16 @@ pub enum DevWatchAction {
 
 /// The line-log rendering of one event: `check: ok <path>`.
 pub fn dev_event_line(event: DevEvent) -> str {
-    match event.kind {
+    let line: str = match event.kind {
         .Check => "check: ${event.status} ${event.message}",
         .Server => "server: ${event.status} ${event.message}",
         .Database => "database: ${event.status} ${event.message}",
         .Worker => "worker: ${event.status} ${event.message}",
         .Log => "log: ${event.status} ${event.message}",
+        .App => "app: ${event.message}",
+        .Error => "kardio dev: ${event.message}",
     }
+    line.trim_end().clone()
 }
 
 /// The line log for the whole event stream: one line per event, plus a
@@ -57,6 +64,9 @@ pub fn dev_events_line_log(events: Vec<DevEvent>) -> Vec<str> {
     let has_worker: bool = false
     for event in events {
         out.push(dev_event_line(event))
+        for line in event.detail {
+            out.push("  ${line}")
+        }
         if event.kind is .Worker {
             has_worker = true
         }
@@ -93,12 +103,15 @@ pub fn dev_watch_is_source_path(path: str) -> bool {
     name == "kardio.toml"
 }
 
-/// Filter a watch batch to deduplicated source paths, in first-seen order.
-pub fn dev_watch_filter_events(events: Vec<watch.Event>) -> Vec<str> {
+/// Filter a watch batch to deduplicated source paths, in first-seen order
+/// and relative to `root`. Only the part below the root is judged: an app
+/// inside a directory named `target` is still an app.
+pub fn dev_watch_filter_events(root: str, events: Vec<watch.Event>) -> Vec<str> {
     let out: Vec<str> = []
     for event in events {
-        if dev_watch_is_source_path(event.path) && !out.contains(event.path) {
-            out.push(event.path.clone())
+        let path = dev_relative_path(root, event.path)
+        if dev_watch_is_source_path(path) && !out.contains(path) {
+            out.push(path)
         }
     }
     out
@@ -113,57 +126,53 @@ pub fn dev_watch_decision(check_code: u8) -> DevWatchAction {
     }
 }
 
-/// The check event for a save: `ok` only on exit zero, `failed` otherwise.
-/// The message names the first changed path (or `save`); it never echoes
-/// `blood check` output, so credential-looking text in diagnostics cannot
-/// leak into the log (T-03.1-15).
-pub fn dev_watch_check_event(check_code: u8, paths: Vec<str>) -> DevEvent {
-    let first = match paths.get_cloned(0u64) {
-        .Some(p) => p,
-        .None => "save",
+/// The most error lines that one event shows.
+pub const DEV_DETAIL_MAX: u64 = 40u64
+
+/// The first lines of a tool, and how many more there are.
+pub fn dev_detail(lines: Vec<str>) -> Vec<str> {
+    if lines.len() <= DEV_DETAIL_MAX {
+        return lines.clone()
     }
+    let out: Vec<str> = lines[0..DEV_DETAIL_MAX].to_vec()
+    out.push("... and ${lines.len() - DEV_DETAIL_MAX} more lines; run blood check to see them")
+    out
+}
+
+/// The last lines of a container engine: it reports its progress first and the
+/// cause at the end.
+pub fn dev_detail_end(lines: Vec<str>) -> Vec<str> {
+    if lines.len() <= DEV_DETAIL_MAX {
+        return lines.clone()
+    }
+    let out: Vec<str> = ["${lines.len() - DEV_DETAIL_MAX} earlier lines are left out ..."]
+    for line in lines[lines.len() - DEV_DETAIL_MAX..lines.len()] { out.push(line.clone()) }
+    out
+}
+
+priv fn dev_first_path(paths: Vec<str>) -> str {
+    paths.get_cloned(0u64) ?? "app"
+}
+
+/// The check event for a save: `ok` only on exit zero. A red check carries
+/// the error of `blood check`, with secrets masked by the caller.
+pub fn dev_watch_check_event(check_code: u8, paths: Vec<str>, lines: Vec<str>) -> DevEvent {
     if check_code == 0u8 {
-        DevEvent { kind: .Check, status: "ok", message: first }
+        DevEvent { kind: .Check, status: "ok", message: dev_first_path(paths) }
     } else {
-        DevEvent { kind: .Check, status: "failed", message: first }
+        DevEvent { kind: .Check, status: "failed", message: dev_first_path(paths), detail: dev_detail(lines) }
     }
 }
 
 /// The single `server: restarting` event, emitted only after a new
-/// child has been spawned and the old child stopped (D-01). Before
-/// that point no restarting event exists, so a green check or a
-/// successful build alone never prints it.
+/// process runs and the old one is stopped (D-01).
 pub fn dev_watch_restarting_event(paths: Vec<str>) -> DevEvent {
-    DevEvent { kind: .Server, status: "restarting", message: match paths.get_cloned(0u64) { .Some(p) => p, .None => "save" } }
+    DevEvent { kind: .Server, status: "restarting", message: dev_first_path(paths) }
 }
 
-/// Build-failure event: fixed redacted wording, never tool output.
-/// The old child keeps answering after a failed build (D-01).
-pub fn dev_watch_build_failed_event() -> DevEvent {
-    DevEvent { kind: .Log, status: "build failed", message: "keeping last working app" }
-}
-
-/// Spawn-failure event: fixed redacted wording, never tool output.
-/// The old child keeps answering after a failed spawn (D-01).
-pub fn dev_watch_spawn_failed_event() -> DevEvent {
-    DevEvent { kind: .Log, status: "spawn failed", message: "keeping last working app" }
-}
-
-/// Whether a save may replace the running child: check green, build
-/// green, and spawn succeeded. Any one failure keeps the old child.
-pub fn dev_watch_should_replace(check_code: u8, build_code: u8, spawn_ok: bool) -> bool {
-    check_code == 0u8 && build_code == 0u8 && spawn_ok
-}
-
-/// Events after the spawn attempt, once the caller has stopped the
-/// old child on success. Exactly one `restarting` on success, none
-/// on failure: the word is printed only on real replacement (D-01).
-pub fn dev_watch_replace_after_spawn(paths: Vec<str>, spawn_ok: bool) -> Vec<DevEvent> {
-    if spawn_ok {
-        [dev_watch_restarting_event(paths)]
-    } else {
-        []
-    }
+/// The old app goes on answering after any of these (D-01).
+pub fn dev_watch_kept_event(status: str, lines: Vec<str>) -> DevEvent {
+    DevEvent { kind: .Log, status: status.clone(), message: "keeping last working app", detail: dev_detail(lines) }
 }
 
 /// Auto-migration gate (D-14): only a database Kardio started (a
@@ -204,47 +213,6 @@ pub fn dev_pg_migrate_result_event(derivation: DevDerivation, ok: bool) -> DevEv
     }
 }
 
-/// Run `blood check` through the existing `run_tool` boundary, mapping a
-/// missing `blood` binary to the same `CliError` as every other command.
-pub fn dev_watch_run_check(root: str) -> ToolOutput needs { ToolRunner } fails { CliError } {
-    run_tool(root, "blood", ["check"])?
-}
-
-/// Run `blood build` to `.kardio/dev/app` (D-01) through the same
-/// boundary. Only a green check reaches this; a failed build keeps
-/// the old child running and its output is never forwarded verbatim.
-pub fn dev_watch_run_build(root: str) -> ToolOutput needs { ToolRunner } fails { CliError } {
-    run_tool(root, "blood", dev_build_args())?
-}
-
-/// Process one watch batch through the check-then-build gate (D-01).
-/// Order is fixed: check first, build only on green, and no
-/// `restarting` event yet. A red check emits only the check event and
-/// keeps the old child; a failed build emits the check event plus a
-/// build-error event and keeps the old child. A green check and a
-/// green build return `RebuildRestart` with only the check event:
-/// the caller must spawn the new child, stop the old one, and only
-/// then emit `dev_watch_replace_after_spawn`. An empty or non-source
-/// batch emits nothing and never runs a check.
-pub fn dev_watch_process_batch(root: str, batch: Vec<watch.Event>) -> (Vec<DevEvent>, DevWatchAction) needs { ToolRunner } fails { CliError } {
-    let paths = dev_watch_filter_events(batch)
-    if paths.is_empty() {
-        return ([], .KeepRunning)
-    }
-    let check = dev_watch_run_check(root)?
-    let out: Vec<DevEvent> = []
-    out.push(dev_watch_check_event(check.code, paths))
-    if dev_watch_decision(check.code) is .KeepRunning {
-        return (out, .KeepRunning)
-    }
-    let build = dev_watch_run_build(root)?
-    if build.code != 0u8 {
-        out.push(dev_watch_build_failed_event())
-        return (out, .KeepRunning)
-    }
-    (out, .RebuildRestart)
-}
-
 /// Open the `watch` watcher for `root` with the `opencode` config.
 /// Returns `.None` when `attach` refuses the root (no watcher, no loop).
 pub fn dev_watch_open(root: str) -> Option<watch.Watch> needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
@@ -256,238 +224,4 @@ pub fn dev_watch_open(root: str) -> Option<watch.Watch> needs { std.sys.Fs, std.
             .None
         },
     }
-}
-
-/// One poll round: drain one batch and return its filtered source paths.
-pub fn dev_watch_poll(mut w: watch.Watch, wait_ms: u64) -> Vec<str> needs { std.os.Libc, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    let batch: Vec<watch.Event> = []
-    let _n: u64 = w.next_batch(mut batch, wait_ms)?
-    dev_watch_filter_events(batch)
-}
-
-/// Emit one event immediately to the line log, in the round it
-/// occurs (D-04). No batching: the caller writes the line before the
-/// next poll round starts, so a later `Ctrl-C` never delays output.
-pub fn dev_watch_emit_event(event: DevEvent) -> bool needs { std.sys.Stdio } {
-    // Emission never aborts the loop: a failed write returns false
-    // so the watcher and signal watcher are always closed on the
-    // normal exit paths below.
-    try {
-        std.sys.Stdio.write_out("${dev_event_line(event)}\n")?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-}
-
-/// The watch loop (no child): one poll cycle per round — signal wait,
-/// then the watcher batch, then `blood check`/`build` via
-/// `dev_watch_process_batch`, emitting each event immediately.
-/// `max_rounds` bounds the loop for callers that want a finite run;
-/// `0` runs until SIGINT/SIGTERM. Cleanup is explicit: the watcher
-/// and the signal watcher are closed on every exit path, never via
-/// `defer` on a crash. No `Vec` of events is returned for printing
-/// after stop.
-pub fn dev_watch_loop(root: str, max_rounds: u64) needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Signals, std.sys.Stdio, ToolRunner } fails { std.sys.IoError } {
-    let opened: Option<std.sys.SignalWatcher> = try {
-        Option.Some(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?)
-    } catch {
-        std.sys.IoError { .. } => Option.None,
-    }
-    let watcher: std.sys.SignalWatcher = match opened {
-        .Some(w) => w,
-        .None => fail std.sys.IoError { kind: .Other { code: 1i32 }, path: "signals" },
-    }
-    let opened_watch: Option<watch.Watch> = try {
-        dev_watch_open(root)?
-    } catch {
-        std.sys.IoError { .. } => .None,
-    }
-    let watch = match opened_watch {
-        .Some(w) => w,
-        .None => {
-            watcher.close() ?? ()
-            fail std.sys.IoError { kind: .Other { code: 1i32 }, path: root.clone() }
-        },
-    }
-    let rounds: u64 = 0
-    while max_rounds == 0u64 || rounds < max_rounds {
-        let sig: Option<std.sys.Signal> = try {
-            std.sys.Signals.wait(watcher, Option.Some(DEV_CHILD_POLL_NS))?
-        } catch {
-            std.sys.IoError { .. } => Option.None,
-        }
-        match sig {
-            .Some(s) => if dev_child_is_shutdown_signal(s) {
-                watch.close()
-                watcher.close() ?? ()
-                return
-            },
-            .None => (),
-        }
-        let batch: Vec<watch.Event> = []
-        let _n: u64 = try {
-            watch.next_batch(mut batch, DEV_WATCH_POLL_MS)?
-        } catch {
-            std.sys.IoError { .. } => 0u64,
-        }
-        let paths = dev_watch_filter_events(batch)
-        if !paths.is_empty() {
-            let round: Result<(Vec<DevEvent>, DevWatchAction), CliError> = try { .Ok(dev_watch_process_batch(root, batch)?) } catch {
-                CliError { .. } => .Err(CliError { kind: .Internal, code: CODE_INTERNAL_ERROR.clone(), message: "blood check could not run in the watch loop", hint: "check that blood is on PATH" }),
-            }
-            match round {
-                .Ok((round_events, _action)) => for event in round_events {
-                    dev_watch_emit_event(event.clone())
-                },
-                .Err(_) => {
-                    watch.close()
-                    watcher.close() ?? ()
-                    return
-                },
-            }
-        }
-        rounds += 1
-    }
-    watch.close()
-    watcher.close() ?? ()
-}
-
-/// One poll cycle with a child (D-04, D-01, D-07): each round waits
-/// for a signal, polls the child with `dev_child_poll_round`
-/// (`try_wait` then one bounded `wait_within(DEV_CHILD_POLL_NS)`),
-/// drains the watcher batch, and emits each event immediately —
-/// line log, or `DevTuiState` accumulation when `use_tui`. On a
-/// `RebuildRestart` the new child is spawned first, the old child
-/// is stopped, and only then is the single `restarting` emitted.
-/// On SIGINT/SIGTERM the child is drained for `drain_ms`, stopped,
-/// `compose down` runs (no `-v`), and the D-17 order is returned.
-/// A natural child exit returns `[]` and runs no `compose down`:
-/// the caller owns the compose lifecycle on that path. The `--tui`
-/// host (`dev_tui_run`) runs at loop exit over the accumulated
-/// state; live save-refresh in the TUI is the manual TTY leg.
-pub fn dev_watch_loop_with_child(root: str, max_rounds: u64, move watcher: std.sys.SignalWatcher, move child: Option<std.sys.IoChild>, app_port: u16, overrides: Vec<(str, str)>, engine: str, compose_down: Option<Vec<str>>, drain_ms: u64, use_tui: bool) -> Vec<DevShutdownStep> needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Process, std.sys.Env, ToolRunner, terminal.HostSys, terminal.TermWakeCtlSys, std.os.ExitCleanup } fails { std.sys.IoError } {
-    let opened_watch: Option<watch.Watch> = try {
-        dev_watch_open(root)?
-    } catch {
-        std.sys.IoError { .. } => .None,
-    }
-    let watch = match opened_watch {
-        .Some(w) => w,
-        .None => {
-            dev_child_drain_and_stop(child, 0u64)
-            watcher.close() ?? ()
-            fail std.sys.IoError { kind: .Other { code: 1i32 }, path: root.clone() }
-        },
-    }
-    let mut_child: Option<std.sys.IoChild> = child
-    let mut_state: DevTuiState = DevTuiState { events: [] }
-    let child_path: str = dev_child_path(root)
-    let spawn_overrides: Vec<(str, str)> = overrides.clone()
-    let rounds: u64 = 0
-    while max_rounds == 0u64 || rounds < max_rounds {
-        let sig: Option<std.sys.Signal> = try {
-            std.sys.Signals.wait(watcher, Option.Some(DEV_CHILD_POLL_NS))?
-        } catch {
-            std.sys.IoError { .. } => Option.None,
-        }
-        match sig {
-            .Some(s) => if dev_child_is_shutdown_signal(s) {
-                dev_child_drain_and_stop(mut_child, drain_ms)
-                match compose_down {
-                    .Some(args) => {
-                        let _ = try { run_tool(root, engine, args)? } catch {
-                            CliError { .. } => ToolOutput { code: 0, stdout: "", stderr: "" },
-                        }
-                    },
-                    .None => (),
-                }
-                watch.close()
-                watcher.close() ?? ()
-                if use_tui {
-                    let _ = dev_tui_run(mut_state.events.clone())
-                }
-                return dev_child_shutdown_order()
-            },
-            .None => (),
-        }
-        let (next_child, exited): (Option<std.sys.IoChild>, Option<std.sys.Exit>) = match mut_child {
-            .Some(c) => dev_child_poll_round(c),
-            .None => (Option.None, Option.None),
-        }
-        mut_child = next_child
-        if exited.is_some() {
-            dev_child_drain_and_stop(mut_child, 0u64)
-            watch.close()
-            watcher.close() ?? ()
-            return []
-        }
-        let batch: Vec<watch.Event> = []
-        let _n: u64 = try {
-            watch.next_batch(mut batch, DEV_WATCH_POLL_MS)?
-        } catch {
-            std.sys.IoError { .. } => 0u64,
-        }
-        let paths = dev_watch_filter_events(batch)
-        if !paths.is_empty() {
-            let round: Result<(Vec<DevEvent>, DevWatchAction), CliError> = try { .Ok(dev_watch_process_batch(root, batch)?) } catch {
-                CliError { .. } => .Err(CliError { kind: .Internal, code: CODE_INTERNAL_ERROR.clone(), message: "blood check could not run in the watch loop", hint: "check that blood is on PATH" }),
-            }
-            match round {
-                .Ok((round_events, action)) => {
-                    for event in round_events {
-                        if use_tui {
-                            mut_state = dev_tui_state_push(mut_state, event.clone())
-                        } else {
-                            dev_watch_emit_event(event.clone())
-                        }
-                    }
-                    if action is .RebuildRestart {
-                        let parent: Vec<(str, str)> = dev_child_parent_vars()
-                        let spawned: Option<std.sys.IoChild> = try {
-                            .Some(dev_child_spawn(child_path, root, parent, spawn_overrides)?)
-                        } catch {
-                            std.sys.IoError { .. } => .None,
-                        }
-                        match spawned {
-                            .Some(new_child) => {
-                                let old = mut_child
-                                mut_child = .Some(new_child)
-                                dev_child_drain_and_stop(move old, 0u64)
-                                for event in dev_watch_replace_after_spawn(paths, true) {
-                                    if use_tui {
-                                        mut_state = dev_tui_state_push(mut_state, event.clone())
-                                    } else {
-                                        dev_watch_emit_event(event.clone())
-                                    }
-                                }
-                            },
-                            .None => {
-                                let event = dev_watch_spawn_failed_event()
-                                if use_tui {
-                                    mut_state = dev_tui_state_push(mut_state, event.clone())
-                                } else {
-                                    dev_watch_emit_event(event.clone())
-                                }
-                            },
-                        }
-                    }
-                },
-                .Err(_) => {
-                    dev_child_drain_and_stop(mut_child, 0u64)
-                    watch.close()
-                    watcher.close() ?? ()
-                    return []
-                },
-            }
-        }
-        rounds += 1
-    }
-    dev_child_drain_and_stop(mut_child, 0u64)
-    watch.close()
-    watcher.close() ?? ()
-    if use_tui {
-        let _ = dev_tui_run(mut_state.events.clone())
-    }
-    []
 }

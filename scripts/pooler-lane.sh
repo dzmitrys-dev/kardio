@@ -18,7 +18,7 @@
 #   * without track_extra_parameters the same `options` connection is
 #     rejected: FATAL unsupported startup parameter in options.
 #
-# Shape follows scripts/dev-live-lane.sh: Docker compose, trap cleanup,
+# Shape: Docker compose, trap cleanup,
 # health wait, KARDIO_TEST_PG_URL taken from the environment and never
 # printed. Default `blood test` stays hermetic (no Docker, no network).
 #
