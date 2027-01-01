@@ -432,13 +432,13 @@ Plans:
   12. The author writes seeds and factories in Blood for the models of the app; `kardio db seed` runs them through `kardio.Db` in one transaction, twice with the same result, and `--reset` removes only what the seeds made. Proved on the demo with a real model on SQLite and PostgreSQL. The table `seed_users` is gone.
   13. `kardio eval` and `kardio run` call a model and a service of the app with its real layers, and `kardio console` keeps a session. The read-only mode refuses a write in the database layer, not by the words in the text; a test tries a write that contains no SQL word.
   14. README, site, `docs/CLI.md` and `templates/SKILLS.md` say what runs, and a recording on the site shows a save and the new answer.
-**Plans**: 4/7 plans executed
+**Plans**: 5/7 plans executed
 - [x] 03.3-01-PLAN.md
 - [x] 03.3-02-PLAN.md
 - [x] 03.3-03-PLAN.md
 - [x] 03.3-04-PLAN.md
 - [ ] 03.3-05-PLAN.md
-- [ ] 03.3-06-PLAN.md
+- [x] 03.3-06-PLAN.md
 - [ ] 03.3-07-PLAN.md
 **UI hint**: yes
 
@@ -701,7 +701,7 @@ Phases 8 and 11 keep their numbers but come last: neither a complete framework n
 | 3. Models, Migrations, and Database | 22/22 | Complete    | 2026-12-29 |
 | 3.1. Local Development | 7/7 | Complete, debt in 3.3 | 2026-12-31 |
 | 3.2. Production Foundations | 6/6 | Complete, debt in 7.1 | 2026-12-31 |
-| 3.3. One Command Starts the App | 4/7 | In Progress | - |
+| 3.3. One Command Starts the App | 5/7 | In Progress | - |
 | 4. Optional ActiveRecord-Style Query Layer | 0/0 | Not started | - |
 | 5. Views, Forms, Components, and SEO | 0/0 | Not started | - |
 | 5.1. Interactivity and Drop-in JavaScript | 0/0 | Not started | - |

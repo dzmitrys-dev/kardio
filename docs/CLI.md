@@ -726,9 +726,16 @@ and deploy preflight; exits non-zero on production blockers with stable JSON dia
 
 Experimental: `kardio console [--profile dev|test|prod] [--read-only] [--json]`, `kardio run <script> [...]`
 and `kardio eval <expression> [...]` read the config of the profile in the same way as a normal start.
-`eval` and `run` accept a quoted string or integer arithmetic (`+ - * / %` and parentheses); `console` prints
-the profile and the driver, and exits. With `--json` each prints one object. **They cannot call the app's
-models, services or database;** that is planned (Phase 3.3).
+They run the generated `app/generated/console.blood` entry, which provides the app's real `Db` layer and
+services, and evaluate a model/service DSL: `orders.count()`, `orders.find(id=1)`,
+`orders.create(title="...", total=42)`, `orders.update(...)`, `orders.delete(id=...)`,
+`app.Orders.count()`, `app.Orders.get(id=...)` and `app.Orders.save(title="...", total=...)` (named
+arguments only). `console` keeps a REPL session until EOF or `q`; `eval` evaluates one expression and
+`run` evaluates a script line by line. Human output is `<expression> => <result>`; with `--json` each
+prints one object `{profile, driver, read_only, json, command, value}`. Error codes are `unknown_model`,
+`unknown_method`, `bad_args`, `read_only` and `eval_failed`. With `--read-only` the database layer
+refuses Insert, Update and Delete (exit 1, `kardio::console::read_only`), including writes with no SQL
+word such as `orders.create(...)`; reads still succeed.
 
 ### `kardio query --read-only --json` / `kardio mcp`
 

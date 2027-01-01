@@ -29,7 +29,7 @@ See: .planning/PROJECT.md (updated 2026-12-27)
 
 Phases 2.1 and 2.2 closed 2026-12-31; first release v0.1.0 cut and pushed the same day (tag on 2003406).
 Phase: 3.3 — One Command Starts the App — not planned yet
-Current Plan: none
+Current Plan: 7
 Status: Phases 3.1 and 3.2 are closed with debt: DEV-01, DEV-02, CLI-16, DB-05 and CLI-10 in Phase 3.3, REL-07 in Phase 4, LOAD-01 in Phase 7.1. Blood 0.0.29.
 
 Progress: [███░░░░░░░] 26%

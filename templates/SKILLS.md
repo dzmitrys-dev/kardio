@@ -37,8 +37,12 @@ Available now:
   exits `1` naming it, no fallback). After you change a model, add the migration that `kardio check`
   proposes; never edit an applied one.
 - `kardio console [--profile dev|test|prod] [--read-only] [--json]`, `kardio run <script> [...]` and
-  `kardio eval <expression> [...]` — experimental: they read the config of the profile and evaluate
-  arithmetic only. They cannot call the app's models, services or database yet.
+  `kardio eval <expression> [...]` — experimental: they run the generated console entry on the app's
+  real layers and evaluate a model/service DSL (`orders.count()`, `orders.find(id=1)`,
+  `orders.create(title="...", total=42)`, `app.Orders.save(...)`, named arguments only). `console`
+  keeps a REPL until EOF or `q`; `eval` evaluates one expression; `run` evaluates a script line by
+  line. Human output is `<expression> => <result>`; `--json` prints one object. `--read-only`
+  refuses writes at the database layer (exit 1, `kardio::console::read_only`).
 - `kardio dev plan`, `kardio dev status --json`, `kardio dev logs --json` — derived dev plan, persisted
   project/port and service state, recent log lines; no secret values. `kardio dev stop` stops without
   deleting volumes; `reset` removes only this project's labelled volumes; `prune` removes leftovers of
