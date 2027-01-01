@@ -99,6 +99,86 @@ test "console config resolves through the effective-config seam" {
     assert db3.url == .None
 }
 
+/// Outcome of one `DbStore.run` attempt under a `Db` layer:
+/// `"ok"` or the `DbError` kind. Mirrors the A2 probe helper,
+/// now asserting the D-12 refusal.
+priv fn store_outcome(op: kardio.StoreOp) -> str needs { kardio.DbStore } {
+    try {
+        let _ = kardio.DbStore.run(.None, op)?
+        "ok"
+    } catch {
+        kardio.DbError { kind, .. } => kind.clone(),
+    }
+}
+
+priv fn write_ops() -> Vec<kardio.StoreOp> {
+    [
+        .Insert { table: "orders", columns: ["title", "total"], key_columns: [], values: [sql.text("x"), sql.int(1)], unique: [], skip_existing: false },
+        .Update { table: "orders", columns: ["title"], values: [sql.text("y")], key: [("id", sql.int(1))], unique: [] },
+        .Delete { table: "orders", columns: [], key: [("id", sql.int(1))] },
+    ]
+}
+
+test "read-only Db layer refuses Insert, Update and Delete at DbStore.run" {
+    provide { kardio.Db.MemoryReadOnly } {
+        for op in write_ops() {
+            assert store_outcome(op) == "read_only"
+        }
+        // Reads still succeed in read-only mode.
+        assert store_outcome(.Count { table: "orders" }) == "ok"
+        assert store_outcome(.Get { table: "orders", columns: ["title"], key: [("id", sql.int(1))], lock: false }) != "read_only"
+        assert store_outcome(.Probe {}) == "ok"
+    }
+}
+
+test "read-only Db layer refuses a no-SQL-word write through DbModel (orders.create)" {
+    // `orders.create(title=..., total=...)` in the DSL lowers to
+    // DbModel.insert_model: no SQL word exists for a word search
+    // to refuse, so only the DbStore.run layer can stop it.
+    provide { kardio.Db.MemoryReadOnly } {
+        let outcome: str = try {
+            let _ = kardio.DbModel.insert_model("orders", ["title", "total"], [sql.text("x"), sql.int(1)])?
+            "ok"
+        } catch {
+            kardio.DbError { kind, .. } => kind.clone(),
+            kardio.ValidationErrors { .. } => "validation",
+        }
+        assert outcome == "read_only"
+        // The DSL pre-filter flags the same call before the
+        // database, but the layer refusal above is the proof.
+        assert kardio.console_dsl_is_write("orders.create(title=\"x\", total=1)")
+        assert !kardio.console_dsl_is_write("orders.count()")
+        assert !kardio.console_dsl_is_write("orders.find(id=1)")
+    }
+}
+
+test "read-only Db layer refuses writes through Db.InTx" {
+    provide { kardio.Db.MemoryReadOnly } {
+        let outcome: str = try {
+            let _ = kardio.Db.transaction({ tx =>
+                provide { kardio.Db.InTx(tx) } {
+                    kardio.DbModel.insert_model("orders", ["title"], [sql.text("Tea")])?
+                }
+            })?
+            "ok"
+        } catch {
+            kardio.DbError { kind, .. } => kind.clone(),
+            kardio.ValidationErrors { .. } => "validation",
+        }
+        assert outcome == "read_only"
+    }
+}
+
+test "writes succeed when read-only is off, and reads return the row" {
+    provide { kardio.Db.Memory } {
+        let id: u64 = kardio.DbModel.insert_model("orders", ["title", "total"], [sql.text("Tea"), sql.int(42)])?
+        assert id == 1u64
+        let values: Vec<sql.Val> = kardio.DbModel.get_model("orders", ["title", "total"], id)?
+        assert values == [sql.text("Tea"), sql.int(42)]
+        assert store_outcome(.Count { table: "orders" }) == "ok"
+    }
+}
+
 test "console json result is a single object" {
     let result = kardio.ConsoleResult { profile: "test", driver: "memory", read_only: true, json: true, command: "eval", value: "7" }
     let encoded = std.json.encode(result)

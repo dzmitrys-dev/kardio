@@ -225,8 +225,13 @@ priv fn mem_end(state: std.sync.Mutex<MemState>, tx: DbTx, keep: bool) -> () fai
     if !open { fail tx_closed_error() }
 }
 
-priv layer DbStore.Memory(state: std.sync.Mutex<MemState>): DbStore {
-    fn run(tx: Option<DbTx>, op: StoreOp) -> StoreOut fails { DbError } { mem_run(state, MEM_WAIT_MS, tx, op)? }
+priv layer DbStore.Memory(state: std.sync.Mutex<MemState>, read_only: bool): DbStore {
+    fn run(tx: Option<DbTx>, op: StoreOp) -> StoreOut fails { DbError } {
+        // D-12: read-only enforcement at the DbStore.run boundary,
+        // before dispatch, so Db.InTx forwarding is refused too.
+        if read_only && store_op_is_write(op) { fail read_only_write_error() }
+        mem_run(state, MEM_WAIT_MS, tx, op)?
+    }
     fn begin(parent: Option<DbTx>) -> DbTx fails { DbError } { mem_begin(state, MEM_WAIT_MS, parent)? }
     fn commit(tx: DbTx) -> () fails { DbError } { mem_end(state, tx, true)? }
     fn rollback(tx: DbTx) -> () fails { DbError } { mem_end(state, tx, false)? }
@@ -239,27 +244,62 @@ priv layer DbStore.Memory(state: std.sync.Mutex<MemState>): DbStore {
 pub layer Db.Memory: Db, DbPaged, DbModel, DbStore {
     let state: std.sync.Mutex<MemState> = new_mem_state()
 
-    fn insert_user(body: NewUser) -> User fails { ValidationErrors, DbError } { provide { DbStore.Memory(state) } { user_insert(body)? } }
-    fn get_user(id: u64) -> User fails { DbError } { provide { DbStore.Memory(state) } { user_get(id)? } }
-    fn update_user(id: u64, body: NewUser) -> User fails { ValidationErrors, DbError } { provide { DbStore.Memory(state) } { user_update(id, body)? } }
-    fn delete_user(id: u64) -> () fails { DbError } { provide { DbStore.Memory(state) } { user_delete(id)? } }
-    fn query_user(q: QueryUser) -> Vec<User> fails { DbError } { provide { DbStore.Memory(state) } { user_query(q)? } }
-    fn user_count() -> u64 fails { DbError } { provide { DbStore.Memory(state) } { user_count()? } }
-    fn query_user_page(q: QueryUser, params: PageParams) -> Page<User> fails { ValidationErrors, DbError } { provide { DbStore.Memory(state) } { user_page(q, params)? } }
-    fn insert_model(table: str, columns: Vec<str>, values: Vec<sql.Val>) -> u64 fails { ValidationErrors, DbError } { provide { DbStore.Memory(state) } { model_insert(table, columns, values)? } }
-    fn get_model(table: str, columns: Vec<str>, id: u64) -> Vec<sql.Val> fails { DbError } { provide { DbStore.Memory(state) } { model_get(table, columns, id_key(id))? } }
-    fn update_model(table: str, columns: Vec<str>, id: u64, values: Vec<sql.Val>) -> () fails { ValidationErrors, DbError } { provide { DbStore.Memory(state) } { model_update(table, columns, id_key(id), values)? } }
-    fn delete_model(table: str, id: u64) -> () fails { DbError } { provide { DbStore.Memory(state) } { model_delete(table, [], id_key(id))? } }
-    fn query_model_page(table: str, columns: Vec<str>, fragment: Vec<(str, sql.Val)>, params: PageParams) -> Page<ModelRow> fails { ValidationErrors, DbError } { provide { DbStore.Memory(state) } { model_page(table, columns, [], fragment, params)? } }
-    fn insert_model_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, values: Vec<sql.Val>) -> () fails { ValidationErrors, DbError } { provide { DbStore.Memory(state) } { model_insert_keyed(table, columns, key_columns, values)? } }
-    fn get_model_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, key_values: Vec<sql.Val>) -> Vec<sql.Val> fails { DbError } { provide { DbStore.Memory(state) } { model_get(table, columns, key_pairs(key_columns, key_values)?)? } }
-    fn update_model_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, key_values: Vec<sql.Val>, values: Vec<sql.Val>) -> () fails { ValidationErrors, DbError } { provide { DbStore.Memory(state) } { model_update(table, columns, key_pairs(key_columns, key_values)?, values)? } }
-    fn delete_model_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, key_values: Vec<sql.Val>) -> () fails { DbError } { provide { DbStore.Memory(state) } { model_delete(table, columns, key_pairs(key_columns, key_values)?)? } }
-    fn query_model_page_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, fragment: Vec<(str, sql.Val)>, params: PageParams) -> Page<ModelRow> fails { ValidationErrors, DbError } { provide { DbStore.Memory(state) } { model_page(table, columns, key_columns, fragment, params)? } }
-    fn run(tx: Option<DbTx>, op: StoreOp) -> StoreOut fails { DbError } { provide { DbStore.Memory(state) } { DbStore.run(tx, op)? } }
-    fn begin(parent: Option<DbTx>) -> DbTx fails { DbError } { provide { DbStore.Memory(state) } { DbStore.begin(parent)? } }
-    fn commit(tx: DbTx) -> () fails { DbError } { provide { DbStore.Memory(state) } { DbStore.commit(tx)? } }
-    fn rollback(tx: DbTx) -> () fails { DbError } { provide { DbStore.Memory(state) } { DbStore.rollback(tx)? } }
-    fn signing_key() -> [u8; 32] { provide { DbStore.Memory(state) } { DbStore.signing_key() } }
+    fn insert_user(body: NewUser) -> User fails { ValidationErrors, DbError } { provide { DbStore.Memory(state, false) } { user_insert(body)? } }
+    fn get_user(id: u64) -> User fails { DbError } { provide { DbStore.Memory(state, false) } { user_get(id)? } }
+    fn update_user(id: u64, body: NewUser) -> User fails { ValidationErrors, DbError } { provide { DbStore.Memory(state, false) } { user_update(id, body)? } }
+    fn delete_user(id: u64) -> () fails { DbError } { provide { DbStore.Memory(state, false) } { user_delete(id)? } }
+    fn query_user(q: QueryUser) -> Vec<User> fails { DbError } { provide { DbStore.Memory(state, false) } { user_query(q)? } }
+    fn user_count() -> u64 fails { DbError } { provide { DbStore.Memory(state, false) } { user_count()? } }
+    fn query_user_page(q: QueryUser, params: PageParams) -> Page<User> fails { ValidationErrors, DbError } { provide { DbStore.Memory(state, false) } { user_page(q, params)? } }
+    fn insert_model(table: str, columns: Vec<str>, values: Vec<sql.Val>) -> u64 fails { ValidationErrors, DbError } { provide { DbStore.Memory(state, false) } { model_insert(table, columns, values)? } }
+    fn get_model(table: str, columns: Vec<str>, id: u64) -> Vec<sql.Val> fails { DbError } { provide { DbStore.Memory(state, false) } { model_get(table, columns, id_key(id))? } }
+    fn update_model(table: str, columns: Vec<str>, id: u64, values: Vec<sql.Val>) -> () fails { ValidationErrors, DbError } { provide { DbStore.Memory(state, false) } { model_update(table, columns, id_key(id), values)? } }
+    fn delete_model(table: str, id: u64) -> () fails { DbError } { provide { DbStore.Memory(state, false) } { model_delete(table, [], id_key(id))? } }
+    fn query_model_page(table: str, columns: Vec<str>, fragment: Vec<(str, sql.Val)>, params: PageParams) -> Page<ModelRow> fails { ValidationErrors, DbError } { provide { DbStore.Memory(state, false) } { model_page(table, columns, [], fragment, params)? } }
+    fn insert_model_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, values: Vec<sql.Val>) -> () fails { ValidationErrors, DbError } { provide { DbStore.Memory(state, false) } { model_insert_keyed(table, columns, key_columns, values)? } }
+    fn get_model_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, key_values: Vec<sql.Val>) -> Vec<sql.Val> fails { DbError } { provide { DbStore.Memory(state, false) } { model_get(table, columns, key_pairs(key_columns, key_values)?)? } }
+    fn update_model_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, key_values: Vec<sql.Val>, values: Vec<sql.Val>) -> () fails { ValidationErrors, DbError } { provide { DbStore.Memory(state, false) } { model_update(table, columns, key_pairs(key_columns, key_values)?, values)? } }
+    fn delete_model_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, key_values: Vec<sql.Val>) -> () fails { DbError } { provide { DbStore.Memory(state, false) } { model_delete(table, columns, key_pairs(key_columns, key_values)?)? } }
+    fn query_model_page_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, fragment: Vec<(str, sql.Val)>, params: PageParams) -> Page<ModelRow> fails { ValidationErrors, DbError } { provide { DbStore.Memory(state, false) } { model_page(table, columns, key_columns, fragment, params)? } }
+    fn run(tx: Option<DbTx>, op: StoreOp) -> StoreOut fails { DbError } { provide { DbStore.Memory(state, false) } { DbStore.run(tx, op)? } }
+    fn begin(parent: Option<DbTx>) -> DbTx fails { DbError } { provide { DbStore.Memory(state, false) } { DbStore.begin(parent)? } }
+    fn commit(tx: DbTx) -> () fails { DbError } { provide { DbStore.Memory(state, false) } { DbStore.commit(tx)? } }
+    fn rollback(tx: DbTx) -> () fails { DbError } { provide { DbStore.Memory(state, false) } { DbStore.rollback(tx)? } }
+    fn signing_key() -> [u8; 32] { provide { DbStore.Memory(state, false) } { DbStore.signing_key() } }
+    fn probe(timeout_ms: u64) -> () fails { DbError } { let _ = timeout_ms }
+}
+
+/// Read-only `Db.Memory` (D-12): the same operations over a fresh
+/// in-memory state, but `DbStore.Memory(state, true)` refuses
+/// `Insert`/`Update`/`Delete` at `DbStore.run`, including through
+/// `Db.InTx` and `DbStore.In`. The console entry provides this
+/// layer instead of `Db.Memory` when `--read-only` is set; the
+/// SQLite/Postgres layers get the same refusal from
+/// `DbConfig.read_only` at their own `DbStore.run`.
+pub layer Db.MemoryReadOnly: Db, DbPaged, DbModel, DbStore {
+    let state: std.sync.Mutex<MemState> = new_mem_state()
+
+    fn insert_user(body: NewUser) -> User fails { ValidationErrors, DbError } { provide { DbStore.Memory(state, true) } { user_insert(body)? } }
+    fn get_user(id: u64) -> User fails { DbError } { provide { DbStore.Memory(state, true) } { user_get(id)? } }
+    fn update_user(id: u64, body: NewUser) -> User fails { ValidationErrors, DbError } { provide { DbStore.Memory(state, true) } { user_update(id, body)? } }
+    fn delete_user(id: u64) -> () fails { DbError } { provide { DbStore.Memory(state, true) } { user_delete(id)? } }
+    fn query_user(q: QueryUser) -> Vec<User> fails { DbError } { provide { DbStore.Memory(state, true) } { user_query(q)? } }
+    fn user_count() -> u64 fails { DbError } { provide { DbStore.Memory(state, true) } { user_count()? } }
+    fn query_user_page(q: QueryUser, params: PageParams) -> Page<User> fails { ValidationErrors, DbError } { provide { DbStore.Memory(state, true) } { user_page(q, params)? } }
+    fn insert_model(table: str, columns: Vec<str>, values: Vec<sql.Val>) -> u64 fails { ValidationErrors, DbError } { provide { DbStore.Memory(state, true) } { model_insert(table, columns, values)? } }
+    fn get_model(table: str, columns: Vec<str>, id: u64) -> Vec<sql.Val> fails { DbError } { provide { DbStore.Memory(state, true) } { model_get(table, columns, id_key(id))? } }
+    fn update_model(table: str, columns: Vec<str>, id: u64, values: Vec<sql.Val>) -> () fails { ValidationErrors, DbError } { provide { DbStore.Memory(state, true) } { model_update(table, columns, id_key(id), values)? } }
+    fn delete_model(table: str, id: u64) -> () fails { DbError } { provide { DbStore.Memory(state, true) } { model_delete(table, [], id_key(id))? } }
+    fn query_model_page(table: str, columns: Vec<str>, fragment: Vec<(str, sql.Val)>, params: PageParams) -> Page<ModelRow> fails { ValidationErrors, DbError } { provide { DbStore.Memory(state, true) } { model_page(table, columns, [], fragment, params)? } }
+    fn insert_model_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, values: Vec<sql.Val>) -> () fails { ValidationErrors, DbError } { provide { DbStore.Memory(state, true) } { model_insert_keyed(table, columns, key_columns, values)? } }
+    fn get_model_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, key_values: Vec<sql.Val>) -> Vec<sql.Val> fails { DbError } { provide { DbStore.Memory(state, true) } { model_get(table, columns, key_pairs(key_columns, key_values)?)? } }
+    fn update_model_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, key_values: Vec<sql.Val>, values: Vec<sql.Val>) -> () fails { ValidationErrors, DbError } { provide { DbStore.Memory(state, true) } { model_update(table, columns, key_pairs(key_columns, key_values)?, values)? } }
+    fn delete_model_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, key_values: Vec<sql.Val>) -> () fails { DbError } { provide { DbStore.Memory(state, true) } { model_delete(table, columns, key_pairs(key_columns, key_values)?)? } }
+    fn query_model_page_by_key(table: str, columns: Vec<str>, key_columns: Vec<str>, fragment: Vec<(str, sql.Val)>, params: PageParams) -> Page<ModelRow> fails { ValidationErrors, DbError } { provide { DbStore.Memory(state, true) } { model_page(table, columns, key_columns, fragment, params)? } }
+    fn run(tx: Option<DbTx>, op: StoreOp) -> StoreOut fails { DbError } { provide { DbStore.Memory(state, true) } { DbStore.run(tx, op)? } }
+    fn begin(parent: Option<DbTx>) -> DbTx fails { DbError } { provide { DbStore.Memory(state, true) } { DbStore.begin(parent)? } }
+    fn commit(tx: DbTx) -> () fails { DbError } { provide { DbStore.Memory(state, true) } { DbStore.commit(tx)? } }
+    fn rollback(tx: DbTx) -> () fails { DbError } { provide { DbStore.Memory(state, true) } { DbStore.rollback(tx)? } }
+    fn signing_key() -> [u8; 32] { provide { DbStore.Memory(state, true) } { DbStore.signing_key() } }
     fn probe(timeout_ms: u64) -> () fails { DbError } { let _ = timeout_ms }
 }
