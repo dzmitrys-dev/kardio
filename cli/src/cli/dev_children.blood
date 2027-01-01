@@ -344,6 +344,77 @@ pub fn dev_child_supervise_drained(root: str, engine: str, move watcher: std.sys
     dev_child_shutdown_order()
 }
 
+/// One child poll round for the single poll cycle (D-04): `try_wait`
+/// first, then one bounded `wait_within(DEV_CHILD_POLL_NS)`. Returns
+/// the child still running as `.Some(child)` with no exit, or
+/// `(None, Some(exit))` once the child is reaped and closed. An
+/// `IoError` from either poll aborts the child and reports no exit,
+/// matching `dev_child_supervise_drained`'s error paths. The caller
+/// owns the returned child on the running path.
+pub fn dev_child_poll_round(move child: std.sys.IoChild) -> (Option<std.sys.IoChild>, Option<std.sys.Exit>) needs { std.sys.Process } {
+    let quick: Option<std.sys.Exit> = try {
+        child.try_wait()?
+    } catch {
+        std.sys.IoError { .. } => {
+            child.abort()
+            return (.None, .None)
+        },
+    }
+    if quick.is_some() {
+        let _closed: Option<std.sys.Output> = try {
+            .Some(child.close()?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        return (.None, quick)
+    }
+    let waited: Option<std.sys.Exit> = try {
+        child.wait_within(DEV_CHILD_POLL_NS)?
+    } catch {
+        std.sys.IoError { .. } => {
+            child.abort()
+            return (.None, .None)
+        },
+    }
+    if waited.is_some() {
+        let _closed: Option<std.sys.Output> = try {
+            .Some(child.close()?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        return (.None, waited)
+    }
+    (.Some(child), .None)
+}
+
+/// Drain then stop a child on shutdown (D-07, D-17): give it up to
+/// `drain_ms` to exit on its own, then abort it if still running.
+/// A `.None` child is a no-op. This is the signal branch of
+/// `dev_child_supervise_drained` split out for the single poll
+/// cycle, which polls the watcher and the child together.
+pub fn dev_child_drain_and_stop(move child: Option<std.sys.IoChild>, drain_ms: u64) needs { std.sys.Process } {
+    match child {
+        .Some(c) => {
+            let mut_c: std.sys.IoChild = c
+            let drained: Option<std.sys.Exit> = try {
+                mut_c.wait_within(drain_ms * 1_000_000u64)?
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            if drained.is_none() {
+                mut_c.abort()
+            } else {
+                let _closed: Option<std.sys.Output> = try {
+                    .Some(mut_c.close()?)
+                } catch {
+                    std.sys.IoError { .. } => .None,
+                }
+            }
+        },
+        .None => (),
+    }
+}
+
 /// Env-capable spawn helper (D-01/D-02, Plan 01 decision
 /// `env-copy-parent`): `std.sys.Command.env` `.Some` *replaces*
 /// the parent environment, so the helper copies the parent list

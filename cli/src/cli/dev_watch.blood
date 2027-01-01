@@ -265,12 +265,30 @@ pub fn dev_watch_poll(mut w: watch.Watch, wait_ms: u64) -> Vec<str> needs { std.
     dev_watch_filter_events(batch)
 }
 
-/// The watch loop: poll the watcher, run `blood check` on every source
-/// save, and collect events. `max_rounds` bounds the loop for callers
-/// that want a finite run; `0` runs until SIGINT/SIGTERM. Cleanup is
-/// explicit: the watcher and the signal watcher are closed on every
-/// exit path, never via `defer` on a crash.
-pub fn dev_watch_loop(root: str, max_rounds: u64) -> Vec<DevEvent> needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Signals, ToolRunner } fails { std.sys.IoError, CliError } {
+/// Emit one event immediately to the line log, in the round it
+/// occurs (D-04). No batching: the caller writes the line before the
+/// next poll round starts, so a later `Ctrl-C` never delays output.
+pub fn dev_watch_emit_event(event: DevEvent) -> bool needs { std.sys.Stdio } {
+    // Emission never aborts the loop: a failed write returns false
+    // so the watcher and signal watcher are always closed on the
+    // normal exit paths below.
+    try {
+        std.sys.Stdio.write_out("${dev_event_line(event)}\n")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// The watch loop (no child): one poll cycle per round — signal wait,
+/// then the watcher batch, then `blood check`/`build` via
+/// `dev_watch_process_batch`, emitting each event immediately.
+/// `max_rounds` bounds the loop for callers that want a finite run;
+/// `0` runs until SIGINT/SIGTERM. Cleanup is explicit: the watcher
+/// and the signal watcher are closed on every exit path, never via
+/// `defer` on a crash. No `Vec` of events is returned for printing
+/// after stop.
+pub fn dev_watch_loop(root: str, max_rounds: u64) needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Signals, std.sys.Stdio, ToolRunner } fails { std.sys.IoError } {
     let opened: Option<std.sys.SignalWatcher> = try {
         Option.Some(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?)
     } catch {
@@ -292,7 +310,6 @@ pub fn dev_watch_loop(root: str, max_rounds: u64) -> Vec<DevEvent> needs { std.s
             fail std.sys.IoError { kind: .Other { code: 1i32 }, path: root.clone() }
         },
     }
-    let events: Vec<DevEvent> = []
     let rounds: u64 = 0
     while max_rounds == 0u64 || rounds < max_rounds {
         let sig: Option<std.sys.Signal> = try {
@@ -304,7 +321,7 @@ pub fn dev_watch_loop(root: str, max_rounds: u64) -> Vec<DevEvent> needs { std.s
             .Some(s) => if dev_child_is_shutdown_signal(s) {
                 watch.close()
                 watcher.close() ?? ()
-                return events
+                return
             },
             .None => (),
         }
@@ -321,12 +338,12 @@ pub fn dev_watch_loop(root: str, max_rounds: u64) -> Vec<DevEvent> needs { std.s
             }
             match round {
                 .Ok((round_events, _action)) => for event in round_events {
-                    events.push(event.clone())
+                    dev_watch_emit_event(event.clone())
                 },
                 .Err(_) => {
                     watch.close()
                     watcher.close() ?? ()
-                    return events
+                    return
                 },
             }
         }
@@ -334,5 +351,143 @@ pub fn dev_watch_loop(root: str, max_rounds: u64) -> Vec<DevEvent> needs { std.s
     }
     watch.close()
     watcher.close() ?? ()
-    events
+}
+
+/// One poll cycle with a child (D-04, D-01, D-07): each round waits
+/// for a signal, polls the child with `dev_child_poll_round`
+/// (`try_wait` then one bounded `wait_within(DEV_CHILD_POLL_NS)`),
+/// drains the watcher batch, and emits each event immediately —
+/// line log, or `DevTuiState` accumulation when `use_tui`. On a
+/// `RebuildRestart` the new child is spawned first, the old child
+/// is stopped, and only then is the single `restarting` emitted.
+/// On SIGINT/SIGTERM the child is drained for `drain_ms`, stopped,
+/// `compose down` runs (no `-v`), and the D-17 order is returned.
+/// A natural child exit returns `[]` and runs no `compose down`:
+/// the caller owns the compose lifecycle on that path. The `--tui`
+/// host (`dev_tui_run`) runs at loop exit over the accumulated
+/// state; live save-refresh in the TUI is the manual TTY leg.
+pub fn dev_watch_loop_with_child(root: str, max_rounds: u64, move watcher: std.sys.SignalWatcher, move child: Option<std.sys.IoChild>, app_port: u16, overrides: Vec<(str, str)>, engine: str, compose_down: Option<Vec<str>>, drain_ms: u64, use_tui: bool) -> Vec<DevShutdownStep> needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Process, std.sys.Env, ToolRunner, terminal.HostSys, terminal.TermWakeCtlSys, std.os.ExitCleanup } fails { std.sys.IoError } {
+    let opened_watch: Option<watch.Watch> = try {
+        dev_watch_open(root)?
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let watch = match opened_watch {
+        .Some(w) => w,
+        .None => {
+            dev_child_drain_and_stop(child, 0u64)
+            watcher.close() ?? ()
+            fail std.sys.IoError { kind: .Other { code: 1i32 }, path: root.clone() }
+        },
+    }
+    let mut_child: Option<std.sys.IoChild> = child
+    let mut_state: DevTuiState = DevTuiState { events: [] }
+    let child_path: str = dev_child_path(root)
+    let spawn_overrides: Vec<(str, str)> = overrides.clone()
+    let rounds: u64 = 0
+    while max_rounds == 0u64 || rounds < max_rounds {
+        let sig: Option<std.sys.Signal> = try {
+            std.sys.Signals.wait(watcher, Option.Some(DEV_CHILD_POLL_NS))?
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        match sig {
+            .Some(s) => if dev_child_is_shutdown_signal(s) {
+                dev_child_drain_and_stop(mut_child, drain_ms)
+                match compose_down {
+                    .Some(args) => {
+                        let _ = try { run_tool(root, engine, args)? } catch {
+                            CliError { .. } => ToolOutput { code: 0, stdout: "", stderr: "" },
+                        }
+                    },
+                    .None => (),
+                }
+                watch.close()
+                watcher.close() ?? ()
+                if use_tui {
+                    let _ = dev_tui_run(mut_state.events.clone())
+                }
+                return dev_child_shutdown_order()
+            },
+            .None => (),
+        }
+        let (next_child, exited): (Option<std.sys.IoChild>, Option<std.sys.Exit>) = match mut_child {
+            .Some(c) => dev_child_poll_round(c),
+            .None => (Option.None, Option.None),
+        }
+        mut_child = next_child
+        if exited.is_some() {
+            dev_child_drain_and_stop(mut_child, 0u64)
+            watch.close()
+            watcher.close() ?? ()
+            return []
+        }
+        let batch: Vec<watch.Event> = []
+        let _n: u64 = try {
+            watch.next_batch(mut batch, DEV_WATCH_POLL_MS)?
+        } catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        let paths = dev_watch_filter_events(batch)
+        if !paths.is_empty() {
+            let round: Result<(Vec<DevEvent>, DevWatchAction), CliError> = try { .Ok(dev_watch_process_batch(root, batch)?) } catch {
+                CliError { .. } => .Err(CliError { kind: .Internal, code: CODE_INTERNAL_ERROR.clone(), message: "blood check could not run in the watch loop", hint: "check that blood is on PATH" }),
+            }
+            match round {
+                .Ok((round_events, action)) => {
+                    for event in round_events {
+                        if use_tui {
+                            mut_state = dev_tui_state_push(mut_state, event.clone())
+                        } else {
+                            dev_watch_emit_event(event.clone())
+                        }
+                    }
+                    if action is .RebuildRestart {
+                        let parent: Vec<(str, str)> = dev_child_parent_vars()
+                        let spawned: Option<std.sys.IoChild> = try {
+                            .Some(dev_child_spawn(child_path, root, parent, spawn_overrides)?)
+                        } catch {
+                            std.sys.IoError { .. } => .None,
+                        }
+                        match spawned {
+                            .Some(new_child) => {
+                                let old = mut_child
+                                mut_child = .Some(new_child)
+                                dev_child_drain_and_stop(move old, 0u64)
+                                for event in dev_watch_replace_after_spawn(paths, true) {
+                                    if use_tui {
+                                        mut_state = dev_tui_state_push(mut_state, event.clone())
+                                    } else {
+                                        dev_watch_emit_event(event.clone())
+                                    }
+                                }
+                            },
+                            .None => {
+                                let event = dev_watch_spawn_failed_event()
+                                if use_tui {
+                                    mut_state = dev_tui_state_push(mut_state, event.clone())
+                                } else {
+                                    dev_watch_emit_event(event.clone())
+                                }
+                            },
+                        }
+                    }
+                },
+                .Err(_) => {
+                    dev_child_drain_and_stop(mut_child, 0u64)
+                    watch.close()
+                    watcher.close() ?? ()
+                    return []
+                },
+            }
+        }
+        rounds += 1
+    }
+    dev_child_drain_and_stop(mut_child, 0u64)
+    watch.close()
+    watcher.close() ?? ()
+    if use_tui {
+        let _ = dev_tui_run(mut_state.events.clone())
+    }
+    []
 }

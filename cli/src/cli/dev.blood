@@ -507,7 +507,7 @@ priv fn dev_process_code(out: std.sys.Output) -> u8 {
 /// (PostgreSQL branch, D-06). The signal watcher is opened before
 /// the health poll so an early SIGINT/SIGTERM is queued, not
 /// fatal, and the child is never orphaned.
-pub fn dev_start_child(ctx: DevContext, pc: ParsedCommand, app_port: u16, overrides: Vec<(str, str)>, engine: str, compose_down: Option<Vec<str>>) -> Option<str> needs { std.sys.Stdio, std.sys.Env, ToolRunner, std.sys.Clock, std.os.Libc, std.sys.Signals, std.sys.Process, std.sys.Net } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+pub fn dev_start_child(ctx: DevContext, pc: ParsedCommand, app_port: u16, overrides: Vec<(str, str)>, engine: str, compose_down: Option<Vec<str>>) -> Option<str> needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, ToolRunner, std.sys.Clock, std.os.Libc, std.sys.Signals, std.sys.Process, std.sys.Net, terminal.HostSys, terminal.TermWakeCtlSys, std.os.ExitCleanup } fails { std.sys.IoError, std.Malformed, std.Overflow } {
     let _ = pc
     let build: ToolOutput = try {
         run_tool(ctx.root, "blood", dev_build_args())?
@@ -532,7 +532,13 @@ pub fn dev_start_child(ctx: DevContext, pc: ParsedCommand, app_port: u16, overri
     match opened {
         .Some(w) => {
             if dev_child_health_poll(app_port, 50u64) {
-                let steps: Vec<DevShutdownStep> = dev_child_supervise_drained(ctx.root.clone(), engine.clone(), move w, move child, [], 1_000_000_000u64, dev_child_drain_ms(ctx.eff), compose_down)?
+                // Single poll cycle (D-04): watcher + child + emission
+                // together, drained shutdown on signal. The signal
+                // watcher opened before the health poll is passed in,
+                // so an early SIGINT/SIGTERM is queued, not lost.
+                // The caller owns compose down on natural child exit
+                // (steps == []).
+                let steps: Vec<DevShutdownStep> = dev_watch_loop_with_child(ctx.root.clone(), 0u64, move w, .Some(child), app_port, overrides.clone(), engine.clone(), compose_down, dev_child_drain_ms(ctx.eff), pc.dev_tui)?
                 if steps.is_empty() { .Some("child exited before shutdown") } else { .None }
             } else {
                 child.abort()
@@ -602,16 +608,9 @@ pub fn dev_pg_auto_migrate(root: str, profile: str, state: DevState) -> DbReport
 /// itself cannot run. Used by every initial start failure so dev
 /// never exits on a failed start.
 pub fn dev_enter_watch_loop_root(root: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Signals, ToolRunner } {
-    let loop_events: Vec<DevEvent> = try { dev_watch_loop(root.clone(), 0u64)? } catch {
-        CliError { .. } => return 1,
-        std.sys.IoError { .. } => return 1,
+    try { dev_watch_loop(root.clone(), 0u64)?; 0 } catch {
+        std.sys.IoError { .. } => 1,
     }
-    for line in dev_events_line_log(loop_events) {
-        let _ = try { std.sys.Stdio.write_out("${line}\n")? } catch {
-            std.sys.IoError { .. } => return 1,
-        }
-    }
-    0
 }
 
 /// One clear error line, then wait for a save (D-06): the shared
@@ -633,7 +632,7 @@ pub fn dev_pg_fail_and_wait(ctx: DevContext, message: str) -> u8 needs { std.sys
 /// with `PORT` and `DATABASE_URL` from the persisted state. No
 /// migration yet (Task 2); on health failure this returns 1 and
 /// Task 3 turns the start failure into a wait for a save.
-pub fn dev_run_postgres(ctx: DevContext, pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, ToolRunner, std.sys.Clock, std.os.Libc, std.sys.Signals, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, crypto.Crypto, tls.Tls } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+pub fn dev_run_postgres(ctx: DevContext, pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, ToolRunner, std.sys.Clock, std.os.Libc, std.sys.Signals, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, crypto.Crypto, tls.Tls, terminal.HostSys, terminal.TermWakeCtlSys, std.os.ExitCleanup } fails { std.sys.IoError, std.Malformed, std.Overflow } {
     let _ = facts
     let fresh_password: str = try {
         dev_generate_password()?
@@ -723,7 +722,7 @@ pub fn dev_run_postgres(ctx: DevContext, pc: ParsedCommand, facts: Facts) -> u8 
 /// PostgreSQL, no watch loop in this slice; Plans 03 and 05
 /// expand on it. The password and `DATABASE_URL` never appear
 /// in argv, plan text or logs.
-pub fn dev_run_sqlite_tracer(ctx: DevContext, pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, ToolRunner, std.sys.Clock, std.os.Libc, std.sys.Signals, std.sys.Process, std.sys.Net, std.sys.Random } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+pub fn dev_run_sqlite_tracer(ctx: DevContext, pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, ToolRunner, std.sys.Clock, std.os.Libc, std.sys.Signals, std.sys.Process, std.sys.Net, std.sys.Random, terminal.HostSys, terminal.TermWakeCtlSys, std.os.ExitCleanup } fails { std.sys.IoError, std.Malformed, std.Overflow } {
     let fresh_password: str = try {
         dev_generate_password()?
     } catch {
@@ -746,7 +745,7 @@ pub fn dev_run_sqlite_tracer(ctx: DevContext, pc: ParsedCommand, facts: Facts) -
     }
 }
 
-pub fn run_dev_command(pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, ToolRunner, std.sys.Clock, std.os.Libc, std.sys.Signals, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, crypto.Crypto, tls.Tls } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+pub fn run_dev_command(pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, ToolRunner, std.sys.Clock, std.os.Libc, std.sys.Signals, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, crypto.Crypto, tls.Tls, terminal.HostSys, terminal.TermWakeCtlSys, std.os.ExitCleanup } fails { std.sys.IoError, std.Malformed, std.Overflow } {
     // `--tui` without a terminal exits 2 before any side effect (D-16).
     if pc.dev_tui && dev_tui_exit_code(facts, true) == 2u8 {
         return dev_emit_failure(pc, facts, dev_tui_guard_error())?

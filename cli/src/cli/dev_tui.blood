@@ -24,6 +24,15 @@ pub fn dev_tui_state_from_events(events: Vec<DevEvent>) -> DevTuiState {
     DevTuiState { events: events.clone() }
 }
 
+/// Append one event to the TUI state, in the round it occurs.
+/// The poll cycle uses this instead of printing, so the TUI and
+/// the line log see the same stream in the same order (D-04).
+pub fn dev_tui_state_push(state: DevTuiState, event: DevEvent) -> DevTuiState {
+    let events = state.events.clone()
+    events.push(event.clone())
+    DevTuiState { events }
+}
+
 /// The TUI lines are exactly the line-log lines for the same events:
 /// styled output with escapes removed equals the plain log (TestApp
 /// capture is plain by construction).
@@ -104,4 +113,39 @@ pub fn dev_tui_render(events: Vec<DevEvent>) -> str {
     let app: tui.TestApp<u8> = tui.TestApp.new<u8>(80u16, rows)
     let _ = app.draw { mut v => dev_tui_draw(state, mut v) }
     app.text()
+}
+
+/// Run the real `--tui` host over the same `DevEvent` stream as the
+/// line log (D-04, CLI-16). The host shape is copied from
+/// `run_new_dialog` (`new_dialog.blood:296-316`): a `tui.TestApp`
+/// runtime, a `terminal.WakeChannel`, a `std.sync.Channel`, and
+/// `tui.run` with `dev_tui_draw` / `dev_tui_handle_event`. `tui.run`
+/// restores the terminal on quit, Ctrl-C and SIGTERM, and the
+/// caller owns the drained shutdown order afterwards (D-07).
+/// Returns 0 on a clean quit, 1 if the host could not run.
+pub fn dev_tui_run(events: Vec<DevEvent>) -> u8 needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env } {
+    let state = dev_tui_state_from_events(events)
+    let config = dev_tui_config()
+    let lines = dev_tui_lines(state)
+    let rows: u16 = if lines.len() > 24u64 { 24u16 } else if lines.len() > 0u64 { lines.len().to_u16() } else { 1u16 }
+    let app: tui.TestApp<u8> = tui.TestApp.new<u8>(80u16, rows)
+    let rt = app.rt
+    rt.set_theme(tui.Theme.dark(std.sys.ColorDepth.C16))
+    rt.modes.mouse = false
+    rt.modes.kitty = 0u8
+    rt.inline_rows = 0u16
+    terminal.encoder_inline(mut rt.enc)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let inbox = std.sync.Channel.new<u8>(16u64)
+    defer std.sync.Channel.release(inbox)
+    let status = tui.run(mut rt, mut state, config, wake, inbox,
+        { mut s, mut v => dev_tui_draw(s, mut v) },
+        { _, move _m => tui.Action.None },
+        { mut s, ev, _ => dev_tui_handle_event(mut s, ev) })
+    if status == 0 {
+        0u8
+    } else {
+        1u8
+    }
 }
