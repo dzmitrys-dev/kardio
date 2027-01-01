@@ -417,8 +417,12 @@ def two_apps():
             run.kardio("eval", "health.create(status=mine)")
             run.p.send_signal(signal.SIGTERM)
             run.ended()
-        a.kardio("dev", "reset")
-        need(not a.owned("volume") and b.owned("volume"), "the reset took the wrong volume")
+        # The app that does not run keeps its database: only its folder decides.
+        a.kardio("dev", "prune")
+        need(a.owned("volume") and b.owned("volume"), "prune deleted the database of a folder that is there")
+        said = a.kardio("dev", "reset")
+        need(not a.owned("volume"), "the reset left its volume and said: " + said)
+        need(b.owned("volume"), "the reset deleted the volume of the other app")
         # Another program takes the saved port of the database meanwhile.
         with socket.socket() as taken:
             taken.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -429,6 +433,12 @@ def two_apps():
             need('"value":"1"' in b.kardio("eval", "health.count()", "--json"), "the other app lost its row")
             b.p.send_signal(signal.SIGTERM)
             b.ended()
+        project = b.state("project")
+        os.rename(b.dir, b.dir + "-away")
+        said = a.kardio("dev", "prune")
+        need(project in said, "prune left the database of a folder that is gone and said: " + said)
+        os.rename(b.dir + "-away", b.dir)
+        need(not b.owned("volume"), "prune did not delete the volume")
     finally:
         remove(a)
         remove(b)
@@ -522,6 +532,8 @@ def prove(name):
 if __name__ == "__main__":
     # Each scenario builds its own copy of the app; JOBS is how many at once.
     with tempfile.TemporaryDirectory(prefix="kardio-dev-loop-") as WORK:
+        # The notes of `kardio dev` about its apps: the lane must not touch those of the user.
+        os.environ["XDG_STATE_HOME"] = os.path.join(WORK, "state")
         with ThreadPoolExecutor(int(os.environ.get("JOBS", "3"))) as pool:
             passed = list(pool.map(prove, sys.argv[4:] or SCENARIOS))
     sys.exit(0 if all(passed) else 1)

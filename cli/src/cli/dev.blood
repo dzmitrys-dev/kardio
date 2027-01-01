@@ -236,54 +236,6 @@ pub fn dev_docker_version_warning(version: Option<str>) -> Option<str> {
     }
 }
 
-/// `docker/podman volume ls` arguments in `name|labels` form.
-pub fn dev_volume_ls_args() -> Vec<str> {
-    ["volume", "ls", "--format", "{{.Name}}|{{.Labels}}"]
-}
-
-/// Parse `volume ls --format '{{.Name}}|{{.Labels}}'` output into
-/// `DevVolume` values; label values may contain `=`.
-pub fn dev_parse_volume_ls(text: str) -> Vec<DevVolume> {
-    let out: Vec<DevVolume> = []
-    for line in text.lines() {
-        let trimmed = line.trim()
-        if trimmed.is_empty() {
-            continue
-        }
-        let pipe: u64 = try {
-            trimmed.find("|")?
-        } catch {
-            NotFound { .. } => trimmed.len(),
-        }
-        let name = trimmed[..pipe].clone()
-        let labels_text = if pipe < trimmed.len() { trimmed[pipe + 1..].clone() } else { "" }
-        let labels: Vec<str> = []
-        for label in labels_text.split(",") {
-            if !label.trim().is_empty() {
-                labels.push(label.trim().clone())
-            }
-        }
-        out.push(DevVolume { name: name.clone(), labels })
-    }
-    out
-}
-
-pub fn dev_volume_rm_args(name: str) -> Vec<str> {
-    ["volume", "rm", name.clone()]
-}
-
-/// Remove `names` through the engine. The first refusal of the engine is the
-/// error, in its own words.
-pub fn dev_remove_volumes(root: str, engine: str, names: Vec<str>) -> u8 needs { ToolRunner } fails { CliError } {
-    for name in names {
-        let out = run_tool(root, engine, dev_volume_rm_args(name))?
-        if out.code != 0 {
-            fail CliError { kind: .Findings, code: CODE_DEV_VOLUME.clone(), message: "volume $name was not removed: ${out.stderr.trim()}", hint: "stop the container that uses it, then run the command again" }
-        }
-    }
-    0
-}
-
 pub const CODE_DEV_VOLUME: str = "kardio::dev::volume"
 pub const CODE_DEV_RUNNING: str = "kardio::dev::running"
 
@@ -877,6 +829,7 @@ priv fn dev_start_database(mut s: DevSession, ctx: DevContext, state: DevState) 
     if !written {
         return .Err(.Failed { message: "could not write .kardio/dev/compose.yaml", detail: [] })
     }
+    dev_remember_app(project, ctx.root)
     dev_session_emit(mut s, DevEvent { kind: .Database, status: "starting", message: "${ctx.derivation.image} on 127.0.0.1:${running.port}" })
     let up: DevToolRun = match dev_session_tool(mut s, engine_name, dev_compose_up_args(project, generated, user_compose), dev_pg_password_override(running.password)) {
         .Some(run) => run,
@@ -1118,32 +1071,28 @@ pub fn run_dev_command(pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.St
                 hint: "install Docker or Podman, then re-run the command",
             })?,
         }
-        let listed = try { run_tool(ctx.root, engine, dev_volume_ls_args())? } catch {
-            CliError { kind, code, message, hint } => {
-                return dev_emit_failure(pc, facts, CliError { kind, code, message, hint })?
-            },
-        }
-        if listed.code != 0 {
-            return listed.code
-        }
-        if action == "reset" {
-            if dev_is_running(ctx.root) {
-                return dev_emit_failure(pc, facts, CliError { kind: .Findings, code: CODE_DEV_RUNNING.clone(), message: "kardio dev runs for this app and uses the database", hint: "stop it with Ctrl-C, then run kardio dev reset again" })?
+        let removed: Vec<str> = try {
+            if action == "reset" {
+                if dev_is_running(ctx.root) {
+                    fail CliError { kind: .Findings, code: CODE_DEV_RUNNING.clone(), message: "kardio dev runs for this app and uses the database", hint: "stop it with Ctrl-C, then run kardio dev reset again" }
+                }
+                // A container can be left from a run that was killed.
+                dev_stop_database(ctx)
+                dev_delete_databases(ctx.root, engine, [ctx.identity.project.clone()])?
+            } else {
+                dev_delete_databases(ctx.root, engine, dev_gone_apps()?)?
             }
-            // A container can be left from a run that was killed.
-            dev_stop_database(ctx)
+        } catch {
+            CliError { kind, code, message, hint } => return dev_emit_failure(pc, facts, CliError { kind, code, message, hint })?,
+            _ => ?,
         }
-        let volumes = dev_parse_volume_ls(listed.stdout)
-        let targets = if action == "reset" {
-            dev_reset_targets(ctx.identity.project.clone(), volumes)
-        } else {
-            dev_prune_targets(volumes, [ctx.identity.project.clone()])
+        for name in removed {
+            std.sys.Stdio.write_out("deleted volume $name\n")?
         }
-        return try { dev_remove_volumes(ctx.root, engine, targets)? } catch {
-            CliError { kind, code, message, hint } => {
-                dev_emit_failure(pc, facts, CliError { kind, code, message, hint })?
-            },
+        if removed.is_empty() {
+            std.sys.Stdio.write_out(if action == "reset" { "this app has no database volume\n" } else { "no database of a folder that is gone\n" })?
         }
+        return 0
     }
     // Bare dev: guards have run. Show the derived plan, then run the
     // watch loop until SIGINT/SIGTERM (max_rounds 0 = until signal).

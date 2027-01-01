@@ -18,6 +18,9 @@ breaks an app that runs on 0.1.0.
 - `kardio eval '1 + 2'` is an error now: a call has the form `model.method(name=value)`.
 - `create` and `update` print the whole row, and so does `find`. `create` printed only the id.
 - `--seed N` has an effect. Before, every run used the seed 42, so the rows change when you gave another number.
+- `kardio dev prune` deletes only the databases of folders that are gone. Before, it deleted the database of every
+  other app that did not run. A database that no later `kardio dev` started is not known to it: delete such a volume
+  with `docker volume rm`.
 - The library functions `kardio.eval_expression`, `kardio.run_script` and `kardio.cli.run_seed_orders` are gone. Only the
   two generated files called them.
 - A PostgreSQL app that has `url` in `kardio.toml` keeps its own database. To let `kardio dev` start one, remove

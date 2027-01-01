@@ -672,7 +672,10 @@ the running `kardio dev` when the app has no address of its own. When it does no
 | `kardio dev logs` | The last lines of the app. `--json` |
 | `kardio dev stop` | Removes the container. The volume stays |
 | `kardio dev reset` | Deletes the database of this app only. It refuses while `kardio dev` runs, and exits 1 when the engine does not remove the volume |
-| `kardio dev prune` | Deletes volumes of worktrees that are gone |
+| `kardio dev prune` | Deletes the databases of worktrees whose folder is gone. A database without a note of its folder stays |
+
+`reset` and `prune` name each volume that they delete. `kardio dev` notes the folder of each app with a container in
+`$XDG_STATE_HOME/kardio/dev/` (default `~/.local/state/kardio/dev/`), and `prune` reads these notes.
 
 `--json` prints one object that follows `schemas/dev.schema.json`, without secret values; the other forms refuse
 `--json` with exit 2. `[dev.db] image` in `kardio.toml` pins another image.

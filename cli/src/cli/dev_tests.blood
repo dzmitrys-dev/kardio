@@ -226,42 +226,11 @@ test "dev password never appears in derivation or redacted output" {
     }
 }
 
-test "dev reset targets only volumes labelled with this project's Kardio label" {
-    let volumes: Vec<DevVolume> = [
-        DevVolume { name: "kardio_pg17_shop-aaaa1111", labels: [dev_label_for_project("shop-aaaa1111")] },
-        DevVolume { name: "kardio_pg17_shop-bbbb2222", labels: [dev_label_for_project("shop-bbbb2222")] },
-        DevVolume { name: "other_volume", labels: ["unrelated=1"] },
-        DevVolume { name: "kardio_pg17_shop-aaaa1111_extra", labels: [dev_label_for_project("shop-aaaa1111-extra")] },
-    ]
-    assert dev_reset_targets("shop-aaaa1111", volumes) == ["kardio_pg17_shop-aaaa1111"]
-    assert dev_reset_targets("shop-bbbb2222", volumes) == ["kardio_pg17_shop-bbbb2222"]
-    assert dev_reset_targets("shop-unknown", volumes).is_empty()
-    assert dev_volume_has_label(volumes[0], "shop-aaaa1111")
-    assert !dev_volume_has_label(volumes[0], "shop-bbbb2222")
-    assert dev_label_for_project("shop-aaaa1111") == "kardio.dev.project=shop-aaaa1111"
-}
-
-test "dev prune targets only Kardio-labelled leftovers of deleted worktrees" {
-    let volumes: Vec<DevVolume> = [
-        DevVolume { name: "kardio_pg17_shop-aaaa1111", labels: [dev_label_for_project("shop-aaaa1111")] },
-        DevVolume { name: "kardio_pg17_shop-bbbb2222", labels: [dev_label_for_project("shop-bbbb2222")] },
-        DevVolume { name: "kardio_pg17_shop-cccc3333", labels: [dev_label_for_project("shop-cccc3333")] },
-        DevVolume { name: "other_volume", labels: ["unrelated=1"] },
-    ]
-    assert dev_prune_targets(volumes, ["shop-aaaa1111", "shop-bbbb2222"]) == ["kardio_pg17_shop-cccc3333"]
-    assert dev_prune_targets(volumes, ["shop-aaaa1111", "shop-bbbb2222", "shop-cccc3333"]).is_empty()
-    assert dev_prune_targets(volumes, []).len() == 3u64
-    assert dev_extract_label_project("kardio.dev.project=shop-cccc3333") == .Some("shop-cccc3333")
-    assert dev_extract_label_project("unrelated=1") == .None
-}
-
 test "dev stop and restart preserve data, reset and prune remove volumes" {
     assert !dev_action_removes_volumes(.Stop)
     assert !dev_action_removes_volumes(.Restart)
     assert dev_action_removes_volumes(.Reset)
     assert dev_action_removes_volumes(.Prune)
-    let volumes: Vec<DevVolume> = [DevVolume { name: "kardio_pg17_shop-aaaa1111", labels: [dev_label_for_project("shop-aaaa1111")] }]
-    assert dev_reset_targets("shop-aaaa1111", volumes).len() == 1u64
 }
 
 priv fn dev_ok_of(args: Vec<str>) -> ParsedCommand {
@@ -650,28 +619,44 @@ test "dev stop, reset and prune compose and volume argument assembly" {
     assert dev_compose_down_args("shop-abc12345", ".kardio/dev/compose.yaml", .None) == ["compose", "-p", "shop-abc12345", "-f", ".kardio/dev/compose.yaml", "down"]
     assert !dev_compose_down_args("shop-abc12345", ".kardio/dev/compose.yaml", .None).contains("-v")
     assert !dev_compose_down_args("shop-abc12345", ".kardio/dev/compose.yaml", .None).contains("--volumes")
-    assert dev_volume_ls_args() == ["volume", "ls", "--format", "{{.Name}}|{{.Labels}}"]
+    assert dev_volume_ls_args("shop-abc12345") == ["volume", "ls", "--filter", "label=kardio.dev.project=shop-abc12345", "--format", "{{.Name}}"]
     assert dev_volume_rm_args("kardio_pg17_shop-abc12345") == ["volume", "rm", "kardio_pg17_shop-abc12345"]
-    let volumes = dev_parse_volume_ls("kardio_pg17_shop-abc12345|kardio.dev.project=shop-abc12345\nother_volume|unrelated=1\n")
-    assert volumes.len() == 2u64
-    assert volumes[0].name == "kardio_pg17_shop-abc12345"
-    assert volumes[0].labels.contains("kardio.dev.project=shop-abc12345")
-    assert dev_reset_targets("shop-abc12345", volumes) == ["kardio_pg17_shop-abc12345"]
-    assert dev_prune_targets(volumes, ["shop-abc12345"]) == []
-    assert dev_prune_targets(volumes, []).len() == 1u64
 }
 
-test "dev reset and prune remove volumes through ToolRunner.Fake" {
-    provide { ToolRunner.Fake } {
-        ToolScript.queue(".", "docker", dev_volume_ls_args(), ToolOutput { code: 0, stdout: "kardio_pg17_shop-abc12345|kardio.dev.project=shop-abc12345\nkardio_pg17_shop-bbbb2222|kardio.dev.project=shop-bbbb2222\n", stderr: "" })
-        ToolScript.queue(".", "docker", dev_volume_rm_args("kardio_pg17_shop-abc12345"), ToolOutput { code: 0, stdout: "", stderr: "" })
-        let volumes = dev_parse_volume_ls("kardio_pg17_shop-abc12345|kardio.dev.project=shop-abc12345\nkardio_pg17_shop-bbbb2222|kardio.dev.project=shop-bbbb2222\n")
-        let targets = dev_reset_targets("shop-abc12345", volumes)
-        assert dev_remove_volumes(".", "docker", targets)? == 0u8
-        let calls = ToolScript.calls()
-        assert calls.len() == 1u64
-        assert calls[0].program == "docker"
-        assert calls[0].args == dev_volume_rm_args("kardio_pg17_shop-abc12345")
+test "dev prune deletes the database of a folder that is gone, and no other" {
+    provide { std.sys.Host, ToolRunner.Fake } {
+        let t = std.r#test.TempDir.with_prefix("kardio-prune")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let here = std.path.join(t.path(), "here")
+        std.sys.Fs.make_dir_all(here)?
+        let env = std.sys.EnvMap.from([("XDG_STATE_HOME", std.path.join(t.path(), "state"))])?
+        provide { std.sys.Env.Fixed(env) } {
+            assert dev_gone_apps()?.is_empty()
+            dev_remember_app("shop-aaaa1111", here)
+            dev_remember_app("shop-bbbb2222", std.path.join(t.path(), "gone"))
+            assert dev_gone_apps()? == ["shop-bbbb2222"]
+            ToolScript.queue(".", "docker", dev_volume_ls_args("shop-bbbb2222"), ToolOutput { code: 0, stdout: "v_shop-bbbb2222\n", stderr: "" })
+            ToolScript.queue(".", "docker", dev_volume_rm_args("v_shop-bbbb2222"), ToolOutput { code: 0, stdout: "", stderr: "" })
+            assert dev_delete_databases(".", "docker", dev_gone_apps()?)? == ["v_shop-bbbb2222"]
+            assert ToolScript.calls().len() == 2u64
+            assert dev_gone_apps()?.is_empty()
+        }
+    }
+}
+
+test "dev reset and prune tell when the engine refuses" {
+    provide { std.sys.Host, ToolRunner.Fake } {
+        ToolScript.queue(".", "podman", dev_volume_ls_args("shop-abc12345"), ToolOutput { code: 0, stdout: "v\n", stderr: "" })
+        ToolScript.queue(".", "podman", dev_volume_rm_args("v"), ToolOutput { code: 2, stdout: "", stderr: "volume is being used\n" })
+        let refusal: str = try {
+            let _ = dev_delete_databases(".", "podman", ["shop-abc12345"])?
+            ""
+        } catch {
+            CliError { code, message, .. } => "$code $message",
+            _ => ?,
+        }
+        assert refusal.starts_with(CODE_DEV_VOLUME)
+        assert refusal.contains("volume is being used")
     }
 }
 

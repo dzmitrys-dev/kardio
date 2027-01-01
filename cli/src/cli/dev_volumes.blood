@@ -1,0 +1,81 @@
+namespace kardio.cli
+
+// The databases that `kardio dev reset` and `kardio dev prune` delete.
+// The engine selects the volumes by their label. It is not asked to print
+// the labels: Docker, Podman 4 and Podman 6 write them in different forms.
+
+/// Write down the folder of an app that gets a database. `prune` reads it.
+/// Without the note `prune` leaves the database alone.
+pub fn dev_remember_app(project: str, root: str) needs { std.sys.Fs, std.sys.Env } {
+    match user_state_path("dev") {
+        .Some(dir) => {
+            let _ = try {
+                std.sys.Fs.make_dir_all(dir)?
+                write_atomic_text(std.path.join(dir, project), root)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        },
+        .None => {},
+    }
+}
+
+/// The apps with a note whose folder is gone.
+pub fn dev_gone_apps() -> Vec<str> needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let gone: Vec<str> = []
+    let dir: str = match user_state_path("dev") {
+        .Some(found) => found,
+        .None => return gone,
+    }
+    if !std.sys.Fs.exists(dir)? {
+        return gone
+    }
+    for entry in std.sys.Fs.list(dir)? {
+        let root: str = try { std.sys.Fs.read_text(std.path.join(dir, entry.name))? } catch {
+            // Not a note of Kardio: it names no folder, so nothing is deleted for it.
+            std.Malformed { .. } => continue,
+            _ => ?,
+        }
+        if root.starts_with("/") && !std.sys.Fs.exists(root)? {
+            gone.push(entry.name.clone())
+        }
+    }
+    gone
+}
+
+pub fn dev_volume_ls_args(project: str) -> Vec<str> {
+    ["volume", "ls", "--filter", "label=${dev_label_for_project(project)}", "--format", "{{.Name}}"]
+}
+
+pub fn dev_volume_rm_args(name: str) -> Vec<str> {
+    ["volume", "rm", name.clone()]
+}
+
+/// Delete the volumes of `projects` and give their names. The first refusal
+/// of the engine is the error, in its own words.
+pub fn dev_delete_databases(root: str, engine: str, projects: Vec<str>) -> Vec<str> needs { ToolRunner, std.sys.Fs, std.sys.Env } fails { CliError, std.sys.IoError } {
+    let removed: Vec<str> = []
+    for project in projects {
+        let listed = run_tool(root, engine, dev_volume_ls_args(project))?
+        if listed.code != 0 {
+            fail CliError { kind: .Findings, code: CODE_DEV_VOLUME.clone(), message: "the volumes of $project were not listed: ${listed.stderr.trim()}", hint: "start $engine, then run the command again" }
+        }
+        for line in listed.stdout.lines() {
+            let name = line.trim()
+            if name.is_empty() {
+                continue
+            }
+            let out = run_tool(root, engine, dev_volume_rm_args(name))?
+            if out.code != 0 {
+                fail CliError { kind: .Findings, code: CODE_DEV_VOLUME.clone(), message: "volume $name was not removed: ${out.stderr.trim()}", hint: "stop the container that uses it, then run the command again" }
+            }
+            removed.push(name.clone())
+        }
+        match user_state_path(std.path.join("dev", project)) {
+            .Some(note) => if std.sys.Fs.exists(note)? { std.sys.Fs.remove(note)? },
+            .None => {},
+        }
+    }
+    removed
+}
