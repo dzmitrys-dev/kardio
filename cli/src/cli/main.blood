@@ -414,8 +414,44 @@ priv fn db_action(pc: ParsedCommand) -> Option<DbAction> {
     }
 }
 
+/// Build and run the generated seed entry (`app.generated.seed.main`)
+/// as a subprocess (D-08): DB config crosses via environment only
+/// (`DATABASE_URL` when a URL is configured), never in argv, and the
+/// `DbSeedResult` JSON on stdout is parsed back into the CLI envelope.
+priv fn run_seed_subprocess(root: str, config: kardio.DbConfig, seed: u64, reset: bool) -> DbReport needs { std.sys.Env, std.sys.Process, ToolRunner } fails { CliError, std.sys.IoError } {
+    let build: ToolOutput = try {
+        run_tool(root, "blood", ["build", "app.generated.seed.main", "-o", ".kardio/seed/app"])?
+    } catch {
+        CliError { .. } => fail CliError { kind: .Internal, code: CODE_INTERNAL_ERROR.clone(), message: "blood build failed for the seed entry", hint: "Run `blood check` in the app directory and fix the errors." },
+    }
+    if build.code != 0u8 {
+        fail CliError { kind: .Internal, code: CODE_INTERNAL_ERROR.clone(), message: "blood build failed for the seed entry (exit ${build.code})", hint: "Run `blood check` in the app directory and fix the errors." }
+    }
+    let seed_args: Vec<str> = ["--seed", std.text.show(seed)]
+    if reset { seed_args.push("--reset") }
+    let overrides: Vec<(str, str)> = match config.url {
+        .Some(url) => [("DATABASE_URL", url.clone())],
+        .None => [],
+    }
+    let parent: Vec<(str, str)> = dev_child_parent_vars()
+    let out: std.sys.Output = dev_run_process(root, std.path.join(root, ".kardio/seed/app"), seed_args, parent, overrides)?
+    let code: u8 = match out.status {
+        .Code { code } => code,
+        _ => 255u8,
+    }
+    if code != 0u8 {
+        fail CliError { kind: .Internal, code: CODE_DB_SEED_FAILED.clone(), message: out.stderr.trim(), hint: "Fix the cause and run `kardio db seed` again." }
+    }
+    let result: DbSeedResult = try {
+        std.json.decode<DbSeedResult>(out.stdout)?
+    } catch {
+        _ => fail CliError { kind: .Internal, code: CODE_DB_SEED_FAILED.clone(), message: "seed entry returned invalid JSON", hint: "Report this internal error with the seed entry output." },
+    }
+    .Seeded(result)
+}
+
 /// Find the project, read its `[db]` and run the action on that database.
-priv fn run_db_action(pc: ParsedCommand, action: DbAction) -> DbReport needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls } fails { CliError, std.sys.IoError } {
+priv fn run_db_action(pc: ParsedCommand, action: DbAction) -> DbReport needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls, std.sys.Process, ToolRunner } fails { CliError, std.sys.IoError } {
     let root = find_project_root("")?
     let project = load_config(root)?
     let text = try { std.sys.Fs.read_text(std.path.join(root, "kardio.toml"))? } catch {
@@ -430,10 +466,14 @@ priv fn run_db_action(pc: ParsedCommand, action: DbAction) -> DbReport needs { s
         },
         .None => {},
     }
-    db_run_configured(root, config, action)?
+    // Seeds run in the generated entry as a subprocess, not in-process.
+    match action {
+        .Seed { seed, reset } => return run_seed_subprocess(root, config, seed, reset)?,
+        _ => db_run_configured(root, config, action)?,
+    }
 }
 
-priv fn run_db_command(pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls } fails { std.sys.IoError } {
+priv fn run_db_command(pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls, ToolRunner, std.sys.Process } fails { std.sys.IoError } {
     let action = match db_action(pc) {
         .Some(a) => a,
         .None => {
