@@ -514,7 +514,15 @@ priv fn console_error_to_cli(err: kardio.ConsoleError) -> CliError {
     CliError { kind, code: err.code.clone(), message: err.message.clone(), hint: "run kardio console, run or eval with a valid profile and expression" }
 }
 
-priv fn run_console_command(pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+/// Build and run the generated console entry
+/// (`app.generated.console.main`) as a subprocess (D-11): the
+/// entry provides the app's real layers and evaluates the DSL,
+/// and the CLI forwards stdin/stdout plus `--profile`,
+/// `--read-only` and `--json`. DB config crosses via the parent
+/// environment only (never argv), through the Plan 02
+/// env-capable spawn helpers. The arithmetic-only
+/// `kardio.eval_expression` is no longer the app path.
+priv fn run_console_command(pc: ParsedCommand, facts: Facts) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, ToolRunner } fails { std.sys.IoError } {
     let root = try { find_project_root("")? } catch {
         CliError { kind, code, message, hint } => {
             let err = CliError { kind, code, message, hint }
@@ -522,27 +530,85 @@ priv fn run_console_command(pc: ParsedCommand, facts: Facts) -> u8 needs { std.s
         },
         _ => ?,
     }
-    let result: Result<kardio.ConsoleResult, kardio.ConsoleError> = match pc.command {
-        .Console => kardio.console_session(root, pc.profile.clone(), pc.read_only, pc.json),
-        .Eval => kardio.eval_command(root, pc.profile.clone(), pc.expression ?? "", pc.read_only, pc.json),
-        .Run => kardio.run_command(root, pc.profile.clone(), pc.script ?? "", pc.read_only, pc.json),
-        _ => Result.Err(kardio.ConsoleError { code: kardio.CONSOLE_EVAL_CODE, message: "not a console command" }),
+    let build: ToolOutput = try {
+        run_tool(root, "blood", ["build", "app.generated.console.main", "-o", ".kardio/console/app"])?
+    } catch {
+        CliError { kind, code, message, hint } => {
+            let err = CliError { kind, code, message, hint }
+            return emit_failure_json(pc.json, command_name(pc.command), err, facts)?
+        },
     }
-    match result {
-        .Ok(value) => {
-            if pc.json {
-                emit_json(value)?
-                0
-            } else {
-                let out = "profile: ${value.profile}\ndriver: ${value.driver}\ncommand: ${value.command}\nvalue: ${value.value}\n"
-                std.sys.Stdio.write_out(out)?
-                0
+    if build.code != 0u8 {
+        let err = CliError { kind: .Internal, code: CODE_INTERNAL_ERROR.clone(), message: "blood build failed for the console entry (exit ${build.code})", hint: "Run `blood check` in the app directory and fix the errors." }
+        return emit_failure_json(pc.json, command_name(pc.command), err, facts)?
+    }
+    let mode: str = match pc.command {
+        .Console => "console",
+        .Eval => "eval",
+        .Run => "run",
+        _ => "console",
+    }
+    let entry_args: Vec<str> = [mode.clone()]
+    if pc.command == .Eval {
+        entry_args.push((pc.expression ?? "").clone())
+    }
+    if pc.command == .Run {
+        entry_args.push((pc.script ?? "").clone())
+    }
+    match pc.profile {
+        .Some(profile) => {
+            entry_args.push("--profile")
+            entry_args.push(profile.clone())
+        },
+        .None => {},
+    }
+    if pc.read_only { entry_args.push("--read-only") }
+    if pc.json { entry_args.push("--json") }
+    let parent: Vec<(str, str)> = dev_child_parent_vars()
+    let program = std.path.join(root, ".kardio/console/app")
+    if pc.command == .Console {
+        // REPL: forward stdin through the child's stdin pipe and
+        // its stdout/stderr back, in one batch (the entry loops
+        // until EOF or `q`, then exits).
+        let child: std.sys.IoChild = dev_child_spawn(program, root, parent, [])?
+        let mut_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        loop {
+            let n: u64 = std.sys.Stdio.read_in(mut mut_buf) ?? 0u64
+            if n == 0u64 {
+                break
             }
-        },
-        .Err(err) => {
-            let cli_err = console_error_to_cli(err)
-            emit_failure_json(pc.json, command_name(pc.command), cli_err, facts)?
-        },
+        }
+        child.write_all(mut_buf.view_of()) ?? ()
+        child.close_stdin()
+        let out: std.sys.Output = child.close()?
+        if !out.stdout.is_empty() {
+            std.sys.Stdio.write_out(out.stdout)?
+        }
+        if !out.stderr.is_empty() {
+            std.sys.Stdio.eprintln(out.stderr)
+        }
+        match out.status {
+            .Code { code } => code,
+            _ => 255u8,
+        }
+    } else {
+        let out: std.sys.Output = dev_run_process(root, program, entry_args, parent, [])?
+        match out.status {
+            .Code { code } => {
+                if code != 0u8 {
+                    if !out.stderr.is_empty() {
+                        std.sys.Stdio.eprintln(out.stderr)
+                    }
+                    code
+                } else {
+                    if !out.stdout.is_empty() {
+                        std.sys.Stdio.write_out(out.stdout)?
+                    }
+                    0u8
+                }
+            },
+            _ => 255u8,
+        }
     }
 }
 
