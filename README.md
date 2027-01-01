@@ -20,7 +20,7 @@
 
 > [!WARNING]
 > **Pre-alpha.** A Kardio app serves HTTP, SSE and WebSocket today and keeps its data in SQLite or PostgreSQL.
-> `kardio dev` does not start your app or its database yet; that, HTML pages, login and `kardio build` are planned.
+> `kardio dev` starts your app and its database; HTML pages, login and `kardio build` are planned.
 > Do not use Kardio in production; its API, output and file layout will change.
 
 In a Kardio app each function lists the services it needs and the errors it can return. Blood checks
@@ -98,9 +98,9 @@ The [quickstart](https://dzmitrys-dev.github.io/kardio/docs/quickstart/) install
 |---|---|
 | `kardio new` | Creates a fullstack app, or a JSON API with `--mode api`; on a terminal, bare `kardio new` asks for the missing name, mode and database; both modes include a JSON create example and `Http.Memory` smoke tests |
 | `kardio gen` | Writes an action, model, job, channel or resource; `--dry-run` shows the files first. `kardio gen model` also writes a migration, typed database operations and a test |
-| `kardio db` | `migrate`, `rollback`, `status`, `validate`, `diff` and `squash` for SQLite and PostgreSQL, plus an experimental `seed` that writes sample rows into its own table; `[db] pool_size`/`acquire_wait_ms` tune the pool, and `direct_url` is used by `kardio db` only |
-| `kardio dev` | `plan`, `status`, `logs` (with `--json`), `stop`, `reset`, `prune` for local PostgreSQL; bare `dev` is experimental: it runs `blood check` on every save, prints the results when you stop it, and starts neither the app nor the database yet. Production profiles and remote engines are refused (exit 2) |
-| `kardio console` / `run` / `eval` | Experimental: they run the generated console entry on the app's real layers and evaluate a model/service DSL (`orders.count()`, `orders.find(id=1)`, `orders.create(...)`, `app.Orders.save(...)`); `--read-only` refuses writes at the database layer |
+| `kardio db` | `migrate`, `rollback`, `status`, `validate`, `diff` and `squash` for SQLite and PostgreSQL; `kardio db seed` runs your `app/seeds.blood` factories in one transaction, tracked in `_kardio_seeds`; `[db] pool_size`/`acquire_wait_ms` tune the pool, and `direct_url` is used by `kardio db` only |
+| `kardio dev` | `plan`, `status`, `logs` (with `--json`), `stop`, `reset`, `prune` for local PostgreSQL; bare `dev` is experimental: it starts the database and the app, runs `blood check` on every save, and rebuilds and restarts the app when the check is green. Production profiles and remote engines are refused (exit 2) |
+| `kardio console` / `run` / `eval` | Experimental: they run the generated console entry on the app's real layers and evaluate a model DSL (`health.count()`, `health.find(id=1)`, `health.create(status="...")`); `--read-only` refuses writes at the database layer |
 | `kardio check` | Checks routes, layout, `needs`, `fails`, route/middleware/channel/security/limits rules, and production TLS settings, and offers patches |
 | `kardio check --deploy` | Production preflight for `KARDIO_PROFILE=prod`: public URL, settings without effect, secrets (`KARDIO_SECRET_KEY`), crypto layer, cookies/CSP/CSRF, CORS/Host/Origin/proxy CIDRs and limits |
 | `kardio map`, `kardio routes` | Print the routes, models, channels, streams and jobs, and how they are connected (built-in health markers and handler-owned contracts) |
@@ -133,8 +133,8 @@ On a terminal, bare `kardio new` asks for the missing app name, mode and databas
 and writes nothing. After the first passing human `kardio test`, stderr carries one star request
 per user; set `KARDIO_NO_HINTS=1` to turn it off.
 
-**Planned next:** `kardio dev` that starts the app and its database, and seeds and a console for your models.
-**Then, in this order:** HTML pages, login, a job queue and `kardio build`, full realtime hub (PostgreSQL adapter,
+**Planned next:** HTML pages, login, a job queue and `kardio build`.
+**Then, in this order:** full realtime hub (PostgreSQL adapter,
 presence, browser client), admin panel.
 See the [roadmap](ROADMAP.md) and the [design](docs/SPEC.md).
 

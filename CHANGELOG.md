@@ -35,13 +35,19 @@ What changed for people who use Kardio. Anything can change before 1.0.
 
 ### Added
 
-- Experimental: `kardio db seed [--seed N] [--reset] [--json]` writes three sample rows into its own table `seed_users`
-  on memory, SQLite and PostgreSQL. It cannot fill the tables of your models yet.
-- Experimental: `kardio console`, `kardio run` and `kardio eval` read the config of a profile and evaluate arithmetic.
-  They cannot call your models, services or database yet.
-- `kardio dev` subcommands derive a local PostgreSQL plan with guards and redacted `--json`.
-  Production profiles and remote engines are refused (exit 2). Bare `dev` is experimental: it runs
-  `blood check` on every save and prints the results only when you stop it.
+- Experimental: `kardio db seed [--seed N] [--reset] [--json]` runs the author-owned factories in
+  `app/seeds.blood` through the generated `app/generated/seed.blood` entry, in one transaction
+  tracked in `_kardio_seeds` (memory, SQLite and PostgreSQL). A second run inserts nothing;
+  `--reset` removes only seed-made rows.
+- Experimental: `kardio console`, `kardio run` and `kardio eval` run the generated
+  `app/generated/console.blood` entry on the app's real `Db` layer and services, evaluating a
+  model/service DSL (`orders.count()`, `orders.create(...)`, `app.Orders.save(...)`). `--read-only`
+  refuses writes at the database layer.
+- `kardio dev` starts the app and its database: a `postgres:17` container when no URL is set,
+  auto-migrated, then the app on the persisted `app_port`. It runs `blood check` on every save and
+  rebuilds and restarts the app when the check is green, with a `--tui` screen over the same event
+  stream. Production profiles and remote engines are refused (exit 2). Podman is not proved on
+  this machine; the docs name Docker only.
 - `[log] level` filters log events on stdout (`debug` / `info` / `warn` / `error`); `KARDIO_LOG_LEVEL`
   overrides it. The move of log events to stdout is documented in
   [kardio-log-stdout](docs/upgrade/log-stdout.md#kardio-log-stdout) (the events themselves moved to stdout in 0.1.0).
@@ -57,8 +63,7 @@ What changed for people who use Kardio. Anything can change before 1.0.
 ### Not yet
 
 - `kardio build`, relations in queries, sending the records of the outbox, login and access rules,
-  full production `kardio.Hub` adapters and the admin panel are still planned. So is a
-  `kardio dev` that starts the app and its database, seeds for your models, and a console that can use them (Phase 3.3).
+  full production `kardio.Hub` adapters and the admin panel are still planned.
 
 ## 0.1.0 - 2026-12-31
 

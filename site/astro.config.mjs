@@ -54,7 +54,7 @@ export default defineConfig({
       },
       sidebar: [
         { label: 'Start', items: ['docs', 'docs/quickstart', 'docs/project-structure'] },
-        { label: 'Use', items: ['docs/contracts', 'docs/testing', 'docs/database', 'docs/commands', 'docs/agents'] },
+        { label: 'Use', items: ['docs/contracts', 'docs/testing', 'docs/database', 'docs/dev', 'docs/commands', 'docs/agents'] },
         { label: 'Know the limits', items: ['docs/security', 'docs/status'] },
         { label: 'Versions', items: ['docs/stability', 'docs/upgrade', 'docs/changelog'] },
       ],

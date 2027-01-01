@@ -138,3 +138,90 @@ pub fn run_seed_orders(seed: u64, reset: bool, orders: Vec<SeedOrder>) -> DbSeed
     })?
     DbSeedResult { schema_version: "1", command: "db.seed", seed, inserted: counts.0, skipped: counts.1, reset }
 }
+
+/// One seed `health_reports` row (status). The generated entry maps
+/// its `app.seeds.seed_health` factory output onto this shape.
+@derive(Show, Eq)
+pub struct SeedHealth {
+    pub status: str,
+}
+
+/// Validate one health fixture row before any side effect: the status
+/// must not be empty.
+pub fn validate_seed_health(health: SeedHealth) -> () fails { CliError } {
+    if health.status.is_empty() {
+        fail db_error(.Findings, CODE_DB_SEED_INVALID.clone(), "seed fixture health status must not be empty", "Fix the factory output before seeding.")
+    }
+    ()
+}
+
+/// Whether a `health_reports` seed key is already recorded in
+/// `_kardio_seeds`.
+pub fn seed_record_health_exists(key: str) -> bool needs { kardio.DbStore } fails { kardio.DbError } {
+    match kardio.DbStore.run(.None, .Get { table: "_kardio_seeds", columns: ["model", "key", "pk"], key: [("model", sql.text("health_reports")), ("key", sql.text(key))], lock: false })? {
+        .Row { values } => values.is_some(),
+        _ => false,
+    }
+}
+
+pub fn seed_insert_health(health: SeedHealth) -> u64 needs { kardio.DbModel } fails { kardio.ValidationErrors, kardio.DbError } {
+    kardio.DbModel.insert_model("health_reports", ["status"], [sql.text(health.status.clone())])?
+}
+
+pub fn seed_record_health(key: str, pk: u64) -> () needs { kardio.DbModel } fails { kardio.ValidationErrors, kardio.DbError } {
+    kardio.DbModel.insert_model_by_key("_kardio_seeds", ["model", "key", "pk"], ["model", "key"], [sql.text("health_reports"), sql.text(key), sql.int(pk.to_i64())])?
+}
+
+/// Delete only the `health_reports` rows recorded in `_kardio_seeds`,
+/// then clear the bookkeeping rows. Hand-written rows are never
+/// recorded, so they survive `--reset`.
+pub fn seed_reset_health() -> () needs { kardio.DbStore } fails { kardio.DbError } {
+    let out = kardio.DbStore.run(.None, .Select { table: "_kardio_seeds", columns: ["model", "key", "pk"], key_columns: [], filter: [("model", sql.text("health_reports"))], window: kardio.RowWindow { order: ["pk"] } })?
+    match out {
+        .Rows { rows } => {
+            for row in rows {
+                if row.values.len() < 3u64 { continue }
+                let pk: u64 = match row.values[2] { .Int(n) => n.to_u64(), _ => continue }
+                let key: str = match row.values[1] { .Text(s) => s.clone(), _ => continue }
+                let _ = kardio.DbStore.run(.None, .Delete { table: "health_reports", columns: ["status"], key: [("id", sql.int(pk.to_i64()))] })?
+                let _ = kardio.DbStore.run(.None, .Delete { table: "_kardio_seeds", columns: ["model", "key", "pk"], key: [("model", sql.text("health_reports")), ("key", sql.text(key))] })?
+            }
+        },
+        _ => (),
+    }
+    ()
+}
+
+/// Run the health seed factories in one `Db.transaction`, the generic
+/// counterpart of `run_seed_orders` for the `health_reports` table
+/// every scaffold ships. All fixtures are validated before the first
+/// side effect; a second run inserts nothing because its keys are
+/// already recorded. With `reset`, only recorded rows are removed
+/// first, then the factories re-run.
+pub fn run_seed_health(seed: u64, reset: bool, healths: Vec<SeedHealth>) -> DbSeedResult needs { kardio.DbStore, sql.Db } fails { kardio.DbError, kardio.ValidationErrors, sql.Error, CliError } {
+    for health in healths {
+        validate_seed_health(health)?
+    }
+    seed_ensure_bookkeeping()?
+    let counts: (u64, u64) = kardio.Db.transaction({ tx =>
+        provide { kardio.Db.InTx(tx) } {
+            if reset { seed_reset_health()? }
+            let inserted: u64 = 0
+            let skipped: u64 = 0
+            let i: u64 = 0
+            while i < healths.len() {
+                let key = "health-${i}"
+                if seed_record_health_exists(key.clone())? {
+                    skipped += 1
+                } else {
+                    let pk: u64 = seed_insert_health(healths[i].clone())?
+                    seed_record_health(key, pk)?
+                    inserted += 1
+                }
+                i += 1u64
+            }
+            (inserted, skipped)
+        }
+    })?
+    DbSeedResult { schema_version: "1", command: "db.seed", seed, inserted: counts.0, skipped: counts.1, reset }
+}

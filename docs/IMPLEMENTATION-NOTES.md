@@ -117,8 +117,10 @@ database and no secret is committed to the repo. `scripts/check-pg-lane.mjs` fai
   `Db.Memory` checks unique values for users only, not for other models. Table names must be plain identifiers.
 - **`sql` in the app.** Generated model code writes `sql.Val`. Blood has no name for the type of another package, so
   `kardio new` declares `sql` in `package.blood` of the app. Handlers still use `kardio.Db`; `kardio check` refuses `sql.*` in them.
-- **Not there yet:** relations in queries, joins and aggregates (Phase 4), seeds (Phase 7), typed
-  migrations, and the reason of a `500` in the server log.
+- **Not there yet:** relations in queries, joins and aggregates (Phase 4), typed
+  migrations, and the reason of a `500` in the server log. Seeds are implemented in Phase 3.3
+  (`app/seeds.blood` factories, `_kardio_seeds` bookkeeping); `kardio dev` starts the app and
+  its database in Phase 3.3, with Podman support still disclosed debt (Docker only).
 
 ## Known limits of deploy settings (measured 2026-12-31)
 
@@ -1334,8 +1336,9 @@ All three must pass before a commit.
       handler needing a service with no bundle layer is refused by `kardio check` with
       `kardio::startup::missing_layer` at the handler file:line (DX-05, Phase 2.2). Hand-editing
       `app/generated/server.blood` still reports `kardio::generated::user_edited`.
-    - `kardio dev`, `kardio build --release`, `kardio doctor`, `kardio ci` and the manager
-      commands are planned (Phases 3.1/7/12); generated apps include the server entry that calls
+    - `kardio build --release`, `kardio doctor`, `kardio ci` and the manager
+      commands are planned (Phases 7/12); `kardio dev` is implemented in Phase 3.3 (Docker only,
+      Podman disclosed debt); generated apps include the server entry that calls
       `kardio.Http.run`. `scripts/smoke-new-app.sh` runs in CI: it builds a new app, sends requests to
       its port and stops it with SIGTERM. Behavior behind a real proxy is not tested.
       A test now builds the generated server; before 2026-12-27 `blood build` refused the third

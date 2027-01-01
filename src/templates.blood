@@ -164,21 +164,28 @@ Available now:
 - `kardio test [--changed] --json` — run tests (targets forwarded to `blood test`; `--changed` runs only affected tests from the green baseline, plus invariant checks).
 - `kardio db migrate`, `kardio db status --json` — apply migrations; list applied, pending and drift. Also
   `rollback [--to VERSION]`, `validate`, `diff`, `squash`. `kardio db seed [--seed N] [--reset] [--json]`
-  is experimental: it writes three sample rows into its own table `seed_users`, not into the app's tables.
+  is experimental: it runs the author-owned factories in `app/seeds.blood` through the generated
+  `app/generated/seed.blood` entry, in one `Db.transaction`, tracked in `_kardio_seeds` (a second run
+  inserts nothing; `--reset` removes only seed-made rows).
   `[db] pool_size` (default `10`) and `acquire_wait_ms` (default `5000`) tune the pool; `direct_url`
   is used by all seven `kardio db` actions when set (runtime keeps `url`; an unavailable `direct_url`
   exits `1` naming it, no fallback). After you change a model, add the migration that `kardio check`
   proposes; never edit an applied one.
 - `kardio console [--profile dev|test|prod] [--read-only] [--json]`, `kardio run <script> [...]` and
-  `kardio eval <expression> [...]` — experimental: they read the config of the profile and evaluate
-  arithmetic only. They cannot call the app's models, services or database yet.
+  `kardio eval <expression> [...]` — experimental: they run the generated console entry on the app's
+  real layers and evaluate a model DSL over the generated `Db` operations
+  (`health.count()`, `health.find(id=1)`, `health.create(status="...")`, named arguments only).
+  `console` keeps a REPL until EOF or `q`; `eval` evaluates one expression; `run` evaluates a script
+  line by line. Human output is `<expression> => <result>`; `--json` prints one object. `--read-only`
+  refuses writes at the database layer (exit 1, `kardio::console::read_only`).
 - `kardio dev plan`, `kardio dev status --json`, `kardio dev logs --json` — derived dev plan, persisted
   project/port and service state, recent log lines; no secret values. `kardio dev stop` stops without
   deleting volumes; `reset` removes only this project's labelled volumes; `prune` removes leftovers of
   deleted worktrees. A production profile and a remote engine are refused with exit 2 (the latter only
-  with `--allow-remote-engine`); `--profile` accepts only `dev`/`test`. Do not use bare
-  `kardio dev` yet: it runs `blood check` on every save, prints the results only after Ctrl-C, and starts neither
-  the app nor the database. Build with `blood build app.generated.main` and start the program instead.
+  with `--allow-remote-engine`); `--profile` accepts only `dev`/`test`. Bare `kardio dev` is
+  experimental: it starts the database (a `postgres:17` container when no URL is set, auto-migrated) and
+  the app, runs `blood check` on every save, and rebuilds and restarts the app when the check is green.
+  `--tui` renders the same event stream; without a terminal it exits 2.
 
 Planned, not implemented yet. Do not call these:
 
@@ -1326,26 +1333,24 @@ priv fn seed_args() -> (u64, bool) needs { std.sys.Env } fails { std.Malformed, 
 /// `id` type; the `UNIQUE (model, key)` pair is the reset contract).
 /// `CREATE TABLE IF NOT EXISTS` is idempotent, so a rollback of the
 /// row inserts leaves no partial bookkeeping rows.
-/// Run the author-owned factories through the shared seed engine in
-/// `kardio.cli` (`run_seed_orders`): one `Db.transaction`, `_kardio_seeds`
-/// bookkeeping by deterministic key, `--reset` by key. The entry maps
-/// `app.seeds.seed_orders` output onto the engine's `SeedOrder` shape.
-priv fn seed_run(seed: u64, reset: bool) -> kardio.cli.DbSeedResult needs { kardio.DbStore, kardio.DbModel, sql.Db } fails { kardio.DbError, kardio.ValidationErrors, sql.Error, kardio.cli.CliError } {
-    let app_orders = app.seeds.seed_orders(seed)
-    let orders: Vec<kardio.cli.SeedOrder> = []
-    for order in app_orders {
-        orders.push(kardio.cli.SeedOrder { title: order.title.clone(), total: order.total })
+/// Run the author-owned `app.seeds.seed_health` factories through the
+/// shared seed engine in `kardio.cli` (`run_seed_health`): one
+/// `Db.transaction`, `_kardio_seeds` bookkeeping by deterministic key,
+/// `--reset` by key. The entry maps factory output onto the engine's
+/// `SeedHealth` shape.
+priv fn seed_run(seed: u64, reset: bool) -> kardio.cli.DbSeedResult needs { kardio.DbStore, sql.Db } fails { kardio.DbError, kardio.ValidationErrors, sql.Error, kardio.cli.CliError } {
+    let healths: Vec<kardio.cli.SeedHealth> = []
+    for h in app.seeds.seed_health(seed) {
+        healths.push(kardio.cli.SeedHealth { status: h.status.clone() })
     }
-    kardio.cli.run_seed_orders(seed, reset, orders)?
+    kardio.cli.run_seed_health(seed, reset, healths)?
 }
 
 priv fn seed_main() -> u8
     needs {
         std.sys.Host,
-        std.tasks.Tasks,
         crypto.Crypto,
         tls.Tls,
-        kardio.Startup,
     }
 {
     let parsed: (u64, bool) = try {
@@ -1569,67 +1574,61 @@ priv fn no_args(args: Vec<(str, str)>, method: str) -> () fails { ConsoleEntryEr
     }
 }
 
-priv fn eval_orders(method: str, args: Vec<(str, str)>) -> str needs { kardio.DbStore, kardio.DbModel } fails { ConsoleEntryError, kardio.DbError, kardio.ValidationErrors } {
+/// Evaluate one `health.*` expression against the real layers. Every
+/// write goes through `DbModel`/`DbStore.run`, so read-only mode is
+/// refused by the database layer (D-12). The registry is the
+/// `health_reports` table, which every scaffold ships.
+priv fn eval_health(method: str, args: Vec<(str, str)>) -> str needs { kardio.DbStore, kardio.DbModel } fails { ConsoleEntryError, kardio.DbError, kardio.ValidationErrors } {
     match method {
         "count" => {
             no_args(args, method)?
-            match kardio.DbStore.run(.None, .Count { table: "orders" })? {
+            match kardio.DbStore.run(.None, .Count { table: "health_reports" })? {
                 .Count { rows } => std.text.show(rows),
-                _ => fail entry_error("kardio::console::eval_failed", "orders.count: unexpected store result"),
+                _ => fail entry_error("kardio::console::eval_failed", "health.count: unexpected store result"),
             }
         },
         "find" => {
             let id: u64 = parse_u64_arg(require_arg(args, "id")?, "id")?
-            std.text.show(app.generated.Db.get_order(id)?)
+            match kardio.DbStore.run(.None, .Get { table: "health_reports", columns: ["id", "status"], key: [("id", sql.int(id.to_i64()))], lock: false })? {
+                .Row { values } => match values {
+                    .Some(row_values) => match row_values[1] {
+                        .Text(status) => status.clone(),
+                        _ => fail entry_error("kardio::console::eval_failed", "health.find: unexpected row shape"),
+                    },
+                    .None => fail entry_error("kardio::console::eval_failed", "health.find: no health report with id=${id}"),
+                },
+                _ => fail entry_error("kardio::console::eval_failed", "health.find: unexpected store result"),
+            }
         },
         "create" => {
-            let title = require_arg(args, "title")?
-            let total: u64 = parse_u64_arg(require_arg(args, "total")?, "total")?
-            std.text.show(app.generated.Db.insert_order(app.Order { id: 0, title: title.clone(), total })?)
+            let status = require_arg(args, "status")?
+            let pk: u64 = kardio.DbModel.insert_model("health_reports", ["status"], [sql.text(status.clone())])?
+            "created id=${pk}"
         },
         "update" => {
             let id: u64 = parse_u64_arg(require_arg(args, "id")?, "id")?
-            let title = require_arg(args, "title")?
-            let total: u64 = parse_u64_arg(require_arg(args, "total")?, "total")?
-            std.text.show(app.generated.Db.update_order(id, app.Order { id, title: title.clone(), total })?)
+            let status = require_arg(args, "status")?
+            match kardio.DbStore.run(.None, .Update { table: "health_reports", columns: ["status"], values: [sql.text(status.clone())], key: [("id", sql.int(id.to_i64()))], unique: [] })? {
+                .Changed { rows } => if rows == 0u64 { fail entry_error("kardio::console::eval_failed", "health.update: no health report with id=${id}") } else { "updated id=${id}" },
+                _ => fail entry_error("kardio::console::eval_failed", "health.update: unexpected store result"),
+            }
         },
         "delete" => {
             let id: u64 = parse_u64_arg(require_arg(args, "id")?, "id")?
-            app.generated.Db.delete_order(id)?
-            "deleted id=${id}"
-        },
-        _ => fail entry_error("kardio::console::unknown_method", "unknown method \"orders.${method}\""),
-    }
-}
-
-priv fn eval_app_orders(method: str, args: Vec<(str, str)>) -> str needs { app.Orders } fails { ConsoleEntryError, app.StoreError } {
-    match method {
-        "count" => {
-            no_args(args, method)?
-            std.text.show(app.Orders.count())
-        },
-        "get" => {
-            let id: u64 = parse_u64_arg(require_arg(args, "id")?, "id")?
-            match app.Orders.get(id) {
-                .Some(value) => std.text.show(value),
-                .None => fail entry_error("kardio::console::eval_failed", "app.Orders.get: no order with id=${id}"),
+            match kardio.DbStore.run(.None, .Delete { table: "health_reports", columns: ["status"], key: [("id", sql.int(id.to_i64()))] })? {
+                .Changed { rows } => if rows == 0u64 { fail entry_error("kardio::console::eval_failed", "health.delete: no health report with id=${id}") } else { "deleted id=${id}" },
+                _ => fail entry_error("kardio::console::eval_failed", "health.delete: unexpected store result"),
             }
         },
-        "save" => {
-            let title = require_arg(args, "title")?
-            let total: u64 = parse_u64_arg(require_arg(args, "total")?, "total")?
-            std.text.show(app.Orders.save(app.Order { id: 0, title: title.clone(), total })?)
-        },
-        _ => fail entry_error("kardio::console::unknown_method", "unknown method \"app.Orders.${method}\""),
+        _ => fail entry_error("kardio::console::unknown_method", "unknown method \"health.${method}\""),
     }
 }
 
-/// Evaluate one DSL expression against the real layers. Model
-/// writes go through `DbModel` -> `DbStore.run`, so read-only
-/// mode is refused by the database layer (D-12); only service
-/// writes (`app.Orders.save`) are blocked by the DSL pre-filter
-/// before reaching any layer.
-priv fn eval_dsl(expr: str, read_only: bool) -> str needs { kardio.DbStore, kardio.DbModel, app.Orders } fails { ConsoleEntryError, kardio.DbError, kardio.ValidationErrors, app.StoreError } {
+/// Evaluate one DSL expression against the real layers. Writes go
+/// through `DbModel` -> `DbStore.run`, so read-only mode is refused
+/// by the database layer (D-12); the DSL pre-filter also refuses
+/// write methods before reaching any layer.
+priv fn eval_dsl(expr: str, read_only: bool) -> str needs { kardio.DbStore, kardio.DbModel } fails { ConsoleEntryError, kardio.DbError, kardio.ValidationErrors } {
     let trimmed = expr.trim()
     if !trimmed.ends_with(")") {
         fail entry_error("kardio::console::eval_failed", "expression must end with ')'")
@@ -1666,12 +1665,11 @@ priv fn eval_dsl(expr: str, read_only: bool) -> str needs { kardio.DbStore, kard
     let method = trimmed[dot + 1u64..paren].trim().clone()
     let inner = trimmed[paren + 1u64..trimmed.len() - 1].clone()
     let args: Vec<(str, str)> = parse_named_args(inner)?
-    if read_only && registry == "app.Orders" && method == "save" {
+    if read_only && (method == "create" || method == "update" || method == "delete") {
         fail entry_error("kardio::console::read_only", "read-only mode refuses writes: the read-only Db layer rejects Insert, Update and Delete")
     }
     match registry {
-        "orders" => eval_orders(method, args)?,
-        "app.Orders" => eval_app_orders(method, args)?,
+        "health" => eval_health(method, args)?,
         _ => fail entry_error("kardio::console::unknown_model", "unknown model or service \"${registry}\""),
     }
 }
@@ -1694,9 +1692,17 @@ priv fn print_line(text: str) -> () needs { std.sys.Stdio } fails { std.sys.IoEr
     std.sys.Stdio.write_out(out)?
 }
 
-priv fn print_result_line(expr: str, result: str, profile: str, driver: str, read_only: bool, json_flag: bool, command: str) -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
-    if json_flag {
-        print_line(json_result(profile, driver, read_only, json_flag, command, result))?
+priv struct PrintContext {
+    pub profile: str,
+    pub driver: str,
+    pub read_only: bool,
+    pub json_flag: bool,
+    pub command: str,
+}
+
+priv fn print_result_line(expr: str, result: str, ctx: PrintContext) -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if ctx.json_flag {
+        print_line(json_result(ctx.profile, ctx.driver, ctx.read_only, ctx.json_flag, ctx.command, result))?
     } else {
         print_line("${expr} => ${result}")?
     }
@@ -1706,10 +1712,10 @@ priv fn print_result_line(expr: str, result: str, profile: str, driver: str, rea
 /// Returns the process exit code for this expression: 0 on
 /// success, 1 on any evaluation failure. A `DbError` with kind
 /// `read_only` is reported with the read-only code.
-priv fn eval_one_print(expr: str, profile: str, driver: str, read_only: bool, json_flag: bool, command: str) -> u8 needs { kardio.DbStore, kardio.DbModel, app.Orders, std.sys.Stdio } {
+priv fn eval_one_print(expr: str, profile: str, driver: str, read_only: bool, json_flag: bool, command: str) -> u8 needs { kardio.DbStore, kardio.DbModel, std.sys.Stdio } {
     try {
         let value = eval_dsl(expr, read_only)?
-        print_result_line(expr, value, profile, driver, read_only, json_flag, command)?
+        print_result_line(expr, value, PrintContext { profile: profile.clone(), driver: driver.clone(), read_only, json_flag, command: command.clone() })?
         0u8
     } catch {
         ConsoleEntryError { code, message } => {
@@ -1726,10 +1732,6 @@ priv fn eval_one_print(expr: str, profile: str, driver: str, read_only: bool, js
         },
         kardio.ValidationErrors { .. } => {
             std.sys.Stdio.eprintln("error: kardio::console::eval_failed: validation failed")
-            1u8
-        },
-        app.StoreError { message } => {
-            std.sys.Stdio.eprintln("error: kardio::console::eval_failed: ${message}")
             1u8
         },
         _ => {
@@ -1793,7 +1795,7 @@ priv fn console_args() -> Result<ConsoleArgs, ConsoleEntryError> needs { std.sys
     Result.Ok(ConsoleArgs { mode: mode.clone(), expression: mut_expression, profile: mut_profile, read_only: mut_read_only, json: mut_json })
 }
 
-priv fn console_session_loop(profile: str, driver: str, read_only: bool, json_flag: bool) -> u8 needs { kardio.DbStore, kardio.DbModel, app.Orders, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.io.TooLong } {
+priv fn console_session_loop(profile: str, driver: str, read_only: bool, json_flag: bool) -> u8 needs { kardio.DbStore, kardio.DbModel, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.io.TooLong } {
     let reader = std.io.StdinLineReader.new(std.io.Options { max_line_bytes: 8192u64, buffer_bytes: 0u64 })
     let mut_reader = reader
     loop {
@@ -1815,7 +1817,7 @@ priv fn console_session_loop(profile: str, driver: str, read_only: bool, json_fl
     0u8
 }
 
-priv fn dispatch_mode(parsed: ConsoleArgs, profile: str, driver: str) -> u8 needs { kardio.DbStore, kardio.DbModel, app.Orders, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.io.TooLong } {
+priv fn dispatch_mode(parsed: ConsoleArgs, profile: str, driver: str) -> u8 needs { kardio.DbStore, kardio.DbModel, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.io.TooLong } {
     if parsed.mode == "console" {
         console_session_loop(profile, driver, parsed.read_only, parsed.json)?
     } else if parsed.mode == "eval" {
@@ -1852,10 +1854,6 @@ priv fn dispatch_mode(parsed: ConsoleArgs, profile: str, driver: str) -> u8 need
                         std.sys.Stdio.eprintln("error: kardio::console::eval_failed: validation failed")
                         1u8
                     },
-                    app.StoreError { message } => {
-                        std.sys.Stdio.eprintln("error: kardio::console::eval_failed: ${message}")
-                        1u8
-                    },
                 }
                 if code != 0u8 {
                     return 1u8
@@ -1877,10 +1875,9 @@ priv fn dispatch_mode(parsed: ConsoleArgs, profile: str, driver: str) -> u8 need
 priv fn console_main() -> u8
     needs {
         std.sys.Host,
-        std.tasks.Tasks,
         crypto.Crypto,
         tls.Tls,
-        kardio.Startup,
+        std.sys.Stdio,
     }
 {
     let parsed: ConsoleArgs = match console_args() {
@@ -1934,7 +1931,17 @@ priv fn console_main() -> u8
                     dispatch_mode(parsed, profile_name, driver)?
                 }
             } catch {
-                _ => 1u8,
+                std.sys.IoError { .. } => 1u8,
+                std.Malformed { .. } => 1u8,
+                std.io.TooLong { .. } => 1u8,
+                kardio.DbError { message, .. } => {
+                    std.sys.Stdio.eprintln("kardio console: ${message}")
+                    1u8
+                },
+                kardio.PaginationKeyError { message, .. } => {
+                    std.sys.Stdio.eprintln("kardio console: ${message}")
+                    1u8
+                },
             }
             code
         },
@@ -1959,7 +1966,17 @@ priv fn console_main() -> u8
                             dispatch_mode(parsed, profile_name, driver)?
                         }
                     } catch {
-                        _ => 1u8,
+                        std.sys.IoError { .. } => 1u8,
+                        std.Malformed { .. } => 1u8,
+                        std.io.TooLong { .. } => 1u8,
+                        kardio.DbError { message, .. } => {
+                            std.sys.Stdio.eprintln("kardio console: ${message}")
+                            1u8
+                        },
+                        kardio.PaginationKeyError { message, .. } => {
+                            std.sys.Stdio.eprintln("kardio console: ${message}")
+                            1u8
+                        },
                     }
                     code
                 },
@@ -1977,7 +1994,9 @@ priv fn console_main() -> u8
                     }
                 }
             } catch {
-                _ => 1u8,
+                std.sys.IoError { .. } => 1u8,
+                std.Malformed { .. } => 1u8,
+                std.io.TooLong { .. } => 1u8,
             }
             code
         },

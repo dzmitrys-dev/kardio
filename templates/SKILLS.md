@@ -31,25 +31,28 @@ Available now:
 - `kardio test [--changed] --json` — run tests (targets forwarded to `blood test`; `--changed` runs only affected tests from the green baseline, plus invariant checks).
 - `kardio db migrate`, `kardio db status --json` — apply migrations; list applied, pending and drift. Also
   `rollback [--to VERSION]`, `validate`, `diff`, `squash`. `kardio db seed [--seed N] [--reset] [--json]`
-  is experimental: it writes three sample rows into its own table `seed_users`, not into the app's tables.
+  is experimental: it runs the author-owned factories in `app/seeds.blood` through the generated
+  `app/generated/seed.blood` entry, in one `Db.transaction`, tracked in `_kardio_seeds` (a second run
+  inserts nothing; `--reset` removes only seed-made rows).
   `[db] pool_size` (default `10`) and `acquire_wait_ms` (default `5000`) tune the pool; `direct_url`
   is used by all seven `kardio db` actions when set (runtime keeps `url`; an unavailable `direct_url`
   exits `1` naming it, no fallback). After you change a model, add the migration that `kardio check`
   proposes; never edit an applied one.
 - `kardio console [--profile dev|test|prod] [--read-only] [--json]`, `kardio run <script> [...]` and
   `kardio eval <expression> [...]` — experimental: they run the generated console entry on the app's
-  real layers and evaluate a model/service DSL (`orders.count()`, `orders.find(id=1)`,
-  `orders.create(title="...", total=42)`, `app.Orders.save(...)`, named arguments only). `console`
-  keeps a REPL until EOF or `q`; `eval` evaluates one expression; `run` evaluates a script line by
-  line. Human output is `<expression> => <result>`; `--json` prints one object. `--read-only`
+  real layers and evaluate a model DSL over the generated `Db` operations
+  (`health.count()`, `health.find(id=1)`, `health.create(status="...")`, named arguments only).
+  `console` keeps a REPL until EOF or `q`; `eval` evaluates one expression; `run` evaluates a script
+  line by line. Human output is `<expression> => <result>`; `--json` prints one object. `--read-only`
   refuses writes at the database layer (exit 1, `kardio::console::read_only`).
 - `kardio dev plan`, `kardio dev status --json`, `kardio dev logs --json` — derived dev plan, persisted
   project/port and service state, recent log lines; no secret values. `kardio dev stop` stops without
   deleting volumes; `reset` removes only this project's labelled volumes; `prune` removes leftovers of
   deleted worktrees. A production profile and a remote engine are refused with exit 2 (the latter only
-  with `--allow-remote-engine`); `--profile` accepts only `dev`/`test`. Do not use bare
-  `kardio dev` yet: it runs `blood check` on every save, prints the results only after Ctrl-C, and starts neither
-  the app nor the database. Build with `blood build app.generated.main` and start the program instead.
+  with `--allow-remote-engine`); `--profile` accepts only `dev`/`test`. Bare `kardio dev` is
+  experimental: it starts the database (a `postgres:17` container when no URL is set, auto-migrated) and
+  the app, runs `blood check` on every save, and rebuilds and restarts the app when the check is green.
+  `--tui` renders the same event stream; without a terminal it exits 2.
 
 Planned, not implemented yet. Do not call these:
 

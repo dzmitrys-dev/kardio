@@ -127,6 +127,86 @@ const recordings = {
     steps.patch = result.diagnostics.find((d) => d.code === 'kardio::db::drift').patch.diff;
     return steps;
   },
+  async dev() {
+    const app = join(work, 'dev');
+    await cp(demo, app, { recursive: true });
+    await rm(join(app, 'var'), { recursive: true, force: true });
+    if (process.env.KARDIO_URL) {
+      // Bump the rev to HEAD like the proof scripts: the pinned commit
+      // predates the seed/console generated entries.
+      const rev = await new Promise((resolve, reject) =>
+        execFile('git', ['-C', join(site, '..'), 'rev-parse', 'HEAD'], (e, out) => (e ? reject(e) : resolve(out.trim()))));
+      for (const f of ['package.blood', 'package.lock']) {
+        const p = join(app, f);
+        const s = await readFile(p, 'utf8').catch(() => null);
+        if (s !== null) {
+          await writeFile(p, s
+            .replace(/https:\/\/github\.com\/dzmitrys-dev\/kardio\.git/g, process.env.KARDIO_URL)
+            .replace(/rev: "[0-9a-f]+"/g, `rev: "${rev}"`));
+        }
+      }
+    }
+    await bloodRun(['pkg', 'lock'], app);
+    await bloodRun(['pkg', 'fetch'], app);
+
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const devProc = spawn(bin, ['dev'], { cwd: app, stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = '';
+    devProc.stdout.on('data', (d) => { out += d; });
+    devProc.stderr.on('data', (d) => { out += d; });
+    const readPort = async () => {
+      try {
+        const m = (await readFile(join(app, '.kardio/dev/state'), 'utf8')).match(/^app_port=(\d+)/m);
+        return m ? Number(m[1]) : null;
+      } catch { return null; }
+    };
+    const fetchHealth = async (port) => {
+      try {
+        const r = await fetch(`http://127.0.0.1:${port}/health`);
+        return { status: r.status, body: await r.text() };
+      } catch { return null; }
+    };
+    const wait = async (cond, timeoutMs) => {
+      const start = Date.now();
+      while (Date.now() - start < timeoutMs) {
+        const v = await cond();
+        if (v) return v;
+        await sleep(200);
+      }
+      return null;
+    };
+    try {
+      const port = await wait(readPort, 60000);
+      if (!port) throw new Error(`dev: no app_port in .kardio/dev/state\n--- output ---\n${out}`);
+      const before = await wait(async () => {
+        const h = await fetchHealth(port);
+        return h && h.status === 200 && h.body.includes('"status":"ok"') ? h : null;
+      }, 60000);
+      if (!before) throw new Error(`dev: initial /health did not answer ok\n--- output ---\n${out}`);
+      // Green save: change the health answer, wait for the restart.
+      const healthFile = join(app, 'app/actions/health.blood');
+      let restarted = false;
+      for (let attempt = 0; attempt < 5 && !restarted; attempt++) {
+        const src = await readFile(healthFile, 'utf8');
+        await writeFile(healthFile, src.replace('status: "ok"', 'status: "watch-green"'));
+        restarted = !!(await wait(async () => (out.includes('server: restarting') ? true : null), 30000));
+      }
+      if (!restarted) throw new Error(`dev: green save never restarted\n--- output ---\n${out}`);
+      const after = await wait(async () => {
+        const h = await fetchHealth(port);
+        return h && h.status === 200 && h.body.includes('watch-green') ? h : null;
+      }, 60000);
+      if (!after) throw new Error(`dev: /health did not answer watch-green after restart\n--- output ---\n${out}`);
+      devProc.kill('SIGTERM');
+      await new Promise((resolve) => {
+        const t = setTimeout(resolve, 5000);
+        devProc.on('exit', () => { clearTimeout(t); resolve(); });
+      });
+      return { before, after, restarting: (out.match(/server: restarting/g) || []).length };
+    } finally {
+      try { devProc.kill('SIGTERM'); } catch {}
+    }
+  },
   async help() {
     const names = ['new', 'gen', 'check', 'map', 'routes', 'sync', 'test', 'db', 'upgrade'];
     const texts = await Promise.all([run(['--help'], work), ...names.map((n) => run([n, '--help'], work))]);

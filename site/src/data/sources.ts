@@ -4,6 +4,7 @@ import contract from '../recorded/contract.json';
 import db from '../recorded/db.json';
 import help from '../recorded/help.json';
 import created from '../recorded/new.json';
+import dev from '../recorded/dev.json';
 import orders from '../recorded/orders.json';
 import { planned, works } from './status';
 
@@ -55,6 +56,10 @@ export function sample(props: Record<string, string>): Sample {
   }
   if (props.without) {
     return { title: 'kardio check --json', lang: 'json', code: JSON.stringify(checkWithout(...props.without.split(' ')), null, 2) };
+  }
+  if (props.dev) {
+    const step = props.dev as keyof typeof dev;
+    return { title: '', lang: 'json', code: JSON.stringify(dev[step], null, 2) };
   }
   if ('tree' in props) {
     return { title: '', lang: 'text', code: created.files.map((f) => f.path).join('\n') };
