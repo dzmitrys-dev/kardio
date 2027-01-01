@@ -1059,3 +1059,35 @@ test "dev child spawn helper: copy-parent env, PORT override, profile keys dropp
     assert redacted.app_port == 4000u16
     assert !std.text.show(redacted).contains("SENTINEL_SECRET_999")
 }
+
+test "dev state: --port override changes only effective app_port, persisted state untouched" {
+    provide { std.sys.Host } {
+        let t: std.r#test.TempDir = std.r#test.TempDir.with_prefix("kardio-dev-port-override")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root: str = std.path.join(t.path(), "proj")
+        std.sys.Fs.make_dir_all(root)?
+        let id: DevIdentity = dev_project_identity("shop", root)
+        let first: DevState = dev_state_load_or_create(root, id, 15432u16, [], [], dev_password_from_bytes([1u8, 2u8, 3u8]))?
+        assert first.app_port == 4000u16
+        assert first.port == 15432u16
+        // --port is an in-memory override of app_port only (D-03).
+        assert dev_effective_app_port(first, .Some(4500u16)) == 4500u16
+        assert dev_effective_app_port(first, .None) == 4000u16
+        // Re-loading proves the override was never written back, and
+        // the persisted PostgreSQL port is unchanged.
+        match dev_state_load(root)? {
+            .Some(loaded) => {
+                assert loaded.app_port == 4000u16
+                assert loaded.port == 15432u16
+                assert loaded.password == first.password
+            },
+            .None => assert false,
+        }
+        // A second load-or-create with different inputs still reuses
+        // the persisted ports and password.
+        let second: DevState = dev_state_load_or_create(root, id, 20000u16, [], [], dev_password_from_bytes([9u8, 8u8, 7u8]))?
+        assert second.app_port == 4000u16
+        assert second.port == 15432u16
+        assert second.password == first.password
+    }
+}
