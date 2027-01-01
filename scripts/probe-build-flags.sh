@@ -19,11 +19,11 @@ repo=$(cd "$(dirname "$0")/.." && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "${work:?}"' EXIT
 
-# Toolchain precondition (Task 1): Blood 0.0.29 with the
+# Toolchain precondition (Task 1): Blood 0.0.30 with the
 # `build [ENTRY] [-o OUT]` surface. If this differs, the probe must
 # not be assumed to hold; fail loudly so PROBES.md records it.
-blood --version | grep -q '^blood 0\.0\.29' || {
-  echo "probe-build: blood version is not 0.0.29" >&2
+blood --version | grep -q '^blood 0\.0\.30' || {
+  echo "probe-build: blood version is not 0.0.30" >&2
   exit 1
 }
 blood help build 2>&1 | grep -q 'build \[ENTRY\] \[-o OUT\]' || {

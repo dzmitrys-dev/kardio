@@ -1,6 +1,6 @@
 # Upgrade Kardio: log events on stdout and the `[log] level` setting
 
-Needs Blood 0.0.29. 1 break, 1 of them silent. Tested on this repository, on the demo
+Needs Blood 0.0.30. 1 break, 1 of them silent. Tested on this repository, on the demo
 `site/demo/shop` and on a new `kardio new shop` app (`scripts/smoke-new-app.sh`).
 
 | Entry | Affects you if you use | Impact | Silent | Fix |

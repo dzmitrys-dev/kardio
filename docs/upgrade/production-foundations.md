@@ -1,6 +1,6 @@
 # Upgrade Kardio: production foundations (Phase 3.2)
 
-Needs Blood 0.0.29. 4 breaks, 3 of them silent. Tested on `site/demo/shop` and with
+Needs Blood 0.0.30. 4 breaks, 3 of them silent. Tested on `site/demo/shop` and with
 `scripts/smoke-new-app.sh` on a new `kardio new` app. Blood's cryptography bindings are
 unaudited; this guide does not change that.
 
