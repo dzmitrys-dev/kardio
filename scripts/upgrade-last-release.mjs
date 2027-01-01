@@ -119,7 +119,7 @@ export function compareTrees(aDir, bDir) {
 // The manual steps of the guides that a release needs, in the words of the guides.
 const GUIDE_STEPS = {
   '0.1.0': (appDir, freshApp) => {
-    // blood-0.0.29.md: the Blood packages and the Kardio commit of a new app.
+    // blood-0.0.30.md: the Blood packages and the Kardio commit of a new app.
     for (const f of ['package.blood', 'package.lock']) cpSync(join(freshApp, f), join(appDir, f));
     // production-foundations.md, kardio-crypto-backend: one more layer for the tests.
     const prelude = join(appDir, 'tests', 'prelude.blood');

@@ -24,7 +24,7 @@ a guide names each step it cannot apply automatically.
 - [Production foundations (Phase 3.2)](production-foundations.md) — production-start
   refusal with exit 2, PID spool naming, the `pool_size` default, and the `crypto.Crypto`
   (AWS-LC) backend move.
-- [Blood 0.0.29](blood-0.0.29.md) — `caps: [.Random]` for `crypto.awslc`, and `adopt_buffered` without `fd`.
+- [Blood 0.0.30](blood-0.0.30.md) — `caps: [.Random]` for `crypto.awslc`, and `adopt_buffered` without `fd`.
 
 ## Owner release procedure
 

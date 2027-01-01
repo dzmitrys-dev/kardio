@@ -7,10 +7,10 @@ What changed for people who use Kardio. Anything can change before 1.0.
 
 ### Breaking
 
-- **Breaking:** Kardio needs Blood 0.0.29. In `package.blood`, `crypto.awslc` needs `caps: [.Random]`.
-  [kardio-blood-0-0-29](docs/upgrade/blood-0.0.29.md#kardio-blood-0-0-29)
+- **Breaking:** Kardio needs Blood 0.0.30. In `package.blood`, `crypto.awslc` needs `caps: [.Random]`.
+  [kardio-blood-0-0-30](docs/upgrade/blood-0.0.30.md#kardio-blood-0-0-30)
 - **Breaking:** `kardio.RealtimeRuntime.adopt_buffered` has no `fd` parameter any more.
-  [kardio-realtime-adopt](docs/upgrade/blood-0.0.29.md#kardio-realtime-adopt)
+  [kardio-realtime-adopt](docs/upgrade/blood-0.0.30.md#kardio-realtime-adopt)
 - **Breaking:** the generated server now refuses to start with exit `2` (no server started) when the
   effective profile is `dev`, the `base_url` is loopback, or no `[db]` driver is configured. This is
   silent: a start that only warned now stops. [kardio-prod-refusal](docs/upgrade/production-foundations.md#kardio-prod-refusal)
